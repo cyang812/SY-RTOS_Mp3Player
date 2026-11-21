@@ -1,0 +1,21 @@
+/* Union of callbacks installed by the linked SD RX and SAI TX DMA paths,
+ * including the pinned HAL's abort/error paths. */
+possible calls HAL_DMA_IRQHandler :
+    SAI_DMATxCplt [stm32f7xx_hal_sai.o],
+    SAI_DMATxHalfCplt [stm32f7xx_hal_sai.o],
+    SAI_DMAError [stm32f7xx_hal_sai.o],
+    SAI_DMAAbort [stm32f7xx_hal_sai.o],
+    SD_DMAReceiveCplt [stm32f7xx_hal_sd.o],
+    SD_DMAError [stm32f7xx_hal_sd.o],
+    SD_DMARxAbort [stm32f7xx_hal_sd.o],
+    SD_DMATxAbort [stm32f7xx_hal_sd.o];
+possible calls HAL_SAI_ErrorCallback : audio_notification [player.o];
+possible calls released [audio_out.o] : audio_notification [player.o];
+/* DMA-only TX never enables FIFO-service or RX mute interrupts. */
+possible calls HAL_SAI_IRQHandler : ;
+
+call graph root [task] : player_audio_task, player_reader_task, status_report_task,
+    idle_entry [os.o];
+call graph root [interrupt] : DMA2_Stream3_IRQHandler, DMA2_Stream4_IRQHandler,
+    SDMMC1_IRQHandler, SAI2_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
+call graph root [boot] : SystemInit, __iar_program_start;

@@ -1,0 +1,29 @@
+Source: https://github.com/chmorgan/libhelix-mp3
+Revision: f4430799e70a4fff44513e71bd4459411802b819
+Original core: RealNetworks Helix fixed-point MP3 decoder.
+Terms: LICENSE.txt, RPSL.txt, and the alternative RCSL.txt notices.
+
+Imported: portable C core, public/private headers, lookup tables, and notices.
+Not imported: platform assembly, IDE examples, ESP-IDF/Arduino wrappers.
+
+Integration changes dated 2026-11-20:
+- real/assembly.h: explicit IAR/scalar integer primitives; legacy x86 reference
+  implementation retained. No FPU instructions or floating-point arithmetic.
+- real/scalfact.c and real/stproc.c: unused-parameter annotations.
+- mp3dec.c, real/bitstream.c, real/huffman.c, real/scalfact.c: explicit casts of
+  bounded byte offsets for the 64-bit host checks.
+- mp3dec.c, real/huffman.c, real/dqchan.c, real/subband.c, real/scalfact.c:
+  removal of unreachable return/dead locals, required by IAR warnings-as-errors.
+- middleware/helix/helix_memory.c (outside this directory): fixed single-instance
+  allocation replacement. Original real/buffers.c is used ONLY by host reference
+  builds, never by the firmware or ported decoder tests.
+
+DSP calculations and lookup tables are unchanged. Retain all original notices.
+Review RPSL source/combined-work/deployment obligations before redistribution;
+this integration does not choose an overall application or SY-RTOS license.
+
+Tests generate original MPEG-1 frames (silence or a nonzero Huffman coefficient).
+No third-party music is bundled. Six-frame stereo-PCM FNV-1a fingerprints:
+44.1 kHz stereo CBR signal: 017ca8ed
+48 kHz mono VBR signal, duplicated to stereo: 017ca8ed
+44.1 kHz stereo silence: f4ee8dc5

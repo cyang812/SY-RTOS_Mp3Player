@@ -1,0 +1,9 @@
+#ifndef PLAYER_STM32F7XX_IT_H
+#define PLAYER_STM32F7XX_IT_H
+
+void DMA2_Stream3_IRQHandler(void);
+void SDMMC1_IRQHandler(void);
+void DMA2_Stream4_IRQHandler(void);
+void SAI2_IRQHandler(void);
+
+#endif

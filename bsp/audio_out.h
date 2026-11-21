@@ -1,0 +1,45 @@
+#ifndef AUDIO_OUT_H
+#define AUDIO_OUT_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "audio_dma_state.h"
+
+#define AUDIO_OUT_ERROR_LATE UINT32_C(0x80000000)
+#define AUDIO_OUT_ERROR_IO   UINT32_C(0x40000000)
+
+typedef enum {
+    AUDIO_OUT_OK,
+    AUDIO_OUT_INVALID,
+    AUDIO_OUT_HW_ERROR,
+    AUDIO_OUT_LATE
+} AudioOutResult;
+
+typedef struct {
+    AudioOutResult last_result;
+    uint32_t error_flags;
+    uint32_t hal_error;
+    uint32_t i2c_error;
+    uint32_t i2c_status;
+    uint32_t deadline_misses;
+    uint32_t max_refill_cycles;
+    uint32_t max_copy_cycles;
+    uint32_t completed_frames;
+    uint32_t unexpected_irqs;
+    uint32_t sample_rate;
+} AudioOutDiagnostics;
+
+typedef void (*AudioOutNotify)(void *context);
+
+AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *context);
+AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second,
+                               size_t frames_per_half);
+AudioOutResult audio_out_start(void);
+AudioDmaSnapshot audio_out_progress(void);
+AudioOutResult audio_out_refill(uint32_t sequence, const int16_t *pcm, size_t frames);
+AudioOutResult audio_out_stop(void);
+void audio_out_get_diagnostics(AudioOutDiagnostics *out);
+void audio_out_dma_irq(void);
+void audio_out_sai_irq(void);
+
+#endif

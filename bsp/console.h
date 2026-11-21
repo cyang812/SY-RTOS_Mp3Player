@@ -1,0 +1,29 @@
+#ifndef CONSOLE_H
+#define CONSOLE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    CONSOLE_FAULT_NONE,
+    CONSOLE_FAULT_INIT,
+    CONSOLE_FAULT_NOT_READY,
+    CONSOLE_FAULT_ARGUMENT,
+    CONSOLE_FAULT_CONTEXT,
+    CONSOLE_FAULT_TRANSMIT
+} ConsoleFault;
+
+typedef struct {
+    bool ready;
+    ConsoleFault fault;
+    uint32_t failures;
+    uint32_t hal_status;
+    uint32_t hal_error;
+} ConsoleDiagnostics;
+
+bool console_init(void);
+bool console_write(const unsigned char *bytes, size_t count);
+void console_get_diagnostics(ConsoleDiagnostics *snapshot);
+
+#endif

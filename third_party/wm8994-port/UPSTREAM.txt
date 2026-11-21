@@ -1,0 +1,13 @@
+Source: https://github.com/STMicroelectronics/stm32-wm8994
+Revision: 1397ade55a3086351c94ffa357024df833a94635
+Selected by STM32CubeF7 v1.17.4. Original BSD notices are retained.
+
+Project port dated 2026-11-20:
+- Correct AUDIO_IO_Read to return the full 16-bit register value.
+- Use 16-bit I2C device-address parameters consistently with the codec API/HAL.
+- Check register-value width at the private write boundary; no implicit narrowing.
+- Annotate unused playback buffer arguments.
+- Relocate the common audio.h include to the selected SDK Common include path.
+
+The original SDK submodule is unmodified. Register sequences and timing are
+unchanged. The I/O ABI test requires the real wm8994_ReadID to return 0x8994.

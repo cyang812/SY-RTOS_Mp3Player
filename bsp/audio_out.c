@@ -1,0 +1,463 @@
+#include "audio_out.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+#include "player_config.h"
+#include "stm32f7xx_hal.h"
+#include "wm8994.h"
+
+#define CODEC_ADDRESS 0x34U
+#define HALF_SAMPLES (PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS)
+#define COPY_MARGIN_FRAMES 32U
+#define REFILL_GUARD_FRAMES (PLAYER_PCM_FRAMES / 4U + COPY_MARGIN_FRAMES)
+
+#if HALF_SAMPLES * 2U > UINT16_MAX
+#error "The SAI DMA transfer count must fit its 16-bit API."
+#endif
+
+static SAI_HandleTypeDef sai;
+static DMA_HandleTypeDef dma;
+static I2C_HandleTypeDef control_bus;
+static AudioDmaState ownership;
+static volatile AudioOutDiagnostics diagnostics;
+static volatile uint32_t sequence;
+static volatile uint32_t release_cycles;
+static volatile bool running;
+static bool sai_ready;
+static bool codec_ready;
+static bool bus_ready;
+static bool io_failed;
+static bool primed;
+static AudioOutNotify notification;
+static void *notification_context;
+
+#pragma location = ".dma"
+#pragma data_alignment = 32
+static int16_t samples[2][HALF_SAMPLES];
+
+static AudioOutResult result(AudioOutResult value)
+{
+    diagnostics.last_result = value;
+    return value;
+}
+
+static void bus_failure(HAL_StatusTypeDef status)
+{
+    io_failed = true;
+    diagnostics.i2c_status = (uint32_t)status;
+    diagnostics.i2c_error = HAL_I2C_GetError(&control_bus);
+}
+
+void AUDIO_IO_Init(void)
+{
+    RCC_PeriphCLKInitTypeDef clocks = {0};
+    GPIO_InitTypeDef gpio = {0};
+    HAL_StatusTypeDef status;
+    if (bus_ready || io_failed) {
+        return;
+    }
+    clocks.PeriphClockSelection = RCC_PERIPHCLK_I2C3;
+    clocks.I2c3ClockSelection = RCC_I2C3CLKSOURCE_PCLK1;
+    status = HAL_RCCEx_PeriphCLKConfig(&clocks);
+    if (status != HAL_OK) {
+        bus_failure(status);
+        return;
+    }
+    __HAL_RCC_GPIOH_CLK_ENABLE();
+    __HAL_RCC_I2C3_CLK_ENABLE();
+    gpio.Pin = GPIO_PIN_7 | GPIO_PIN_8;
+    gpio.Mode = GPIO_MODE_AF_OD;
+    gpio.Pull = GPIO_PULLUP;
+    gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    gpio.Alternate = GPIO_AF4_I2C3;
+    HAL_GPIO_Init(GPIOH, &gpio);
+    control_bus.Instance = I2C3;
+    control_bus.Init.Timing = 0x40912732U;
+    control_bus.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+    control_bus.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+    control_bus.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+    control_bus.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+    status = HAL_I2C_Init(&control_bus);
+    if (status == HAL_OK) {
+        status = HAL_I2CEx_ConfigAnalogFilter(&control_bus, I2C_ANALOGFILTER_ENABLE);
+    }
+    if (status != HAL_OK) {
+        bus_failure(status);
+        return;
+    }
+    bus_ready = true;
+}
+
+void AUDIO_IO_DeInit(void)
+{
+    if (bus_ready) {
+        HAL_StatusTypeDef status = HAL_I2C_DeInit(&control_bus);
+        if (status != HAL_OK) {
+            bus_failure(status);
+        }
+        bus_ready = false;
+    }
+}
+
+void AUDIO_IO_Write(uint16_t address, uint16_t reg, uint16_t value)
+{
+    uint8_t bytes[2] = {(uint8_t)(value >> 8), (uint8_t)value};
+    HAL_StatusTypeDef status;
+    if (io_failed) {
+        return;
+    }
+    status = HAL_I2C_Mem_Write(&control_bus, address, reg, I2C_MEMADD_SIZE_16BIT,
+                               bytes, sizeof bytes, 100U);
+    if (status != HAL_OK) {
+        bus_failure(status);
+    }
+}
+
+uint16_t AUDIO_IO_Read(uint16_t address, uint16_t reg)
+{
+    uint8_t bytes[2];
+    HAL_StatusTypeDef status;
+    if (io_failed) {
+        return 0;
+    }
+    status = HAL_I2C_Mem_Read(&control_bus, address, reg, I2C_MEMADD_SIZE_16BIT,
+                              bytes, sizeof bytes, 100U);
+    if (status != HAL_OK) {
+        bus_failure(status);
+        return 0;
+    }
+    return (uint16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
+}
+
+void AUDIO_IO_Delay(uint32_t delay)
+{
+    HAL_Delay(delay);
+}
+
+static void quiet_transfer(void)
+{
+    CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTEVAL);
+    SET_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+    CLEAR_BIT(sai.Instance->CR1, SAI_xCR1_DMAEN);
+    sai.Instance->IMR = 0;
+    CLEAR_BIT(dma.Instance->CR, DMA_SxCR_EN | DMA_SxCR_HTIE | DMA_SxCR_TCIE |
+                                 DMA_SxCR_TEIE | DMA_SxCR_DMEIE);
+    CLEAR_BIT(dma.Instance->FCR, DMA_SxFCR_FEIE);
+    running = false;
+}
+
+static void silence_on_fault(uint32_t flags)
+{
+    if ((flags & AUDIO_OUT_ERROR_LATE) != 0 &&
+        (diagnostics.error_flags & AUDIO_OUT_ERROR_LATE) == 0) {
+        diagnostics.deadline_misses++;
+    }
+    diagnostics.error_flags |= flags;
+    quiet_transfer();
+}
+
+static AudioDmaSnapshot snapshot(void)
+{
+    AudioDmaSnapshot value = {0};
+    uint32_t remaining;
+    value.sequence = sequence;
+    value.error_flags = diagnostics.error_flags;
+    value.release_cycles = release_cycles;
+    if (!running) {
+        return value;
+    }
+    remaining = __HAL_DMA_GET_COUNTER(&dma);
+    if (remaining == 0 || remaining > HALF_SAMPLES * 2U) {
+        value.remaining_frames = 0;
+        return value;
+    }
+    value.active_half = remaining > HALF_SAMPLES ? 0U : 1U;
+    value.remaining_frames = (remaining > HALF_SAMPLES ?
+                              remaining - HALF_SAMPLES : remaining) /
+                              PLAYER_PCM_CHANNELS;
+    if (__HAL_DMA_GET_FLAG(&dma, __HAL_DMA_GET_HT_FLAG_INDEX(&dma)) != 0 ||
+        __HAL_DMA_GET_FLAG(&dma, __HAL_DMA_GET_TC_FLAG_INDEX(&dma)) != 0) {
+        value.remaining_frames = 0;
+    }
+    return value;
+}
+
+AudioDmaSnapshot audio_out_progress(void)
+{
+    AudioDmaSnapshot value;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    value = snapshot();
+    __set_PRIMASK(mask);
+    return value;
+}
+
+AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *context)
+{
+    RCC_PeriphCLKInitTypeDef clocks;
+    GPIO_InitTypeDef gpio = {0};
+    if ((rate != 44100U && rate != 48000U) || notify == NULL || sai_ready) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    notification = notify;
+    notification_context = context;
+    diagnostics.sample_rate = rate;
+    HAL_RCCEx_GetPeriphCLKConfig(&clocks);
+    clocks.PeriphClockSelection = RCC_PERIPHCLK_SAI2;
+    clocks.Sai2ClockSelection = RCC_SAI2CLKSOURCE_PLLI2S;
+    clocks.PLLI2S.PLLI2SN = rate == 44100U ? 429U : 344U;
+    clocks.PLLI2S.PLLI2SQ = rate == 44100U ? 2U : 7U;
+    clocks.PLLI2SDivQ = rate == 44100U ? 19U : 1U;
+    if (HAL_RCCEx_PeriphCLKConfig(&clocks) != HAL_OK) {
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    __HAL_RCC_GPIOI_CLK_ENABLE();
+    __HAL_RCC_SAI2_CLK_ENABLE();
+    __HAL_RCC_DMA2_CLK_ENABLE();
+    gpio.Pin = GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    gpio.Alternate = GPIO_AF10_SAI2;
+    HAL_GPIO_Init(GPIOI, &gpio);
+    dma.Instance = DMA2_Stream4;
+    dma.Init.Channel = DMA_CHANNEL_3;
+    dma.Init.Direction = DMA_MEMORY_TO_PERIPH;
+    dma.Init.PeriphInc = DMA_PINC_DISABLE;
+    dma.Init.MemInc = DMA_MINC_ENABLE;
+    dma.Init.PeriphDataAlignment = DMA_PDATAALIGN_HALFWORD;
+    dma.Init.MemDataAlignment = DMA_MDATAALIGN_HALFWORD;
+    dma.Init.Mode = DMA_CIRCULAR;
+    dma.Init.Priority = DMA_PRIORITY_VERY_HIGH;
+    dma.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+    if (HAL_DMA_Init(&dma) != HAL_OK) {
+        diagnostics.hal_error = HAL_DMA_GetError(&dma);
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    sai.Instance = SAI2_Block_A;
+    sai.Init.AudioFrequency = rate;
+    sai.Init.AudioMode = SAI_MODEMASTER_TX;
+    sai.Init.NoDivider = SAI_MASTERDIVIDER_ENABLED;
+    sai.Init.Protocol = SAI_FREE_PROTOCOL;
+    sai.Init.DataSize = SAI_DATASIZE_16;
+    sai.Init.FirstBit = SAI_FIRSTBIT_MSB;
+    sai.Init.ClockStrobing = SAI_CLOCKSTROBING_RISINGEDGE;
+    sai.Init.Synchro = SAI_ASYNCHRONOUS;
+    sai.Init.OutputDrive = SAI_OUTPUTDRIVE_ENABLED;
+    sai.Init.FIFOThreshold = SAI_FIFOTHRESHOLD_1QF;
+    sai.Init.MonoStereoMode = SAI_STEREOMODE;
+    sai.Init.CompandingMode = SAI_NOCOMPANDING;
+    sai.Init.TriState = SAI_OUTPUT_NOTRELEASED;
+    sai.FrameInit.FrameLength = 64;
+    sai.FrameInit.ActiveFrameLength = 32;
+    sai.FrameInit.FSDefinition = SAI_FS_CHANNEL_IDENTIFICATION;
+    sai.FrameInit.FSPolarity = SAI_FS_ACTIVE_LOW;
+    sai.FrameInit.FSOffset = SAI_FS_BEFOREFIRSTBIT;
+    sai.SlotInit.SlotSize = SAI_SLOTSIZE_DATASIZE;
+    sai.SlotInit.SlotNumber = 4;
+    sai.SlotInit.SlotActive = SAI_SLOTACTIVE_0 | SAI_SLOTACTIVE_2;
+    __HAL_LINKDMA(&sai, hdmatx, dma);
+    if (HAL_SAI_Init(&sai) != HAL_OK) {
+        diagnostics.hal_error = HAL_SAI_GetError(&sai);
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    sai_ready = true;
+    SET_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+    __HAL_SAI_ENABLE(&sai);
+    if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
+        wm8994_Reset(CODEC_ADDRESS) != 0 ||
+        wm8994_Init(CODEC_ADDRESS, OUTPUT_DEVICE_HEADPHONE, 40, rate) != 0 ||
+        wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+        diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    codec_ready = true;
+    HAL_NVIC_SetPriority(DMA2_Stream4_IRQn, 4U, 0);
+    HAL_NVIC_SetPriority(SAI2_IRQn, 4U, 0);
+    HAL_NVIC_ClearPendingIRQ(DMA2_Stream4_IRQn);
+    HAL_NVIC_ClearPendingIRQ(SAI2_IRQn);
+    HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
+    HAL_NVIC_EnableIRQ(SAI2_IRQn);
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second,
+                               size_t frames_per_half)
+{
+    if (!codec_ready || running || first == NULL || second == NULL ||
+        frames_per_half != PLAYER_PCM_FRAMES) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    memcpy(samples[0], first, sizeof samples[0]);
+    memcpy(samples[1], second, sizeof samples[1]);
+    sequence = 0;
+    ownership.last_committed = 0;
+    primed = true;
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_start(void)
+{
+    if (!primed || running || diagnostics.error_flags != 0) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    if (wm8994_Play(CODEC_ADDRESS, NULL, 0) != 0 || io_failed) {
+        diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    __DMB();
+    running = true;
+    if (HAL_SAI_Transmit_DMA(&sai, (uint8_t *)samples,
+                            (uint16_t)(HALF_SAMPLES * 2U)) != HAL_OK) {
+        diagnostics.hal_error = HAL_SAI_GetError(&sai);
+        silence_on_fault(AUDIO_OUT_ERROR_IO);
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_refill(uint32_t expected, const int16_t *pcm, size_t frames)
+{
+    AudioDmaSnapshot value;
+    AudioDmaDecision decision;
+    uint32_t mask;
+    uint32_t start;
+    uint32_t end;
+    uint32_t latency;
+    uint8_t half;
+    if (!running || pcm == NULL || frames != PLAYER_PCM_FRAMES) {
+        return result((diagnostics.error_flags & AUDIO_OUT_ERROR_LATE) != 0 ?
+                      AUDIO_OUT_LATE : (diagnostics.error_flags != 0 ?
+                                       AUDIO_OUT_HW_ERROR : AUDIO_OUT_INVALID));
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    value = snapshot();
+    decision = audio_dma_claim(&ownership, &value, REFILL_GUARD_FRAMES, &half);
+    if (decision != AUDIO_DMA_WRITABLE || value.sequence != expected) {
+        silence_on_fault(AUDIO_OUT_ERROR_LATE);
+        __set_PRIMASK(mask);
+        return result(AUDIO_OUT_LATE);
+    }
+    start = DWT->CYCCNT;
+    memcpy(samples[half], pcm, sizeof samples[half]);
+    __DMB();
+    end = DWT->CYCCNT;
+    latency = end - value.release_cycles;
+    if (end - start > diagnostics.max_copy_cycles) {
+        diagnostics.max_copy_cycles = end - start;
+    }
+    if (latency > diagnostics.max_refill_cycles) {
+        diagnostics.max_refill_cycles = latency;
+    }
+    if ((uint64_t)(end - start) * diagnostics.sample_rate >
+        (uint64_t)COPY_MARGIN_FRAMES * SystemCoreClock ||
+        (uint64_t)latency * diagnostics.sample_rate * 4U >
+        (uint64_t)PLAYER_PCM_FRAMES * SystemCoreClock * 3U) {
+        silence_on_fault(AUDIO_OUT_ERROR_LATE);
+        __set_PRIMASK(mask);
+        return result(AUDIO_OUT_LATE);
+    }
+    audio_dma_commit(&ownership, expected);
+    __set_PRIMASK(mask);
+    return result(AUDIO_OUT_OK);
+}
+
+static void released(SAI_HandleTypeDef *handle, uint8_t half)
+{
+    AudioDmaSnapshot value;
+    uint32_t now;
+    uint32_t rate;
+    uint8_t writable;
+    if (handle != &sai || !running) {
+        diagnostics.unexpected_irqs++;
+        return;
+    }
+    sequence++;
+    value = snapshot();
+    now = DWT->CYCCNT;
+    rate = diagnostics.sample_rate;
+    release_cycles = now -
+        (uint32_t)(((uint64_t)(PLAYER_PCM_FRAMES - value.remaining_frames + 1U) *
+                    SystemCoreClock + rate - 1U) / rate);
+    value.release_cycles = release_cycles;
+    diagnostics.completed_frames += PLAYER_PCM_FRAMES;
+    if (half != (uint8_t)((sequence - 1U) & 1U) ||
+        audio_dma_claim(&ownership, &value, REFILL_GUARD_FRAMES, &writable) != AUDIO_DMA_WRITABLE) {
+        silence_on_fault(AUDIO_OUT_ERROR_LATE);
+    }
+    notification(notification_context);
+}
+
+void HAL_SAI_TxHalfCpltCallback(SAI_HandleTypeDef *handle)
+{
+    released(handle, 0);
+}
+
+void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *handle)
+{
+    released(handle, 1);
+}
+
+void HAL_SAI_ErrorCallback(SAI_HandleTypeDef *handle)
+{
+    if (handle == &sai && running) {
+        diagnostics.hal_error = HAL_SAI_GetError(handle);
+        silence_on_fault(diagnostics.hal_error | AUDIO_OUT_ERROR_IO);
+        notification(notification_context);
+    } else {
+        diagnostics.unexpected_irqs++;
+    }
+}
+
+AudioOutResult audio_out_stop(void)
+{
+    bool failed = false;
+    if (sai_ready) {
+        uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        quiet_transfer();
+        __set_PRIMASK(mask);
+    }
+    if (codec_ready) {
+        failed = wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed;
+    }
+    if (sai_ready) {
+        if (HAL_DMA_GetState(&dma) == HAL_DMA_STATE_BUSY &&
+            HAL_SAI_DMAStop(&sai) != HAL_OK) {
+            diagnostics.hal_error = HAL_SAI_GetError(&sai);
+            failed = true;
+        }
+        __HAL_SAI_DISABLE(&sai);
+    }
+    primed = false;
+    return result(failed ? AUDIO_OUT_HW_ERROR : AUDIO_OUT_OK);
+}
+
+void audio_out_get_diagnostics(AudioOutDiagnostics *out)
+{
+    uint32_t mask;
+    assert(out != NULL);
+    mask = __get_PRIMASK();
+    __disable_irq();
+    *out = diagnostics;
+    __set_PRIMASK(mask);
+}
+
+void audio_out_dma_irq(void)
+{
+    if (sai_ready) {
+        HAL_DMA_IRQHandler(&dma);
+    }
+}
+
+void audio_out_sai_irq(void)
+{
+    if (sai_ready) {
+        HAL_SAI_IRQHandler(&sai);
+    }
+}

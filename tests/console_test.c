@@ -1,0 +1,165 @@
+#include <assert.h>
+#include <limits.h>
+#include <process.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include "console.h"
+#include "stm32f7xx_hal.h"
+
+size_t __write(int handle, const unsigned char *bytes, size_t count);
+
+TestCoreControl test_core;
+USART_TypeDef test_usart;
+GPIO_TypeDef test_uart_gpio[2];
+uint32_t test_primask;
+uint32_t test_ipsr;
+
+static bool init_error;
+static HAL_StatusTypeDef tx_result = HAL_OK;
+static uint32_t tx_error;
+static uint32_t transmissions;
+static unsigned char sent[16];
+static uint16_t sent_count;
+static uint32_t pins;
+
+HAL_StatusTypeDef HAL_RCCEx_PeriphCLKConfig(RCC_PeriphCLKInitTypeDef *clocks)
+{
+    assert(clocks->PeriphClockSelection == RCC_PERIPHCLK_USART1);
+    assert(clocks->Usart1ClockSelection == RCC_USART1CLKSOURCE_PCLK2);
+    return HAL_OK;
+}
+
+void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *gpio)
+{
+    assert(gpio->Mode == GPIO_MODE_AF_PP && gpio->Alternate == GPIO_AF7_USART1);
+    assert(gpio->Pull == GPIO_PULLUP);
+    if (port == GPIOA) {
+        assert(gpio->Pin == GPIO_PIN_9);
+        pins |= 1U;
+    } else {
+        assert(port == GPIOB && gpio->Pin == GPIO_PIN_7);
+        pins |= 2U;
+    }
+}
+
+HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *handle)
+{
+    assert(handle->Instance == USART1 && pins == 3U);
+    assert(handle->Init.BaudRate == 115200U);
+    assert(handle->Init.WordLength == UART_WORDLENGTH_8B);
+    assert(handle->Init.StopBits == UART_STOPBITS_1);
+    assert(handle->Init.Parity == UART_PARITY_NONE);
+    assert(handle->Init.Mode == UART_MODE_TX);
+    assert(handle->Init.HwFlowCtl == UART_HWCONTROL_NONE);
+    assert(handle->Init.OverSampling == UART_OVERSAMPLING_16);
+    handle->ErrorCode = HAL_UART_ERROR_NONE;
+    return init_error ? HAL_ERROR : HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *handle,
+                                   const uint8_t *bytes, uint16_t count, uint32_t timeout)
+{
+    assert(test_ipsr == 0 && test_primask == 0);
+    assert(timeout == 100U && count <= sizeof sent && bytes != NULL);
+    transmissions++;
+    sent_count = count;
+    memcpy(sent, bytes, count);
+    handle->ErrorCode = tx_error;
+    return tx_result;
+}
+
+uint32_t HAL_UART_GetError(const UART_HandleTypeDef *handle)
+{
+    return handle->ErrorCode;
+}
+
+static void scenario(const char *name)
+{
+    static const unsigned char data[] = "abc";
+    ConsoleDiagnostics diagnostics;
+    if (strcmp(name, "not-ready") == 0) {
+        assert(__write(1, data, 3) == SIZE_MAX);
+        console_get_diagnostics(&diagnostics);
+        assert(!diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_NOT_READY);
+        assert(diagnostics.failures == 1 && transmissions == 0);
+    } else if (strcmp(name, "init-error") == 0) {
+        init_error = true;
+        assert(!console_init());
+        console_get_diagnostics(&diagnostics);
+        assert(!diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_INIT);
+        assert(diagnostics.hal_status == HAL_ERROR);
+    } else {
+        assert(console_init());
+        if (strcmp(name, "stdio") == 0) {
+            assert(__write(1, data, 3) == 3);
+            assert(sent_count == 3 && memcmp(sent, data, 3) == 0);
+            assert(__write(2, data, 3) == 3);
+            assert(__write(-1, NULL, 0) == 0);
+            assert(__write(1, NULL, 0) == 0);
+            assert(console_write(NULL, 0));
+            assert(transmissions == 2);
+            assert(__write(4, data, 3) == SIZE_MAX);
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.fault == CONSOLE_FAULT_ARGUMENT && transmissions == 2);
+        } else if (strcmp(name, "arguments") == 0) {
+            assert(!console_write(NULL, 1));
+            assert(!console_write(data, (size_t)UINT16_MAX + 1));
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.fault == CONSOLE_FAULT_ARGUMENT);
+            assert(diagnostics.failures == 2 && transmissions == 0);
+        } else if (strcmp(name, "context") == 0) {
+            test_ipsr = 16;
+            assert(__write(1, data, 3) == SIZE_MAX);
+            test_ipsr = 0;
+            test_primask = 1;
+            assert(__write(1, data, 3) == SIZE_MAX);
+            assert(test_primask == 1);
+            test_primask = 0;
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.fault == CONSOLE_FAULT_CONTEXT);
+            assert(diagnostics.failures == 2 && transmissions == 0);
+        } else {
+            tx_result = strcmp(name, "timeout") == 0 ? HAL_TIMEOUT : HAL_ERROR;
+            tx_error = tx_result == HAL_TIMEOUT ? HAL_UART_ERROR_NONE : HAL_UART_ERROR_ORE;
+            assert(__write(1, data, 3) == SIZE_MAX);
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_TRANSMIT);
+            assert(diagnostics.failures == 1 && diagnostics.hal_status == (uint32_t)tx_result);
+            assert(diagnostics.hal_error == tx_error);
+            tx_result = HAL_OK;
+            tx_error = 0;
+            assert(__write(1, data, 3) == 3);
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.failures == 1 && diagnostics.fault == CONSOLE_FAULT_TRANSMIT);
+        }
+    }
+    assert(test_primask == 0);
+    printf("PASS: console %s\n", name);
+}
+
+int main(int argc, char **argv)
+{
+    static const char *cases[] = {
+        "not-ready", "init-error", "stdio", "arguments", "context", "timeout", "tx-error"
+    };
+    size_t index;
+    bool failed = false;
+    _set_error_mode(_OUT_TO_STDERR);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    if (argc == 2) {
+        scenario(argv[1]);
+        return 0;
+    }
+    for (index = 0; index < sizeof cases / sizeof cases[0]; ++index) {
+        intptr_t code = _spawnl(_P_WAIT, argv[0], argv[0], cases[index], (char *)NULL);
+        if (code != 0) {
+            fprintf(stderr, "FAIL: console %s (exit %lld)\n", cases[index], (long long)code);
+            failed = true;
+        }
+    }
+    return failed ? 1 : 0;
+}

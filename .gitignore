@@ -1,0 +1,7 @@
+/iar/Debug/
+/iar/Release/
+/iar/settings/
+*.dep
+*.ewt
+/tests/.build/
+

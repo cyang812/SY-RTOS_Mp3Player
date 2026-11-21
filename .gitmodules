@@ -1,0 +1,7 @@
+[submodule "third_party/sy-rtos"]
+	path = third_party/sy-rtos
+	url = https://github.com/cyang812/SY-RTOS.git
+	branch = main
+[submodule "stm32cubef7"]
+	path = third_party/stm32cubef7
+	url = https://github.com/STMicroelectronics/STM32CubeF7.git

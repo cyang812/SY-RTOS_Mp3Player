@@ -1,0 +1,99 @@
+#include "status_report.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include "os.h"
+#include "system_stm32f7xx.h"
+
+static volatile uint32_t report_failures;
+
+static const char *name(unsigned int value, const char *const *names, size_t count)
+{
+    return value < count ? names[value] : NULL;
+}
+
+int status_format(char *buffer, size_t capacity, const PlayerDiagnostics *player,
+                  const ConsoleDiagnostics *console, uint32_t core_clock_hz)
+{
+    static const char *const states[] = {"STARTING", "PLAYING", "DRAINING", "STOPPED", "ERROR"};
+    static const char *const errors[] = {
+        "NONE", "ARGUMENT", "OS", "STORAGE", "DECODER", "EMPTY", "TRUNCATED",
+        "AUDIO", "DEADLINE", "METADATA"
+    };
+    static const char *const sources[] = {
+        "NONE", "CONFIG", "OS", "OPEN", "READ", "CLOSE", "DECODER",
+        "AUDIO_INIT", "AUDIO_START", "AUDIO_REFILL", "AUDIO_STOP", "TAG"
+    };
+    static const char *const console_faults[] = {
+        "NONE", "INIT", "NOT_READY", "ARGUMENT", "CONTEXT", "TRANSMIT"
+    };
+    const char *state;
+    const char *first_error;
+    const char *last_error;
+    const char *first_source;
+    const char *last_source;
+    const char *uart_fault;
+    uint64_t refill_us;
+    uint64_t copy_us;
+    if (buffer == NULL || capacity == 0 || player == NULL || console == NULL ||
+        core_clock_hz == 0) {
+        return -1;
+    }
+    state = name((unsigned int)player->state, states, sizeof states / sizeof states[0]);
+    first_error = name((unsigned int)player->first_error.code, errors, sizeof errors / sizeof errors[0]);
+    last_error = name((unsigned int)player->last_error.code, errors, sizeof errors / sizeof errors[0]);
+    first_source = name((unsigned int)player->first_error.source, sources, sizeof sources / sizeof sources[0]);
+    last_source = name((unsigned int)player->last_error.source, sources, sizeof sources / sizeof sources[0]);
+    uart_fault = name((unsigned int)console->fault, console_faults,
+                      sizeof console_faults / sizeof console_faults[0]);
+    if (state == NULL || first_error == NULL || last_error == NULL ||
+        first_source == NULL || last_source == NULL || uart_fault == NULL) {
+        return -1;
+    }
+    refill_us = (uint64_t)player->max_refill_cycles * 1000000U / core_clock_hz;
+    copy_us = (uint64_t)player->max_copy_cycles * 1000000U / core_clock_hz;
+    if (refill_us > UINT32_MAX || copy_us > UINT32_MAX) {
+        return -1;
+    }
+    return snprintf(buffer, capacity,
+        "[mp3] state=%s fs=%" PRIu32 " decoded=%" PRIu32 " played=%" PRIu32
+        " dma=%" PRIu32 " underrun=%" PRIu32 " sd_err=%" PRIu32 " dec_err=%" PRIu32
+        " ring_min=%" PRIu32 " refill_us=%" PRIu32 " copy_us=%" PRIu32 "\r\n"
+        "[fault] first=%s/%s:%" PRId32 " last=%s/%s:%" PRId32
+        " sd=%" PRIu32 "/0x%" PRIx32 "/%" PRIu32 "/%" PRIu32
+        " audio=0x%" PRIx32 "/0x%" PRIx32 " i2c=%" PRIu32 "/0x%" PRIx32
+        " uart=%s/%" PRIu32 "/%" PRIu32 "/0x%" PRIx32 "\r\n",
+        state, player->sample_rate, player->decoded_frames, player->played_frames,
+        player->dma_sequence, player->underruns, player->storage_errors, player->decoder_errors,
+        player->min_ring_bytes, (uint32_t)refill_us, (uint32_t)copy_us,
+        first_error, first_source, player->first_error.detail,
+        last_error, last_source, player->last_error.detail,
+        player->sd.stage, player->sd.hal_error, player->sd.os_error, player->sd.abort_status,
+        player->audio.error_flags, player->audio.hal_error,
+        player->audio.i2c_status, player->audio.i2c_error,
+        uart_fault, console->failures, console->hal_status, console->hal_error);
+}
+
+void status_report_task(void *argument)
+{
+    static char buffer[512];
+    PlayerDiagnostics player;
+    ConsoleDiagnostics console;
+    (void)argument;
+    for (;;) {
+        int length;
+        int result;
+        player_get_diagnostics(&player);
+        console_get_diagnostics(&console);
+        length = status_format(buffer, sizeof buffer, &player, &console, SystemCoreClock);
+        if (length < 0 || (size_t)length >= sizeof buffer) {
+            report_failures++;
+            result = printf("[console] status format failed count=%" PRIu32 "\r\n", report_failures);
+        } else {
+            result = printf("%s", buffer);
+        }
+        if (result < 0) {
+            report_failures++;
+        }
+        os_delay_ms(1000U);
+    }
+}
