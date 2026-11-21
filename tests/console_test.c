@@ -1,21 +1,26 @@
 #include <assert.h>
 #include <limits.h>
 #include <process.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include "console.h"
+#include "board.h"
 #include "stm32f7xx_hal.h"
 
 size_t __write(int handle, const unsigned char *bytes, size_t count);
+void __exit(int status);
 
 TestCoreControl test_core;
 USART_TypeDef test_usart;
 GPIO_TypeDef test_uart_gpio[2];
 uint32_t test_primask;
 uint32_t test_ipsr;
+uint32_t test_basepri;
+uint32_t test_faultmask;
 
 static bool init_error;
 static HAL_StatusTypeDef tx_result = HAL_OK;
@@ -24,6 +29,14 @@ static uint32_t transmissions;
 static unsigned char sent[16];
 static uint16_t sent_count;
 static uint32_t pins;
+static jmp_buf exit_stop;
+static uint32_t exit_fault;
+
+void board_fail_stop(uint32_t fault)
+{
+    exit_fault = fault;
+    longjmp(exit_stop, 1);
+}
 
 HAL_StatusTypeDef HAL_RCCEx_PeriphCLKConfig(RCC_PeriphCLKInitTypeDef *clocks)
 {
@@ -80,7 +93,13 @@ static void scenario(const char *name)
 {
     static const unsigned char data[] = "abc";
     ConsoleDiagnostics diagnostics;
-    if (strcmp(name, "not-ready") == 0) {
+    if (strcmp(name, "library-exit") == 0) {
+        if (setjmp(exit_stop) == 0) {
+            __exit(0);
+            assert(!"Library termination returned");
+        }
+        assert(exit_fault == 7U && transmissions == 0);
+    } else if (strcmp(name, "not-ready") == 0) {
         assert(__write(1, data, 3) == SIZE_MAX);
         console_get_diagnostics(&diagnostics);
         assert(!diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_NOT_READY);
@@ -91,6 +110,18 @@ static void scenario(const char *name)
         console_get_diagnostics(&diagnostics);
         assert(!diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_INIT);
         assert(diagnostics.hal_status == HAL_ERROR);
+    } else if (strcmp(name, "init-context") == 0) {
+        test_basepri = 0x10U;
+        assert(!console_init());
+        assert(test_basepri == 0x10U);
+        test_basepri = 0;
+        test_faultmask = 1;
+        assert(!console_init());
+        assert(test_faultmask == 1);
+        test_faultmask = 0;
+        console_get_diagnostics(&diagnostics);
+        assert(!diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_CONTEXT);
+        assert(diagnostics.failures == 2 && pins == 0 && transmissions == 0);
     } else {
         assert(console_init());
         if (strcmp(name, "stdio") == 0) {
@@ -118,9 +149,17 @@ static void scenario(const char *name)
             assert(__write(1, data, 3) == SIZE_MAX);
             assert(test_primask == 1);
             test_primask = 0;
+            test_basepri = 0x10U;
+            assert(__write(1, data, 3) == SIZE_MAX);
+            assert(test_basepri == 0x10U);
+            test_basepri = 0;
+            test_faultmask = 1;
+            assert(__write(1, data, 3) == SIZE_MAX);
+            assert(test_faultmask == 1);
+            test_faultmask = 0;
             console_get_diagnostics(&diagnostics);
             assert(diagnostics.fault == CONSOLE_FAULT_CONTEXT);
-            assert(diagnostics.failures == 2 && transmissions == 0);
+            assert(diagnostics.failures == 4 && transmissions == 0);
         } else {
             tx_result = strcmp(name, "timeout") == 0 ? HAL_TIMEOUT : HAL_ERROR;
             tx_error = tx_result == HAL_TIMEOUT ? HAL_UART_ERROR_NONE : HAL_UART_ERROR_ORE;
@@ -136,14 +175,15 @@ static void scenario(const char *name)
             assert(diagnostics.failures == 1 && diagnostics.fault == CONSOLE_FAULT_TRANSMIT);
         }
     }
-    assert(test_primask == 0);
+    assert(test_primask == 0 && test_basepri == 0 && test_faultmask == 0);
     printf("PASS: console %s\n", name);
 }
 
 int main(int argc, char **argv)
 {
     static const char *cases[] = {
-        "not-ready", "init-error", "stdio", "arguments", "context", "timeout", "tx-error"
+        "not-ready", "init-error", "init-context", "stdio", "arguments", "context",
+        "timeout", "tx-error", "library-exit"
     };
     size_t index;
     bool failed = false;

@@ -23,6 +23,7 @@ typedef struct {
 } ConsoleDiagnostics;
 
 bool console_init(void);
+/* Nonempty writes require thread mode with every interrupt mask clear. */
 bool console_write(const unsigned char *bytes, size_t count);
 void console_get_diagnostics(ConsoleDiagnostics *snapshot);
 

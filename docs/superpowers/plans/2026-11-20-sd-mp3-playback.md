@@ -10,7 +10,7 @@
 
 **Spec:** [Approved SY-RTOS MP3 Player Design](../specs/2026-11-20-sy-rtos-mp3-player-design.md). Read it with this plan.
 
-**Status:** Phase 1 software is implemented end-to-end. Final review findings are fixed with RED/GREEN regressions; all 11 host executables pass under `/Od` and `/O2`, and the actual IAR firmware including stack analysis builds with zero errors/warnings. Physical playback, measured timing/stack margins, and acceptance remain user-owned and unperformed. No application commit or publication is authorized.
+**Status: Phase 1 complete and user-accepted on 2026-11-21.** The user confirmed audible 44.1 kHz SD-card playback and UART output, then explicitly accepted the milestone. With the [UART extension](2026-11-21-uart-diagnostics.md), all 13 host executables passed `/Od` and `/O2`, and the actual IAR firmware including stack analysis built with zero errors/warnings. Initial checkpoint `45f1d3f` is committed; this Phase 1 follow-up finalizes the UART review fixes, test instructions, and acceptance record. Ten-minute/profile coverage, runtime stack margins, physical EOF/error coverage, and the retained UART timeout remain unverified follow-up work.
 
 ## Global Constraints
 
@@ -24,7 +24,7 @@
 - The initial storage profile is one FAT32 partition; exFAT is outside Phase 1.
 - The initial supported profile is MPEG-1 Layer III at 44.1 or 48 kHz, CBR or VBR, with mono or stereo input and 16-bit stereo output.
 - Initially play `demo.mp3` in the card root automatically. Drain at EOF; no GUI, playlist, pause/resume, or next-track requirement in this phase.
-- Two application tasks, priorities audio `0` and reader `1`; provisional `OS_MAX_TASKS=2U`, `OS_TASK_STACK_WORDS=2048U`, including 24,576 bytes for application plus idle stacks.
+- Original playback tasks retain priorities audio `0` and reader `1`. The approved UART extension adds reporter priority `2`: current `OS_MAX_TASKS=3U`, `OS_TASK_STACK_WORDS=2048U`, and 32,768 bytes including idle. The historical two-task checkpoint used 24,576 bytes.
 - Provisional compressed ring: 32 KiB. PCM: two halves of 1,152 stereo sample frames, 9,216 bytes total. Final sizing requires evidence.
 - Map 64 KiB DTCM, 240 KiB SRAM1, and 16 KiB SRAM2 without overlap. DMA buffers use explicitly mapped DMA-visible SRAM1/SRAM2 with 32-byte alignment.
 - Enable I-Cache; initially leave D-Cache disabled. Phase 1 must not depend on external SDRAM.
@@ -73,7 +73,7 @@ only the interfaces below; helper functions and data remain file-local.
   `feat/app-config-overrides`; the checkout was clean before branching.
   Preserve unrelated user edits. Current player location is
   `D:\repos\SY-RTOS_Mp3Player`; it is now Git-initialized on
-  `feat/sd-mp3-playback`, with no first application commit.
+  `feat/sd-mp3-playback`, with user-authorized initial checkpoint `45f1d3f`.
 - The handoff's `D:\repos\SY-RTOS` is an upstream checkout candidate, not an
   assumed editable working tree. Validate its remote and status, or obtain a
   clean authorized checkout from GitHub. Let `$KernelRoot` identify the
@@ -223,7 +223,8 @@ Read upstream `AGENTS.md` before work; do not restore historical test suites.
   ```
 
   Expected: zero errors/warnings; one definition of each vector handler;
-  24,576 bytes of configured task/idle stacks; correctly bounded DMA section;
+  24,576 bytes of configured task/idle stacks at the original two-task checkpoint
+  (now 32,768 with the approved UART extension); correctly bounded DMA section;
   integer exception frames and no enabled FPU path.
   A physical heartbeat/idle/WFI check is pending unless the user performs or
   authorizes it. Present the checkpoint; this is not the playback milestone.
@@ -554,11 +555,12 @@ False `player_init` records its failure and prevents normal startup.
   startup completes. Keep a single owner of each interrupt handler.
   Retain inspectable errors even if stopping the peripheral also fails.
 
-- [ ] **Step 5: Run all affected host checks and the target build.**
+- [x] **Step 5: Run all affected host checks and the target build.**
 
   Software commands, image inspection, and strict static stack analysis are
-  complete. This step retains its open sub-gate for actual PSP bounds and
-  runtime interrupt/task headroom; no configured size is treated as measurement.
+  complete. At user acceptance on 2026-11-21, actual PSP bounds and runtime
+  interrupt/task headroom were retained as follow-up validation; no configured
+  size is treated as measurement.
 
   ```powershell
   & .\tests\run-host.ps1 -Suite All -Configuration Debug
@@ -572,7 +574,11 @@ False `player_init` records its failure and prevents normal startup.
   Use IAR stack analysis with the task/IRQ roots and real PSP bounds; do not
   invent a runtime stack watermark or add kernel instrumentation without approval.
 
-- [ ] **Step 6: Obtain user-owned normal-playback evidence.**
+Original Steps 6 and 7 remain unchecked follow-up validation, not blockers to
+the explicitly user-accepted milestone. A short audible 44.1 kHz run and its
+timing/progress logs are recorded below; the larger matrix is not claimed passed.
+
+- [ ] **Follow-up validation (original Step 6): Obtain long-run/profile evidence.**
 
   Minimum long-run set: a 48 kHz stereo CBR MP3 and a 44.1 kHz mono VBR MP3,
   each played continuously for at least ten minutes. Include short checks
@@ -584,7 +590,7 @@ False `player_init` records its failure and prevents normal startup.
   counters, map/stack evidence, and measured latency. If timing fails, tune
   measured buffering/sizing and repeat; do not disable the diagnostic.
 
-- [ ] **Step 7: Obtain separately labeled failure/EOF evidence.**
+- [ ] **Follow-up validation (original Step 7): Obtain separately labeled failure/EOF evidence.**
 
   Check absent SD card, missing `demo.mp3`, malformed/truncated media,
   unsupported format/rate, normal EOF with queued PCM, and controlled storage/
@@ -593,7 +599,7 @@ False `player_init` records its failure and prevents normal startup.
   Do not physically remove media, flash, reset, or manipulate hardware unless
   the user performs or explicitly authorizes that action.
 
-- [ ] **Step 8: Update status and hand over Phase 1 for acceptance.**
+- [x] **Step 8: Update status and hand over Phase 1 for acceptance.**
 
   Keep README short: goal, exact supported media/build entry point, dependency
   setup, current evidence status, and links to this plan/design.
@@ -657,13 +663,37 @@ for this configuration-only change.
 | Checkpoint | Current status | Evidence to record during execution |
 | --- | --- | --- |
 | Task 1: upstream override contract | Complete; user merged PR #8 | Main `a61c10d`; 18/18 compile checks and final clean IAR build |
-| Task 2: target boot/build | Software checkpoint complete; boot unrun | Real pinned submodules; clean IAR build; vectors, integer image, and RAM layout inspected |
-| Task 3: storage | Software checkpoint complete; SD unrun | Four Storage executables pass `/Od` and `/O2`; real FatFs/HAL types, CMD13 error propagation, and clean target build |
-| Task 4: decoder | Software checkpoint complete; target PCM unrun | Three Decoder executables pass both variants; x86 reference and original PCM known answers agree |
-| Task 5: audio DMA | Software checkpoint complete; DMA unrun | Policy/16-bit codec tests pass both variants; guarded target driver builds cleanly |
-| Task 6: application | Software verified; hardware acceptance open | Fifteen task-body lifecycle scenarios, including real Helix, pass both variants; both review findings fixed; IAR/stack analysis zero errors/warnings; board/timing/runtime-stack gates open |
+| Task 2: target boot/build | Complete; user booted target | Real pinned submodules; clean IAR build; vectors, integer image, and RAM layout inspected; target runs player/UART tasks |
+| Task 3: storage | Complete; SD input observed | Four Storage executables pass both variants; on-board track reading and missing-file reporting observed |
+| Task 4: decoder | Complete; audible decode observed | Host PCM matches the x86 reference; user confirms 44.1 kHz playback; bit-exact target PCM comparison remains unrun |
+| Task 5: audio DMA | Complete; on-board output observed | Policy/codec tests pass; advancing DMA, zero short-run underruns, 10,006 us refill and 19 us copy observed |
+| Task 6: application | Complete; user-accepted 2026-11-21 | Audible SD-card MP3 plus UART; 15 lifecycle cases and all 13 host executables pass both variants; IAR/stack/image checks pass; broader physical validation deferred |
+
+### User Acceptance - 2026-11-21
+
+- The user confirmed audible playback and then stated:
+  "ok, now, it's time to call the first phase completed."
+- Accepted deliverable: pinned native SY-RTOS firmware streaming SD-card MP3
+  through FatFs/Helix/SAI2/WM8994, with integer-only decoding and working
+  low-priority UART status.
+- The observed run is 44.1 kHz with advancing decoder/DMA/played counters,
+  zero playback/storage/decoder/underrun faults, refill maximum 10,006 us
+  (below the 19,591.84 us budget), copy maximum 19 us, and ring minimum
+  31,723 bytes. The supplied log reaches approximately 15.49 seconds.
+- One UART timeout remains recorded separately (`TRANSMIT/1/3/0x0`); its count
+  did not increase in the supplied samples. Its exact cause is not established
+  and acceptance does not erase or reclassify it as success.
+- Ruling: honor explicit user acceptance as Phase 1 closure, retaining the
+  unrun ten-minute/profile, pitch/channel, physical EOF/error, and runtime-stack
+  matrix as follow-up validation. Cost: milestone closure is not exhaustive
+  reliability/conformance evidence. No test result is invented.
+- No additional commit, push, branch change, firmware change, or assistant
+  hardware action accompanies this acceptance. Phase 2 remains separate work.
 
 ### Integrated Software Checkpoint - 2026-11-20
+
+The following values record the original two-task image. The current UART
+extension and three-task image have separate evidence in the linked UART plan.
 
 - The user confirmed PR #8 merged. The player pins the resulting main commit
   `a61c10dda022111ca0de19565f933ebcf5cc0646`, not the original inspected SHA.

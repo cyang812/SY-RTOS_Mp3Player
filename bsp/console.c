@@ -1,6 +1,7 @@
 #include "console.h"
 #include <assert.h>
 #include <limits.h>
+#include "board.h"
 #include "stm32f7xx_hal.h"
 
 #ifdef __ICCARM__
@@ -10,10 +11,17 @@
 #define _LLIO_STDOUT 1
 #define _LLIO_STDERR 2
 size_t __write(int handle, const unsigned char *bytes, size_t count);
+void __exit(int status);
 #endif
 
 static UART_HandleTypeDef uart;
 static ConsoleDiagnostics diagnostics;
+
+static bool invalid_context(void)
+{
+    return __get_IPSR() != 0 || __get_PRIMASK() != 0 ||
+           __get_BASEPRI() != 0 || __get_FAULTMASK() != 0;
+}
 
 static bool fail(ConsoleFault fault, uint32_t status, uint32_t error)
 {
@@ -32,7 +40,7 @@ bool console_init(void)
     RCC_PeriphCLKInitTypeDef clocks = {0};
     GPIO_InitTypeDef gpio = {0};
     HAL_StatusTypeDef result;
-    if (__get_IPSR() != 0 || __get_PRIMASK() != 0) {
+    if (invalid_context()) {
         return fail(CONSOLE_FAULT_CONTEXT, 0, 0);
     }
     if (diagnostics.ready) {
@@ -83,7 +91,7 @@ bool console_write(const unsigned char *bytes, size_t count)
     if (bytes == NULL || count > UINT16_MAX) {
         return fail(CONSOLE_FAULT_ARGUMENT, 0, 0);
     }
-    if (__get_IPSR() != 0 || __get_PRIMASK() != 0) {
+    if (invalid_context()) {
         return fail(CONSOLE_FAULT_CONTEXT, 0, 0);
     }
     if (!diagnostics.ready) {
@@ -107,6 +115,15 @@ size_t __write(int handle, const unsigned char *bytes, size_t count)
         return _LLIO_ERROR;
     }
     return console_write(bytes, count) ? count : _LLIO_ERROR;
+}
+
+void __exit(int status)
+{
+    /* DLib's default termination traps to a debugger; firmware must not. */
+    (void)status;
+    board_fail_stop(7U);
+    for (;;) {
+    }
 }
 
 void console_get_diagnostics(ConsoleDiagnostics *snapshot)

@@ -4,14 +4,20 @@ A STM32F746G-DISCO demonstration of the educational
 [SY-RTOS](https://github.com/cyang812/SY-RTOS) kernel, using native kernel APIs,
 IAR, fixed-point Helix, and no FPU.
 
-**Status:** the complete playback pipeline builds and passes host checks.
-Physical playback, timing/stack measurements, and user acceptance remain open.
+**Status: Phase 1 complete and user-accepted on 2026-11-21.**
+The user confirmed audible SD-card MP3 playback at 44.1 kHz and UART status
+output on the board. All 13 host executables passed both optimization
+configurations, and the IAR build passed with zero errors/warnings.
+Long-run/profile coverage, runtime stack margins, and the one retained UART
+timeout remain explicitly unverified follow-up work, not completed tests.
 See the [design](docs/superpowers/specs/2026-11-20-sy-rtos-mp3-player-design.md)
-and [execution evidence](docs/superpowers/plans/2026-11-20-sd-mp3-playback.md).
+and [execution evidence](docs/superpowers/plans/2026-11-20-sd-mp3-playback.md),
+plus the [UART plan](docs/superpowers/plans/2026-11-21-uart-diagnostics.md).
 
 ```text
 SDMMC1 DMA -> FatFs reader -> compressed ring -> Helix -> SAI2 DMA -> WM8994
               reader task, priority 1          audio task, priority 0
+diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 ```
 
 ## Media and behavior
@@ -65,7 +71,8 @@ your installation differs:
 
 Host checks require Windows MSVC x64 and x86 C tools, located with `vswhere`.
 The runner uses C11, `/W4 /WX`, `/Od` or `/O2`, and a separate legacy x86
-Helix reference. Suites are `Storage`, `Decoder`, `Dma`, `Player`, or `All`.
+Helix reference. Suites are `Storage`, `Decoder`, `Dma`, `Player`, `Diagnostics`,
+or `All`.
 The 15 player scenarios include a real-Helix window/resync regression. SD
 command-error checks exercise the actual disk bridge with pinned HAL/device
 types, replacing only CPU/MMIO and external HAL/OS operations.
@@ -75,6 +82,62 @@ test signals, not music or ten-minute acceptance media.
 
 Builds do not flash, reset, or connect a debugger to the board.
 
+## Download and first board test
+
+1. Prepare a FAT32 card with a supported MP3 named `demo.mp3` in its root.
+   Use your own or appropriately licensed media. The generated fixtures above
+   are very short synthetic signals, not listening/long-run acceptance media.
+2. Connect headphones or a powered audio input to the green CN10 output.
+   Insert the prepared card before starting the application.
+3. Connect a data-capable USB cable to the board's **ST-LINK connector CN14**,
+   not the application USB connectors. In Windows Device Manager, find the
+   ST-LINK Virtual COM Port and note its COM number.
+4. Open [the IAR workspace](iar/SY-RTOS-MP3Player.eww) and build Debug.
+   Reload the workspace if it was already open while project files changed.
+   The [debug configuration](iar/SY-RTOS-MP3Player.ewd) selects ST-LINK, SWD,
+   the STM32F746 flash loader, and download verification; mass erase is off.
+5. Open that COM port in a serial terminal: **115200 baud, 8 data bits,
+   no parity, 1 stop bit, no flow control**. Keep the terminal open before Go
+   to capture the boot banner.
+6. In IAR, choose **Download and Debug**, then **Go** after it stops at `main`.
+   IAR programs the built [ELF image](iar/Debug/Exe/SY-RTOS-MP3Player.out)
+   directly; do not drag the `.out` file onto the ST-LINK USB drive.
+   Remove playback breakpoints: halting/stepping while DMA runs can deliberately
+   cause a missed deadline and is not a normal-playback test.
+
+Illustrative console output; the counters depend on the actual file:
+
+```text
+[boot] SY-RTOS MP3 player uart=115200 8N1 no-FPU
+[mp3] state=PLAYING fs=48000 decoded=... played=... dma=... underrun=0 sd_err=0 dec_err=0 ring_min=... refill_us=... copy_us=...
+[fault] first=NONE/NONE:0 last=NONE/NONE:0 sd=0/0x0/0/0 audio=0x0/0x0 i2c=0/0x0 uart=NONE/0/0/0x0
+```
+
+- During a sufficiently long track, `decoded`, `played`, and `dma` should
+  increase. `decoded` counts MPEG frames; `played` counts output sample frames.
+  Check normal pitch/tempo and stereo output, with mono audible on both channels.
+- Normal playback requires `underrun=0`, `sd_err=0`, `dec_err=0`, and no retained
+  first/last fault. At EOF, expect `state=STOPPED` and the error LED off.
+- Failures show `state=ERROR`, a solid LED, and typed first/last faults, for
+  example `STORAGE/OPEN:4` for a missing file. Prepare failure cases before
+  startup; do not hot-remove the card for your first test.
+- `refill_us` is full release-to-ready latency, not just decoder time:
+  target at most 18 ms at 48 kHz or about 19.59 ms at 44.1 kHz.
+  Printed microseconds round down; use the retained raw cycle count for exact
+  timing acceptance.
+- Raw fields are `sd=stage/hal_error/os_error/abort_status`,
+  `audio=error_flags/hal_error`, `i2c=status/error`, and
+  `uart=last_fault/failure_count/hal_status/hal_error`.
+  The `[fault]` line is printed every reporting period, even when all fields
+  indicate success. `first=NONE/NONE:0` and `last=NONE/NONE:0` mean no playback
+  fault is recorded. UART failures are separate retained console history.
+
+If the terminal is blank, first check CN14, the correct COM port, terminal
+settings, and that IAR is running rather than stopped at `main`. Modified
+boards may need their default VCP routing restored. An early startup failure
+can light the LED before UART becomes available; inspect the retained board
+startup error in the debugger, without invoking functions.
+
 ## Diagnostics and acceptance
 
 `player_get_diagnostics()` is task-only. When the CPU is halted, inspect the
@@ -83,15 +146,26 @@ Snapshots retain first/last typed errors, raw source detail, progress/counters,
 ring low-water mark, `max_refill_cycles`, and `max_copy_cycles`.
 Metadata, storage, decode, hardware, and deadline failures remain distinct.
 
+USART1 uses PA9/PB7 and reports approximately once per second from priority 2.
+Audio/reader tasks and IRQs never print. This is a single-writer console, not a
+general thread-safe logger. UART errors remain sticky and are retried only on
+later reports; they do not stop healthy playback. Polling calls reject ISR
+context and all interrupt masks, preserving the HAL timeout's tick source.
+Unexpected DLib termination latches board fault code 7 instead of executing
+a debugger-dependent semihost trap.
+
 I-Cache is enabled; D-Cache and FPU are disabled. The target uses internal
 DTCM/SRAM only, fixed decoder storage, a 32 KiB compressed ring, and two
 1,152-frame PCM halves. DMA storage is 13,312 bytes in dedicated SRAM2.
+Three application stacks plus the idle stack total 32 KiB; MSP is a separate
+4 KiB allocation. The reporter adds 8 KiB compared with the original two-task
+playback checkpoint.
 IAR stack analysis is enabled using [explicit roots/callback sets](iar/stack_usage.suc).
 Update those controls when changing peripheral modes or callbacks. Static C
 chains are not measured PSP/interrupt headroom or an exception-nesting proof.
 Host fakes do not emulate Cortex-M exceptions, peripheral timing, or acoustics.
 
-User-owned board acceptance still requires:
+Follow-up validation retained after user acceptance (not yet completed):
 
 - At least ten continuous minutes each of 48 kHz stereo CBR and 44.1 kHz mono
   VBR, plus short complementary rate/channel checks using lawful test media.

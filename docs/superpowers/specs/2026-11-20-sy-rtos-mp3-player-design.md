@@ -1,12 +1,16 @@
 # SY-RTOS MP3 Player Design
 
 Date: 2026-11-20
-Status: Approved by the user on 2026-11-20
+Status: Approved on 2026-11-20; Phase 1 completed and user-accepted on 2026-11-21
 Scope: Overall demo goal, implementation-ready Phase 1 boundaries, and a later display milestone
 
-Implementation checkpoint: the complete Phase 1 software is present and
-host/IAR checks pass. Physical playback, measured timing/stack margins, and
-user acceptance remain pending; see the linked implementation plan for evidence.
+Phase 1 acceptance: the user confirmed audible 44.1 kHz SD-card playback and
+UART output, then explicitly called the first phase complete. Host/IAR checks
+pass. Long-run/profile coverage, runtime stack margins, and the one retained
+UART timeout remain follow-up validation, not claims of completed tests.
+See the linked implementation plan for evidence.
+The separately approved [UART extension](2026-11-21-uart-diagnostics-design.md)
+adds a priority-2 status reporter; the current stack/task budget below includes it.
 
 ## 1. Intent
 
@@ -164,9 +168,10 @@ player to the resulting `main` commit. Do not leave a locally patched kernel
 submodule as the integration mechanism.
 
 Apply the same definitions consistently to the kernel and application builds.
-The provisional player budget is two application tasks with 2,048 words per
-stack. Including the internal idle stack, that is
-`(2 + 1) * 2048 * 4 = 24,576` bytes. Stack sizing remains subject to evidence.
+The original playback checkpoint used two application tasks and 24,576 bytes
+including idle. The approved UART extension uses `OS_MAX_TASKS=3U` with 2,048
+words per stack: `(3 + 1) * 2048 * 4 = 32,768` bytes including idle.
+Stack sizing remains subject to physical runtime evidence.
 
 ## 7. Phase 1 Behavior and Architecture
 
@@ -204,6 +209,7 @@ DMA IRQ -> short completion/progress notification -> audio task
 | --- | --- | --- |
 | Audio task | Decoder state, playback state, PCM preparation, DMA refill deadlines | 0 |
 | Reader task | All FatFs/file access and compressed-data production | 1 |
+| UART status task | Existing diagnostic snapshots, bounded integer formatting/output outside locks | 2 |
 | Kernel idle | Existing idle behavior when application tasks block | Kernel-owned |
 
 Use native event flags for wakeups and existing mutexes for bounded shared-ring
@@ -312,7 +318,13 @@ ignore API statuses, or busy-spin inside an error task.
 
 ## 10. Phase 1 Acceptance and Evidence
 
-Phase 1 is complete only when the implementation and evidence persist:
+On 2026-11-21, the user explicitly accepted Phase 1 after successful on-board
+SD-card playback and UART observation. The implementation and software evidence
+persist. The original validation matrix below is retained for follow-up;
+unrun physical cases are not marked passed or used to block this user-approved
+milestone closure.
+
+Original validation matrix:
 
 1. Reproduce the pinned dependency checkout and IAR build with zero errors
    and warnings. Confirm vector ownership, memory placement, stack budget,
@@ -374,10 +386,12 @@ docs\superpowers\plans\   Implementation plans and execution evidence
 ```
 
 The design began in a documentation-only workspace. Following execution
-approval, the player was initialized on `feat/sd-mp3-playback`; all application
-work remains uncommitted pending the user's request. Real pinned dependencies,
-source, tests, and the IAR project now exist. No physical board action has been
-performed. Use a feature branch before committing, never `main` or `master`.
+approval, the player was initialized on `feat/sd-mp3-playback`. The user's
+coordinating chat created initial checkpoint `45f1d3f`; the Phase 1 follow-up
+records UART safety fixes, testing instructions, and acceptance. Real pinned
+dependencies, source, tests, and the IAR project now exist. The user confirmed
+on-board playback and UART; the assistant did not operate the hardware.
+Use a feature branch before committing, never `main` or `master`.
 
 The [Phase 1 implementation plan](../plans/2026-11-20-sd-mp3-playback.md)
 tracks the upstream configuration prerequisite, dependency/project setup,

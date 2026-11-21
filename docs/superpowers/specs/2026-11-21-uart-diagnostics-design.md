@@ -1,7 +1,7 @@
 # UART Status and Manual Download Design
 
 Date: 2026-11-21
-Status: Approved by the user on 2026-11-21; native implementation planned
+Status: Approved, implemented, and user-accepted with Phase 1 on 2026-11-21; broader physical validation remains follow-up
 
 ## Intent
 
@@ -40,20 +40,24 @@ physical playback acceptance.
 - Periodic snapshots are not a trace of every short state transition. Retained
   errors survive between snapshots; silence at EOF is not an error.
 - Use bounded polling transmission from this lowest-priority task. UART work
-  remains preemptible; no UART ISR or DMA stream is needed.
+  remains preemptible; no UART ISR or DMA stream is needed. Reject ISR context
+  and nonzero PRIMASK, BASEPRI, or FAULTMASK so TIM6 can advance HAL timeouts.
 - Initialize UART after board clocks but before kernel initialization. A failed
   UART initialization uses the existing explicit startup-fault/LED path.
   Runtime transmission failures return an error through the stdio hook and
   retain separate console diagnostics; they do not stop healthy audio. Retry
   only on the next bounded reporting period, never spin indefinitely.
+- Override DLib termination to use the existing board fault-stop path, code 7,
+  rather than a semihost trap. Terminating firmware is an unexpected fault even
+  when the library exit status is zero.
 
 Illustrative output shape, not measured values:
 
 ```text
 [mp3] state=PLAYING fs=44100 decoded=... played=... dma=...
-      underrun=0 storage_err=0 decoder_err=0 ring_min=...
+      underrun=0 sd_err=0 dec_err=0 ring_min=...
       refill_us=... copy_us=...
-[fault] first=... source=... detail=... sd_hal=... audio_flags=...
+[fault] first=ERROR/SOURCE:DETAIL last=ERROR/SOURCE:DETAIL sd=... audio=... i2c=... uart=...
 ```
 
 ## Integration and Download
@@ -86,3 +90,19 @@ Illustrative output shape, not measured values:
   commit, push, or publication is authorized by this software change.
 - No UART commands, playback controls, UI, artwork/LRC, decoder changes, or
   unrelated cleanup are part of this work.
+
+## Implementation Evidence
+
+- Nine console cases and the bounded formatter/reporter checks pass in Debug
+  and Release; all 13 host executables pass both configurations.
+- The final review's interrupt-mask gap is fixed with observed RED/GREEN
+  initialization/write regressions. The native machine-code check also exposed
+  and eliminated DLib's default termination semihost trap.
+- Actual IAR build and strict stack analysis: zero errors and warnings.
+  Final code is integer-only, uses `_PrintfSmall` and project-owned low-level
+  hooks, has no general heap/semihost helpers or trap, and retains the aligned
+  13,312-byte SRAM2 DMA layout and original vector owners.
+- [Manual download/test instructions](../../../README.md#download-and-first-board-test)
+  are provided. The user confirmed on-board UART output and audible 44.1 kHz
+  playback. No assistant hardware action occurred; extended profile/duration,
+  EOF/error coverage, and runtime-stack measurements remain follow-up.

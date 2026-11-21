@@ -15,13 +15,19 @@
 #ifdef TEST_CORE_CONTEXT
 extern uint32_t test_primask;
 extern uint32_t test_ipsr;
+extern uint32_t test_basepri;
+extern uint32_t test_faultmask;
 #define __get_PRIMASK() test_primask
 #define __get_IPSR() test_ipsr
+#define __get_BASEPRI() test_basepri
+#define __get_FAULTMASK() test_faultmask
 #define __disable_irq() (test_primask = 1U)
 #define __set_PRIMASK(value) (test_primask = (value))
 #else
 #define __get_PRIMASK() 0U
 #define __get_IPSR() 0U
+#define __get_BASEPRI() 0U
+#define __get_FAULTMASK() 0U
 #define __disable_irq() ((void)0)
 #define __set_PRIMASK(value) ((void)(value))
 #endif
