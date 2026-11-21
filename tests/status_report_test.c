@@ -37,6 +37,9 @@ static PlayerDiagnostics playing(void)
 {
     PlayerDiagnostics player = {PLAYER_PLAYING};
     player.sample_rate = 48000;
+    player.input_channels = 2;
+    player.min_bitrate = 128000;
+    player.max_bitrate = 160000;
     player.decoded_frames = 7;
     player.played_frames = 6912;
     player.dma_sequence = 6;
@@ -56,13 +59,15 @@ static void format_checks(void)
 {
     PlayerDiagnostics player = playing();
     ConsoleDiagnostics console = healthy_console();
-    char text[512];
+    char text[768];
     unsigned char guarded[10];
     int length = status_format(text, sizeof text, &player, &console, SystemCoreClock);
     assert(length > 0 && (size_t)length < sizeof text);
     assert(strstr(text, "state=PLAYING") != NULL && strstr(text, "fs=48000") != NULL);
     assert(strstr(text, "decoded=7") != NULL && strstr(text, "played=6912") != NULL);
     assert(strstr(text, "refill_us=18000") != NULL && strstr(text, "copy_us=666") != NULL);
+    assert(strstr(text, "ch=2 br=128000/160000") != NULL);
+    assert(strstr(text, "clk=216000000 refill_cycles=3888000 copy_cycles=144000") != NULL);
 
     player.state = PLAYER_ERROR;
     player.first_error.code = PLAYER_ERROR_STORAGE;
@@ -99,11 +104,21 @@ static void format_checks(void)
     console.failures = UINT32_MAX;
     console.hal_status = UINT32_MAX;
     console.hal_error = UINT32_MAX;
+    console.requested_bytes = UINT32_MAX;
+    console.remaining_bytes = UINT32_MAX;
+    console.elapsed_ms = UINT32_MAX;
+    console.status_flags = UINT32_MAX;
+    console.max_write_ms = UINT32_MAX;
+    player.input_channels = UINT32_MAX;
+    player.min_bitrate = UINT32_MAX;
+    player.max_bitrate = UINT32_MAX;
     length = status_format(text, sizeof text, &player, &console, SystemCoreClock);
     assert(length > 0 && (size_t)length < sizeof text);
     assert(strstr(text, "decoded=4294967295") != NULL);
     assert(strstr(text, "refill_us=19884107") != NULL);
     assert(strstr(text, "OPEN:-2147483648") != NULL);
+    assert(strstr(text, "uart_tx=4294967295/4294967295/4294967295/0xffffffff") != NULL);
+    assert(strstr(text, "uart_max_ms=4294967295") != NULL);
 
     memset(guarded, 0xA5, sizeof guarded);
     length = status_format((char *)guarded, 8, &player, &console, SystemCoreClock);

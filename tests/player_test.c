@@ -47,6 +47,8 @@ static bool fail_stop;
 static bool hardware_failure;
 static bool bad_tag;
 static bool fail_start;
+static bool fail_read_during_init;
+static bool during_audio_init;
 static uint32_t track_error;
 #ifndef PLAYER_USE_HELIX
 static uint32_t frame_number;
@@ -110,6 +112,15 @@ OsResult os_mutex_init(OsMutex *mutex, OsMutexType type)
 uint32_t os_time_ms(void)
 {
     return ticks;
+}
+
+void os_delay_ms(uint32_t delay)
+{
+    OsEventFlags timer;
+    uint32_t matched;
+    assert(current_task == 0 && !mutex_locked && !in_isr);
+    assert(os_event_init(&timer, 0) == OS_SUCCESS);
+    assert(os_event_wait(&timer, 1U, OS_EVENT_ANY, true, delay, &matched) == OS_TIMEOUT);
 }
 
 OsResult os_mutex_lock(OsMutex *mutex, uint32_t timeout)
@@ -217,7 +228,8 @@ TrackReadResult track_read(uint8_t *destination, size_t capacity, size_t *count)
     size_t take = file_length - file_position;
     assert(current_task == 1 && opened && !mutex_locked);
     *count = 0;
-    if (fail_read_after_start && starts != 0 && dma_progress.sequence >= 1) {
+    if ((fail_read_after_start && starts != 0 && dma_progress.sequence >= 1) ||
+        (fail_read_during_init && during_audio_init)) {
         reader_failed = true;
         refills_at_failure = refills;
         track_error = 1;
@@ -282,6 +294,7 @@ Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
     info->frames = 1152;
     info->sample_rate = 44100;
     info->input_channels = 2;
+    info->bitrate = frame_number == 2 ? 160000U : 128000U;
     return MP3_FRAME_READY;
 }
 
@@ -305,6 +318,11 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify callback, void *cont
     assert(!mutex_locked && rate == 44100 && callback != NULL);
     notify = callback;
     notify_context = context;
+    if (fail_read_during_init) {
+        during_audio_init = true;
+        os_delay_ms(50U);
+        during_audio_init = false;
+    }
     return AUDIO_OUT_OK;
 }
 
@@ -461,6 +479,9 @@ static void scenario(const char *name)
         bad_tag = true;
     } else if (strcmp(name, "start-error") == 0) {
         fail_start = true;
+    } else if (strcmp(name, "init-read-error") == 0) {
+        file_length = sizeof file_data;
+        fail_read_during_init = true;
     }
     memset(file_data, 0x55, sizeof file_data);
 #ifdef PLAYER_USE_HELIX
@@ -486,6 +507,9 @@ static void scenario(const char *name)
         assert(stop_sequence == expected + 1U);
         assert(diagnostics.played_frames == expected * 1152U);
         assert(diagnostics.decoded_frames == expected);
+        assert(diagnostics.input_channels == 2 && diagnostics.min_bitrate == 128000);
+        assert(diagnostics.max_bitrate ==
+               (strcmp(name, "buffered-resync") == 0 || expected == 1 ? 128000U : 160000U));
         for (index = 0; index < played_count; ++index) {
             assert(played[index] == index + 1);
         }
@@ -521,6 +545,11 @@ static void scenario(const char *name)
             assert(starts == 0 && stops == 1);
             assert(diagnostics.first_error.source == PLAYER_SOURCE_AUDIO_START);
         }
+        if (strcmp(name, "init-read-error") == 0) {
+            assert(reader_failed && starts == 0 && stops == 1 && refills == 0);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_STORAGE);
+            assert(diagnostics.first_error.source == PLAYER_SOURCE_READ);
+        }
     }
     DeleteFiber(tasks[0].fiber);
     DeleteFiber(tasks[1].fiber);
@@ -536,7 +565,7 @@ int main(int argc, char **argv)
 #else
         "normal", "short-read", "single-frame", "empty", "missing", "read-error",
         "truncated", "missed-dma", "decoder-error", "stop-error", "notify-error",
-        "hardware-error", "bad-tag", "start-error"
+        "hardware-error", "bad-tag", "start-error", "init-read-error"
 #endif
     };
     size_t index;

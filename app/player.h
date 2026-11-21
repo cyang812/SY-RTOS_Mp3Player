@@ -62,6 +62,9 @@ typedef struct {
     uint32_t max_refill_cycles;
     uint32_t max_copy_cycles;
     uint32_t sample_rate;
+    uint32_t input_channels;
+    uint32_t min_bitrate;
+    uint32_t max_bitrate;
     uint32_t isr_error;
     AudioOutDiagnostics audio;
     SdDiskDiagnostics sd;

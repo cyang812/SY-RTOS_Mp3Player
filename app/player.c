@@ -312,6 +312,8 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
         input_used = remaining;
         if (value == MP3_FRAME_READY) {
             if (info.frames != PLAYER_PCM_FRAMES ||
+                (info.input_channels != 1 && info.input_channels != 2) ||
+                info.bitrate == 0 ||
                 (info.sample_rate != 44100U && info.sample_rate != 48000U) ||
                 (stream_rate != 0 && stream_rate != info.sample_rate)) {
                 record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
@@ -320,6 +322,13 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
             stream_rate = info.sample_rate;
             lock_shared();
             diagnostics.sample_rate = stream_rate;
+            diagnostics.input_channels = info.input_channels;
+            if (diagnostics.min_bitrate == 0 || info.bitrate < diagnostics.min_bitrate) {
+                diagnostics.min_bitrate = info.bitrate;
+            }
+            if (info.bitrate > diagnostics.max_bitrate) {
+                diagnostics.max_bitrate = info.bitrate;
+            }
             diagnostics.decoded_frames++;
             unlock_shared();
             return PCM_READY;
@@ -438,6 +447,13 @@ void player_audio_task(void *argument)
         output = audio_out_prime(prime[0], prime[1], PLAYER_PCM_FRAMES);
     }
     if (output == AUDIO_OUT_OK) {
+        bool failed;
+        lock_shared();
+        failed = reader_error;
+        unlock_shared();
+        if (failed) {
+            finish_player();
+        }
         output_source = PLAYER_SOURCE_AUDIO_START;
         output = audio_out_start();
     }

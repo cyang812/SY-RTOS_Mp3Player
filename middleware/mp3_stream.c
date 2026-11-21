@@ -162,6 +162,7 @@ Mp3Result mp3_decode(uint8_t **input, size_t *bytes_left, int16_t *pcm,
     info->sample_rate = active_rate;
     info->frames = 1152;
     info->input_channels = (uint8_t)frame.nChans;
+    info->bitrate = (uint32_t)frame.bitrate;
     consecutive_junk = 0;
     decoded_frames++;
     return MP3_FRAME_READY;

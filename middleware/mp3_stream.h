@@ -19,6 +19,7 @@ typedef struct {
     uint32_t sample_rate;
     uint16_t frames;
     uint8_t input_channels;
+    uint32_t bitrate; /* bits per second from the decoded frame */
 } Mp3PcmInfo;
 
 Mp3Result mp3_init(void);

@@ -1,11 +1,11 @@
 param(
-    [ValidateSet('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'All')][string]$Suite = 'Storage',
+    [ValidateSet('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence', 'All')][string]$Suite = 'Storage',
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug'
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($Suite -eq 'All') {
-    foreach ($part in @('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics')) {
+    foreach ($part in @('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence')) {
         & $PSCommandPath -Suite $part -Configuration $Configuration
     }
     "PASS: All/$Configuration."
@@ -40,7 +40,7 @@ if ($Suite -eq 'Decoder') {
 } elseif ($Suite -eq 'Dma') {
     $tests = @(
         @{ Name = 'audio-dma-state'; Sources = @('tests\audio_dma_state_test.c','bsp\audio_dma_state.c') },
-        @{ Name = 'wm8994-io'; Sources = @('tests\wm8994_io_test.c','third_party\wm8994-port\wm8994.c') }
+        @{ Name = 'wm8994-io'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\wm8994_io_test.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') }
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
@@ -51,6 +51,10 @@ if ($Suite -eq 'Decoder') {
     $tests = @(
         @{ Name = 'console'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\console_test.c', 'bsp\console.c') },
         @{ Name = 'status-report'; Defines = ('/I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\status_report_test.c', 'app\status_report.c') }
+    )
+} elseif ($Suite -eq 'Evidence') {
+    $tests = @(
+        @{ Name = 'acceptance-fixtures'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\acceptance_fixture.c','tests\mp3_fixture.c','middleware\id3_skip.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
     )
 } else {
     $tests = $storageTests
@@ -73,5 +77,9 @@ if ($Suite -eq 'Decoder') {
         throw 'Ported PCM does not match the unchanged x86 reference.'
     }
     'PASS: all three PCM fingerprints match the x86 reference.'
+}
+if ($Suite -eq 'Evidence') {
+    & python -B (Join-Path $PSScriptRoot 'evidence_test.py')
+    if ($LASTEXITCODE -ne 0) { throw "Evidence/Python failed (exit $LASTEXITCODE)." }
 }
 "PASS: $Suite/$Configuration ($($tests.Count) executables)."

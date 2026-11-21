@@ -23,14 +23,19 @@ static bool invalid_context(void)
            __get_BASEPRI() != 0 || __get_FAULTMASK() != 0;
 }
 
-static bool fail(ConsoleFault fault, uint32_t status, uint32_t error)
+static void record_fault_locked(ConsoleFault fault, uint32_t status, uint32_t error)
 {
-    uint32_t mask = __get_PRIMASK();
-    __disable_irq();
     diagnostics.fault = fault;
     diagnostics.failures++;
     diagnostics.hal_status = status;
     diagnostics.hal_error = error;
+}
+
+static bool fail(ConsoleFault fault, uint32_t status, uint32_t error)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    record_fault_locked(fault, status, error);
     __set_PRIMASK(mask);
     return false;
 }
@@ -85,6 +90,9 @@ bool console_init(void)
 bool console_write(const unsigned char *bytes, size_t count)
 {
     HAL_StatusTypeDef result;
+    uint32_t start;
+    uint32_t elapsed;
+    uint32_t mask;
     if (count == 0) {
         return true;
     }
@@ -97,11 +105,23 @@ bool console_write(const unsigned char *bytes, size_t count)
     if (!diagnostics.ready) {
         return fail(CONSOLE_FAULT_NOT_READY, 0, 0);
     }
+    start = HAL_GetTick();
     result = HAL_UART_Transmit(&uart, bytes, (uint16_t)count, 100U);
-    if (result != HAL_OK) {
-        return fail(CONSOLE_FAULT_TRANSMIT, (uint32_t)result, HAL_UART_GetError(&uart));
+    elapsed = HAL_GetTick() - start;
+    mask = __get_PRIMASK();
+    __disable_irq();
+    if (elapsed > diagnostics.max_write_ms) {
+        diagnostics.max_write_ms = elapsed;
     }
-    return true;
+    if (result != HAL_OK) {
+        diagnostics.requested_bytes = (uint32_t)count;
+        diagnostics.remaining_bytes = uart.TxXferCount;
+        diagnostics.elapsed_ms = elapsed;
+        diagnostics.status_flags = uart.Instance->ISR;
+        record_fault_locked(CONSOLE_FAULT_TRANSMIT, (uint32_t)result, HAL_UART_GetError(&uart));
+    }
+    __set_PRIMASK(mask);
+    return result == HAL_OK;
 }
 
 size_t __write(int handle, const unsigned char *bytes, size_t count)

@@ -167,6 +167,12 @@ Host fakes do not emulate Cortex-M exceptions, peripheral timing, or acoustics.
 
 Follow-up validation retained after user acceptance (not yet completed):
 
+The [follow-up board guide](docs/phase-one-validation.md) supplies original
+negative/EOF fixtures, exact UART-log/profile/PCM/stack checks and safe
+user-operated debugger steps. The new diagnostics retain UART request/
+remaining/elapsed/ISR failure context and raw timing/profile observations.
+Their presence is not a UART fix or a completed physical acceptance run.
+
 - At least ten continuous minutes each of 48 kHz stereo CBR and 44.1 kHz mono
   VBR, plus short complementary rate/channel checks using lawful test media.
 - Correct pitch/tempo, mono on both outputs, zero unexpected errors/underruns,

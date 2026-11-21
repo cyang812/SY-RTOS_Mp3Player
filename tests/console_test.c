@@ -29,6 +29,8 @@ static uint32_t transmissions;
 static unsigned char sent[16];
 static uint16_t sent_count;
 static uint32_t pins;
+static uint32_t ticks;
+static uint32_t transmit_ms = 3;
 static jmp_buf exit_stop;
 static uint32_t exit_fault;
 
@@ -80,8 +82,15 @@ HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *handle,
     transmissions++;
     sent_count = count;
     memcpy(sent, bytes, count);
+    handle->TxXferCount = tx_result == HAL_OK ? 0U : (uint16_t)(count - 1U);
     handle->ErrorCode = tx_error;
+    ticks += transmit_ms;
     return tx_result;
+}
+
+uint32_t HAL_GetTick(void)
+{
+    return ticks;
 }
 
 uint32_t HAL_UART_GetError(const UART_HandleTypeDef *handle)
@@ -132,6 +141,8 @@ static void scenario(const char *name)
             assert(__write(1, NULL, 0) == 0);
             assert(console_write(NULL, 0));
             assert(transmissions == 2);
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.max_write_ms == 3 && diagnostics.requested_bytes == 0);
             assert(__write(4, data, 3) == SIZE_MAX);
             console_get_diagnostics(&diagnostics);
             assert(diagnostics.fault == CONSOLE_FAULT_ARGUMENT && transmissions == 2);
@@ -161,18 +172,32 @@ static void scenario(const char *name)
             assert(diagnostics.fault == CONSOLE_FAULT_CONTEXT);
             assert(diagnostics.failures == 4 && transmissions == 0);
         } else {
-            tx_result = strcmp(name, "timeout") == 0 ? HAL_TIMEOUT : HAL_ERROR;
+            tx_result = strcmp(name, "timeout") == 0 || strcmp(name, "tick-wrap") == 0 ?
+                        HAL_TIMEOUT : HAL_ERROR;
             tx_error = tx_result == HAL_TIMEOUT ? HAL_UART_ERROR_NONE : HAL_UART_ERROR_ORE;
+            transmit_ms = 101;
+            if (strcmp(name, "tick-wrap") == 0) {
+                ticks = UINT32_MAX - 50U;
+            }
+            test_usart.ISR = UART_FLAG_TXE;
             assert(__write(1, data, 3) == SIZE_MAX);
             console_get_diagnostics(&diagnostics);
             assert(diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_TRANSMIT);
             assert(diagnostics.failures == 1 && diagnostics.hal_status == (uint32_t)tx_result);
             assert(diagnostics.hal_error == tx_error);
+            assert(diagnostics.requested_bytes == 3 && diagnostics.remaining_bytes == 2);
+            assert(diagnostics.elapsed_ms == 101 && diagnostics.status_flags == UART_FLAG_TXE);
+            assert(diagnostics.max_write_ms == 101);
             tx_result = HAL_OK;
             tx_error = 0;
+            transmit_ms = 125;
+            test_usart.ISR = UART_FLAG_TC;
             assert(__write(1, data, 3) == 3);
             console_get_diagnostics(&diagnostics);
             assert(diagnostics.failures == 1 && diagnostics.fault == CONSOLE_FAULT_TRANSMIT);
+            assert(diagnostics.requested_bytes == 3 && diagnostics.remaining_bytes == 2);
+            assert(diagnostics.elapsed_ms == 101 && diagnostics.status_flags == UART_FLAG_TXE);
+            assert(diagnostics.max_write_ms == 125);
         }
     }
     assert(test_primask == 0 && test_basepri == 0 && test_faultmask == 0);
@@ -183,7 +208,7 @@ int main(int argc, char **argv)
 {
     static const char *cases[] = {
         "not-ready", "init-error", "init-context", "stdio", "arguments", "context",
-        "timeout", "tx-error", "library-exit"
+        "timeout", "tick-wrap", "tx-error", "library-exit"
     };
     size_t index;
     bool failed = false;

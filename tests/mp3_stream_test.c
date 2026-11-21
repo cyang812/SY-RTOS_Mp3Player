@@ -26,10 +26,12 @@ static void fixed_memory_and_fragmented_input(void)
     assert(mp3_init() == MP3_OK);
     assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_NEED_INPUT);
     assert(input == frame && left == length - 1 && info.frames == 0);
+    assert(info.bitrate == 0);
     left = length;
     assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_FRAME_READY);
     assert(left == 0 && input == frame + length);
     assert(info.frames == 1152 && info.sample_rate == 44100 && info.input_channels == 2);
+    assert(info.bitrate == 128000);
 }
 
 static void mono_reservoir_and_formats(void)
@@ -47,10 +49,12 @@ static void mono_reservoir_and_formats(void)
     input = frame;
     assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_FRAME_SKIPPED);
     assert(left == 0 && mp3_last_error() == ERR_MP3_MAINDATA_UNDERFLOW);
+    assert(info.frames == 0 && info.bitrate == 0);
     left = mp3_fixture(frame, sizeof frame, 48000, 1, 160, true, 0);
     input = frame;
     assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_FRAME_READY);
     assert(info.frames == 1152 && info.input_channels == 1 && info.sample_rate == 48000);
+    assert(info.bitrate == 160000);
     for (index = 0; index < 1152; ++index) {
         assert(pcm[index * 2] == pcm[index * 2 + 1]);
         nonzero = nonzero || pcm[index * 2] != 0;
@@ -140,11 +144,15 @@ static void compare_clip(uint32_t rate, unsigned int channels, bool vbr, bool si
 #ifdef HELIX_REFERENCE
     HMP3Decoder decoder = MP3InitDecoder();
     FILE *fixture_file;
+    FILE *pcm_file;
     char filename[80];
+    char pcm_name[84];
     assert(decoder != NULL);
     assert(snprintf(filename, sizeof filename, "fixture-%u-%u-%u-%u.mp3",
                     (unsigned int)rate, channels, vbr ? 1U : 0U, signal ? 1U : 0U) > 0);
     assert(fopen_s(&fixture_file, filename, "wb") == 0 && fixture_file != NULL);
+    assert(snprintf(pcm_name, sizeof pcm_name, "%s.pcm", filename) > 0);
+    assert(fopen_s(&pcm_file, pcm_name, "wb") == 0 && pcm_file != NULL);
 #else
     assert(mp3_reset() == MP3_OK);
 #endif
@@ -165,6 +173,13 @@ static void compare_clip(uint32_t rate, unsigned int channels, bool vbr, bool si
             int16_t b = channels == 1 ? a : pcm[index * channels + 1];
             hash = hash_sample(hash_sample(hash, a), b);
             nonzero = nonzero || a != 0 || b != 0;
+            if (number < 2) {
+                const uint8_t bytes[] = {
+                    (uint8_t)a, (uint8_t)((uint16_t)a >> 8),
+                    (uint8_t)b, (uint8_t)((uint16_t)b >> 8)
+                };
+                assert(fwrite(bytes, 1, sizeof bytes, pcm_file) == sizeof bytes);
+            }
         }
 #else
         Mp3PcmInfo info;
@@ -184,6 +199,7 @@ static void compare_clip(uint32_t rate, unsigned int channels, bool vbr, bool si
 #ifdef HELIX_REFERENCE
     MP3FreeDecoder(decoder);
     assert(fclose(fixture_file) == 0);
+    assert(fclose(pcm_file) == 0);
 #endif
 }
 

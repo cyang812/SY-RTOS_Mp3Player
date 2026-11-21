@@ -20,6 +20,11 @@ typedef struct {
     uint32_t failures;
     uint32_t hal_status;
     uint32_t hal_error;
+    uint32_t requested_bytes;
+    uint32_t remaining_bytes;
+    uint32_t elapsed_ms;
+    uint32_t status_flags;
+    uint32_t max_write_ms;
 } ConsoleDiagnostics;
 
 bool console_init(void);

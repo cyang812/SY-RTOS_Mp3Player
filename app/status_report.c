@@ -55,27 +55,35 @@ int status_format(char *buffer, size_t capacity, const PlayerDiagnostics *player
         return -1;
     }
     return snprintf(buffer, capacity,
-        "[mp3] state=%s fs=%" PRIu32 " decoded=%" PRIu32 " played=%" PRIu32
+        "[mp3] state=%s fs=%" PRIu32 " ch=%" PRIu32 " br=%" PRIu32 "/%" PRIu32
+        " decoded=%" PRIu32 " played=%" PRIu32
         " dma=%" PRIu32 " underrun=%" PRIu32 " sd_err=%" PRIu32 " dec_err=%" PRIu32
-        " ring_min=%" PRIu32 " refill_us=%" PRIu32 " copy_us=%" PRIu32 "\r\n"
+        " ring_min=%" PRIu32 " refill_us=%" PRIu32 " copy_us=%" PRIu32
+        " clk=%" PRIu32 " refill_cycles=%" PRIu32 " copy_cycles=%" PRIu32 "\r\n"
         "[fault] first=%s/%s:%" PRId32 " last=%s/%s:%" PRId32
         " sd=%" PRIu32 "/0x%" PRIx32 "/%" PRIu32 "/%" PRIu32
         " audio=0x%" PRIx32 "/0x%" PRIx32 " i2c=%" PRIu32 "/0x%" PRIx32
-        " uart=%s/%" PRIu32 "/%" PRIu32 "/0x%" PRIx32 "\r\n",
-        state, player->sample_rate, player->decoded_frames, player->played_frames,
+        " uart=%s/%" PRIu32 "/%" PRIu32 "/0x%" PRIx32
+        " uart_tx=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "/0x%" PRIx32
+        " uart_max_ms=%" PRIu32 "\r\n",
+        state, player->sample_rate, player->input_channels,
+        player->min_bitrate, player->max_bitrate, player->decoded_frames, player->played_frames,
         player->dma_sequence, player->underruns, player->storage_errors, player->decoder_errors,
         player->min_ring_bytes, (uint32_t)refill_us, (uint32_t)copy_us,
+        core_clock_hz, player->max_refill_cycles, player->max_copy_cycles,
         first_error, first_source, player->first_error.detail,
         last_error, last_source, player->last_error.detail,
         player->sd.stage, player->sd.hal_error, player->sd.os_error, player->sd.abort_status,
         player->audio.error_flags, player->audio.hal_error,
         player->audio.i2c_status, player->audio.i2c_error,
-        uart_fault, console->failures, console->hal_status, console->hal_error);
+        uart_fault, console->failures, console->hal_status, console->hal_error,
+        console->requested_bytes, console->remaining_bytes, console->elapsed_ms,
+        console->status_flags, console->max_write_ms);
 }
 
 void status_report_task(void *argument)
 {
-    static char buffer[512];
+    static char buffer[768];
     PlayerDiagnostics player;
     ConsoleDiagnostics console;
     (void)argument;

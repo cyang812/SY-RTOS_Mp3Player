@@ -129,11 +129,6 @@ uint16_t AUDIO_IO_Read(uint16_t address, uint16_t reg)
     return (uint16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
 }
 
-void AUDIO_IO_Delay(uint32_t delay)
-{
-    HAL_Delay(delay);
-}
-
 static void quiet_transfer(void)
 {
     CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTEVAL);

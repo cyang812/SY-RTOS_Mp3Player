@@ -124,6 +124,7 @@
     <name>Board</name>
     <file><name>$PROJ_DIR$\..\bsp\board.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\console.c</name></file>
+    <file><name>$PROJ_DIR$\..\bsp\codec_delay.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\hal_timebase.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\sd_diskio.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\stm32f7xx_it.c</name></file>
