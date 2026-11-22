@@ -13,9 +13,57 @@ possible calls HAL_SAI_ErrorCallback : audio_notification [player.o];
 possible calls released [audio_out.o] : audio_notification [player.o];
 /* DMA-only TX never enables FIFO-service or RX mute interrupts. */
 possible calls HAL_SAI_IRQHandler : ;
+/* This bus uses only memory-register interrupt transfers, including aborts. */
+possible calls HAL_I2C_EV_IRQHandler : I2C_Mem_ISR_IT [stm32f7xx_hal_i2c.o];
 
-call graph root [task] : player_audio_task, player_reader_task, status_report_task,
+call graph root [task] : player_audio_task, player_reader_task, status_report_task, player_ui_task,
     idle_entry [os.o];
 call graph root [interrupt] : DMA2_Stream3_IRQHandler, DMA2_Stream4_IRQHandler,
-    SDMMC1_IRQHandler, SAI2_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
+    SDMMC1_IRQHandler, SAI2_IRQHandler, I2C3_EV_IRQHandler, I2C3_ER_IRQHandler,
+    TIM6_DAC_IRQHandler, SysTick_Handler;
 call graph root [boot] : SystemInit, __iar_program_start;
+
+/* The application has at most five object ancestors and three class ancestors. */
+max recursion depth lv_indev_search_obj : 6;
+max recursion depth lv_obj_construct [lv_obj_class.o] : 3;
+max recursion depth lv_obj_destruct : 3;
+max recursion depth event_send_core [lv_obj_event.o] : 6;
+max recursion depth layout_update_core [lv_obj_pos.o] : 6;
+max recursion depth lv_obj_move_children_by : 6;
+max recursion depth lv_obj_transform_point_array : 6;
+max recursion depth refresh_children_style [lv_obj_style.o] : 6;
+max recursion depth report_style_change_core [lv_obj_style.o] : 6;
+max recursion depth obj_delete_core [lv_obj_tree.o] : 6;
+max recursion depth lv_refr_get_top_obj [lv_refr.o] : 6;
+max recursion depth lv_obj_redraw : 6;
+max recursion depth lv_area_is_point_on : 2;
+max recursion depth apply_theme [lv_theme.o] : 1;
+max recursion depth apply_theme_recursion [lv_theme.o] : 3;
+/* RGBA color tries have eight levels; formatting uses only integer/string forms. */
+max recursion depth color_tree_cleanup [lodepng.o] : 9;
+max recursion depth lv_vsnprintf_inner [lv_sprintf_builtin.o] : 2;
+
+/* Manual tick increments and no registered LVGL filesystem or custom layouts. */
+possible calls lv_tick_get : ;
+possible calls lv_timer_handler_resume [lv_timer.o] : ;
+possible calls lv_fs_open : ;
+possible calls lv_fs_close : ;
+possible calls lv_fs_read : ;
+possible calls lv_fs_read_cached [lv_fs.o] : ;
+possible calls lv_fs_seek : ;
+possible calls lv_fs_seek_cached [lv_fs.o] : ;
+possible calls lv_fs_tell : ;
+possible calls lv_layout_apply : ;
+possible calls lv_log_add : library_log [player_ui.o];
+possible calls lv_font_get_glyph_dsc : glyph_descriptor [player_ui.o], lv_font_get_glyph_dsc_fmt_txt;
+possible calls lv_font_get_glyph_bitmap : glyph_bitmap [player_ui.o], lv_font_get_bitmap_fmt_txt;
+possible calls call_flush_cb [lv_refr.o] : flush [player_ui.o];
+possible calls indev_read_core [lv_indev.o] : touch_read [player_ui.o];
+possible calls jd_prepare : jpeg_read [ui_artwork.o];
+possible calls bitext [tjpgd.o] : jpeg_read [ui_artwork.o];
+possible calls huffext [tjpgd.o] : jpeg_read [ui_artwork.o];
+possible calls jd_restart : jpeg_read [ui_artwork.o];
+possible calls jd_mcu_output : jpeg_output [ui_artwork.o];
+/* Decoder settings do not install custom zlib or inflate callbacks. */
+possible calls zlib_decompress [lodepng.o] : ;
+possible calls inflatev [lodepng.o] : ;

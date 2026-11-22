@@ -3,7 +3,7 @@
 
 #define _FFCONF          68300
 #define _FS_READONLY     1
-#define _FS_MINIMIZE     2
+#define _FS_MINIMIZE     1
 #define _USE_STRFUNC     0
 #define _USE_FIND        0
 #define _USE_MKFS        0
@@ -13,9 +13,9 @@
 #define _USE_LABEL       0
 #define _USE_FORWARD     0
 #define _CODE_PAGE       437
-#define _USE_LFN         0
+#define _USE_LFN         1
 #define _MAX_LFN         255
-#define _LFN_UNICODE     0
+#define _LFN_UNICODE     1
 #define _STRF_ENCODE     3
 #define _FS_RPATH        0
 #define _VOLUMES         1

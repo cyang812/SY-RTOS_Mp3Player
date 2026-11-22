@@ -10,6 +10,9 @@
 #include <windows.h>
 #include "os.h"
 #include "status_report.h"
+#include "control_bus.h"
+#include "display.h"
+#include "player_ui.h"
 
 uint32_t SystemCoreClock = 216000000U;
 
@@ -69,6 +72,9 @@ static void format_checks(void)
     assert(strstr(text, "ch=2 br=128000/160000") != NULL);
     assert(strstr(text, "clk=216000000 refill_cycles=3888000 copy_cycles=144000") != NULL);
 
+    player.state = PLAYER_PAUSED;
+    assert(status_format(text, sizeof text, &player, &console, SystemCoreClock) > 0);
+    assert(strstr(text, "state=PAUSED") != NULL);
     player.state = PLAYER_ERROR;
     player.first_error.code = PLAYER_ERROR_STORAGE;
     player.first_error.source = PLAYER_SOURCE_OPEN;
@@ -135,6 +141,8 @@ static void format_checks(void)
 void player_get_diagnostics(PlayerDiagnostics *out)
 {
     *out = playing();
+    out->generation = 7;
+    out->command_pending = phase == 1;
     if (phase == 1) {
         out->state = PLAYER_ERROR;
         out->first_error.code = PLAYER_ERROR_STORAGE;
@@ -145,6 +153,44 @@ void player_get_diagnostics(PlayerDiagnostics *out)
         }
     } else if (phase == 2) {
         out->state = PLAYER_STOPPED;
+        out->completed = true;
+    }
+}
+
+void player_get_library(PlayerLibrary *out)
+{
+    PlayerLibrary value = {LIBRARY_READY, 3, 0, 7};
+    *out = value;
+}
+
+void player_ui_get_diagnostics(PlayerUiDiagnostics *out)
+{
+    memset(out, 0, sizeof *out);
+    out->frames = 42;
+    if (phase == 1) {
+        out->fault = 2;
+        out->assert_file = "fixture-ui.c";
+        out->assert_line = 123;
+    }
+}
+
+void display_get_diagnostics(DisplayDiagnostics *out)
+{
+    memset(out, 0, sizeof *out);
+    if (phase == 1) {
+        out->touch_errors = 9;
+        out->touch_identity = 0x11U;
+    }
+}
+
+void control_bus_get_diagnostics(ControlBusDiagnostics *out)
+{
+    memset(out, 0, sizeof *out);
+    if (phase == 1) {
+        out->fault = CONTROL_BUS_IO;
+        out->failures = 9;
+        out->hal_status = 3;
+        out->hal_error = 0x20;
     }
 }
 
@@ -200,9 +246,19 @@ static void reporter_check(bool fail_output)
     text[count] = 0;
     assert(strstr(text, "state=PLAYING") != NULL);
     assert(strstr(text, "state=STOPPED") != NULL);
+    assert(strstr(text, "[ui] gen=7 pending=0") != NULL);
+    assert(strstr(text, "pending=0 completed=1") != NULL);
+    assert(strstr(text, "frames=42 fault=0") != NULL);
+    assert(strstr(text, "lib_tracks=3 lib_err=0") != NULL);
     if (!fail_output) {
         assert(strstr(text, "state=ERROR") != NULL);
         assert(strstr(text, "first=STORAGE/READ:1") != NULL);
+        assert(strstr(text, "[ui] gen=7 pending=1") != NULL);
+        assert(strstr(text, "frames=42 fault=2") != NULL);
+        assert(strstr(text, "assert=fixture-ui.c:123") != NULL);
+        assert(strstr(text, "touch_err=9") != NULL);
+        assert(strstr(text, "touch_id=0x11") != NULL);
+        assert(strstr(text, "bus=5/9/3/0x20/0") != NULL);
     }
     assert(fclose(capture) == 0);
     printf("PASS: reporter periodic snapshots%s\n", fail_output ? " after output failure" : "");

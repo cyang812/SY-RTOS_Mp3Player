@@ -1,0 +1,294 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <corecrt_io.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lvgl.h"
+#include "os.h"
+#include "player.h"
+#include "player_ui.h"
+#include "display.h"
+#include "ui_artwork.h"
+#include "cover_fixture.h"
+
+static PlayerDiagnostics player = {PLAYER_STOPPED};
+static PlayerLibrary library = {LIBRARY_READY, 3, 0, 1};
+static TrackMetadata metadata;
+static DisplayTouch input;
+static uint16_t framebuffer[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+static char selected_path[PLAYER_PATH_CAPACITY];
+static uint32_t flush_count;
+static jmp_buf fatal_return;
+static bool expected_fatal;
+static uint32_t fatal_code;
+static uint32_t emergency_stops;
+static const char *const paths[] = {
+    "0:/Music/\xE4\xB8\xAD\xE6\x96\x87.mp3", "0:/Album/another.mp3", "0:/z.mp3"
+};
+
+void player_get_diagnostics(PlayerDiagnostics *snapshot) { *snapshot = player; }
+void player_get_library(PlayerLibrary *snapshot) { *snapshot = library; }
+const TrackMetadata *player_get_metadata(void) { return &metadata; }
+PlayerControlResult player_scan_library(void) { return PLAYER_CONTROL_OK; }
+
+bool player_library_path(uint32_t index, char *path, size_t capacity)
+{
+    if (index >= 3 || strlen(paths[index]) >= capacity) return false;
+    memcpy(path, paths[index], strlen(paths[index]) + 1);
+    return true;
+}
+
+PlayerControlResult player_request(PlayerCommand command, const char *path, uint32_t value)
+{
+    if (command == PLAYER_COMMAND_PLAY) {
+        assert(path != NULL);
+        strcpy_s(selected_path, sizeof selected_path, path);
+        player.state = PLAYER_PLAYING;
+        player.generation++;
+        player.sample_rate = 44100;
+        player.completed = false;
+        player.consumed_frames = 0;
+    } else if (command == PLAYER_COMMAND_PAUSE) {
+        player.state = PLAYER_PAUSED;
+    } else if (command == PLAYER_COMMAND_RESUME) {
+        player.state = PLAYER_PLAYING;
+    } else if (command == PLAYER_COMMAND_STOP) {
+        player.state = PLAYER_STOPPED;
+        player.completed = false;
+    } else if (command == PLAYER_COMMAND_VOLUME) {
+        assert(value <= 100);
+        player.volume = value;
+    }
+    return PLAYER_CONTROL_OK;
+}
+
+bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+{
+    int32_t y;
+    flush_count++;
+    assert(x1 >= 0 && y1 >= 0 && x2 < (int32_t)DISPLAY_WIDTH && y2 < (int32_t)DISPLAY_HEIGHT);
+    for (y = y1; y <= y2; ++y) {
+        memcpy(framebuffer + (size_t)y * DISPLAY_WIDTH + x1, pixels, (size_t)(x2-x1+1) * 2);
+        pixels += x2-x1+1;
+    }
+    return true;
+}
+
+bool display_touch(DisplayTouch *touch) { *touch = input; return true; }
+void display_get_diagnostics(DisplayDiagnostics *snapshot) { memset(snapshot, 0, sizeof *snapshot); }
+const uint8_t *display_font_memory(size_t *capacity) { *capacity = 0; return NULL; }
+uint32_t os_time_ms(void) { return 0; }
+void os_delay_ms(uint32_t milliseconds) { (void)milliseconds; }
+void audio_out_emergency_stop(void) { emergency_stops++; }
+void board_fail_stop(uint32_t code)
+{
+    PlayerUiDiagnostics state;
+    if (expected_fatal) {
+        fatal_code = code;
+        longjmp(fatal_return, 1);
+    }
+    player_ui_get_diagnostics(&state);
+    fprintf(stderr, "Unexpected UI fault %u at %s:%u\n", code,
+            state.assert_file != NULL ? state.assert_file : "unknown", state.assert_line);
+    abort();
+}
+
+static void fatal_report_check(void)
+{
+    FILE *capture = NULL;
+    char text[256];
+    size_t count;
+    int saved;
+    assert(fflush(stdout) == 0);
+    saved = _dup(_fileno(stdout));
+    assert(saved >= 0 && tmpfile_s(&capture) == 0 && capture != NULL);
+    assert(_dup2(_fileno(capture), _fileno(stdout)) == 0);
+    expected_fatal = true;
+    if (setjmp(fatal_return) == 0) {
+        player_ui_assert_at("fixture-ui.c", 123U);
+    }
+    expected_fatal = false;
+    assert(fflush(stdout) == 0);
+    assert(_dup2(saved, _fileno(stdout)) == 0 && _close(saved) == 0);
+    assert(fseek(capture, 0, SEEK_SET) == 0);
+    count = fread(text, 1, sizeof text - 1U, capture);
+    assert(!ferror(capture) && fclose(capture) == 0);
+    text[count] = '\0';
+    assert(fatal_code == 9U && emergency_stops == 1U);
+    assert(strstr(text, "[ui-fatal] file=fixture-ui.c line=123") != NULL);
+}
+
+static lv_obj_t *find_label(lv_obj_t *object, const char *text, bool button_only)
+{
+    uint32_t index;
+    if (!lv_obj_is_visible(object)) return NULL;
+    if (lv_obj_check_type(object, &lv_label_class) && strstr(lv_label_get_text(object), text) != NULL &&
+        (!button_only || lv_obj_check_type(lv_obj_get_parent(object), &lv_button_class))) {
+        return object;
+    }
+    for (index = 0; index < lv_obj_get_child_count(object); ++index) {
+        lv_obj_t *found = find_label(lv_obj_get_child(object, (int32_t)index), text, button_only);
+        if (found != NULL) return found;
+    }
+    return NULL;
+}
+
+static lv_obj_t *label(lv_obj_t *object, const char *text)
+{
+    return find_label(object, text, false);
+}
+
+static void advance(unsigned int iterations)
+{
+    while (iterations-- != 0) player_ui_step(50);
+}
+
+static void click(const char *text)
+{
+    lv_obj_t *target = find_label(lv_screen_active(), text, true);
+    lv_area_t area;
+    assert(target != NULL);
+    lv_obj_get_coords(lv_obj_get_parent(target), &area);
+    assert(area.x1 >= 0 && area.y1 >= 0 && area.x2 < (int32_t)DISPLAY_WIDTH && area.y2 < (int32_t)DISPLAY_HEIGHT);
+    input.x = (uint16_t)((area.x1 + area.x2) / 2);
+    input.y = (uint16_t)((area.y1 + area.y2) / 2);
+    input.pressed = true;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+}
+
+static void write_bmp(const char *path)
+{
+    FILE *file = NULL;
+    uint8_t header[54] = {'B', 'M'};
+    uint32_t bytes = 54 + DISPLAY_WIDTH * DISPLAY_HEIGHT * 3;
+    uint32_t offset = 54, info = 40, width = DISPLAY_WIDTH, height = DISPLAY_HEIGHT;
+    uint16_t planes = 1, depth = 24;
+    int32_t y;
+    memcpy(header + 2, &bytes, 4); memcpy(header + 10, &offset, 4); memcpy(header + 14, &info, 4);
+    memcpy(header + 18, &width, 4); memcpy(header + 22, &height, 4);
+    memcpy(header + 26, &planes, 2); memcpy(header + 28, &depth, 2);
+    assert(fopen_s(&file, path, "wb") == 0 && fwrite(header, 1, sizeof header, file) == sizeof header);
+    for (y = (int32_t)DISPLAY_HEIGHT - 1; y >= 0; --y) {
+        uint32_t x;
+        for (x = 0; x < DISPLAY_WIDTH; ++x) {
+            uint16_t pixel = framebuffer[(size_t)y * DISPLAY_WIDTH + x];
+            uint8_t rgb[3] = {(uint8_t)((pixel & 31) * 255 / 31),
+                              (uint8_t)(((pixel >> 5) & 63) * 255 / 63),
+                              (uint8_t)(((pixel >> 11) & 31) * 255 / 31)};
+            assert(fwrite(rgb, 1, 3, file) == 3);
+        }
+    }
+    assert(fclose(file) == 0);
+}
+
+int main(int argc, char **argv)
+{
+    uint8_t *font = NULL;
+    size_t font_bytes = 0;
+    PlayerUiDiagnostics diagnostics;
+    unsigned int index;
+    if (argc >= 2) {
+        FILE *file = NULL;
+        long bytes;
+        assert(fopen_s(&file, argv[1], "rb") == 0 && fseek(file, 0, SEEK_END) == 0);
+        bytes = ftell(file);
+        assert(bytes > 0);
+        rewind(file);
+        font_bytes = (size_t)bytes;
+        font = malloc(font_bytes);
+        assert(font != NULL && fread(font, 1, font_bytes, file) == font_bytes && fclose(file) == 0);
+    }
+    player.volume = 40;
+    metadata.lyrics_result = LYRICS_OK;
+    metadata.lyrics.count = 2;
+    metadata.lyrics.lines[0].milliseconds = 1000;
+    metadata.lyrics.lines[1].milliseconds = 2000;
+    metadata.lyrics.lines[1].offset = 13;
+    strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "Hello \xE4\xB8\xAD\xE6\x96\x87");
+    strcpy_s(metadata.lyrics.text + 13, sizeof metadata.lyrics.text - 13, "Next line");
+    assert(player_ui_init(font, font_bytes));
+    {
+        lv_draw_buf_t *image;
+        uint32_t error;
+        metadata.picture_result = METADATA_READY;
+        metadata.picture_format = METADATA_PNG;
+        metadata.picture_width = 2;
+        metadata.picture_height = 2;
+        metadata.picture_bytes = sizeof test_cover_png;
+        memcpy(metadata.picture, test_cover_png, sizeof test_cover_png);
+        image = ui_artwork_decode(&metadata, &error);
+        assert(image != NULL && error == 0 && image->header.w == 2 && image->header.h == 2);
+        assert(image->data[0] == 0 && image->data[1] == 0 && image->data[2] == 255 && image->data[3] == 255);
+        lv_draw_buf_destroy(image);
+        metadata.picture[45] ^= 1;
+        image = ui_artwork_decode(&metadata, &error);
+        assert(image == NULL && error != 0);
+
+        metadata.picture_format = METADATA_JPEG;
+        metadata.picture_width = 8;
+        metadata.picture_height = 8;
+        metadata.picture_bytes = sizeof test_cover_jpeg;
+        memcpy(metadata.picture, test_cover_jpeg, sizeof test_cover_jpeg);
+        image = ui_artwork_decode(&metadata, &error);
+        assert(image != NULL && error == 0 && image->header.w == 8 && image->header.h == 8);
+        assert(image->data[0] <= 2 && image->data[1] <= 2 &&
+               image->data[2] >= 250 && image->data[3] == 255);
+        assert(image->data[7U * image->header.stride + 7U * 4U + 2U] >= 250 &&
+               image->data[7U * image->header.stride + 7U * 4U + 3U] == 255);
+        lv_draw_buf_destroy(image);
+        metadata.picture_bytes = sizeof test_cover_jpeg - 3U;
+        image = ui_artwork_decode(&metadata, &error);
+        assert(image == NULL && error != 0);
+
+        metadata.picture_format = METADATA_PNG;
+        metadata.picture_width = 2;
+        metadata.picture_height = 2;
+        metadata.picture_bytes = sizeof test_cover_png;
+        memcpy(metadata.picture, test_cover_png, sizeof test_cover_png);
+    }
+    advance(4);
+    assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
+    advance(40);
+    {
+        uint32_t previous_flushes = flush_count;
+        advance(10);
+        assert(flush_count == previous_flushes);
+    }
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    assert(label(lv_screen_active(), "Playing") != NULL);
+    player.consumed_frames = 44100;
+    advance(3);
+    assert(label(lv_screen_active(), "Hello") != NULL);
+    click("Pause");
+    for (index = 0; index < 100; ++index) player_ui_step(50);
+    assert(label(lv_screen_active(), "Paused") != NULL && label(lv_screen_active(), "Hello") != NULL);
+    click("Resume");
+    player.consumed_frames = 88200;
+    advance(3);
+    assert(label(lv_screen_active(), "Next line") != NULL);
+    click("Next");
+    assert(label(lv_screen_active(), "another.mp3") != NULL);
+    click("Previous");
+    assert(strcmp(selected_path, paths[0]) == 0);
+    player.state = PLAYER_STOPPED;
+    player.completed = true;
+    advance(4);
+    assert(label(lv_screen_active(), "another.mp3") != NULL);
+    click("Stop");
+    assert(label(lv_screen_active(), "Stopped") != NULL);
+    click("Library");
+    assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
+    player_ui_get_diagnostics(&diagnostics);
+    assert(diagnostics.fault == 0 && diagnostics.frames != 0);
+    if (font != NULL) assert(diagnostics.glyphs >= 20000);
+    if (argc >= 3) write_bmp(argv[2]);
+    fatal_report_check();
+    lv_deinit();
+    free(font);
+    puts("PASS: real LVGL touch selection, controls, EOF advance, sample-driven lyrics and bilingual rendering");
+    return 0;
+}

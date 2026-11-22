@@ -1,0 +1,10 @@
+{
+  "repository": "notofonts/noto-cjk",
+  "revision": "f8d157532fbfaeda587e826d4cd5b21a49186f7c",
+  "source": "Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
+  "gitBlobSha1": "dc15562470b4f842321894787a0d066879ccff8b",
+  "license": "Sans/LICENSE",
+  "converter": "lv_font_conv@1.5.3",
+  "size": 24,
+  "ranges": [[32,126],[160,255],[8192,8303],[12288,12351],[13312,40959],[65280,65519]]
+}

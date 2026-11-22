@@ -41,4 +41,18 @@ typedef struct {
 extern TestCoreControl test_core;
 #define SCB (&test_core)
 
+#ifdef TEST_DISPLAY
+#define __DSB() ((void)0)
+#define __ISB() ((void)0)
+#endif
+
+#ifdef TEST_AUDIO_OUTPUT
+typedef struct {
+    uint32_t CYCCNT;
+} TestCoreTrace;
+extern TestCoreTrace test_dwt;
+#define DWT (&test_dwt)
+#define __DSB() ((void)0)
+#endif
+
 #endif

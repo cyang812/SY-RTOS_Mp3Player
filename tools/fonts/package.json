@@ -1,0 +1,11 @@
+{
+  "name": "sy-rtos-player-font-assets",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node build-font.mjs"
+  },
+  "devDependencies": {
+    "lv_font_conv": "1.5.3"
+  }
+}

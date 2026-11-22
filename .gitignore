@@ -5,3 +5,5 @@
 *.ewt
 /tests/.build/
 
+tools/fonts/node_modules/
+tools/fonts/.build/

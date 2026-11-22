@@ -9,6 +9,7 @@
 #define PLAYER_PCM_FRAMES         1152U
 #define PLAYER_PCM_CHANNELS       2U
 #define PLAYER_RESYNC_LIMIT       4096U
+#define PLAYER_PATH_CAPACITY      1024U
 
 #if PLAYER_PREFILL_BYTES > PLAYER_RING_CAPACITY || PLAYER_PREFILL_BYTES == 0
 #error "The startup prefill must fit the compressed ring."

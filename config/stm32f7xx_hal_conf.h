@@ -13,6 +13,9 @@
 #define HAL_I2C_MODULE_ENABLED
 #define HAL_SD_MODULE_ENABLED
 #define HAL_UART_MODULE_ENABLED
+#define HAL_LTDC_MODULE_ENABLED
+#define HAL_SDRAM_MODULE_ENABLED
+#define HAL_QSPI_MODULE_ENABLED
 
 #define HSE_VALUE                 25000000U
 #define HSE_STARTUP_TIMEOUT       100U
@@ -44,6 +47,9 @@
 #include "stm32f7xx_hal_i2c.h"
 #include "stm32f7xx_hal_sd.h"
 #include "stm32f7xx_hal_uart.h"
+#include "stm32f7xx_hal_ltdc.h"
+#include "stm32f7xx_hal_sdram.h"
+#include "stm32f7xx_hal_qspi.h"
 
 #define assert_param(expression) ((void)0U)
 

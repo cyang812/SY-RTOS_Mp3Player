@@ -1,6 +1,7 @@
 #include "stm32f7xx_it.h"
 #include "sd_diskio.h"
 #include "audio_out.h"
+#include "control_bus.h"
 
 void DMA2_Stream3_IRQHandler(void)
 {
@@ -20,4 +21,14 @@ void DMA2_Stream4_IRQHandler(void)
 void SAI2_IRQHandler(void)
 {
     audio_out_sai_irq();
+}
+
+void I2C3_EV_IRQHandler(void)
+{
+    control_bus_event_irq();
+}
+
+void I2C3_ER_IRQHandler(void)
+{
+    control_bus_error_irq();
 }

@@ -1,0 +1,275 @@
+# Phase 2 player setup and validation
+
+The software adds a usable STM32F746G-DISCO touch player. Software tests and
+target builds do not replace listening, touch, timing, and runtime-stack checks.
+The assistant does not connect COM/ST-LINK, program flash/QSPI, reset the board,
+or operate the SD card.
+
+**Status: provisional working checkpoint accepted by the user on 2026-11-22.**
+Reset recovery was confirmed with TRACE4, and the user accepted TRACE5 as
+basically working before further refinements. This does not close the
+extended timing, runtime-stack, and profile acceptance checks below.
+
+## Experience
+
+- Boot scans a read-only FAT32 card. `.mp3` matching is case-insensitive.
+- Library rows show the filename and parent path, distinguishing duplicate names.
+  Eight tracks are loaded per page to bound GUI memory; scroll and use Back/More.
+- Tap a track to open Now Playing. Pause/Resume preserves the buffered decoder
+  session. Stop, Previous, Next, and volume 0-100 are touch controls.
+- EOF advances through the deterministic full-path order, without wrapping.
+  A playback error remains visible; bad tracks are not silently skipped.
+- Rescan requires stopped/error state. No card hot-swap recovery is claimed.
+- Unsupported MPEG profiles remain explicitly rejected. WAV, seeking, repeat,
+  shuffle, and changing the sample rate inside one MP3 remain unsupported.
+
+The library has explicit limits: 256 tracks, 16 open directory levels, and
+1,023 UTF-8 path bytes plus NUL. A limit or filesystem error is displayed as an
+incomplete scan, not a successful complete library.
+
+## Bilingual fonts
+
+The pinned source is Noto Sans CJK SC Regular, revision
+`f8d157532fbfaeda587e826d4cd5b21a49186f7c`. The offline renderer is
+`lv_font_conv@1.5.3`; no FreeType/vector font engine runs on the MCU.
+See [font provenance](../third_party/fonts/UPSTREAM.txt) and
+[font configuration](../config/fonts.json).
+
+The generated SY player CJK 24 asset contains 28,072 glyphs at nominal
+24 px / 4 bpp. Its actual line height is 46 and baseline is 14; the screens
+accommodate those metrics. It includes Latin, common Han/Extension A,
+Chinese punctuation and full-width forms available in the source font.
+It does not promise every Unicode character. Unavailable characters use a
+visible question-mark glyph. The font covers text display, not menu-language
+selection or Chinese keyboard input.
+
+UI text is UTF-8. The pinned FatFs Unicode LFN interface is UTF-16; the
+filesystem owner performs checked conversions, including surrogate pairs.
+Malformed encodings and truncated paths are not silently accepted.
+
+### Generate the asset
+
+Use installed Node.js and npm:
+
+```powershell
+Set-Location .\tools\fonts
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build
+```
+
+The script downloads the exact pinned source and OFL notice, verifies its Git
+blob hash, rasterizes the selected repertoire, checks required Latin/Chinese
+glyphs, and produces `.build\cjk24.bin` with adjacent `cjk24.json`.
+For this environment's optional proxy, set `HTTPS_PROXY=http://localhost:10808`
+only in that process; do not change global Git/network settings.
+
+The current asset is 8,115,924 bytes, SHA256
+`87ae4fefc8bae1eb88d888c7eb5600dac0b769f39bed6e0dbbbf0f3e2deb42f4`.
+Redistribute its JSON copyright report and the
+[SIL Open Font License](../third_party/fonts/LICENSE) alongside the binary.
+The source font is cached under the ignored `.build` directory.
+
+### User-operated QSPI programming
+
+The baseline is the board's 16 MiB N25Q128A QSPI flash. Check the actual board
+revision/flash part before choosing an external loader; the REVC03/W25Q128
+variant needs its matching configuration and loader.
+
+1. Stop normal playback/debugging and coordinate exclusive ST-LINK ownership.
+2. In STM32CubeProgrammer, select SWD and the matching STM32F746G-DISCO
+   N25Q128A external loader supplied by that installation.
+3. Program `cjk24.bin` at **0x90000000**, then verify the programmed bytes.
+   This is an explicit user action, not part of normal builds.
+4. Download the normal IAR `.out` to internal flash and start it. Internal
+   firmware and font QSPI data are separate; do not assume IAR's internal-flash
+   loader programs this asset.
+
+Firmware verifies the font header, payload CRC, sorted Unicode records,
+geometry, and every glyph's byte range before use. An absent/corrupt asset or
+QSPI initialization failure leaves an explicit CJK warning and Latin boot/UI
+font rather than pretending Chinese rendering succeeded.
+
+## Track visuals
+
+The filesystem owner reads metadata before streaming starts. The GUI never
+performs FatFs reads while rendering a glyph or artwork.
+
+- Embedded ID3v2.3/v2.4 APIC JPEG/PNG pictures are considered, preferring a
+  supported front cover. Maximum encoded picture size is 256 KiB and maximum
+  dimensions are 512x512. JPEG is baseline 8-bit; progressive JPEG is unavailable.
+  The pinned JPEG decoder expects conventional luminance/chroma Huffman tables.
+  PNG depth above 8 bits is unavailable. Unsynchronized/extended/grouped/
+  compressed/encrypted tag-frame variants can make artwork unavailable while
+  normal audio-tag skipping remains governed by the playback reader.
+- A sidecar uses the same directory and basename: for example `track.mp3` and
+  `track.lrc`. LRC must be valid UTF-8 (optional BOM), at most 64 KiB, with at
+  most 256 timestamps, 16 timestamps per line, and 1,024 lyric-text bytes per line.
+- Supports minutes/seconds, optional 1-3 fractional digits, and a signed
+  `[offset:milliseconds]` line. Lyric selection uses the 64-bit consumed-audio
+  sample clock, so paused audio does not advance on a wall-clock timer.
+- Missing/unsupported/damaged visuals display unavailable/limited/error states;
+  they do not convert valid audio into a successful-looking silent failure.
+  Structurally invalid audio/ID3 input still follows the typed playback error path.
+
+## Resources and invariants
+
+Audio/reader/UART/UI priorities are 0/1/2/3. FatFs is single-owner and
+non-reentrant. A bounded command slot rejects busy/invalid requests explicitly.
+Touch and WM8994 share I2C3 through a priority-inheriting task mutex and bounded
+5 ms transfers; IRQ and interrupt-masked caller contexts are rejected.
+Before scheduling, transfers use the HAL polling API. Runtime transfers use
+I2C3 event/error interrupts at NVIC priority 6 and OS completion events, so
+audio-task preemption cannot starve per-byte service. Audio DMA priority 4
+and SD priority 5 remain unchanged.
+Expired transfers are explicitly failed and aborted with a bounded wait.
+If abort does not quiesce the controller, IRQs are disabled and the I2C
+peripheral is reset/reinitialized before the caller's buffer is released.
+Failure history is retained; a failed operation is never reported as success.
+Touch startup waits at least 200 ms after panel enable before register access,
+then makes up to three chip-ID checks before selecting polling mode. This
+preserves the reset/power-up Trsi timing and ID checks in the
+[pinned ST FT5336 driver](https://github.com/STMicroelectronics/stm32-ft5336/blob/8edacf0e2195deceec0c1644ebaadc05fea62b93/ft5336.c).
+Successful I2C acknowledgment alone does not mean the controller is ready.
+Unsupported chip IDs and bus errors remain explicit startup failures.
+
+I-Cache stays on, D-Cache and FPU stay off, and the C heap stays zero.
+Audio/SD DMA buffers remain in aligned SRAM2. SDRAM is HCLK/3 with conservative
+timings. Unused external-memory windows are no-access/execute-never. The
+8 MiB SDRAM window becomes normal/non-cacheable only after controller and
+refresh initialization; the 16 MiB QSPI font window becomes normal,
+non-cacheable and read-only only after successful memory mapping.
+The unused NOR/SRAM FMC Bank1 is disabled on every initialization: it is
+enabled by hardware reset and can block graphics traffic through speculative
+accesses. These protections follow ST's
+[Cortex-M7 recommendations in AN4861](https://www.st.com/content/st_com/en/technical-documents/an4861-introduction-to-lcdtft-display-controller-ltdc-on-stm32-mcus-stmicroelectronics_asset/chunk-008-topic-an4861-special-recommendations-for-cortex-m7-stm32f7-h7.html).
+The IAR Debug project optimizes the JPEG codec separately, like Helix, so its
+constant color-conversion coefficients are folded into integer operations
+rather than generating per-pixel soft-double calls. Dependency sources stay
+unmodified; application debug optimization is unchanged.
+
+- RGB565 framebuffer: 0xC0000000, 480x272.
+- Fixed LVGL pool: 0xC0080000, 4 MiB, no expansion.
+- No-init metadata/library/draw storage: 0xC0500000-0xC07FFFFF.
+- Four application stacks plus idle: 5 x 16 KiB = 80 KiB. MSP: 4 KiB.
+
+IAR 9.32 reports a known, incomplete GUI chain exceeding 6 KiB. Its analyzer
+cannot fully model all LVGL callback targets or recursive renderer/callee
+combinations. Object/class recursion controls are retained; Ls016/Ls027 remain
+visible remarks. This is **not a complete GUI stack or interrupt-nesting proof**.
+The larger stacks are headroom, not measured margins. Specific unmodified
+LVGL compiler portability diagnostics are visible remarks in its group;
+application/HAL/kernel remain warnings-as-errors.
+
+## Software and board checks
+
+```powershell
+& .\tests\run-host.ps1 -Suite All -Configuration Debug
+& .\tests\run-host.ps1 -Suite All -Configuration Release
+& .\tests\run-host.ps1 -Suite Ui -Case player-ui
+& .\tests\.build\Debug\font-pack.exe .\tools\fonts\.build\cjk24.bin
+& .\tests\.build\Debug\player-ui.exe .\tools\fonts\.build\cjk24.bin
+```
+
+Host application/tests use MSVC `/W4 /WX`; unmodified LVGL uses its separate
+`/W3` build profile. The complete host suite has 24 executables plus eight
+Python evidence checks. The real LVGL headless test covers touch selection,
+pause/resume, EOF advance, next/previous, stop, sample-driven lyrics,
+unchanged-state redraw behavior, PNG/JPEG color decoding and corruption,
+font rendering, and UART context from a fatal UI assertion after emergency
+audio stop. The display-startup test executes the real initializer with a
+reset-state peripheral/speculative-access model, including unavailable QSPI
+and preserved SDRAM HAL errors. This model is not physical-board acceptance.
+Its x64 build disables only C4312 for intentional 32-bit MCU memory-address
+casts; the target build remains warnings-as-errors.
+
+Playback regressions cover active stop/replacement, paused stop, and reader
+completion after a metadata opening timeout. A register-level test runs the
+actual audio startup and WM8994 driver: zero volume stays muted across track
+changes before DMA starts, while a failed startup mute retains I2C diagnostics
+and prevents DMA startup.
+
+### Diagnosing a freeze or black screen after Reset
+
+The font binary resides in QSPI flash at 0x90000000, not SRAM or SDRAM.
+MCU Reset does not erase it. SDRAM drawing buffers and the GUI pool are
+reinitialized on boot; do not reprogram the font merely because the panel is
+black. Firmware initialization must work without a debugger or external
+loader having prepared the memory controllers.
+
+#### Verify which firmware is running
+
+Parallel checkouts can contain different binaries with the same filename.
+IAR downloads the active project's image, not necessarily the image from the
+current VS Code worktree. Open this worktree's
+[IAR workspace](../iar/SY-RTOS-MP3Player.eww), check the full download path, and
+confirm **`fw=UI-I2C-TRACE5` in the first UART boot line**.
+The separately named `SY-RTOS-MP3Player-UI-I2C-TRACE5.out` is an identical
+copy of the verified build for direct file downloads.
+
+An unchanged old banner without this marker does not establish that the new
+firmware is running. A code-8 stop means display initialization returned
+failure, before font validation or playback. The next display-stage/bus
+report is needed to locate that failure in the correct image.
+
+The UART at 115200/8N1 now reports:
+
+- `[boot] display begin`, followed by `display=ready/failed`, display stage,
+  HAL status, QSPI status, observed `touch_id` and shared-bus status. Stages 1/2/3 identify
+  I2C/SDRAM initialization, LTDC/clock setup, and touch-controller setup.
+  QSPI failure alone is nonfatal and selects the Latin fallback font.
+- `[ui]` once per second: track generation, pending-command and completion
+  flags, UI frame count, font/image/assertion status, library count/error,
+  touch error count, last initialization chip ID, QSPI status and shared I2C status. `bus` fields are
+  fault/failures/HAL-status/HAL-error/OS-error.
+  `bus_isr` retains peripheral flags at failure, `bus_abort` is the last
+  abort status, and `bus_reset` reports controller resets/last reset status.
+- `[ui-fatal] file=... line=...` before a fatal UI halt, after audio DMA is
+  emergency-stopped.
+
+Compare consecutive reports around EOF. Continuing `[mp3]` reports with a
+stationary UI frame count indicate a nonprogressing UI task. Increasing UI
+frames with increasing touch/bus errors point to the I2C/touch path instead.
+If all reports stop, a CPU fault, blocked higher-priority task, fatal stop
+or debugger halt still needs on-board inspection.
+
+In an active IAR debugging session, Reset can halt the core; resume execution
+or test standalone before treating a black screen as a failed boot. Keep
+the UART capture from before the failure and from the following reset.
+The correct-image reset trace (`stage=3`, clean bus status) isolated an
+acknowledged touch-ID read before the FT5336 was ready. The missing 200 ms
+startup wait and bounded ID checks were reproduced and corrected in the
+real initializer's peripheral test. A ready boot should report
+`touch_id=0x51`; the user confirmed reset startup with TRACE4.
+
+The remaining TRACE4 end-of-song log showed increasing UI frames, thousands
+of touch/I2C failures with `HAL_I2C_ERROR_TIMEOUT` (0x20), and
+`AUDIO/AUDIO_STOP:2` after otherwise valid completion. The UI was running,
+but the shared bus failed; failed codec mute correctly prevented auto-next.
+The old 5 ms polling transaction could be preempted by audio work lasting
+over 10 ms, and the HAL polling timeout did not explicitly finish the bus
+transaction. The runtime interrupt/event path and bounded cleanup are covered
+by regressions for preemption, early completion, IRQ errors, abort and
+late-buffer-write prevention. The user provisionally accepted TRACE5 as
+working; remaining refinements and extended board checks stay open.
+
+User-operated acceptance must still verify:
+
+1. Nested Chinese/English names, duplicate basenames, empty/missing media,
+   visible scan limits/errors, and correct touch orientation/selection.
+2. Repeated pause/resume/stop/switching and both sample-rate families between
+   tracks, with no stale PCM replay, resets, unexpected faults or underruns.
+   Also test reset-button and standalone power-cycle startup without
+   reprogramming QSPI, retaining the new boot/UI UART reports.
+3. Volume operation, library scrolling while audio plays, optional artwork,
+   synchronized Chinese/English lyrics, and missing/corrupt font/visual states.
+4. At least ten-minute normal profiles and the existing exact 75%-of-half
+   release-to-ready threshold. Keep debugger-interrupted error tests separate.
+5. Actual task/idle/MSP stack painting, pointer/range observations and interrupt
+   nesting. Paint only unused storage before scheduling; preserve initial/live
+   frames. Use the current map and 16 KiB slots, not the old Phase 1 ranges.
+   Require at least 25% remaining (4 KiB per task/idle, 1 KiB MSP) and intact
+   boundaries, then investigate/repeat any failure.
+
+The old Phase 1 evidence checker intentionally expects its three-task image.
+Do not label its rejection of the new stack layout as a successful Phase 2
+stack check, or treat a host fake/build as physical-board acceptance.

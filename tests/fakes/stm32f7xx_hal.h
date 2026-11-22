@@ -47,5 +47,60 @@ extern GPIO_TypeDef test_uart_gpio[2];
 #define __HAL_RCC_GPIOA_CLK_ENABLE() ((void)0)
 #define __HAL_RCC_GPIOB_CLK_ENABLE() ((void)0)
 #define __HAL_RCC_USART1_CLK_ENABLE() ((void)0)
+#undef __HAL_RCC_GPIOH_CLK_ENABLE
+#undef __HAL_RCC_I2C3_CLK_ENABLE
+#define __HAL_RCC_GPIOH_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_I2C3_CLK_ENABLE() ((void)0)
+
+#ifdef TEST_CONTROL_BUS
+extern I2C_TypeDef test_control_i2c;
+void test_control_bus_reset(void);
+#undef I2C3
+#define I2C3 (&test_control_i2c)
+#undef __HAL_RCC_I2C3_FORCE_RESET
+#undef __HAL_RCC_I2C3_RELEASE_RESET
+#define __HAL_RCC_I2C3_FORCE_RESET() test_control_bus_reset()
+#define __HAL_RCC_I2C3_RELEASE_RESET() ((void)0)
+#endif
+
+#ifdef TEST_DISPLAY
+extern FMC_Bank1_TypeDef test_fmc_bank1;
+#undef FMC_Bank1
+#define FMC_Bank1 (&test_fmc_bank1)
+#undef __HAL_RCC_LTDC_CLK_ENABLE
+#undef __HAL_RCC_GPIOE_CLK_ENABLE
+#undef __HAL_RCC_GPIOG_CLK_ENABLE
+#undef __HAL_RCC_GPIOI_CLK_ENABLE
+#undef __HAL_RCC_GPIOJ_CLK_ENABLE
+#undef __HAL_RCC_GPIOK_CLK_ENABLE
+#define __HAL_RCC_LTDC_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOE_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOG_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOI_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOJ_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOK_CLK_ENABLE() ((void)0)
+#endif
+
+#ifdef TEST_AUDIO_OUTPUT
+extern SAI_Block_TypeDef test_audio_sai;
+extern DMA_Stream_TypeDef test_audio_dma;
+extern GPIO_TypeDef test_audio_gpio;
+#undef SAI2_Block_A
+#undef DMA2_Stream4
+#undef GPIOI
+#define SAI2_Block_A (&test_audio_sai)
+#define DMA2_Stream4 (&test_audio_dma)
+#define GPIOI (&test_audio_gpio)
+#undef __HAL_RCC_GPIOI_CLK_ENABLE
+#undef __HAL_RCC_SAI2_CLK_ENABLE
+#define __HAL_RCC_GPIOI_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_SAI2_CLK_ENABLE() ((void)0)
+#undef __HAL_DMA_GET_FLAG
+#undef __HAL_DMA_GET_HT_FLAG_INDEX
+#undef __HAL_DMA_GET_TC_FLAG_INDEX
+#define __HAL_DMA_GET_FLAG(handle, flag) 0U
+#define __HAL_DMA_GET_HT_FLAG_INDEX(handle) 1U
+#define __HAL_DMA_GET_TC_FLAG_INDEX(handle) 2U
+#endif
 
 #endif
