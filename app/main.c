@@ -20,7 +20,7 @@ int main(void)
     if (!console_init()) {
         board_fail_stop(5U);
     }
-    if (printf("[boot] SY-RTOS MP3 player uart=%lu 8N1 no-FPU fw=UI-I2C-TRACE5\r\n", 115200UL) < 0) {
+    if (printf("[boot] SY-RTOS MP3 player uart=%lu 8N1 no-FPU fw=UI-TOUCH-TRACE6\r\n", 115200UL) < 0) {
         board_fail_stop(6U);
     }
     if (printf("[boot] display begin\r\n") < 0) {

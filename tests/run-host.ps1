@@ -66,7 +66,7 @@ if ($Suite -eq 'Decoder') {
         @{ Name = 'display-startup'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_DISPLAY=1 /wd4312 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include" /I"{0}\third_party\stm32cubef7\Drivers\BSP\STM32746G-Discovery" /I"{0}\third_party\stm32cubef7\Drivers\BSP\Components\rk043fn48h"' -f $root); Sources = @('tests\display_startup_test.c','bsp\display.c','bsp\display_touch.c') },
         @{ Name = 'font-pack'; Sources = @('tests\font_pack_test.c','middleware\font_pack.c') },
         @{ Name = 'display-touch'; Sources = @('tests\display_touch_test.c','bsp\display_touch.c') },
-        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','middleware\font_pack.c','middleware\lyrics.c','middleware\text_encoding.c'); VendorSources = $lvgl }
+        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','bsp\display_touch.c','middleware\font_pack.c','middleware\lyrics.c','middleware\text_encoding.c'); VendorSources = $lvgl }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(

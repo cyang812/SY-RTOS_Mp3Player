@@ -17,6 +17,7 @@ static PlayerDiagnostics player = {PLAYER_STOPPED};
 static PlayerLibrary library = {LIBRARY_READY, 3, 0, 1};
 static TrackMetadata metadata;
 static DisplayTouch input;
+static bool lift_release;
 static uint16_t framebuffer[DISPLAY_WIDTH * DISPLAY_HEIGHT];
 static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
@@ -76,7 +77,19 @@ bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_
     return true;
 }
 
-bool display_touch(DisplayTouch *touch) { *touch = input; return true; }
+bool display_touch(DisplayTouch *touch)
+{
+    uint8_t packet[5] = {
+        input.pressed ? 1U : 0U,
+        (uint8_t)(input.y >> 8), (uint8_t)input.y,
+        (uint8_t)(input.x >> 8), (uint8_t)input.x
+    };
+    if (!input.pressed && lift_release) {
+        packet[0] = 1U;
+        packet[1] |= 0x40U;
+    }
+    return display_decode_touch(packet, touch);
+}
 void display_get_diagnostics(DisplayDiagnostics *snapshot) { memset(snapshot, 0, sizeof *snapshot); }
 const uint8_t *display_font_memory(size_t *capacity) { *capacity = 0; return NULL; }
 uint32_t os_time_ms(void) { return 0; }
@@ -158,6 +171,41 @@ static void click(const char *text)
     advance(2);
     input.pressed = false;
     advance(3);
+}
+
+static void volume_release_check(bool lift)
+{
+    lv_obj_t *value_label = label(lv_screen_active(), "Vol ");
+    lv_obj_t *view;
+    lv_obj_t *slider = NULL;
+    lv_area_t area;
+    uint32_t index;
+    uint32_t chosen;
+    assert(value_label != NULL);
+    view = lv_obj_get_parent(value_label);
+    for (index = 0; index < lv_obj_get_child_count(view); ++index) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
+        if (lv_obj_check_type(child, &lv_slider_class)) {
+            slider = child;
+            break;
+        }
+    }
+    assert(slider != NULL);
+    lv_obj_get_coords(slider, &area);
+    input.x = (uint16_t)(area.x1 + (area.x2 - area.x1) / 4);
+    input.y = (uint16_t)((area.y1 + area.y2) / 2);
+    input.pressed = true;
+    advance(2);
+    input.x = (uint16_t)(area.x1 + (area.x2 - area.x1) * 3 / 4);
+    advance(2);
+    chosen = player.volume;
+    assert(chosen >= 70U && chosen <= 80U);
+    lift_release = lift;
+    input.pressed = false;
+    advance(3);
+    assert(player.volume == chosen);
+    assert(lv_slider_get_value(slider) == (int32_t)chosen);
+    lift_release = false;
 }
 
 static void write_bmp(const char *path)
@@ -260,6 +308,8 @@ int main(int argc, char **argv)
     }
     click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
     assert(label(lv_screen_active(), "Playing") != NULL);
+    volume_release_check(false);
+    volume_release_check(true);
     player.consumed_frames = 44100;
     advance(3);
     assert(label(lv_screen_active(), "Hello") != NULL);

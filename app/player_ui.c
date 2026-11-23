@@ -142,8 +142,11 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
     if (!display_touch(&touch)) {
         diagnostics.fault = 2;
     }
-    data->point.x = touch.x;
-    data->point.y = touch.y;
+    /* Release packets have no coordinates; LVGL retains the last valid point. */
+    if (touch.pressed) {
+        data->point.x = touch.x;
+        data->point.y = touch.y;
+    }
     data->state = touch.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 

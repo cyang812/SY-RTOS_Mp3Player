@@ -17,6 +17,9 @@ extended timing, runtime-stack, and profile acceptance checks below.
   Eight tracks are loaded per page to bound GUI memory; scroll and use Back/More.
 - Tap a track to open Now Playing. Pause/Resume preserves the buffered decoder
   session. Stop, Previous, Next, and volume 0-100 are touch controls.
+- Touch release preserves the last valid pointer position, so lifting a finger
+  after adjusting volume does not move the slider to zero.
+  The user confirmed this fix on the board on 2026-11-23.
 - EOF advances through the deterministic full-path order, without wrapping.
   A playback error remains visible; bad tracks are not silently skipped.
 - Rescan requires stopped/error state. No card hot-swap recovery is claimed.
@@ -173,7 +176,8 @@ application/HAL/kernel remain warnings-as-errors.
 Host application/tests use MSVC `/W4 /WX`; unmodified LVGL uses its separate
 `/W3` build profile. The complete host suite has 24 executables plus eight
 Python evidence checks. The real LVGL headless test covers touch selection,
-pause/resume, EOF advance, next/previous, stop, sample-driven lyrics,
+pause/resume, EOF advance, next/previous, stop, volume drag/release for both
+no-touch and explicit lift packets, sample-driven lyrics,
 unchanged-state redraw behavior, PNG/JPEG color decoding and corruption,
 font rendering, and UART context from a fatal UI assertion after emergency
 audio stop. The display-startup test executes the real initializer with a
@@ -202,8 +206,8 @@ Parallel checkouts can contain different binaries with the same filename.
 IAR downloads the active project's image, not necessarily the image from the
 current VS Code worktree. Open this worktree's
 [IAR workspace](../iar/SY-RTOS-MP3Player.eww), check the full download path, and
-confirm **`fw=UI-I2C-TRACE5` in the first UART boot line**.
-The separately named `SY-RTOS-MP3Player-UI-I2C-TRACE5.out` is an identical
+confirm **`fw=UI-TOUCH-TRACE6` in the first UART boot line**.
+The separately named `SY-RTOS-MP3Player-UI-TOUCH-TRACE6.out` is an identical
 copy of the verified build for direct file downloads.
 
 An unchanged old banner without this marker does not establish that the new
