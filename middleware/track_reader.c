@@ -3,6 +3,8 @@
 #include <limits.h>
 #include "ff.h"
 #include "id3_skip.h"
+#include "filesystem_path.h"
+#include "player_config.h"
 
 #if _FS_EXFAT != 0
 #error "The Phase 1 track reader requires 32-bit FAT file sizes."
@@ -12,6 +14,11 @@ static FATFS filesystem;
 static FIL file;
 static bool opened;
 static uint32_t last_error;
+static TCHAR native_path[PLAYER_PATH_CAPACITY];
+
+#if _USE_LFN == 0 || _LFN_UNICODE == 0
+#error "The library requires Unicode long filenames."
+#endif
 
 static TrackReadResult record_error(FRESULT error)
 {
@@ -23,6 +30,17 @@ static TrackReadResult record_error(FRESULT error)
         return TRACK_NOT_FOUND;
     }
     return TRACK_IO_ERROR;
+}
+
+TrackReadResult track_mount(void)
+{
+    static const TCHAR drive[] = {'0', ':', 0};
+    FRESULT result;
+    if (opened) {
+        return record_error(FR_LOCKED);
+    }
+    result = f_mount(&filesystem, drive, 1);
+    return result == FR_OK ? TRACK_OK : record_error(result);
 }
 
 TrackReadResult track_open(const char *path)
@@ -42,11 +60,13 @@ TrackReadResult track_open(const char *path)
         return record_error(FR_LOCKED);
     }
     last_error = 0;
-    result = f_mount(&filesystem, "0:", 1);
-    if (result != FR_OK) {
-        return record_error(result);
+    if (filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY) != TEXT_OK) {
+        return record_error(FR_INVALID_NAME);
     }
-    result = f_open(&file, path, FA_READ);
+    if (track_mount() != TRACK_OK) {
+        return record_error((FRESULT)last_error);
+    }
+    result = f_open(&file, native_path, FA_READ);
     if (result != FR_OK) {
         return record_error(result);
     }

@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include "ff.h"
@@ -16,6 +17,7 @@ static FRESULT open_result;
 static FRESULT read_result;
 static FRESULT seek_result;
 static FRESULT close_result;
+static bool expect_chinese_path;
 
 static void fixture(const uint8_t *data, size_t size)
 {
@@ -32,7 +34,7 @@ static void fixture(const uint8_t *data, size_t size)
 
 FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE option)
 {
-    assert(strcmp(path, "0:") == 0 && option == 1);
+    assert(path[0] == '0' && path[1] == ':' && path[2] == 0 && option == 1);
     mounted = fs;
     return mount_result;
 }
@@ -40,6 +42,10 @@ FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE option)
 FRESULT f_open(FIL *file, const TCHAR *path, BYTE mode)
 {
     assert(path != NULL && mode == FA_READ);
+    if (expect_chinese_path) {
+        assert((uint32_t)path[0] == 0x97F3U && (uint32_t)path[1] == 0x4E50U);
+        assert(path[2] == '.' && path[3] == 'm');
+    }
     memset(file, 0, sizeof *file);
     file->obj.fs = mounted;
     file->obj.objsize = (FSIZE_t)length;
@@ -157,6 +163,13 @@ int main(void)
     large_artwork_is_skipped_not_buffered();
     short_reads_preserve_the_untagged_prefix();
     failures_are_not_eof();
+    {
+        const uint8_t data[] = {0xFF, 0xFB, 0x90, 0};
+        fixture(data, sizeof data);
+        expect_chinese_path = true;
+        assert(track_open("\xE9\x9F\xB3\xE4\xB9\x90.mp3") == TRACK_OK);
+        assert(track_close() == TRACK_OK);
+    }
     puts("PASS: track reader seek, fragmented reads, EOF, and errors");
     return 0;
 }

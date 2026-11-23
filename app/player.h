@@ -5,14 +5,31 @@
 #include <stdint.h>
 #include "audio_out.h"
 #include "sd_diskio.h"
+#include "library.h"
+#include "track_metadata.h"
 
 typedef enum {
     PLAYER_STARTING,
     PLAYER_PLAYING,
     PLAYER_DRAINING,
     PLAYER_STOPPED,
-    PLAYER_ERROR
+    PLAYER_ERROR,
+    PLAYER_PAUSED
 } PlayerState;
+
+typedef enum {
+    PLAYER_COMMAND_PLAY,
+    PLAYER_COMMAND_PAUSE,
+    PLAYER_COMMAND_RESUME,
+    PLAYER_COMMAND_STOP,
+    PLAYER_COMMAND_VOLUME
+} PlayerCommand;
+
+typedef enum {
+    PLAYER_CONTROL_OK,
+    PLAYER_CONTROL_BUSY,
+    PLAYER_CONTROL_INVALID
+} PlayerControlResult;
 
 typedef enum {
     PLAYER_ERROR_NONE,
@@ -68,10 +85,30 @@ typedef struct {
     uint32_t isr_error;
     AudioOutDiagnostics audio;
     SdDiskDiagnostics sd;
+    uint32_t generation;
+    uint32_t volume;
+    bool completed;
+    bool command_pending;
+    PlayerFault previous_error;
+    uint64_t consumed_frames;
 } PlayerDiagnostics;
+
+typedef struct {
+    LibraryStatus status;
+    uint32_t count;
+    uint32_t error;
+    uint32_t generation;
+} PlayerLibrary;
 
 /* Startup-only: initialize once before os_start; the path is copied. */
 bool player_init(const char *path);
+/* Task-only; accepted commands are asynchronous and never replace a pending command. */
+PlayerControlResult player_request(PlayerCommand command, const char *path, uint32_t value);
+PlayerControlResult player_scan_library(void);
+void player_get_library(PlayerLibrary *snapshot);
+bool player_library_path(uint32_t index, char *path, size_t capacity);
+/* Borrowed metadata; the UI clears image references before accepting a new track. */
+const TrackMetadata *player_get_metadata(void);
 void player_reader_task(void *argument);
 void player_audio_task(void *argument);
 /* Task-only snapshot; inspect the retained state directly when the CPU is halted. */

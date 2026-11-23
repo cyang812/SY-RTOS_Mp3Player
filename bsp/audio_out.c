@@ -5,6 +5,7 @@
 #include "player_config.h"
 #include "stm32f7xx_hal.h"
 #include "wm8994.h"
+#include "control_bus.h"
 
 #define CODEC_ADDRESS 0x34U
 #define HALF_SAMPLES (PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS)
@@ -17,15 +18,17 @@
 
 static SAI_HandleTypeDef sai;
 static DMA_HandleTypeDef dma;
-static I2C_HandleTypeDef control_bus;
 static AudioDmaState ownership;
 static volatile AudioOutDiagnostics diagnostics;
 static volatile uint32_t sequence;
 static volatile uint32_t release_cycles;
 static volatile bool running;
+static volatile bool paused;
+static uint32_t pause_cycles;
+static uint32_t pause_interrupts;
+static uint32_t codec_volume = 40U;
 static bool sai_ready;
 static bool codec_ready;
-static bool bus_ready;
 static bool io_failed;
 static bool primed;
 static AudioOutNotify notification;
@@ -41,89 +44,46 @@ static AudioOutResult result(AudioOutResult value)
     return value;
 }
 
-static void bus_failure(HAL_StatusTypeDef status)
+static void bus_failure(void)
 {
+    ControlBusDiagnostics bus;
+    control_bus_get_diagnostics(&bus);
     io_failed = true;
-    diagnostics.i2c_status = (uint32_t)status;
-    diagnostics.i2c_error = HAL_I2C_GetError(&control_bus);
+    diagnostics.i2c_status = bus.hal_status;
+    diagnostics.i2c_error = bus.hal_error;
 }
 
 void AUDIO_IO_Init(void)
 {
-    RCC_PeriphCLKInitTypeDef clocks = {0};
-    GPIO_InitTypeDef gpio = {0};
-    HAL_StatusTypeDef status;
-    if (bus_ready || io_failed) {
-        return;
+    if (!control_bus_init()) {
+        bus_failure();
     }
-    clocks.PeriphClockSelection = RCC_PERIPHCLK_I2C3;
-    clocks.I2c3ClockSelection = RCC_I2C3CLKSOURCE_PCLK1;
-    status = HAL_RCCEx_PeriphCLKConfig(&clocks);
-    if (status != HAL_OK) {
-        bus_failure(status);
-        return;
-    }
-    __HAL_RCC_GPIOH_CLK_ENABLE();
-    __HAL_RCC_I2C3_CLK_ENABLE();
-    gpio.Pin = GPIO_PIN_7 | GPIO_PIN_8;
-    gpio.Mode = GPIO_MODE_AF_OD;
-    gpio.Pull = GPIO_PULLUP;
-    gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-    gpio.Alternate = GPIO_AF4_I2C3;
-    HAL_GPIO_Init(GPIOH, &gpio);
-    control_bus.Instance = I2C3;
-    control_bus.Init.Timing = 0x40912732U;
-    control_bus.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-    control_bus.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-    control_bus.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-    control_bus.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-    status = HAL_I2C_Init(&control_bus);
-    if (status == HAL_OK) {
-        status = HAL_I2CEx_ConfigAnalogFilter(&control_bus, I2C_ANALOGFILTER_ENABLE);
-    }
-    if (status != HAL_OK) {
-        bus_failure(status);
-        return;
-    }
-    bus_ready = true;
 }
 
 void AUDIO_IO_DeInit(void)
 {
-    if (bus_ready) {
-        HAL_StatusTypeDef status = HAL_I2C_DeInit(&control_bus);
-        if (status != HAL_OK) {
-            bus_failure(status);
-        }
-        bus_ready = false;
-    }
+    /* The touch controller shares the board-lifetime bus. */
 }
 
 void AUDIO_IO_Write(uint16_t address, uint16_t reg, uint16_t value)
 {
     uint8_t bytes[2] = {(uint8_t)(value >> 8), (uint8_t)value};
-    HAL_StatusTypeDef status;
     if (io_failed) {
         return;
     }
-    status = HAL_I2C_Mem_Write(&control_bus, address, reg, I2C_MEMADD_SIZE_16BIT,
-                               bytes, sizeof bytes, 100U);
-    if (status != HAL_OK) {
-        bus_failure(status);
+    if (!control_bus_write(address, reg, CONTROL_BUS_REG16, bytes, sizeof bytes)) {
+        bus_failure();
     }
 }
 
 uint16_t AUDIO_IO_Read(uint16_t address, uint16_t reg)
 {
     uint8_t bytes[2];
-    HAL_StatusTypeDef status;
     if (io_failed) {
         return 0;
     }
-    status = HAL_I2C_Mem_Read(&control_bus, address, reg, I2C_MEMADD_SIZE_16BIT,
-                              bytes, sizeof bytes, 100U);
-    if (status != HAL_OK) {
-        bus_failure(status);
+    if (!control_bus_read(address, reg, CONTROL_BUS_REG16, bytes, sizeof bytes)) {
+        bus_failure();
         return 0;
     }
     return (uint16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
@@ -139,6 +99,7 @@ static void quiet_transfer(void)
                                  DMA_SxCR_TEIE | DMA_SxCR_DMEIE);
     CLEAR_BIT(dma.Instance->FCR, DMA_SxFCR_FEIE);
     running = false;
+    paused = false;
 }
 
 static void silence_on_fault(uint32_t flags)
@@ -158,7 +119,7 @@ static AudioDmaSnapshot snapshot(void)
     value.sequence = sequence;
     value.error_flags = diagnostics.error_flags;
     value.release_cycles = release_cycles;
-    if (!running) {
+    if (!running && !paused) {
         return value;
     }
     remaining = __HAL_DMA_GET_COUNTER(&dma);
@@ -191,12 +152,27 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
 {
     RCC_PeriphCLKInitTypeDef clocks;
     GPIO_InitTypeDef gpio = {0};
-    if ((rate != 44100U && rate != 48000U) || notify == NULL || sai_ready) {
+    if ((rate != 44100U && rate != 48000U) || notify == NULL || running || paused) {
         return result(AUDIO_OUT_INVALID);
     }
     if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U) {
         return result(AUDIO_OUT_INVALID);
     }
+    if (sai_ready) {
+        if (HAL_SAI_DeInit(&sai) != HAL_OK || HAL_DMA_DeInit(&dma) != HAL_OK) {
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+        sai_ready = false;
+    }
+    {
+        AudioOutDiagnostics initial = {AUDIO_OUT_OK};
+        diagnostics = initial;
+    }
+    sequence = 0;
+    ownership.last_committed = 0;
+    primed = false;
+    codec_ready = false;
+    io_failed = false;
     notification = notify;
     notification_context = context;
     diagnostics.sample_rate = rate;
@@ -264,7 +240,7 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
     __HAL_SAI_ENABLE(&sai);
     if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
         wm8994_Reset(CODEC_ADDRESS) != 0 ||
-        wm8994_Init(CODEC_ADDRESS, OUTPUT_DEVICE_HEADPHONE, 40, rate) != 0 ||
+        wm8994_Init(CODEC_ADDRESS, OUTPUT_DEVICE_HEADPHONE, (uint8_t)codec_volume, rate) != 0 ||
         wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
         diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
         return result(AUDIO_OUT_HW_ERROR);
@@ -299,7 +275,10 @@ AudioOutResult audio_out_start(void)
     if (!primed || running || diagnostics.error_flags != 0) {
         return result(AUDIO_OUT_INVALID);
     }
-    if (wm8994_Play(CODEC_ADDRESS, NULL, 0) != 0 || io_failed) {
+    /* Play unmutes even when the volume saved between tracks is zero. */
+    if (wm8994_Play(CODEC_ADDRESS, NULL, 0) != 0 ||
+        (codec_volume == 0U && wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0) ||
+        io_failed) {
         diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
         return result(AUDIO_OUT_HW_ERROR);
     }
@@ -312,6 +291,63 @@ AudioOutResult audio_out_start(void)
         return result(AUDIO_OUT_HW_ERROR);
     }
     CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_pause(void)
+{
+    uint32_t mask;
+    if (!running || paused) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    pause_cycles = DWT->CYCCNT;
+    pause_interrupts = sai.Instance->IMR;
+    CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTEVAL);
+    SET_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+    CLEAR_BIT(sai.Instance->IMR, SAI_IT_OVRUDR);
+    CLEAR_BIT(sai.Instance->CR1, SAI_xCR1_DMAEN);
+    __DSB();
+    paused = true;
+    running = false;
+    __set_PRIMASK(mask);
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_resume(void)
+{
+    uint32_t mask;
+    uint32_t now;
+    uint32_t released_at;
+    if (!paused || diagnostics.error_flags != 0) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    now = DWT->CYCCNT;
+    released_at = release_cycles;
+    release_cycles = released_at + (now - pause_cycles);
+    __HAL_SAI_CLEAR_FLAG(&sai, SAI_FLAG_OVRUDR);
+    sai.Instance->IMR = pause_interrupts;
+    paused = false;
+    running = true;
+    SET_BIT(sai.Instance->CR1, SAI_xCR1_DMAEN);
+    CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+    __DMB();
+    __set_PRIMASK(mask);
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_volume(uint32_t volume)
+{
+    if (volume > 100U) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    if (codec_ready && (wm8994_SetVolume(CODEC_ADDRESS, (uint8_t)volume) != 0 || io_failed)) {
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    codec_volume = volume;
     return result(AUDIO_OUT_OK);
 }
 
@@ -368,11 +404,17 @@ static void released(SAI_HandleTypeDef *handle, uint8_t half)
     uint32_t now;
     uint32_t rate;
     uint8_t writable;
-    if (handle != &sai || !running) {
+    if (handle != &sai || (!running && !paused)) {
         diagnostics.unexpected_irqs++;
         return;
     }
     sequence++;
+    if (paused) {
+        release_cycles = pause_cycles;
+        diagnostics.completed_frames += PLAYER_PCM_FRAMES;
+        notification(notification_context);
+        return;
+    }
     value = snapshot();
     now = DWT->CYCCNT;
     rate = diagnostics.sample_rate;
@@ -400,7 +442,7 @@ void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *handle)
 
 void HAL_SAI_ErrorCallback(SAI_HandleTypeDef *handle)
 {
-    if (handle == &sai && running) {
+    if (handle == &sai && (running || paused)) {
         diagnostics.hal_error = HAL_SAI_GetError(handle);
         silence_on_fault(diagnostics.hal_error | AUDIO_OUT_ERROR_IO);
         notification(notification_context);
@@ -431,6 +473,17 @@ AudioOutResult audio_out_stop(void)
     }
     primed = false;
     return result(failed ? AUDIO_OUT_HW_ERROR : AUDIO_OUT_OK);
+}
+
+void audio_out_emergency_stop(void)
+{
+    if (sai_ready) {
+        uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        quiet_transfer();
+        primed = false;
+        __set_PRIMASK(mask);
+    }
 }
 
 void audio_out_get_diagnostics(AudioOutDiagnostics *out)

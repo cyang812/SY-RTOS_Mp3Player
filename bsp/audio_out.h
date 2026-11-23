@@ -35,6 +35,10 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
 AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second,
                                size_t frames_per_half);
 AudioOutResult audio_out_start(void);
+AudioOutResult audio_out_pause(void);
+AudioOutResult audio_out_resume(void);
+AudioOutResult audio_out_volume(uint32_t volume);
+void audio_out_emergency_stop(void);
 AudioDmaSnapshot audio_out_progress(void);
 AudioOutResult audio_out_refill(uint32_t sequence, const int16_t *pcm, size_t frames);
 AudioOutResult audio_out_stop(void);

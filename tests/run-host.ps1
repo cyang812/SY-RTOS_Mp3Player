@@ -1,11 +1,12 @@
 param(
-    [ValidateSet('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence', 'All')][string]$Suite = 'Storage',
-    [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug'
+    [ValidateSet('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence', 'Ui', 'All')][string]$Suite = 'Storage',
+    [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug',
+    [string]$Case = ''
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($Suite -eq 'All') {
-    foreach ($part in @('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence')) {
+    foreach ($part in @('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence', 'Ui')) {
         & $PSCommandPath -Suite $part -Configuration $Configuration
     }
     "PASS: All/$Configuration."
@@ -21,9 +22,13 @@ $build = Join-Path $PSScriptRoot ".build\$Configuration"
 [IO.Directory]::CreateDirectory($build) | Out-Null
 $optimization = if ($Configuration -eq 'Debug') { '/Od' } else { '/O2' }
 $storageTests = @(
+    @{ Name = 'track-metadata'; Sources = @('tests\track_metadata_test.c', 'middleware\track_metadata.c', 'middleware\lyrics.c', 'middleware\id3_skip.c', 'middleware\filesystem_path.c', 'middleware\text_encoding.c') },
+    @{ Name = 'lyrics'; Sources = @('tests\lyrics_test.c', 'middleware\lyrics.c', 'middleware\text_encoding.c') },
+    @{ Name = 'library'; Sources = @('tests\library_test.c', 'middleware\library.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
+    @{ Name = 'text-encoding'; Sources = @('tests\text_encoding_test.c', 'middleware\text_encoding.c') },
     @{ Name = 'stream-buffer'; Sources = @('tests\stream_buffer_test.c', 'app\stream_buffer.c') },
     @{ Name = 'id3-skip'; Sources = @('tests\id3_skip_test.c', 'middleware\id3_skip.c') },
-    @{ Name = 'track-reader'; Sources = @('tests\track_reader_test.c', 'middleware\track_reader.c', 'middleware\id3_skip.c') },
+    @{ Name = 'track-reader'; Sources = @('tests\track_reader_test.c', 'middleware\track_reader.c', 'middleware\id3_skip.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
     @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') }
 )
 $defines = ''
@@ -40,17 +45,28 @@ if ($Suite -eq 'Decoder') {
 } elseif ($Suite -eq 'Dma') {
     $tests = @(
         @{ Name = 'audio-dma-state'; Sources = @('tests\audio_dma_state_test.c','bsp\audio_dma_state.c') },
+        @{ Name = 'audio-out'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_AUDIO_OUTPUT=1 /wd4068 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\audio_out_test.c','bsp\audio_out.c','bsp\audio_dma_state.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') },
         @{ Name = 'wm8994-io'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\wm8994_io_test.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') }
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c') },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\text_encoding.c') },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
         @{ Name = 'console'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\console_test.c', 'bsp\console.c') },
         @{ Name = 'status-report'; Defines = ('/I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\status_report_test.c', 'app\status_report.c') }
+    )
+} elseif ($Suite -eq 'Ui') {
+    $lvgl = Get-ChildItem -LiteralPath (Join-Path $root 'third_party\lvgl\src') -Recurse -Filter '*.c' |
+        ForEach-Object { $_.FullName.Substring($root.Length + 1) }
+    $tests = @(
+        @{ Name = 'control-bus'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_CONTROL_BUS=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\control_bus_test.c','bsp\control_bus.c') },
+        @{ Name = 'display-startup'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_DISPLAY=1 /wd4312 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include" /I"{0}\third_party\stm32cubef7\Drivers\BSP\STM32746G-Discovery" /I"{0}\third_party\stm32cubef7\Drivers\BSP\Components\rk043fn48h"' -f $root); Sources = @('tests\display_startup_test.c','bsp\display.c','bsp\display_touch.c') },
+        @{ Name = 'font-pack'; Sources = @('tests\font_pack_test.c','middleware\font_pack.c') },
+        @{ Name = 'display-touch'; Sources = @('tests\display_touch_test.c','bsp\display_touch.c') },
+        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','bsp\display_touch.c','middleware\font_pack.c','middleware\lyrics.c','middleware\text_encoding.c'); VendorSources = $lvgl }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(
@@ -59,13 +75,35 @@ if ($Suite -eq 'Decoder') {
 } else {
     $tests = $storageTests
 }
+if ($Case) {
+    $tests = @($tests | Where-Object { $_.Name -eq $Case })
+    if ($tests.Count -eq 0) { throw "Unknown $Suite test case: $Case" }
+}
 foreach ($test in $tests) {
     $architecture = if ($test.Architecture -eq 'x86') { 'vcvars32.bat' } else { 'vcvars64.bat' }
     $vcvars = Join-Path $installation ('VC\Auxiliary\Build\' + $architecture)
     $defines = if ($test.Defines) { $test.Defines } else { '' }
+    $vendorLibrary = ''
+    if ($test.VendorSources) {
+        $vendorBuild = Join-Path $build 'lvgl'
+        [IO.Directory]::CreateDirectory($vendorBuild) | Out-Null
+        $vendorResponse = Join-Path $vendorBuild 'sources.rsp'
+        $vendorSources = ($test.VendorSources | ForEach-Object { '"' + (Join-Path $root $_) + '"' }) -join ' '
+        Set-Content -LiteralPath $vendorResponse -Value $vendorSources -Encoding ASCII
+        $vendorLibrary = Join-Path $vendorBuild 'lvgl.lib'
+        $vendorCommand = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /c /std:c11 /utf-8 /W3 {2} /DLV_CONF_INCLUDE_SIMPLE /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\third_party\lvgl" @"{4}" && lib /nologo /OUT:"{5}" *.obj' -f $vcvars, $vendorBuild, $optimization, $root, $vendorResponse, $vendorLibrary
+        & $env:ComSpec /c $vendorCommand 2>&1 | Tee-Object -FilePath (Join-Path $vendorBuild 'build.log')
+        if ($LASTEXITCODE -ne 0) { throw "LVGL/$Configuration failed (exit $LASTEXITCODE)." }
+    }
     $sources = ($test.Sources | ForEach-Object { '"' + (Join-Path $root $_) + '"' }) -join ' '
+    if ($vendorLibrary) { $sources += ' "' + $vendorLibrary + '"' }
+    if ($sources.Length -gt 4000) {
+        $response = Join-Path $build ($test.Name + '.rsp')
+        Set-Content -LiteralPath $response -Value $sources -Encoding ASCII
+        $sources = '@"' + $response + '"'
+    }
     $exe = Join-Path $build ($test.Name + '.exe')
-    $command = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /std:c11 /W4 /WX {2} /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\middleware\fatfs" /I"{3}\third_party\sy-rtos\kernel" /I"{3}\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src" /I"{3}\third_party\helix\real" /I"{3}\third_party\helix\pub" /I"{3}\third_party\wm8994-port" /I"{3}\third_party\stm32cubef7\Drivers\BSP\Components\Common" {6} {4} /Fe"{5}" && "{5}"' -f $vcvars, $build, $optimization, $root, $sources, $exe, $defines
+    $command = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /std:c11 /utf-8 /W4 /WX /DUNICODE /D_UNICODE {2} /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\middleware\fatfs" /I"{3}\third_party\sy-rtos\kernel" /I"{3}\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src" /I"{3}\third_party\helix\real" /I"{3}\third_party\helix\pub" /I"{3}\third_party\wm8994-port" /I"{3}\third_party\stm32cubef7\Drivers\BSP\Components\Common" {6} {4} /Fe"{5}" && "{5}"' -f $vcvars, $build, $optimization, $root, $sources, $exe, $defines
     $log = Join-Path $build ($test.Name + '.log')
     & $env:ComSpec /c $command 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE -ne 0) { throw "$Suite/$($test.Name) failed (exit $LASTEXITCODE)." }

@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include "os.h"
 #include "system_stm32f7xx.h"
+#include "control_bus.h"
+#include "display.h"
+#include "player_ui.h"
 
 static volatile uint32_t report_failures;
 
@@ -14,7 +17,7 @@ static const char *name(unsigned int value, const char *const *names, size_t cou
 int status_format(char *buffer, size_t capacity, const PlayerDiagnostics *player,
                   const ConsoleDiagnostics *console, uint32_t core_clock_hz)
 {
-    static const char *const states[] = {"STARTING", "PLAYING", "DRAINING", "STOPPED", "ERROR"};
+    static const char *const states[] = {"STARTING", "PLAYING", "DRAINING", "STOPPED", "ERROR", "PAUSED"};
     static const char *const errors[] = {
         "NONE", "ARGUMENT", "OS", "STORAGE", "DECODER", "EMPTY", "TRUNCATED",
         "AUDIO", "DEADLINE", "METADATA"
@@ -86,6 +89,10 @@ void status_report_task(void *argument)
     static char buffer[768];
     PlayerDiagnostics player;
     ConsoleDiagnostics console;
+    PlayerUiDiagnostics ui;
+    PlayerLibrary library;
+    DisplayDiagnostics display;
+    ControlBusDiagnostics bus;
     (void)argument;
     for (;;) {
         int length;
@@ -99,6 +106,28 @@ void status_report_task(void *argument)
         } else {
             result = printf("%s", buffer);
         }
+        if (result < 0) {
+            report_failures++;
+        }
+        player_ui_get_diagnostics(&ui);
+        player_get_library(&library);
+        display_get_diagnostics(&display);
+        control_bus_get_diagnostics(&bus);
+        result = printf(
+            "[ui] gen=%" PRIu32 " pending=%u completed=%u frames=%" PRIu32 " fault=%" PRIu32
+            " font=%" PRIu32 " image=%" PRIu32 " assert=%s:%" PRIu32
+            " fatal_uart_err=%" PRIu32 " lib_status=%u lib_tracks=%" PRIu32 " lib_err=%" PRIu32
+            " display=%" PRIu32 "/%" PRIu32 " touch_err=%" PRIu32 " touch_id=0x%02" PRIx32 " qspi=%" PRIu32
+            " bus=%u/%" PRIu32 "/%" PRIu32 "/0x%" PRIx32 "/%" PRIu32
+            " bus_isr=0x%" PRIx32 " bus_abort=%" PRIu32 " bus_reset=%" PRIu32 "/%" PRIu32 "\r\n",
+            player.generation, player.command_pending ? 1U : 0U, player.completed ? 1U : 0U,
+            ui.frames, ui.fault,
+            ui.font_result, ui.image_error, ui.assert_file != NULL ? ui.assert_file : "-", ui.assert_line,
+            ui.fatal_uart_errors, (unsigned int)library.status, library.count, library.error,
+            display.stage, display.hal_status, display.touch_errors, display.touch_identity,
+            display.qspi_error,
+            (unsigned int)bus.fault, bus.failures, bus.hal_status, bus.hal_error, bus.os_error,
+            bus.status_flags, bus.abort_status, bus.recoveries, bus.recovery_status);
         if (result < 0) {
             report_failures++;
         }

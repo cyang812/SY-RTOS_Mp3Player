@@ -10,6 +10,14 @@ output on the board. All 13 host executables passed both optimization
 configurations, and the IAR build passed with zero errors/warnings.
 Long-run/profile coverage, runtime stack margins, and the one retained UART
 timeout remain explicitly unverified follow-up work, not completed tests.
+**Phase 2: provisional working checkpoint accepted on 2026-11-22.**
+Touch Library/Now Playing screens,
+recursive Unicode SD browsing, reusable playback controls, embedded artwork,
+sample-synchronized UTF-8 lyrics, and a QSPI-backed bilingual font.
+The user confirmed reset recovery and provisionally accepted the TRACE5
+player as working. Remaining refinements and extended timing/runtime-stack
+acceptance are follow-up work, not completed validation.
+See the [Phase 2 setup and validation guide](docs/phase-two-player.md).
 See the [design](docs/superpowers/specs/2026-11-20-sy-rtos-mp3-player-design.md)
 and [execution evidence](docs/superpowers/plans/2026-11-20-sd-mp3-playback.md),
 plus the [UART plan](docs/superpowers/plans/2026-11-21-uart-diagnostics.md).
@@ -22,16 +30,23 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 
 ## Media and behavior
 
-- One FAT32 partition, read-only, with `demo.mp3` in the card root; 8.3 names.
+- One read-only FAT32 partition. Scan `.mp3` files recursively, including
+  Unicode long filenames. The bounded library holds 256 tracks, 16 directory
+  levels, and paths shorter than 1,024 UTF-8 bytes; incomplete scans are visible.
 - MPEG-1 Layer III, standard bitrate headers, 44.1/48 kHz, mono/stereo, CBR/VBR.
   Output is 16-bit stereo; mono is duplicated. No resampling or rate changes.
 - Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered.
   A trailing ID3v1 tag is accepted.
-- Playback starts automatically. Valid short tracks are padded; EOF drains
+- Boot opens the library; tap a track to start. Touch controls provide
+  pause/resume, stop, previous/next, and volume. Normal EOF advances to the next
+  sorted track and stops at the end. Rescanning is allowed only while stopped.
+  Valid short tracks are padded; EOF drains
   queued PCM plus one silent half to flush the SAI FIFO, then stops.
 - Output uses the green CN10 headphone jack; initial codec volume is 40.
   A solid error LED indicates failure; completion leaves it off.
-- No GUI, playback controls, playlists, artwork rendering, or LRC display yet.
+- JPEG/PNG embedded artwork and matching UTF-8 `.lrc` lyrics are optional.
+  Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
+  Seeking, shuffle, repeat, WAV, and SD hot-swap recovery are outside this phase.
 
 ## Dependencies
 
@@ -41,10 +56,12 @@ The Git links pin SY-RTOS main at
 
 ```powershell
 git submodule update --init -- third_party\sy-rtos third_party\stm32cubef7
+git submodule update --init -- third_party\lvgl
 git -C third_party\stm32cubef7 submodule update --init -- `
   Drivers\STM32F7xx_HAL_Driver Drivers\CMSIS\Device\ST\STM32F7xx `
   Drivers\BSP\STM32746G-Discovery Drivers\BSP\Components\Common `
-  Drivers\BSP\Components\wm8994
+  Drivers\BSP\Components\wm8994 Drivers\BSP\Components\n25q128a `
+  Drivers\BSP\Components\rk043fn48h
 ```
 
 Do not recursively fetch unrelated Cube components or use `--remote` to float
@@ -72,8 +89,12 @@ your installation differs:
 Host checks require Windows MSVC x64 and x86 C tools, located with `vswhere`.
 The runner uses C11, `/W4 /WX`, `/Od` or `/O2`, and a separate legacy x86
 Helix reference. Suites are `Storage`, `Decoder`, `Dma`, `Player`, `Diagnostics`,
-or `All`.
-The 15 player scenarios include a real-Helix window/resync regression. SD
+or `All`, plus the `Ui` suite and optional `-Case NAME` selector.
+Application/test code retains `/W4 /WX`; unmodified LVGL is built separately
+with its MSVC `/W3` profile. All sources are interpreted as UTF-8.
+The x64 display-startup model additionally disables C4312 for intentional
+32-bit MCU memory-address casts; the target remains warnings-as-errors.
+The player scenarios include a real-Helix window/resync regression. SD
 command-error checks exercise the actual disk bridge with pinned HAL/device
 types, replacing only CPU/MMIO and external HAL/OS operations.
 Original short MP3 fixtures are generated under `tests\.build\Debug`, including
@@ -81,10 +102,15 @@ Original short MP3 fixtures are generated under `tests\.build\Debug`, including
 test signals, not music or ten-minute acceptance media.
 
 Builds do not flash, reset, or connect a debugger to the board.
+For end-of-track freezes or black-screen resets, see the
+[boot/UI UART diagnostics](docs/phase-two-player.md#diagnosing-a-freeze-or-black-screen-after-reset).
+The QSPI font survives MCU Reset; firmware independently initializes SDRAM
+and protects unused external-memory windows before allowing CPU access.
 
 ## Download and first board test
 
-1. Prepare a FAT32 card with a supported MP3 named `demo.mp3` in its root.
+1. Prepare a FAT32 card with supported MP3s in the root or subfolders.
+   See the Phase 2 guide for optional artwork/lyrics and QSPI font provisioning.
    Use your own or appropriately licensed media. The generated fixtures above
    are very short synthetic signals, not listening/long-run acceptance media.
 2. Connect headphones or a powered audio input to the green CN10 output.
@@ -104,6 +130,8 @@ Builds do not flash, reset, or connect a debugger to the board.
    directly; do not drag the `.out` file onto the ST-LINK USB drive.
    Remove playback breakpoints: halting/stepping while DMA runs can deliberately
    cause a missed deadline and is not a normal-playback test.
+7. Wait for the library scan, then tap a track. A "CJK font missing" banner
+   means the external font asset must be programmed; English UI remains visible.
 
 Illustrative console output; the counters depend on the actual file:
 
@@ -157,12 +185,17 @@ a debugger-dependent semihost trap.
 I-Cache is enabled; D-Cache and FPU are disabled. The target uses internal
 DTCM/SRAM only, fixed decoder storage, a 32 KiB compressed ring, and two
 1,152-frame PCM halves. DMA storage is 13,312 bytes in dedicated SRAM2.
-Three application stacks plus the idle stack total 32 KiB; MSP is a separate
-4 KiB allocation. The reporter adds 8 KiB compared with the original two-task
-playback checkpoint.
+Four application stacks plus idle now total 80 KiB (16 KiB each); MSP remains
+a separate 4 KiB allocation. LCD/metadata resources use non-cacheable SDRAM;
+LVGL uses a fixed 4 MiB pool rather than the C heap. Fonts are read from QSPI.
 IAR stack analysis is enabled using [explicit roots/callback sets](iar/stack_usage.suc).
 Update those controls when changing peripheral modes or callbacks. Static C
 chains are not measured PSP/interrupt headroom or an exception-nesting proof.
+IAR 9.32 cannot fully analyze LVGL's dynamic callbacks and recursive rendering.
+Known object/class recursion is bounded in the control file; analyzer limitations
+remain visible remarks, not a complete GUI stack proof. The LVGL-only compiler
+compatibility categories are also visible remarks. Application, kernel, and
+driver warnings remain errors.
 Host fakes do not emulate Cortex-M exceptions, peripheral timing, or acoustics.
 
 Follow-up validation retained after user acceptance (not yet completed):
@@ -172,6 +205,8 @@ negative/EOF fixtures, exact UART-log/profile/PCM/stack checks and safe
 user-operated debugger steps. The new diagnostics retain UART request/
 remaining/elapsed/ISR failure context and raw timing/profile observations.
 Their presence is not a UART fix or a completed physical acceptance run.
+The Phase 1 checker/paint guide targets the old three-task image and its stack
+sizes; use the separate Phase 2 guide for the current image.
 
 - At least ten continuous minutes each of 48 kHz stereo CBR and 44.1 kHz mono
   VBR, plus short complementary rate/channel checks using lawful test media.
