@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include "ff.h"
@@ -10,6 +11,7 @@
 
 static TrackMetadata metadata;
 static uint8_t mp3[METADATA_PICTURE_CAPACITY + 1024];
+static const uint8_t *mp3_data = mp3;
 static size_t mp3_bytes;
 static const uint8_t lrc[] = "[00:01.00]Music \xE4\xB8\xAD\xE6\x96\x87\n";
 static FATFS filesystem;
@@ -33,7 +35,7 @@ FRESULT f_open(FIL *file, const TCHAR *path, BYTE mode)
 
 FRESULT f_read(FIL *file, void *destination, UINT requested, UINT *actual)
 {
-    const uint8_t *source = file->obj.sclust == 2 ? lrc : mp3;
+    const uint8_t *source = file->obj.sclust == 2 ? lrc : mp3_data;
     size_t remaining = (size_t)(file->obj.objsize - file->fptr);
     *actual = 0;
     if (read_error) return FR_DISK_ERR;
@@ -83,7 +85,28 @@ static void fixture(size_t picture_bytes)
     read_bytes = 0;
 }
 
-int main(void)
+static void jpeg_fixture(uint16_t width, uint16_t height)
+{
+    static const uint8_t prefix[] = {0,'i','m','a','g','e','/','j','p','e','g',0,6,0};
+    size_t offset = 20U + sizeof prefix;
+    size_t picture_bytes;
+    size_t frame_bytes;
+    memset(mp3, 0, sizeof mp3);
+    picture_bytes = test_cover_jpeg_tiled(mp3 + offset, sizeof mp3 - offset, width, height);
+    frame_bytes = sizeof prefix + picture_bytes;
+    memcpy(mp3, "ID3\x03\0\0", 6);
+    syncsafe(mp3 + 6, 10U + frame_bytes);
+    memcpy(mp3 + 10, "APIC", 4);
+    mp3[14] = (uint8_t)(frame_bytes >> 24);
+    mp3[15] = (uint8_t)(frame_bytes >> 16);
+    mp3[16] = (uint8_t)(frame_bytes >> 8);
+    mp3[17] = (uint8_t)frame_bytes;
+    memcpy(mp3 + 20, prefix, sizeof prefix);
+    mp3_bytes = offset + picture_bytes + 4U;
+    read_bytes = 0;
+}
+
+int main(int argc, char **argv)
 {
     fixture(sizeof test_cover_png);
     metadata_load("0:/Music/demo.mp3", &metadata);
@@ -93,6 +116,17 @@ int main(void)
            memcmp(metadata.picture, test_cover_png, sizeof test_cover_png) == 0);
     assert(metadata.lyrics_result == LYRICS_OK && metadata.lyrics.count == 1 && handles == 0);
     assert(strcmp(metadata.lyrics.text, "Music \xE4\xB8\xAD\xE6\x96\x87") == 0);
+    jpeg_fixture(640, 640);
+    metadata_load("0:/Music/demo.mp3", &metadata);
+    assert(metadata.picture_result == METADATA_READY && metadata.picture_format == METADATA_JPEG);
+    assert(metadata.picture_width == 640 && metadata.picture_height == 640 && handles == 0);
+    jpeg_fixture(2048, 9);
+    metadata_load("0:/Music/demo.mp3", &metadata);
+    assert(metadata.picture_result == METADATA_READY &&
+           metadata.picture_width == 2048 && metadata.picture_height == 9 && handles == 0);
+    jpeg_fixture(2049, 8);
+    metadata_load("0:/Music/demo.mp3", &metadata);
+    assert(metadata.picture_result == METADATA_LIMIT && metadata.picture_bytes == 0 && handles == 0);
     fixture(METADATA_PICTURE_CAPACITY + 1U);
     metadata_load("0:/Music/demo.mp3", &metadata);
     assert(metadata.picture_result == METADATA_LIMIT && read_bytes < 1024 && handles == 0);
@@ -100,6 +134,37 @@ int main(void)
     metadata_load("0:/Music/demo.mp3", &metadata);
     assert(metadata.picture_result == METADATA_IO && metadata.lyrics_result == LYRICS_IO);
     assert(metadata.fs_error == FR_DISK_ERR && handles == 0);
+    assert(argc >= 1 && argc <= 3);
+    if (argc >= 2) {
+        FILE *file = NULL;
+        long bytes;
+        uint8_t *data;
+        assert(fopen_s(&file, argv[1], "rb") == 0);
+        assert(fseek(file, 0, SEEK_END) == 0);
+        bytes = ftell(file);
+        assert(bytes > 0);
+        rewind(file);
+        data = malloc((size_t)bytes);
+        assert(data != NULL && fread(data, 1, (size_t)bytes, file) == (size_t)bytes);
+        assert(fclose(file) == 0);
+        mp3_data = data;
+        mp3_bytes = (size_t)bytes;
+        read_error = false;
+        read_bytes = 0;
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        printf("Real MP3 artwork: result=%u format=%u bytes=%lu size=%ux%u fs_error=%lu\n",
+               (unsigned int)metadata.picture_result, (unsigned int)metadata.picture_format,
+               (unsigned long)metadata.picture_bytes, (unsigned int)metadata.picture_width,
+               (unsigned int)metadata.picture_height, (unsigned long)metadata.fs_error);
+        assert(fflush(stdout) == 0);
+        assert(metadata.picture_result == METADATA_READY && handles == 0);
+        if (argc == 3) {
+            assert(fopen_s(&file, argv[2], "wb") == 0);
+            assert(fwrite(&metadata, sizeof metadata, 1, file) == 1 && fclose(file) == 0);
+        }
+        mp3_data = mp3;
+        free(data);
+    }
     puts("PASS: embedded APIC, UTF-8 sidecar association, fragmented reads, bounds and metadata I/O faults");
     return 0;
 }

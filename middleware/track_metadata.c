@@ -65,6 +65,8 @@ static MetadataResult image_dimensions(TrackMetadata *metadata)
     uint32_t bytes = metadata->picture_bytes;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t maximum = metadata->picture_format == METADATA_JPEG ?
+                       METADATA_JPEG_MAX_SIZE : METADATA_IMAGE_MAX_SIZE;
     if (metadata->picture_format == METADATA_PNG) {
         if (bytes < 29 || memcmp(data, "\x89PNG\r\n\x1A\n", 8) != 0 ||
             memcmp(data + 12, "IHDR", 4) != 0) {
@@ -114,7 +116,7 @@ static MetadataResult image_dimensions(TrackMetadata *metadata)
     if (width == 0 || height == 0) {
         return METADATA_INVALID;
     }
-    if (width > METADATA_IMAGE_MAX_SIZE || height > METADATA_IMAGE_MAX_SIZE) {
+    if (width > maximum || height > maximum) {
         return METADATA_LIMIT;
     }
     metadata->picture_width = (uint16_t)width;

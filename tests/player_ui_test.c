@@ -208,6 +208,44 @@ static void volume_release_check(bool lift)
     lift_release = false;
 }
 
+static void cover_render_check(bool red_fixture)
+{
+    lv_obj_t *status = label(lv_screen_active(), "Playing");
+    lv_obj_t *view;
+    lv_obj_t *image = NULL;
+    const lv_image_dsc_t *source;
+    lv_area_t area;
+    PlayerUiDiagnostics snapshot;
+    uint32_t index;
+    uint32_t longest;
+    int32_t scale;
+    assert(status != NULL);
+    view = lv_obj_get_parent(status);
+    for (index = 0; index < lv_obj_get_child_count(view); ++index) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
+        if (lv_obj_check_type(child, &lv_image_class)) {
+            image = child;
+            break;
+        }
+    }
+    assert(image != NULL && lv_obj_is_visible(image));
+    source = lv_image_get_src(image);
+    assert(source != NULL && source->header.w != 0 && source->header.h != 0);
+    longest = source->header.w > source->header.h ? source->header.w : source->header.h;
+    scale = lv_image_get_scale_x(image);
+    assert(scale > 0 && longest <= 512U);
+    assert(longest * (uint32_t)scale <= 96U * LV_SCALE_NONE);
+    assert(longest * (uint32_t)scale > 94U * LV_SCALE_NONE);
+    player_ui_get_diagnostics(&snapshot);
+    assert(snapshot.image_error == 0);
+    if (red_fixture) {
+        lv_obj_get_coords(image, &area);
+        assert(area.x1 >= 0 && area.y1 >= 0 &&
+               area.x2 < (int32_t)DISPLAY_WIDTH && area.y2 < (int32_t)DISPLAY_HEIGHT);
+        assert(framebuffer[(size_t)(area.y1 + 4) * DISPLAY_WIDTH + area.x1 + 4] == 0xf800);
+    }
+}
+
 static void write_bmp(const char *path)
 {
     FILE *file = NULL;
@@ -239,6 +277,7 @@ int main(int argc, char **argv)
     size_t font_bytes = 0;
     PlayerUiDiagnostics diagnostics;
     unsigned int index;
+    assert(argc >= 1 && argc <= 4);
     if (argc >= 2) {
         FILE *file = NULL;
         long bytes;
@@ -251,13 +290,6 @@ int main(int argc, char **argv)
         assert(font != NULL && fread(font, 1, font_bytes, file) == font_bytes && fclose(file) == 0);
     }
     player.volume = 40;
-    metadata.lyrics_result = LYRICS_OK;
-    metadata.lyrics.count = 2;
-    metadata.lyrics.lines[0].milliseconds = 1000;
-    metadata.lyrics.lines[1].milliseconds = 2000;
-    metadata.lyrics.lines[1].offset = 13;
-    strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "Hello \xE4\xB8\xAD\xE6\x96\x87");
-    strcpy_s(metadata.lyrics.text + 13, sizeof metadata.lyrics.text - 13, "Next line");
     assert(player_ui_init(font, font_bytes));
     {
         lv_draw_buf_t *image;
@@ -292,12 +324,50 @@ int main(int argc, char **argv)
         image = ui_artwork_decode(&metadata, &error);
         assert(image == NULL && error != 0);
 
-        metadata.picture_format = METADATA_PNG;
-        metadata.picture_width = 2;
-        metadata.picture_height = 2;
-        metadata.picture_bytes = sizeof test_cover_png;
-        memcpy(metadata.picture, test_cover_png, sizeof test_cover_png);
+        {
+            static const uint16_t dimensions[][4] = {
+                {640,640,320,320}, {641,479,321,240}, {2048,9,512,3}
+            };
+            for (index = 0; index < sizeof dimensions / sizeof dimensions[0]; ++index) {
+                metadata.picture_width = dimensions[index][0];
+                metadata.picture_height = dimensions[index][1];
+                metadata.picture_bytes = (uint32_t)test_cover_jpeg_tiled(
+                    metadata.picture, sizeof metadata.picture,
+                    metadata.picture_width, metadata.picture_height);
+                image = ui_artwork_decode(&metadata, &error);
+                assert(image != NULL && error == 0 &&
+                       image->header.w == dimensions[index][2] && image->header.h == dimensions[index][3]);
+                assert(image->data[0] <= 2 && image->data[1] <= 2 &&
+                       image->data[2] >= 250 && image->data[3] == 255);
+                {
+                    const uint8_t *last = image->data + (image->header.h - 1U) * image->header.stride +
+                                          (image->header.w - 1U) * 4U;
+                    assert(last[0] <= 2 && last[1] <= 2 && last[2] >= 250 && last[3] == 255);
+                }
+                lv_draw_buf_destroy(image);
+            }
+        }
+        metadata.picture_width = 640;
+        metadata.picture_height = 640;
+        metadata.picture_bytes = (uint32_t)test_cover_jpeg_tiled(
+            metadata.picture, sizeof metadata.picture, 640, 640);
     }
+    if (argc == 4) {
+        FILE *file = NULL;
+        assert(fopen_s(&file, argv[3], "rb") == 0);
+        assert(fread(&metadata, sizeof metadata, 1, file) == 1);
+        assert(fgetc(file) == EOF && !ferror(file) && fclose(file) == 0);
+        assert(metadata.picture_result == METADATA_READY &&
+               metadata.picture_bytes <= METADATA_PICTURE_CAPACITY);
+    }
+    memset(&metadata.lyrics, 0, sizeof metadata.lyrics);
+    metadata.lyrics_result = LYRICS_OK;
+    metadata.lyrics.count = 2;
+    metadata.lyrics.lines[0].milliseconds = 1000;
+    metadata.lyrics.lines[1].milliseconds = 2000;
+    metadata.lyrics.lines[1].offset = 13;
+    strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "Hello \xE4\xB8\xAD\xE6\x96\x87");
+    strcpy_s(metadata.lyrics.text + 13, sizeof metadata.lyrics.text - 13, "Next line");
     advance(4);
     assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
     advance(40);
@@ -308,6 +378,9 @@ int main(int argc, char **argv)
     }
     click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
     assert(label(lv_screen_active(), "Playing") != NULL);
+    advance(3);
+    cover_render_check(argc < 4);
+    if (argc == 4) write_bmp(argv[2]);
     volume_release_check(false);
     volume_release_check(true);
     player.consumed_frames = 44100;
@@ -334,8 +407,8 @@ int main(int argc, char **argv)
     assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
     player_ui_get_diagnostics(&diagnostics);
     assert(diagnostics.fault == 0 && diagnostics.frames != 0);
+    if (argc == 3) write_bmp(argv[2]);
     if (font != NULL) assert(diagnostics.glyphs >= 20000);
-    if (argc >= 3) write_bmp(argv[2]);
     fatal_report_check();
     lv_deinit();
     free(font);

@@ -17,6 +17,11 @@ sample-synchronized UTF-8 lyrics, and a QSPI-backed bilingual font.
 The user confirmed reset recovery and provisionally accepted the TRACE5
 player as working. Remaining refinements and extended timing/runtime-stack
 acceptance are follow-up work, not completed validation.
+On 2026-11-23 the user reported several hours of stable playback. The visual
+follow-up adds bounded larger JPEG covers; Chinese text requires the separate
+QSPI font programming step, not another font renderer.
+On 2026-11-24 the user confirmed correct Chinese text and embedded artwork
+on the board after programming the font asset and updating the firmware.
 See the [Phase 2 setup and validation guide](docs/phase-two-player.md).
 See the [design](docs/superpowers/specs/2026-11-20-sy-rtos-mp3-player-design.md)
 and [execution evidence](docs/superpowers/plans/2026-11-20-sd-mp3-playback.md),
@@ -45,6 +50,8 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 - Output uses the green CN10 headphone jack; initial codec volume is 40.
   A solid error LED indicates failure; completion leaves it off.
 - JPEG/PNG embedded artwork and matching UTF-8 `.lrc` lyrics are optional.
+  JPEG sources up to 2048x2048 use thumbnails no larger than 512x512;
+  PNG sources remain limited to 512x512. Encoded pictures are capped at 256 KiB.
   Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
   Seeking, shuffle, repeat, WAV, and SD hot-swap recovery are outside this phase.
 
