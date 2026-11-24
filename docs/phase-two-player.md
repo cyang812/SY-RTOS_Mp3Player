@@ -9,6 +9,10 @@ or operate the SD card.
 Reset recovery was confirmed with TRACE4, and the user accepted TRACE5 as
 basically working before further refinements. This does not close the
 extended timing, runtime-stack, and profile acceptance checks below.
+The user reported several hours of stable playback on 2026-11-23. Follow-up
+software checks cover larger JPEG thumbnails. On 2026-11-24 the user confirmed
+that embedded artwork and Chinese text display correctly on the board after
+the firmware update and separate QSPI font programming.
 
 ## Experience
 
@@ -50,6 +54,20 @@ UI text is UTF-8. The pinned FatFs Unicode LFN interface is UTF-16; the
 filesystem owner performs checked conversions, including surrogate pairs.
 Malformed encodings and truncated paths are not silently accepted.
 
+### Chinese text appears as rectangles
+
+If the Library status says **CJK font missing**, the player is using its
+Latin-only fallback because the external font asset is absent, invalid, or
+unavailable. This is different from an unsupported character in a loaded
+font, which uses the visible question-mark glyph.
+
+An ordinary IAR application download does not install the CJK asset.
+Program and verify the generated `tools\fonts\.build\cjk24.bin` separately
+using the QSPI steps below. No font regeneration is needed when the verified
+asset already covers the filenames. If the banner remains after verified
+programming, retain the boot and UI UART reports to distinguish QSPI
+initialization/mapping from font-header or payload validation failures.
+
 ### Generate the asset
 
 Use installed Node.js and npm:
@@ -74,9 +92,11 @@ The source font is cached under the ignored `.build` directory.
 
 ### User-operated QSPI programming
 
-The baseline is the board's 16 MiB N25Q128A QSPI flash. Check the actual board
-revision/flash part before choosing an external loader; the REVC03/W25Q128
-variant needs its matching configuration and loader.
+The baseline is the board's 16 MiB Micron QSPI flash, N25Q128A or compatible
+MT25QL128. The user's MB1191 C01 board has MT25QL128 and was successfully
+programmed with the `N25Q128A_STM32F746G-DISCO` external loader.
+Check the actual flash part before choosing a loader; W25Q128 variants need
+their matching Winbond loader and firmware configuration.
 
 1. Stop normal playback/debugging and coordinate exclusive ST-LINK ownership.
 2. In STM32CubeProgrammer, select SWD and the matching STM32F746G-DISCO
@@ -99,7 +119,14 @@ performs FatFs reads while rendering a glyph or artwork.
 
 - Embedded ID3v2.3/v2.4 APIC JPEG/PNG pictures are considered, preferring a
   supported front cover. Maximum encoded picture size is 256 KiB and maximum
-  dimensions are 512x512. JPEG is baseline 8-bit; progressive JPEG is unavailable.
+  source dimensions are 2048x2048 for JPEG and 512x512 for PNG.
+  JPEG is baseline 8-bit; progressive JPEG is unavailable.
+  Larger JPEGs are sampled at power-of-two intervals from decoded MCU output,
+  retaining an image no larger than 512x512 without allocating the full source
+  bitmap. Odd final rows/columns are retained when sampled, and the resulting
+  dimensions determine the fit into the 96x96 cover area.
+  The pinned decoder remains unchanged with its native scaling disabled;
+  this bounds image memory, not JPEG decoding time.
   The pinned JPEG decoder expects conventional luminance/chroma Huffman tables.
   PNG depth above 8 bits is unavailable. Unsynchronized/extended/grouped/
   compressed/encrypted tag-frame variants can make artwork unavailable while
@@ -192,6 +219,29 @@ actual audio startup and WM8994 driver: zero volume stays muted across track
 changes before DMA starts, while a failed startup mute retains I2C diagnostics
 and prevents DMA startup.
 
+### Reproduce missing artwork on the host
+
+Build the two focused checks, then replay a local affected MP3:
+
+```powershell
+& .\tests\run-host.ps1 -Suite Storage -Case track-metadata
+& .\tests\run-host.ps1 -Suite Ui -Case player-ui
+& .\tests\.build\Debug\track-metadata.exe 'C:\path\affected.mp3' `
+  '.\tests\.build\Debug\cover-metadata.bin'
+& .\tests\.build\Debug\player-ui.exe '.\tools\fonts\.build\cjk24.bin' `
+  '.\tests\.build\Debug\cover-preview.bmp' '.\tests\.build\Debug\cover-metadata.bin'
+```
+
+The first executable runs the real metadata loader and requires usable
+embedded artwork, printing its result, format, dimensions, size, and filesystem
+error. The optional output is a private host-test metadata snapshot; regenerate
+it after rebuilding, and never program it onto the board.
+The second replays that picture through the actual decoder, cover widget and
+framebuffer, checking the decoded image budget and 96x96 fit. Player, touch
+and lyrics inputs remain synthetic, so this is not physical-board acceptance.
+The regression fixtures include 640x640 and odd-sized baseline JPEGs with
+restart markers; no music or real album artwork is committed.
+
 ### Diagnosing a freeze or black screen after Reset
 
 The font binary resides in QSPI flash at 0x90000000, not SRAM or SDRAM.
@@ -206,9 +256,10 @@ Parallel checkouts can contain different binaries with the same filename.
 IAR downloads the active project's image, not necessarily the image from the
 current VS Code worktree. Open this worktree's
 [IAR workspace](../iar/SY-RTOS-MP3Player.eww), check the full download path, and
-confirm **`fw=UI-TOUCH-TRACE6` in the first UART boot line**.
-The separately named `SY-RTOS-MP3Player-UI-TOUCH-TRACE6.out` is an identical
-copy of the verified build for direct file downloads.
+confirm **`fw=UI-VISUALS-TRACE7` in the first UART boot line**.
+Use the newly built `SY-RTOS-MP3Player.out` from this checkout.
+Previously saved TRACE6 images are older checkpoints, not the larger-cover
+follow-up.
 
 An unchanged old banner without this marker does not establish that the new
 firmware is running. A code-8 stop means display initialization returned

@@ -387,8 +387,8 @@ static void bind_metadata(uint32_t generation, const TrackMetadata *metadata)
             lv_obj_set_size(cover, 96, 96);
             lv_image_set_inner_align(cover, LV_IMAGE_ALIGN_CENTER);
             lv_image_set_scale(cover, 96U * LV_SCALE_NONE /
-                                (metadata->picture_width > metadata->picture_height ?
-                                 metadata->picture_width : metadata->picture_height));
+                                (cover_pixels->header.w > cover_pixels->header.h ?
+                                 cover_pixels->header.w : cover_pixels->header.h));
             lv_label_set_text(cover_status, "");
         } else {
             lv_label_set_text(cover_status, "Cover error");

@@ -8,6 +8,7 @@ typedef struct {
     size_t bytes;
     size_t position;
     lv_draw_buf_t *output;
+    uint8_t sample_shift;
 } JpegInput;
 
 #ifdef __ICCARM__
@@ -33,21 +34,25 @@ static int jpeg_output(JDEC *decoder, void *pixels, JRECT *area)
 {
     JpegInput *input = decoder->device;
     const uint8_t *source = pixels;
+    uint32_t sample_mask = (1U << input->sample_shift) - 1U;
     uint32_t y;
-    if (area->right >= input->output->header.w || area->bottom >= input->output->header.h ||
+    if (area->right >= decoder->width || area->bottom >= decoder->height ||
         area->left > area->right || area->top > area->bottom) {
         return 0;
     }
     for (y = area->top; y <= area->bottom; ++y) {
         uint32_t x;
-        uint8_t *destination = input->output->data + y * input->output->header.stride + area->left * 4U;
         for (x = area->left; x <= area->right; ++x) {
-            /* The pinned Tjpgd port emits BGR888, matching LVGL's byte order. */
-            destination[0] = source[0];
-            destination[1] = source[1];
-            destination[2] = source[2];
-            destination[3] = 255;
-            destination += 4;
+            if (((x | y) & sample_mask) == 0) {
+                uint8_t *destination = input->output->data +
+                    (y >> input->sample_shift) * input->output->header.stride +
+                    (x >> input->sample_shift) * 4U;
+                /* The pinned Tjpgd port emits BGR888, matching LVGL's byte order. */
+                destination[0] = source[0];
+                destination[1] = source[1];
+                destination[2] = source[2];
+                destination[3] = 255;
+            }
             source += 3;
         }
     }
@@ -57,10 +62,12 @@ static int jpeg_output(JDEC *decoder, void *pixels, JRECT *area)
 lv_draw_buf_t *ui_artwork_decode(const TrackMetadata *metadata, uint32_t *error)
 {
     lv_draw_buf_t *output = NULL;
+    uint32_t maximum = metadata->picture_format == METADATA_JPEG ?
+                       METADATA_JPEG_MAX_SIZE : METADATA_IMAGE_MAX_SIZE;
     *error = 0;
     if (metadata->picture_result != METADATA_READY || metadata->picture_width == 0 ||
-        metadata->picture_height == 0 || metadata->picture_width > METADATA_IMAGE_MAX_SIZE ||
-        metadata->picture_height > METADATA_IMAGE_MAX_SIZE ||
+        metadata->picture_height == 0 || metadata->picture_width > maximum ||
+        metadata->picture_height > maximum ||
         metadata->picture_bytes > METADATA_PICTURE_CAPACITY) {
         *error = 1;
         return NULL;
@@ -98,11 +105,22 @@ lv_draw_buf_t *ui_artwork_decode(const TrackMetadata *metadata, uint32_t *error)
         }
     } else if (metadata->picture_format == METADATA_JPEG) {
         JDEC decoder;
-        JpegInput input = {metadata->picture, metadata->picture_bytes, 0, NULL};
+        JpegInput input = {metadata->picture, metadata->picture_bytes, 0, NULL, 0};
         JRESULT result = jd_prepare(&decoder, jpeg_read, jpeg_workspace, sizeof jpeg_workspace, &input);
         if (result == JDR_OK && decoder.width == metadata->picture_width &&
             decoder.height == metadata->picture_height) {
-            output = lv_draw_buf_create(decoder.width, decoder.height, LV_COLOR_FORMAT_ARGB8888, LV_STRIDE_AUTO);
+            uint32_t step = 1;
+            uint32_t width;
+            uint32_t height;
+            /* Sample MCU output because scaling is disabled in the pinned decoder. */
+            while ((decoder.width + step - 1U) / step > METADATA_IMAGE_MAX_SIZE ||
+                   (decoder.height + step - 1U) / step > METADATA_IMAGE_MAX_SIZE) {
+                step <<= 1;
+                input.sample_shift++;
+            }
+            width = (decoder.width + step - 1U) / step;
+            height = (decoder.height + step - 1U) / step;
+            output = lv_draw_buf_create(width, height, LV_COLOR_FORMAT_ARGB8888, LV_STRIDE_AUTO);
             if (output != NULL) {
                 input.output = output;
                 result = jd_decomp(&decoder, jpeg_output, 0);
