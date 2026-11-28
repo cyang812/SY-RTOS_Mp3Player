@@ -41,6 +41,7 @@ static MetadataResult read_at(FIL *file, uint32_t offset, uint8_t *data,
     }
     result = f_lseek(file, (FSIZE_t)offset);
     if (result != FR_OK) {
+        track_note_fs_error((uint32_t)result);
         metadata->fs_error = (uint32_t)result;
         return METADATA_IO;
     }
@@ -48,6 +49,7 @@ static MetadataResult read_at(FIL *file, uint32_t offset, uint8_t *data,
         UINT got = 0;
         result = f_read(file, data + used, bytes - used, &got);
         if (result != FR_OK) {
+            track_note_fs_error((uint32_t)result);
             metadata->fs_error = (uint32_t)result;
             return METADATA_IO;
         }
@@ -274,6 +276,7 @@ void metadata_load(const char *path, TrackMetadata *metadata)
         result = f_close(&file);
     }
     if (result != FR_OK) {
+        track_note_fs_error((uint32_t)result);
         metadata->picture_result = METADATA_IO;
         metadata->fs_error = (uint32_t)result;
     }
@@ -295,12 +298,12 @@ void metadata_load(const char *path, TrackMetadata *metadata)
         return;
     }
     result = f_open(&file, native_path, FA_READ);
-    if (result == FR_NO_FILE || result == FR_NO_PATH) {
-        return;
-    }
     if (result != FR_OK) {
-        metadata->lyrics_result = LYRICS_IO;
-        metadata->fs_error = (uint32_t)result;
+        track_note_fs_error((uint32_t)result);
+        if (result != FR_NO_FILE && result != FR_NO_PATH) {
+            metadata->lyrics_result = LYRICS_IO;
+            metadata->fs_error = (uint32_t)result;
+        }
         return;
     }
     if (f_size(&file) > LYRICS_MAX_BYTES) {
@@ -314,6 +317,7 @@ void metadata_load(const char *path, TrackMetadata *metadata)
     }
     result = f_close(&file);
     if (result != FR_OK) {
+        track_note_fs_error((uint32_t)result);
         metadata->lyrics_result = LYRICS_IO;
         metadata->fs_error = (uint32_t)result;
     }

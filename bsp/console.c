@@ -146,7 +146,7 @@ bool console_enable_task_tx(void)
 {
     OsResult result;
     uint32_t mask;
-    if (invalid_context()) {
+    if (__get_IPSR() != 0U || __get_BASEPRI() != 0U || __get_FAULTMASK() != 0U) {
         return fail(CONSOLE_FAULT_CONTEXT, 0, 0);
     }
     if (!diagnostics.ready) {

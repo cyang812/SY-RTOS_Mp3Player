@@ -9,11 +9,15 @@
 
 static LibraryIndex library;
 static unsigned int handles;
+static bool fail_open;
 static bool fail_read;
+static bool fail_close;
 static bool many_files;
 static bool reverse_max_tracks;
 static bool case_ties;
 static bool empty;
+static uint32_t noted_fs_errors;
+static uint32_t last_noted_fs_error;
 
 static void count_yields(void *context)
 {
@@ -31,9 +35,18 @@ uint32_t track_last_error(void)
     return 0;
 }
 
+void track_note_fs_error(uint32_t error)
+{
+    noted_fs_errors++;
+    last_noted_fs_error = error;
+}
+
 FRESULT f_opendir(DIR *directory, const TCHAR *path)
 {
     DWORD id = 0;
+    if (fail_open) {
+        return FR_DISK_ERR;
+    }
     if (wcscmp(path, L"0:/Album") == 0) {
         id = 1;
     } else if (wcscmp(path, L"0:/Album/nested") == 0) {
@@ -92,13 +105,13 @@ FRESULT f_closedir(DIR *directory)
     (void)directory;
     assert(handles != 0);
     handles--;
-    return FR_OK;
+    return fail_close ? FR_DISK_ERR : FR_OK;
 }
 
 int main(void)
 {
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_READY);
-    assert(library.count == 5 && handles == 0);
+    assert(library.count == 5 && handles == 0 && noted_fs_errors == 0);
     assert(strcmp(library.paths[0], "0:/Album/nested/a.mp3") == 0);
     assert(strcmp(library.paths[1], "0:/Album/same.mp3") == 0);
     assert(strcmp(library.paths[2], "0:/Album/\xE9\x9F\xB3\xE4\xB9\x90.mp3") == 0);
@@ -106,9 +119,30 @@ int main(void)
     assert(strcmp(library.paths[4], "0:/z.MP3") == 0);
 
     fail_read = true;
+    noted_fs_errors = 0;
+    last_noted_fs_error = 0;
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_ERROR);
     assert(library.error == FR_DISK_ERR && handles == 0);
+    assert(noted_fs_errors == 1U && last_noted_fs_error == FR_DISK_ERR);
     fail_read = false;
+
+    fail_open = true;
+    noted_fs_errors = 0;
+    last_noted_fs_error = 0;
+    assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_ERROR);
+    assert(library.error == FR_DISK_ERR && handles == 0);
+    assert(noted_fs_errors == 1U && last_noted_fs_error == FR_DISK_ERR);
+    fail_open = false;
+
+    fail_close = true;
+    noted_fs_errors = 0;
+    last_noted_fs_error = 0;
+    assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_ERROR);
+    assert(library.error == FR_DISK_ERR && handles == 0);
+    assert(noted_fs_errors >= 1U && last_noted_fs_error == FR_DISK_ERR);
+    fail_close = false;
+
+    noted_fs_errors = 0;
     many_files = true;
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_LIMIT);
     assert(library.count == LIBRARY_MAX_TRACKS && handles == 0);

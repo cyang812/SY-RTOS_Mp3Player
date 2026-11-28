@@ -86,36 +86,18 @@ int status_format(char *buffer, size_t capacity, const PlayerDiagnostics *player
         console->status_flags, console->max_write_ms);
 }
 
-static bool find_task_stack(const char *target_name, uint32_t count, OsStackUsage *out)
-{
-    uint32_t index;
-    for (index = 0U; index < count; ++index) {
-        OsStackUsage usage;
-        if (!os_stack_usage(index, &usage)) {
-            return false;
-        }
-        if (usage.name != NULL && strcmp(usage.name, target_name) == 0) {
-            if (usage.stack_bytes == 0U || usage.used_bytes > usage.stack_bytes ||
-                usage.free_bytes != usage.stack_bytes - usage.used_bytes) {
-                return false;
-            }
-            *out = usage;
-            return true;
-        }
-    }
-    return false;
-}
-
 int status_format_stacks(char *buffer, size_t capacity)
 {
     static const char *const required_names[5] = {
         "audio", "reader", "status", "ui", "idle"
     };
     OsStackUsage stacks[5];
+    bool found[5] = {false, false, false, false, false};
+    uint32_t found_count = 0U;
     uint32_t msp_used = 0U;
     uint32_t msp_total = 0U;
     uint32_t count;
-    size_t i;
+    uint32_t index;
 
     if (buffer == NULL || capacity == 0U) {
         return -1;
@@ -124,10 +106,30 @@ int status_format_stacks(char *buffer, size_t capacity)
     if (count < 5U) {
         return -1;
     }
-    for (i = 0U; i < 5U; ++i) {
-        if (!find_task_stack(required_names[i], count, &stacks[i])) {
+    for (index = 0U; index < count; ++index) {
+        OsStackUsage usage;
+        size_t slot;
+        if (!os_stack_usage(index, &usage)) {
             return -1;
         }
+        if (usage.name == NULL) {
+            continue;
+        }
+        for (slot = 0U; slot < 5U; ++slot) {
+            if (!found[slot] && strcmp(usage.name, required_names[slot]) == 0) {
+                if (usage.stack_bytes == 0U || usage.used_bytes > usage.stack_bytes ||
+                    usage.free_bytes != usage.stack_bytes - usage.used_bytes) {
+                    return -1;
+                }
+                stacks[slot] = usage;
+                found[slot] = true;
+                found_count++;
+                break;
+            }
+        }
+    }
+    if (found_count != 5U) {
+        return -1;
     }
     if (!board_msp_stack_usage(&msp_used, &msp_total) ||
         msp_total == 0U || msp_used > msp_total) {
@@ -148,6 +150,20 @@ int status_format_stacks(char *buffer, size_t capacity)
         msp_used, msp_total);
 }
 
+static void emit_or_fallback(char *buffer, size_t capacity, int length, const char *label)
+{
+    if (length < 0 || (size_t)length >= capacity) {
+        report_failures++;
+        length = snprintf(buffer, capacity,
+                          "[console] %s format failed count=%" PRIu32 "\r\n",
+                          label, report_failures);
+    }
+    if (length <= 0 || (size_t)length >= capacity ||
+        !console_write((const unsigned char *)buffer, (size_t)length)) {
+        report_failures++;
+    }
+}
+
 void status_report_task(void *argument)
 {
     static char buffer[768];
@@ -160,24 +176,16 @@ void status_report_task(void *argument)
     (void)argument;
     for (;;) {
         int length;
-        int result;
         player_get_diagnostics(&player);
         console_get_diagnostics(&console);
         length = status_format(buffer, sizeof buffer, &player, &console, SystemCoreClock);
-        if (length < 0 || (size_t)length >= sizeof buffer) {
-            report_failures++;
-            result = printf("[console] status format failed count=%" PRIu32 "\r\n", report_failures);
-        } else {
-            result = printf("%s", buffer);
-        }
-        if (result < 0) {
-            report_failures++;
-        }
+        emit_or_fallback(buffer, sizeof buffer, length, "status");
+
         player_ui_get_diagnostics(&ui);
         player_get_library(&library);
         display_get_diagnostics(&display);
         control_bus_get_diagnostics(&bus);
-        result = printf(
+        length = snprintf(buffer, sizeof buffer,
             "[ui] gen=%" PRIu32 " pending=%u completed=%u frames=%" PRIu32 " fault=%" PRIu32
             " font=%" PRIu32 " image=%" PRIu32 " assert=%s:%" PRIu32
             " fatal_uart_err=%" PRIu32 " lib_status=%u lib_tracks=%" PRIu32 " lib_err=%" PRIu32
@@ -192,19 +200,11 @@ void status_report_task(void *argument)
             display.qspi_error,
             (unsigned int)bus.fault, bus.failures, bus.hal_status, bus.hal_error, bus.os_error,
             bus.status_flags, bus.abort_status, bus.recoveries, bus.recovery_status);
-        if (result < 0) {
-            report_failures++;
-        }
+        emit_or_fallback(buffer, sizeof buffer, length, "ui");
+
         length = status_format_stacks(buffer, sizeof buffer);
-        if (length < 0 || (size_t)length >= sizeof buffer) {
-            report_failures++;
-            result = printf("[console] stack format failed count=%" PRIu32 "\r\n", report_failures);
-        } else {
-            result = printf("%s", buffer);
-        }
-        if (result < 0) {
-            report_failures++;
-        }
+        emit_or_fallback(buffer, sizeof buffer, length, "stack");
+
         os_delay_ms(1000U);
     }
 }

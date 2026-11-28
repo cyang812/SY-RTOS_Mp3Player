@@ -63,6 +63,7 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
     prefixes[0] = strlen(path);
     result = f_opendir(&directories[0], native_path);
     if (result != FR_OK) {
+        track_note_fs_error((uint32_t)result);
         index->error = (uint32_t)result;
         index->status = LIBRARY_ERROR;
         return index->status;
@@ -72,6 +73,7 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
         size_t name_length;
         result = f_readdir(&directories[depth], &entry);
         if (result != FR_OK) {
+            track_note_fs_error((uint32_t)result);
             index->error = (uint32_t)result;
             index->status = LIBRARY_ERROR;
             break;
@@ -80,6 +82,7 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
             result = f_closedir(&directories[depth]);
             opened--;
             if (result != FR_OK) {
+                track_note_fs_error((uint32_t)result);
                 index->error = (uint32_t)result;
                 index->status = LIBRARY_ERROR;
                 break;
@@ -121,6 +124,7 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
             }
             result = f_opendir(&directories[depth + 1U], native_path);
             if (result != FR_OK) {
+                track_note_fs_error((uint32_t)result);
                 index->error = (uint32_t)result;
                 index->status = LIBRARY_ERROR;
                 break;
@@ -144,6 +148,7 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
         result = f_closedir(&directories[opened - 1U]);
         opened--;
         if (result != FR_OK) {
+            track_note_fs_error((uint32_t)result);
             index->error = (uint32_t)result;
             index->status = LIBRARY_ERROR;
         }

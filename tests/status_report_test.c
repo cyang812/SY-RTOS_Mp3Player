@@ -1,5 +1,4 @@
 #include <assert.h>
-#include <corecrt_io.h>
 #include <limits.h>
 #include <setjmp.h>
 #include <stdbool.h>
@@ -18,12 +17,20 @@
 uint32_t SystemCoreClock = 216000000U;
 
 static jmp_buf end_task;
-static FILE *capture;
+static char captured[8192];
+static size_t captured_bytes;
+static char phase_writes[3][768];
+static size_t phase_write_lengths[3];
+static unsigned int phase_write_count;
+static unsigned int total_write_calls;
+static unsigned int target_phases = 3U;
 static unsigned int phase;
 static unsigned int delays;
 static bool io_failure;
+static bool force_msp_fail;
 static OsStackUsage fake_stacks[5];
 static uint32_t fake_stack_count;
+static uint32_t stack_usage_calls;
 static bool fake_msp_ok;
 static uint32_t fake_msp_used;
 static uint32_t fake_msp_total;
@@ -40,6 +47,7 @@ static void reset_fake_stacks(void)
     };
     memcpy(fake_stacks, defaults, sizeof defaults);
     fake_stack_count = 5U;
+    stack_usage_calls = 0U;
     fake_msp_ok = true;
     fake_msp_used = 768U;
     fake_msp_total = 4096U;
@@ -52,6 +60,7 @@ uint32_t os_stack_count(void)
 
 bool os_stack_usage(uint32_t index, OsStackUsage *usage)
 {
+    stack_usage_calls++;
     if (usage == NULL || index >= fake_stack_count) {
         return false;
     }
@@ -69,18 +78,25 @@ bool board_msp_stack_usage(uint32_t *used_bytes, uint32_t *total_bytes)
     return true;
 }
 
-static void __cdecl expected_io_fault(const wchar_t *expression, const wchar_t *function,
-                                     const wchar_t *file, unsigned int line, uintptr_t reserved)
+bool console_write(const unsigned char *bytes, size_t count)
 {
-    (void)expression;
-    (void)function;
-    (void)file;
-    (void)line;
-    (void)reserved;
-    if (!io_failure || phase != 1) {
-        fputs("Unexpected CRT invalid parameter outside the closed-stdout case\n", stderr);
-        abort();
+    assert(bytes != NULL);
+    assert(count > 1U && count < 768U);
+    assert(bytes[count - 2U] == '\r' && bytes[count - 1U] == '\n');
+    assert(phase_write_count < 3U);
+    memcpy(phase_writes[phase_write_count], bytes, count);
+    phase_writes[phase_write_count][count] = '\0';
+    phase_write_lengths[phase_write_count] = count;
+    phase_write_count++;
+    total_write_calls++;
+    if (io_failure && phase == 1U) {
+        return false;
     }
+    assert(captured_bytes + count < sizeof captured);
+    memcpy(captured + captured_bytes, bytes, count);
+    captured_bytes += count;
+    captured[captured_bytes] = '\0';
+    return true;
 }
 
 static PlayerDiagnostics playing(void)
@@ -197,6 +213,7 @@ static void format_checks(void)
     reset_fake_stacks();
     length = status_format_stacks(text, sizeof text);
     assert(length > 0 && (size_t)length < sizeof text);
+    assert(stack_usage_calls == 5U);
     assert(strcmp(text,
         "[stack] audio=512/16384 reader=2048/16384 status=1536/16384 "
         "ui=6144/16384 idle=256/16384 msp=768/4096\r\n") == 0);
@@ -228,9 +245,6 @@ void player_get_diagnostics(PlayerDiagnostics *out)
         out->first_error.code = PLAYER_ERROR_STORAGE;
         out->first_error.source = PLAYER_SOURCE_READ;
         out->first_error.detail = 1;
-        if (io_failure) {
-            assert(_close(_fileno(stdout)) == 0);
-        }
     } else if (phase == 2) {
         out->state = PLAYER_STOPPED;
         out->completed = true;
@@ -266,7 +280,7 @@ void display_get_diagnostics(DisplayDiagnostics *out)
 void control_bus_get_diagnostics(ControlBusDiagnostics *out)
 {
     memset(out, 0, sizeof *out);
-    if (phase == 1 && !io_failure) {
+    if (force_msp_fail || (phase == 1 && !io_failure)) {
         fake_msp_ok = false;
     } else {
         fake_msp_ok = true;
@@ -290,68 +304,92 @@ void console_get_diagnostics(ConsoleDiagnostics *out)
 
 void os_delay_ms(uint32_t milliseconds)
 {
-    assert(milliseconds == 1000);
+    assert(milliseconds == 1000U);
+    assert(phase_write_count == 3U);
+    assert(phase_write_lengths[0] > 1U && phase_write_lengths[1] > 1U && phase_write_lengths[2] > 1U);
+    assert(strncmp(phase_writes[0], "[mp3] ", 6) == 0 ||
+           strncmp(phase_writes[0], "[console] status format failed count=", 37) == 0);
+    if (strncmp(phase_writes[0], "[mp3] ", 6) == 0) {
+        assert(strstr(phase_writes[0], "\r\n[fault] ") != NULL);
+    }
+    assert(strncmp(phase_writes[1], "[ui] ", 5) == 0 ||
+           strncmp(phase_writes[1], "[console] ui format failed count=", 33) == 0);
+    assert(strncmp(phase_writes[2], "[stack] ", 8) == 0 ||
+           strncmp(phase_writes[2], "[console] stack format failed count=", 36) == 0);
+    phase_write_count = 0U;
     delays++;
     phase++;
-    if (io_failure && phase == 2) {
-        assert(_dup2(_fileno(capture), _fileno(stdout)) == 0);
-    }
-    if (phase == 3) {
+    if (phase == target_phases) {
         longjmp(end_task, 1);
     }
 }
 
 static void reporter_check(bool fail_output)
 {
-    char text[4096];
-    int saved;
-    size_t count;
-    _invalid_parameter_handler previous;
     reset_fake_stacks();
     io_failure = fail_output;
-    phase = 0;
-    delays = 0;
-    assert(fflush(stdout) == 0);
-    saved = _dup(_fileno(stdout));
-    assert(saved >= 0);
-    assert(tmpfile_s(&capture) == 0 && capture != NULL);
-    assert(_dup2(_fileno(capture), _fileno(stdout)) == 0);
-    previous = _set_thread_local_invalid_parameter_handler(expected_io_fault);
+    force_msp_fail = false;
+    target_phases = 3U;
+    phase = 0U;
+    delays = 0U;
+    phase_write_count = 0U;
+    total_write_calls = 0U;
+    captured_bytes = 0U;
+    captured[0] = '\0';
     if (setjmp(end_task) == 0) {
         status_report_task(NULL);
         assert(!"Reporter task returned");
     }
-    assert(_dup2(saved, _fileno(stdout)) == 0);
-    _set_thread_local_invalid_parameter_handler(previous);
-    assert(_close(saved) == 0);
-    clearerr(stdout);
-    assert(delays == 3);
-    assert(fseek(capture, 0, SEEK_SET) == 0);
-    count = fread(text, 1, sizeof text - 1, capture);
-    assert(!ferror(capture));
-    text[count] = 0;
-    assert(strstr(text, "state=PLAYING") != NULL);
-    assert(strstr(text, "state=STOPPED") != NULL);
-    assert(strstr(text, "[ui] gen=7 pending=0") != NULL);
-    assert(strstr(text, "pending=0 completed=1") != NULL);
-    assert(strstr(text, "frames=42 fault=0") != NULL);
-    assert(strstr(text, "lib_tracks=3 lib_err=0") != NULL);
-    assert(strstr(text,
+    assert(delays == 3U && total_write_calls == 9U);
+    assert(strstr(captured, "state=PLAYING") != NULL);
+    assert(strstr(captured, "state=STOPPED") != NULL);
+    assert(strstr(captured, "[ui] gen=7 pending=0") != NULL);
+    assert(strstr(captured, "pending=0 completed=1") != NULL);
+    assert(strstr(captured, "frames=42 fault=0") != NULL);
+    assert(strstr(captured, "lib_tracks=3 lib_err=0") != NULL);
+    assert(strstr(captured,
         "[stack] audio=512/16384 reader=2048/16384 status=1536/16384 "
-        "ui=6144/16384 idle=256/16384 msp=768/4096") != NULL);
+        "ui=6144/16384 idle=256/16384 msp=768/4096\r\n") != NULL);
     if (!fail_output) {
-        assert(strstr(text, "state=ERROR") != NULL);
-        assert(strstr(text, "first=STORAGE/READ:1") != NULL);
-        assert(strstr(text, "[ui] gen=7 pending=1") != NULL);
-        assert(strstr(text, "frames=42 fault=2") != NULL);
-        assert(strstr(text, "assert=fixture-ui.c:123") != NULL);
-        assert(strstr(text, "touch_err=9") != NULL);
-        assert(strstr(text, "touch_id=0x11") != NULL);
-        assert(strstr(text, "bus=5/9/3/0x20/0") != NULL);
-        assert(strstr(text, "[console] stack format failed count=1") != NULL);
+        assert(strstr(captured, "state=ERROR") != NULL);
+        assert(strstr(captured, "first=STORAGE/READ:1") != NULL);
+        assert(strstr(captured, "[ui] gen=7 pending=1") != NULL);
+        assert(strstr(captured, "frames=42 fault=2") != NULL);
+        assert(strstr(captured, "assert=fixture-ui.c:123") != NULL);
+        assert(strstr(captured, "touch_err=9") != NULL);
+        assert(strstr(captured, "touch_id=0x11") != NULL);
+        assert(strstr(captured, "bus=5/9/3/0x20/0") != NULL);
+        assert(strstr(captured, "[console] stack format failed count=1\r\n") != NULL);
+    } else {
+        assert(strstr(captured, "state=ERROR") == NULL);
+        assert(strstr(captured, "uart=TRANSMIT/1/0/0x0") != NULL);
     }
-    assert(fclose(capture) == 0);
     printf("PASS: reporter periodic snapshots%s\n", fail_output ? " after output failure" : "");
+}
+
+static void fallback_and_write_failure_count_check(void)
+{
+    reset_fake_stacks();
+    io_failure = false;
+    force_msp_fail = true;
+    SystemCoreClock = 0U;
+    target_phases = 1U;
+    phase = 0U;
+    delays = 0U;
+    phase_write_count = 0U;
+    total_write_calls = 0U;
+    captured_bytes = 0U;
+    captured[0] = '\0';
+    if (setjmp(end_task) == 0) {
+        status_report_task(NULL);
+        assert(!"Reporter task returned");
+    }
+    SystemCoreClock = 216000000U;
+    force_msp_fail = false;
+    assert(delays == 1U && total_write_calls == 3U);
+    assert(strstr(captured, "[console] status format failed count=5\r\n") != NULL);
+    assert(strstr(captured, "[ui] gen=7 pending=0") != NULL);
+    assert(strstr(captured, "[console] stack format failed count=6\r\n") != NULL);
 }
 
 int main(void)
@@ -363,5 +401,6 @@ int main(void)
     format_checks();
     reporter_check(false);
     reporter_check(true);
+    fallback_and_write_failure_count_check();
     return 0;
 }

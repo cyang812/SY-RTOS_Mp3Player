@@ -61,12 +61,25 @@ static void library_log(lv_log_level_t level, const char *message)
 
 void player_ui_assert_fault(void)
 {
+    char fatal_line[192];
+    int length;
+    size_t len = 0U;
     diagnostics.fault = 3;
     audio_out_emergency_stop();
     console_enter_emergency();
-    if (printf("[ui-fatal] file=%s line=%lu\r\n",
-               diagnostics.assert_file != NULL ? diagnostics.assert_file : "<unknown>",
-               (unsigned long)diagnostics.assert_line) < 0) {
+    length = snprintf(fatal_line, sizeof fatal_line, "[ui-fatal] file=%s line=%lu\r\n",
+                      diagnostics.assert_file != NULL ? diagnostics.assert_file : "<unknown>",
+                      (unsigned long)diagnostics.assert_line);
+    if (length > 0) {
+        if ((size_t)length >= sizeof fatal_line) {
+            len = sizeof fatal_line - 1U;
+            fatal_line[len - 2U] = '\r';
+            fatal_line[len - 1U] = '\n';
+        } else {
+            len = (size_t)length;
+        }
+    }
+    if (length <= 0 || !console_write((const unsigned char *)fatal_line, len)) {
         diagnostics.fatal_uart_errors++;
     }
     board_fail_stop(9U);

@@ -448,12 +448,32 @@ static void scenario(const char *name)
             console_get_diagnostics(&diagnostics);
             assert(diagnostics.fault == CONSOLE_FAULT_CONTEXT && diagnostics.failures == 1U);
 
+            test_basepri = 0x10U;
+            assert(!console_enable_task_tx());
+            assert(test_basepri == 0x10U);
+            test_basepri = 0U;
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.fault == CONSOLE_FAULT_CONTEXT && diagnostics.failures == 2U);
+
+            test_faultmask = 1U;
+            assert(!console_enable_task_tx());
+            assert(test_faultmask == 1U);
+            test_faultmask = 0U;
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.fault == CONSOLE_FAULT_CONTEXT && diagnostics.failures == 3U);
+
             assert(!uart_irq_enabled);
+            test_primask = 1U;
             assert(console_enable_task_tx());
+            assert(test_primask == 1U);
             assert(irq_priority_set && irq_priority == 7U && uart_irq_enabled);
             assert(mutex_inits == 1U && event_inits == 1U);
             assert(console_enable_task_tx());
+            assert(test_primask == 1U);
             assert(mutex_inits == 1U && event_inits == 1U);
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.failures == 3U);
+            test_primask = 0U;
 
             transmit_ms = 12U;
             assert(__write(1, data, 3) == 3);

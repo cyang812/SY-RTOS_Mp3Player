@@ -1,12 +1,12 @@
 #include <assert.h>
 #include <stdbool.h>
-#include <corecrt_io.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "lvgl.h"
 #include "os.h"
+#include "console.h"
 #include "player.h"
 #include "player_ui.h"
 #include "display.h"
@@ -26,6 +26,10 @@ static bool expected_fatal;
 static uint32_t fatal_code;
 static uint32_t emergency_stops;
 static uint32_t emergency_consoles;
+static uint32_t console_write_calls;
+static bool fail_console_write;
+static char fatal_output[256];
+static size_t fatal_output_len;
 static const char *const paths[] = {
     "0:/Music/\xE4\xB8\xAD\xE6\x96\x87.mp3", "0:/Album/another.mp3", "0:/z.mp3"
 };
@@ -96,7 +100,21 @@ const uint8_t *display_font_memory(size_t *capacity) { *capacity = 0; return NUL
 uint32_t os_time_ms(void) { return 0; }
 void os_delay_ms(uint32_t milliseconds) { (void)milliseconds; }
 void audio_out_emergency_stop(void) { emergency_stops++; }
-void console_enter_emergency(void) { assert(emergency_stops == 1U); emergency_consoles++; }
+void console_enter_emergency(void)
+{
+    emergency_consoles++;
+    assert(emergency_stops == emergency_consoles);
+}
+bool console_write(const unsigned char *bytes, size_t count)
+{
+    assert(bytes != NULL && count > 1U && count < sizeof fatal_output);
+    assert(emergency_stops == emergency_consoles && emergency_consoles > 0U);
+    console_write_calls++;
+    fatal_output_len = count;
+    memcpy(fatal_output, bytes, count);
+    fatal_output[count] = '\0';
+    return !fail_console_write;
+}
 void board_fail_stop(uint32_t code)
 {
     PlayerUiDiagnostics state;
@@ -112,27 +130,47 @@ void board_fail_stop(uint32_t code)
 
 static void fatal_report_check(void)
 {
-    FILE *capture = NULL;
-    char text[256];
-    size_t count;
-    int saved;
-    assert(fflush(stdout) == 0);
-    saved = _dup(_fileno(stdout));
-    assert(saved >= 0 && tmpfile_s(&capture) == 0 && capture != NULL);
-    assert(_dup2(_fileno(capture), _fileno(stdout)) == 0);
+    PlayerUiDiagnostics state;
+    char long_file[220];
+
     expected_fatal = true;
     if (setjmp(fatal_return) == 0) {
         player_ui_assert_at("fixture-ui.c", 123U);
     }
     expected_fatal = false;
-    assert(fflush(stdout) == 0);
-    assert(_dup2(saved, _fileno(stdout)) == 0 && _close(saved) == 0);
-    assert(fseek(capture, 0, SEEK_SET) == 0);
-    count = fread(text, 1, sizeof text - 1U, capture);
-    assert(!ferror(capture) && fclose(capture) == 0);
-    text[count] = '\0';
     assert(fatal_code == 9U && emergency_stops == 1U && emergency_consoles == 1U);
-    assert(strstr(text, "[ui-fatal] file=fixture-ui.c line=123") != NULL);
+    assert(console_write_calls == 1U);
+    assert(strcmp(fatal_output, "[ui-fatal] file=fixture-ui.c line=123\r\n") == 0);
+    assert(fatal_output_len == strlen("[ui-fatal] file=fixture-ui.c line=123\r\n"));
+    player_ui_get_diagnostics(&state);
+    assert(state.fault == 3U && state.fatal_uart_errors == 0U);
+
+    memset(long_file, 'a', sizeof long_file - 1U);
+    long_file[sizeof long_file - 1U] = '\0';
+    expected_fatal = true;
+    if (setjmp(fatal_return) == 0) {
+        player_ui_assert_at(long_file, 999U);
+    }
+    expected_fatal = false;
+    assert(fatal_code == 9U && emergency_stops == 2U && emergency_consoles == 2U);
+    assert(console_write_calls == 2U && fatal_output_len == 191U);
+    assert(strncmp(fatal_output, "[ui-fatal] file=aaaa", 20) == 0);
+    assert(fatal_output[189] == '\r' && fatal_output[190] == '\n');
+    player_ui_get_diagnostics(&state);
+    assert(state.fatal_uart_errors == 0U);
+
+    fail_console_write = true;
+    expected_fatal = true;
+    if (setjmp(fatal_return) == 0) {
+        player_ui_assert_at("fixture-ui.c", 456U);
+    }
+    expected_fatal = false;
+    fail_console_write = false;
+    assert(fatal_code == 9U && emergency_stops == 3U && emergency_consoles == 3U);
+    assert(console_write_calls == 3U);
+    assert(strcmp(fatal_output, "[ui-fatal] file=fixture-ui.c line=456\r\n") == 0);
+    player_ui_get_diagnostics(&state);
+    assert(state.fatal_uart_errors == 1U);
 }
 
 static lv_obj_t *find_label(lv_obj_t *object, const char *text, bool button_only)

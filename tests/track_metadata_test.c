@@ -17,14 +17,24 @@ static const uint8_t lrc[] = "[00:01.00]Music \xE4\xB8\xAD\xE6\x96\x87\n";
 static FATFS filesystem;
 static unsigned int handles;
 static size_t read_bytes;
+static bool open_error;
+static bool seek_error;
 static bool read_error;
+static uint32_t noted_fs_errors;
+static uint32_t last_noted_fs_error;
 
 TrackReadResult track_mount(void) { return TRACK_OK; }
 uint32_t track_last_error(void) { return 0; }
+void track_note_fs_error(uint32_t error)
+{
+    noted_fs_errors++;
+    last_noted_fs_error = error;
+}
 
 FRESULT f_open(FIL *file, const TCHAR *path, BYTE mode)
 {
     assert(mode == FA_READ);
+    if (open_error) return FR_DISK_ERR;
     memset(file, 0, sizeof *file);
     file->obj.fs = &filesystem;
     file->obj.sclust = wcsstr(path, L".lrc") != NULL ? 2 : 1;
@@ -50,6 +60,7 @@ FRESULT f_read(FIL *file, void *destination, UINT requested, UINT *actual)
 
 FRESULT f_lseek(FIL *file, FSIZE_t offset)
 {
+    if (seek_error) return FR_DISK_ERR;
     assert(offset <= file->obj.objsize);
     file->fptr = offset;
     return FR_OK;
@@ -130,10 +141,34 @@ int main(int argc, char **argv)
     fixture(METADATA_PICTURE_CAPACITY + 1U);
     metadata_load("0:/Music/demo.mp3", &metadata);
     assert(metadata.picture_result == METADATA_LIMIT && read_bytes < 1024 && handles == 0);
+    assert(noted_fs_errors == 0U);
+
     read_error = true;
+    noted_fs_errors = 0U;
+    last_noted_fs_error = 0U;
     metadata_load("0:/Music/demo.mp3", &metadata);
     assert(metadata.picture_result == METADATA_IO && metadata.lyrics_result == LYRICS_IO);
     assert(metadata.fs_error == FR_DISK_ERR && handles == 0);
+    assert(noted_fs_errors == 2U && last_noted_fs_error == FR_DISK_ERR);
+    read_error = false;
+
+    seek_error = true;
+    noted_fs_errors = 0U;
+    last_noted_fs_error = 0U;
+    metadata_load("0:/Music/demo.mp3", &metadata);
+    assert(metadata.picture_result == METADATA_IO && metadata.lyrics_result == LYRICS_IO);
+    assert(metadata.fs_error == FR_DISK_ERR && handles == 0);
+    assert(noted_fs_errors == 2U && last_noted_fs_error == FR_DISK_ERR);
+    seek_error = false;
+
+    open_error = true;
+    noted_fs_errors = 0U;
+    last_noted_fs_error = 0U;
+    metadata_load("0:/Music/demo.mp3", &metadata);
+    assert(metadata.picture_result == METADATA_IO && metadata.lyrics_result == LYRICS_IO);
+    assert(metadata.fs_error == FR_DISK_ERR && handles == 0);
+    assert(noted_fs_errors == 2U && last_noted_fs_error == FR_DISK_ERR);
+    open_error = false;
     assert(argc >= 1 && argc <= 3);
     if (argc >= 2) {
         FILE *file = NULL;

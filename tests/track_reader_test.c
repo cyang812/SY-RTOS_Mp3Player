@@ -224,6 +224,29 @@ static void persistent_mount_reused_until_disk_error_or_unmount(void)
     assert(track_open("third.mp3") == TRACK_OK);
     assert(mount_calls == 4);
     assert(track_close() == TRACK_OK);
+
+    track_note_fs_error(FR_NO_FILE);
+    track_note_fs_error(FR_NO_PATH);
+    assert(track_open("third.mp3") == TRACK_OK);
+    assert(mount_calls == 4);
+    assert(track_close() == TRACK_OK);
+
+    track_note_fs_error(FR_DISK_ERR);
+    assert(track_open("third.mp3") == TRACK_OK);
+    assert(mount_calls == 5);
+    assert(track_close() == TRACK_OK);
+
+    track_note_fs_error(FR_NOT_READY);
+    assert(track_mount() == TRACK_OK);
+    assert(mount_calls == 6);
+
+    track_note_fs_error(FR_INVALID_DRIVE);
+    assert(track_mount() == TRACK_OK);
+    assert(mount_calls == 7);
+
+    track_note_fs_error(FR_INT_ERR);
+    assert(track_mount() == TRACK_OK);
+    assert(mount_calls == 8);
 }
 
 int main(void)

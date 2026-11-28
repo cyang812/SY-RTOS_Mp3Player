@@ -22,13 +22,19 @@ static TCHAR native_path[PLAYER_PATH_CAPACITY];
 #error "The library requires Unicode long filenames."
 #endif
 
+void track_note_fs_error(uint32_t error)
+{
+    FRESULT fs_error = (FRESULT)error;
+    if (fs_error == FR_DISK_ERR || fs_error == FR_NOT_READY ||
+        fs_error == FR_INVALID_DRIVE || fs_error == FR_INT_ERR) {
+        mounted = false;
+    }
+}
+
 static TrackReadResult record_error(FRESULT error)
 {
     last_error = (uint32_t)error;
-    if (error == FR_DISK_ERR || error == FR_NOT_READY ||
-        error == FR_INVALID_DRIVE || error == FR_INT_ERR) {
-        mounted = false;
-    }
+    track_note_fs_error((uint32_t)error);
     if (error == FR_NOT_READY || error == FR_INVALID_DRIVE) {
         return TRACK_NO_MEDIA;
     }
