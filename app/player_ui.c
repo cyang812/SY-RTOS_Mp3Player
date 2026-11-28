@@ -36,7 +36,10 @@ static uint32_t cover_generation = UINT32_MAX;
 static uint32_t title_drawn_generation = UINT32_MAX;
 static uint32_t pending_from_generation;
 static uint32_t cover_ready_at;
+static uint32_t last_step_ms;
 static bool pending_switch;
+static bool decoding_cover;
+static bool cancel_cover_decode;
 static uint32_t advanced_generation;
 static const TrackMetadata *visuals;
 static char current_path[PLAYER_PATH_CAPACITY];
@@ -236,6 +239,9 @@ static void notify_result(PlayerControlResult result)
 
 static void clear_visuals(void)
 {
+    if (decoding_cover) {
+        cancel_cover_decode = true;
+    }
     lv_image_set_src(cover, NULL);
     lv_image_cache_drop(&cover_descriptor);
     if (cover_pixels != NULL) {
@@ -401,11 +407,102 @@ static void rescan_event(lv_event_t *event)
     }
 }
 
+static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLibrary *library)
+{
+    char status[180];
+    bool active;
+    uint64_t seconds = player->sample_rate != 0 ? player->consumed_frames / player->sample_rate : 0;
+    const char *state = pending_switch ? "Opening" :
+                        player->state == PLAYER_PLAYING ? "Playing" :
+                        player->state == PLAYER_PAUSED ? "Paused" :
+                        player->state == PLAYER_DRAINING ? "Finishing" :
+                        player->state == PLAYER_STARTING ? "Opening" :
+                        player->state == PLAYER_ERROR ? "Error" : "Stopped";
+    (void)snprintf(status, sizeof status, "%s | %02lu:%02lu", state,
+                   (unsigned long)(seconds / 60U), (unsigned long)(seconds % 60U));
+    if (notice[0] != '\0' && (int32_t)(notice_until - lv_tick_get()) > 0) {
+        set_text(playback_status, notice);
+    } else {
+        set_text(playback_status, status);
+    }
+    active = player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING ||
+             player->state == PLAYER_PAUSED;
+    enabled(rescan, !active && player->state != PLAYER_STARTING && !player->command_pending &&
+                    library->status != LIBRARY_SCANNING);
+    enabled(play_button, selected >= 0 && !player->command_pending &&
+                         player->state != PLAYER_STARTING);
+    enabled(stop_button, active && !player->command_pending);
+    enabled(previous_button, selected > 0);
+    enabled(next_button, selected >= 0 && (uint32_t)(selected + 1) < library->count);
+    set_button_text(play_button, player->state == PLAYER_PAUSED ? "Resume" :
+                                 active ? "Pause" : "Play");
+    (void)snprintf(status, sizeof status, "Vol %lu", (unsigned long)player->volume);
+    set_text(volume_text, status);
+    if (!lv_obj_has_state(volume_slider, LV_STATE_PRESSED)) {
+        lv_slider_set_value(volume_slider, (int32_t)player->volume, LV_ANIM_OFF);
+    }
+    if (visuals != NULL) {
+        if (visuals->lyrics_result == LYRICS_OK) {
+            int32_t line = lyrics_current(&visuals->lyrics, player->consumed_frames,
+                                          player->sample_rate);
+            set_text(lyric_label, line >= 0 ?
+                     visuals->lyrics.text + visuals->lyrics.lines[line].offset : "");
+        } else {
+            set_text(lyric_label, visuals->lyrics_result == LYRICS_EMPTY ?
+                     "No lyrics" : "Lyrics unavailable");
+        }
+    }
+}
+
+static bool artwork_yield(void *context)
+{
+    uint32_t now;
+    uint32_t elapsed;
+    (void)context;
+    if (cancel_cover_decode) {
+        return false;
+    }
+    now = os_time_ms();
+    elapsed = now - last_step_ms;
+    if (elapsed >= 16U) {
+        PlayerDiagnostics player;
+        PlayerLibrary library;
+        last_step_ms = now;
+        lv_tick_inc(elapsed);
+        (void)lv_timer_handler();
+        diagnostics.frames++;
+        if (cancel_cover_decode) {
+            return false;
+        }
+        player_get_diagnostics(&player);
+        if (player.generation != cover_generation) {
+            cancel_cover_decode = true;
+            return false;
+        }
+        player_get_library(&library);
+        refresh_live_status(&player, &library);
+    }
+    return true;
+}
+
 static void bind_cover(uint32_t generation, const TrackMetadata *metadata)
 {
+    lv_draw_buf_t *decoded;
+    uint32_t error = 0;
     cover_generation = generation;
     diagnostics.image_error = 0;
-    cover_pixels = ui_artwork_decode(metadata, &diagnostics.image_error);
+    decoding_cover = true;
+    cancel_cover_decode = false;
+    decoded = ui_artwork_decode(metadata, &error, artwork_yield, NULL);
+    decoding_cover = false;
+    if (cancel_cover_decode) {
+        if (decoded != NULL) {
+            lv_draw_buf_destroy(decoded);
+        }
+        return;
+    }
+    diagnostics.image_error = error;
+    cover_pixels = decoded;
     if (cover_pixels != NULL) {
         memset(&cover_descriptor, 0, sizeof cover_descriptor);
         cover_descriptor.header = cover_pixels->header;
@@ -429,7 +526,7 @@ static void update(void)
     PlayerLibrary library;
     const TrackMetadata *metadata;
     char status[180];
-    bool active;
+    bool should_decode_cover = false;
     player_get_diagnostics(&player);
     player_get_library(&library);
     if (pending_switch && !player.command_pending &&
@@ -489,48 +586,15 @@ static void update(void)
             title_drawn_generation == player.generation &&
             player.state != PLAYER_STARTING &&
             (int32_t)(lv_tick_get() - cover_ready_at) >= 0) {
-            bind_cover(player.generation, metadata);
+            should_decode_cover = true;
         }
     }
-    {
-        uint64_t seconds = player.sample_rate != 0 ? player.consumed_frames / player.sample_rate : 0;
-        const char *state = pending_switch ? "Opening" :
-                            player.state == PLAYER_PLAYING ? "Playing" :
-                            player.state == PLAYER_PAUSED ? "Paused" :
-                            player.state == PLAYER_DRAINING ? "Finishing" :
-                            player.state == PLAYER_STARTING ? "Opening" :
-                            player.state == PLAYER_ERROR ? "Error" : "Stopped";
-        (void)snprintf(status, sizeof status, "%s | %02lu:%02lu", state,
-                       (unsigned long)(seconds / 60U), (unsigned long)(seconds % 60U));
-        if (notice[0] != '\0' && (int32_t)(notice_until - lv_tick_get()) > 0) {
-            set_text(playback_status, notice);
-        } else {
-            set_text(playback_status, status);
-        }
-    }
-    active = player.state == PLAYER_PLAYING || player.state == PLAYER_DRAINING || player.state == PLAYER_PAUSED;
-    enabled(rescan, !active && player.state != PLAYER_STARTING && !player.command_pending &&
-                    library.status != LIBRARY_SCANNING);
-    enabled(play_button, selected >= 0 && !player.command_pending && player.state != PLAYER_STARTING);
-    enabled(stop_button, active && !player.command_pending);
-    enabled(previous_button, selected > 0);
-    enabled(next_button, selected >= 0 && (uint32_t)(selected + 1) < library.count);
-    set_button_text(play_button, player.state == PLAYER_PAUSED ? "Resume" : active ? "Pause" : "Play");
-    (void)snprintf(status, sizeof status, "Vol %lu", (unsigned long)player.volume);
-    set_text(volume_text, status);
-    if (!lv_obj_has_state(volume_slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(volume_slider, (int32_t)player.volume, LV_ANIM_OFF);
-    }
-    if (visuals != NULL) {
-        if (visuals->lyrics_result == LYRICS_OK) {
-            int32_t line = lyrics_current(&visuals->lyrics, player.consumed_frames, player.sample_rate);
-            set_text(lyric_label, line >= 0 ? visuals->lyrics.text + visuals->lyrics.lines[line].offset : "");
-        } else {
-            set_text(lyric_label, visuals->lyrics_result == LYRICS_EMPTY ? "No lyrics" : "Lyrics unavailable");
-        }
-    }
+    refresh_live_status(&player, &library);
     if (!pending_switch && !player.command_pending && selected >= 0) {
         title_drawn_generation = player.generation;
+    }
+    if (should_decode_cover) {
+        bind_cover(player.generation, metadata);
     }
 }
 
@@ -617,6 +681,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
 void player_ui_step(uint32_t elapsed_ms)
 {
     assert(initialized);
+    last_step_ms = os_time_ms();
     lv_tick_inc(elapsed_ms);
     (void)lv_timer_handler();
     update();
@@ -639,8 +704,8 @@ void player_ui_task(void *argument)
         uint32_t now = os_time_ms();
         uint32_t frame_ms;
         player_ui_step(now - previous);
-        previous = now;
-        frame_ms = os_time_ms() - now;
+        previous = last_step_ms;
+        frame_ms = os_time_ms() - last_step_ms;
         os_delay_ms(frame_ms < 16U ? 16U - frame_ms : 2U);
     }
 }

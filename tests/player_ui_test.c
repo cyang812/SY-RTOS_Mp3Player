@@ -23,6 +23,18 @@ static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
 static uint32_t max_flush_rows;
 static bool simulate_pending_switch;
+static uint32_t simulated_os_ms;
+static uint32_t os_tick_step_on_read;
+static uint32_t auto_release_reads;
+static uint32_t test_yield_calls;
+static uint32_t test_cancel_at;
+
+static bool count_artwork_yield(void *context)
+{
+    uint32_t *counter = context;
+    (*counter)++;
+    return test_cancel_at == 0U || *counter < test_cancel_at;
+}
 static jmp_buf fatal_return;
 static bool expected_fatal;
 static uint32_t fatal_code;
@@ -108,7 +120,15 @@ bool display_touch(DisplayTouch *touch)
 }
 void display_get_diagnostics(DisplayDiagnostics *snapshot) { memset(snapshot, 0, sizeof *snapshot); }
 const uint8_t *display_font_memory(size_t *capacity) { *capacity = 0; return NULL; }
-uint32_t os_time_ms(void) { return 0; }
+uint32_t os_time_ms(void)
+{
+    uint32_t current = simulated_os_ms;
+    simulated_os_ms += os_tick_step_on_read;
+    if (auto_release_reads != 0U && --auto_release_reads == 0U) {
+        input.pressed = false;
+    }
+    return current;
+}
 void os_delay_ms(uint32_t milliseconds) { (void)milliseconds; }
 void audio_out_emergency_stop(void) { emergency_stops++; }
 void console_enter_emergency(void)
@@ -351,12 +371,12 @@ int main(int argc, char **argv)
         metadata.picture_height = 2;
         metadata.picture_bytes = sizeof test_cover_png;
         memcpy(metadata.picture, test_cover_png, sizeof test_cover_png);
-        image = ui_artwork_decode(&metadata, &error);
+        image = ui_artwork_decode(&metadata, &error, NULL, NULL);
         assert(image != NULL && error == 0 && image->header.w == 2 && image->header.h == 2);
         assert(image->data[0] == 0 && image->data[1] == 0 && image->data[2] == 255 && image->data[3] == 255);
         lv_draw_buf_destroy(image);
         metadata.picture[45] ^= 1;
-        image = ui_artwork_decode(&metadata, &error);
+        image = ui_artwork_decode(&metadata, &error, NULL, NULL);
         assert(image == NULL && error != 0);
 
         {
@@ -377,8 +397,10 @@ int main(int argc, char **argv)
                            min_insize[index] - metadata.picture_bytes);
                     metadata.picture_bytes = min_insize[index];
                 }
-                image = ui_artwork_decode(&metadata, &error);
-                assert(image != NULL && error == 0 &&
+                test_yield_calls = 0U;
+                test_cancel_at = 0U;
+                image = ui_artwork_decode(&metadata, &error, count_artwork_yield, &test_yield_calls);
+                assert(image != NULL && error == 0 && test_yield_calls >= 5U &&
                        image->header.w == png_dims[index][2] &&
                        image->header.h == png_dims[index][3]);
                 assert(image->data[0] == 0 && image->data[1] == 0 &&
@@ -391,6 +413,12 @@ int main(int argc, char **argv)
                 }
                 lv_draw_buf_destroy(image);
             }
+            /* Mid-PNG cancellation aborts cleanly with error == 0 and no leak. */
+            test_yield_calls = 0U;
+            test_cancel_at = 3U;
+            image = ui_artwork_decode(&metadata, &error, count_artwork_yield, &test_yield_calls);
+            assert(image == NULL && error == 0U && test_yield_calls == 3U);
+            test_cancel_at = 0U;
         }
 
         metadata.picture_format = METADATA_JPEG;
@@ -398,7 +426,7 @@ int main(int argc, char **argv)
         metadata.picture_height = 8;
         metadata.picture_bytes = sizeof test_cover_jpeg;
         memcpy(metadata.picture, test_cover_jpeg, sizeof test_cover_jpeg);
-        image = ui_artwork_decode(&metadata, &error);
+        image = ui_artwork_decode(&metadata, &error, NULL, NULL);
         assert(image != NULL && error == 0 && image->header.w == 8 && image->header.h == 8);
         assert(image->data[0] <= 2 && image->data[1] <= 2 &&
                image->data[2] >= 250 && image->data[3] == 255);
@@ -406,7 +434,7 @@ int main(int argc, char **argv)
                image->data[7U * image->header.stride + 7U * 4U + 3U] == 255);
         lv_draw_buf_destroy(image);
         metadata.picture_bytes = sizeof test_cover_jpeg - 3U;
-        image = ui_artwork_decode(&metadata, &error);
+        image = ui_artwork_decode(&metadata, &error, NULL, NULL);
         assert(image == NULL && error != 0);
 
         {
@@ -419,8 +447,10 @@ int main(int argc, char **argv)
                 metadata.picture_bytes = (uint32_t)test_cover_jpeg_tiled(
                     metadata.picture, sizeof metadata.picture,
                     metadata.picture_width, metadata.picture_height);
-                image = ui_artwork_decode(&metadata, &error);
-                assert(image != NULL && error == 0 &&
+                test_yield_calls = 0U;
+                test_cancel_at = 0U;
+                image = ui_artwork_decode(&metadata, &error, count_artwork_yield, &test_yield_calls);
+                assert(image != NULL && error == 0 && test_yield_calls >= 5U &&
                        image->header.w == dimensions[index][2] && image->header.h == dimensions[index][3]);
                 assert(image->data[0] <= 2 && image->data[1] <= 2 &&
                        image->data[2] >= 250 && image->data[3] == 255);
@@ -431,6 +461,12 @@ int main(int argc, char **argv)
                 }
                 lv_draw_buf_destroy(image);
             }
+            /* Mid-JPEG cancellation aborts cleanly with error == 0. */
+            test_yield_calls = 0U;
+            test_cancel_at = 3U;
+            image = ui_artwork_decode(&metadata, &error, count_artwork_yield, &test_yield_calls);
+            assert(image == NULL && error == 0U && test_yield_calls == 3U);
+            test_cancel_at = 0U;
         }
         metadata.picture_width = 640;
         metadata.picture_height = 640;
@@ -495,11 +531,45 @@ int main(int argc, char **argv)
         player.command_pending = false;
         player.generation++;
         player.state = PLAYER_PLAYING;
-        advance(3);
-        player_ui_get_diagnostics(&diagnostics);
-        assert(diagnostics.image_error == 0U);
-        click("Previous");
-        click("Previous");
+        {
+            uint32_t frames_before;
+            lv_obj_t *prev_target;
+            lv_area_t prev_area;
+            player_ui_get_diagnostics(&diagnostics);
+            frames_before = diagnostics.frames;
+            os_tick_step_on_read = 5U;
+            advance(3);
+            os_tick_step_on_read = 0U;
+            player_ui_get_diagnostics(&diagnostics);
+            /* Cover decode yields every >=16 ms to pump extra UI scroll frames mid-decode. */
+            assert(diagnostics.image_error == 0U && diagnostics.frames > frames_before + 3U);
+
+            /* Clicking Previous mid-cover-decode cancels cleanly without Cover error. */
+            simulate_pending_switch = true;
+            click("Previous");
+            assert(strcmp(selected_path, paths[1]) == 0);
+            simulate_pending_switch = false;
+            player.command_pending = false;
+            player.generation++;
+            player.state = PLAYER_PLAYING;
+            prev_target = find_label(lv_screen_active(), "Previous", true);
+            assert(prev_target != NULL);
+            lv_obj_get_coords(lv_obj_get_parent(prev_target), &prev_area);
+            input.x = (uint16_t)((prev_area.x1 + prev_area.x2) / 2);
+            input.y = (uint16_t)((prev_area.y1 + prev_area.y2) / 2);
+            input.pressed = true;
+            player_ui_step(50); /* Draws title for generation and presses Previous. */
+            os_tick_step_on_read = 5U;
+            auto_release_reads = 4U; /* Releases Previous inside artwork_yield -> lv_timer_handler(). */
+            player_ui_step(50);
+            os_tick_step_on_read = 0U;
+            auto_release_reads = 0U;
+            input.pressed = false;
+            assert(strcmp(selected_path, paths[0]) == 0);
+            player_ui_get_diagnostics(&diagnostics);
+            assert(diagnostics.image_error == 0U && label(lv_screen_active(), "Cover error") == NULL);
+            advance(3);
+        }
         assert(strcmp(selected_path, paths[0]) == 0);
     }
     click("Next");

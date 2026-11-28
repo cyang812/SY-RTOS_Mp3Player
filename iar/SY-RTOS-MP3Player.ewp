@@ -207,7 +207,21 @@
   <group>
     <name>Player UI and metadata</name>
     <file><name>$PROJ_DIR$\..\app\player_ui.c</name></file>
-    <file><name>$PROJ_DIR$\..\app\ui_artwork.c</name></file>
+    <file>
+      <name>$PROJ_DIR$\..\app\ui_artwork.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
     <file><name>$PROJ_DIR$\..\middleware\text_encoding.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\filesystem_path.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\library.c</name></file>
@@ -435,7 +449,21 @@
     <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\gif\lv_gif.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\libjpeg_turbo\lv_libjpeg_turbo.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\libpng\lv_libpng.c</name></file>
-    <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\lodepng\lodepng.c</name></file>
+    <file>
+      <name>$PROJ_DIR$\..\third_party\lvgl\src\libs\lodepng\lodepng.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
     <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\lodepng\lv_lodepng.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\lz4\lz4.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\qrcode\lv_qrcode.c</name></file>

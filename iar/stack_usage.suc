@@ -69,3 +69,4 @@ possible calls jd_mcu_output : jpeg_output [ui_artwork.o];
 /* PNG decoding places IDAT high via png_zlib; inflate uses built-in tables. */
 possible calls zlib_decompress [lodepng.o] : png_zlib [ui_artwork.o];
 possible calls inflatev [lodepng.o] : ;
+possible calls check_yield [ui_artwork.o] : artwork_yield [player_ui.o];
