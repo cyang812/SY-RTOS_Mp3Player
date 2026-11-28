@@ -11,6 +11,7 @@ static FILINFO entry;
 static char name[PLAYER_PATH_CAPACITY];
 static char path[PLAYER_PATH_CAPACITY];
 static char sort_path[PLAYER_PATH_CAPACITY];
+static uint16_t order[LIBRARY_MAX_TRACKS];
 
 static unsigned char fold(unsigned char character)
 {
@@ -147,16 +148,38 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
             index->status = LIBRARY_ERROR;
         }
     }
+    if (index->count != 0) {
+        order[0] = 0;
+    }
     for (row = 1; row < index->count; ++row) {
         uint32_t position = row;
-        memcpy(sort_path, index->paths[row], sizeof sort_path);
-        while (position != 0 && compare_paths(index->paths[position - 1U], sort_path) > 0) {
-            memcpy(index->paths[position], index->paths[position - 1U], sizeof sort_path);
+        uint16_t key_index = (uint16_t)row;
+        while (position != 0 &&
+               compare_paths(index->paths[order[position - 1U]], index->paths[key_index]) > 0) {
+            order[position] = order[position - 1U];
             position--;
         }
-        memcpy(index->paths[position], sort_path, sizeof sort_path);
+        order[position] = key_index;
         if (yield != NULL) {
             yield(context);
+        }
+    }
+    for (row = 0; row < index->count; ++row) {
+        uint32_t current;
+        if (order[row] == (uint16_t)row) {
+            continue;
+        }
+        memcpy(sort_path, index->paths[row], sizeof sort_path);
+        current = row;
+        for (;;) {
+            uint32_t source = order[current];
+            order[current] = (uint16_t)current;
+            if (source == row) {
+                memcpy(index->paths[current], sort_path, sizeof sort_path);
+                break;
+            }
+            memcpy(index->paths[current], index->paths[source], sizeof sort_path);
+            current = source;
         }
     }
     if (index->status == LIBRARY_SCANNING) {

@@ -74,6 +74,7 @@ static uint32_t refills_at_failure;
 static uint32_t stop_sequence;
 static uint32_t committed;
 static uint32_t ticks;
+static uint32_t delay_1ms_calls;
 static uint32_t played[32];
 static size_t played_count;
 static int16_t halves[2];
@@ -130,6 +131,9 @@ void os_delay_ms(uint32_t delay)
     OsEventFlags timer;
     uint32_t matched;
     assert(current_task >= 0 && current_task < 2 && !mutex_locked && !in_isr);
+    if (delay == 1U) {
+        delay_1ms_calls++;
+    }
     assert(os_event_init(&timer, 0) == OS_SUCCESS);
     assert(os_event_wait(&timer, 1U, OS_EVENT_ANY, true, delay, &matched) == OS_TIMEOUT);
 }
@@ -279,6 +283,21 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
 {
     assert(current_task == 1 && strcmp(root, "0:") == 0 && !mutex_locked);
     memset(index, 0, sizeof *index);
+    if (control_scenario == 9) {
+        uint32_t step;
+        assert(yield != NULL);
+        for (step = 1U; step <= 33U; ++step) {
+            PlayerLibrary snapshot;
+            index->count = step;
+            player_get_library(&snapshot);
+            assert(snapshot.status == LIBRARY_SCANNING && snapshot.count == step - 1U);
+            yield(context);
+            player_get_library(&snapshot);
+            assert(snapshot.status == LIBRARY_SCANNING && snapshot.count == step);
+        }
+        index->status = LIBRARY_READY;
+        return index->status;
+    }
     index->status = LIBRARY_READY;
     index->count = 1;
     memcpy(index->paths[0], "demo.mp3", 9);
@@ -583,6 +602,8 @@ static void scenario(const char *name)
         control_scenario = 3;
     } else if (strcmp(name, "library") == 0) {
         control_scenario = 4;
+    } else if (strcmp(name, "scan-throttle") == 0) {
+        control_scenario = 9;
     } else if (strcmp(name, "stop-replay") == 0) {
         control_scenario = 5;
     } else if (strcmp(name, "switch-active") == 0) {
@@ -633,8 +654,8 @@ static void scenario(const char *name)
         file_length = 4094 + 2 * bytes;
     }
 #endif
-    assert(player_init(control_scenario == 4 ? NULL : "demo.mp3"));
-    if (control_scenario == 4) {
+    assert(player_init(control_scenario == 4 || control_scenario == 9 ? NULL : "demo.mp3"));
+    if (control_scenario == 4 || control_scenario == 9) {
         assert(player_scan_library() == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_BUSY);
     }
@@ -645,7 +666,17 @@ static void scenario(const char *name)
         assert(diagnostics.state == PLAYER_STOPPED && !led);
         assert(diagnostics.first_error.code == PLAYER_ERROR_NONE && diagnostics.underruns == 0);
         assert(!diagnostics.command_pending);
-        if (control_scenario == 8) {
+        if (control_scenario == 9) {
+            PlayerLibrary library;
+            player_get_library(&library);
+            if (delay_1ms_calls != 2U) {
+                fprintf(stderr, "Expected 2 scan os_delay_ms(1U) calls, got %u\n",
+                        (unsigned int)delay_1ms_calls);
+            }
+            assert(delay_1ms_calls == 2U && ticks == 2U);
+            assert(library.status == LIBRARY_READY && library.count == 33U);
+            assert(starts == 0 && stops == 0 && played_count == 0);
+        } else if (control_scenario == 8) {
             assert(replay_requested && metadata_calls == 2 && starts == 1 && stops == 1 && played_count == 3);
             assert(diagnostics.generation == 2 && diagnostics.previous_error.code == PLAYER_ERROR_STORAGE);
         } else if (control_scenario == 5 || control_scenario == 6) {
@@ -741,7 +772,8 @@ int main(int argc, char **argv)
         "normal", "short-read", "single-frame", "empty", "missing", "read-error",
         "truncated", "missed-dma", "decoder-error", "stop-error", "notify-error",
         "hardware-error", "bad-tag", "start-error", "init-read-error",
-        "pause-resume", "replay", "volume", "library", "stop-replay", "switch-active", "stop-paused",
+        "pause-resume", "replay", "volume", "library", "scan-throttle",
+        "stop-replay", "switch-active", "stop-paused",
         "metadata-timeout-replay"
 #endif
     };

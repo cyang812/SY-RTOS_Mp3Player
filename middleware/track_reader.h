@@ -15,6 +15,7 @@ typedef enum {
 
 /* Reader-task only. Close after failed opens too; close is idempotent. */
 TrackReadResult track_mount(void);
+TrackReadResult track_unmount(void);
 TrackReadResult track_open(const char *path);
 TrackReadResult track_read(uint8_t *dst, size_t capacity, size_t *count);
 TrackReadResult track_close(void);

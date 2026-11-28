@@ -11,7 +11,15 @@ static LibraryIndex library;
 static unsigned int handles;
 static bool fail_read;
 static bool many_files;
+static bool reverse_max_tracks;
+static bool case_ties;
 static bool empty;
+
+static void count_yields(void *context)
+{
+    uint32_t *counter = context;
+    (*counter)++;
+}
 
 TrackReadResult track_mount(void)
 {
@@ -55,6 +63,18 @@ FRESULT f_readdir(DIR *directory, FILINFO *info)
         if (row < LIBRARY_MAX_TRACKS + 1) {
             assert(swprintf_s(info->fname, _countof(info->fname), L"track%u.mp3", row) > 0);
         }
+    } else if (reverse_max_tracks) {
+        if (row < LIBRARY_MAX_TRACKS) {
+            assert(swprintf_s(info->fname, _countof(info->fname), L"track_%03u.mp3",
+                              (unsigned int)(LIBRARY_MAX_TRACKS - 1U - row)) > 0);
+        }
+    } else if (case_ties) {
+        static const TCHAR * const ties[] = {
+            L"c.mp3", L"Track.mp3", L"a.mp3", L"track.MP3", L"b.mp3"
+        };
+        if (row < _countof(ties)) {
+            assert(wcscpy_s(info->fname, _countof(info->fname), ties[row]) == 0);
+        }
     } else if (directory->obj.sclust == 0 && row < 4) {
         assert(wcscpy_s(info->fname, _countof(info->fname), root[row]) == 0);
         info->fattrib = row == 2 ? AM_DIR : 0;
@@ -93,6 +113,33 @@ int main(void)
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_LIMIT);
     assert(library.count == LIBRARY_MAX_TRACKS && handles == 0);
     many_files = false;
+    reverse_max_tracks = true;
+    {
+        uint32_t yields = 0;
+        uint32_t index;
+        assert(library_scan(&library, "0:", count_yields, &yields) == LIBRARY_READY);
+        assert(library.count == LIBRARY_MAX_TRACKS && handles == 0);
+        assert(yields == 2U * LIBRARY_MAX_TRACKS - 1U);
+        for (index = 0; index < LIBRARY_MAX_TRACKS; ++index) {
+            char expected[32];
+            assert(snprintf(expected, sizeof expected, "0:/track_%03u.mp3",
+                            (unsigned int)index) > 0);
+            assert(strcmp(library.paths[index], expected) == 0);
+        }
+    }
+    reverse_max_tracks = false;
+    case_ties = true;
+    {
+        uint32_t yields = 0;
+        assert(library_scan(&library, "0:", count_yields, &yields) == LIBRARY_READY);
+        assert(library.count == 5U && handles == 0 && yields == 9U);
+        assert(strcmp(library.paths[0], "0:/a.mp3") == 0);
+        assert(strcmp(library.paths[1], "0:/b.mp3") == 0);
+        assert(strcmp(library.paths[2], "0:/c.mp3") == 0);
+        assert(strcmp(library.paths[3], "0:/Track.mp3") == 0);
+        assert(strcmp(library.paths[4], "0:/track.MP3") == 0);
+    }
+    case_ties = false;
     empty = true;
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_EMPTY);
     assert(library.count == 0 && handles == 0);

@@ -8,6 +8,8 @@
 #include "track_reader.h"
 
 static FATFS *mounted;
+static uint32_t mount_calls;
+static uint32_t unmount_calls;
 static const uint8_t *contents;
 static size_t length;
 static UINT max_read;
@@ -30,12 +32,26 @@ static void fixture(const uint8_t *data, size_t size)
     read_result = FR_OK;
     seek_result = FR_OK;
     close_result = FR_OK;
+    expect_chinese_path = false;
+    assert(track_unmount() == TRACK_OK);
+    mount_calls = 0;
+    unmount_calls = 0;
 }
 
 FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE option)
 {
-    assert(path[0] == '0' && path[1] == ':' && path[2] == 0 && option == 1);
-    mounted = fs;
+    assert(path != NULL && path[0] == '0' && path[1] == ':' && path[2] == 0);
+    if (fs == NULL) {
+        assert(option == 0);
+        unmount_calls++;
+        mounted = NULL;
+        return mount_result;
+    }
+    assert(option == 1);
+    mount_calls++;
+    if (mount_result == FR_OK) {
+        mounted = fs;
+    }
     return mount_result;
 }
 
@@ -158,11 +174,64 @@ static void failures_are_not_eof(void)
     assert(track_close() == TRACK_OK);
 }
 
+static void persistent_mount_reused_until_disk_error_or_unmount(void)
+{
+    const uint8_t file[] = {0xFF, 0xFB, 0x90, 0};
+    uint8_t output[8];
+    size_t count = 99;
+
+    fixture(file, sizeof file);
+    assert(track_open("first.mp3") == TRACK_OK);
+    assert(track_close() == TRACK_OK);
+    assert(track_open("second.mp3") == TRACK_OK);
+    assert(track_close() == TRACK_OK);
+    assert(mount_calls == 1 && unmount_calls == 0);
+    assert(track_mount() == TRACK_OK);
+    assert(mount_calls == 1 && unmount_calls == 0);
+
+    assert(track_open("second.mp3") == TRACK_OK);
+    assert(track_mount() == TRACK_IO_ERROR && track_last_error() == FR_LOCKED);
+    assert(track_unmount() == TRACK_IO_ERROR && track_last_error() == FR_LOCKED);
+    assert(mount_calls == 1 && unmount_calls == 0);
+
+    read_result = FR_DISK_ERR;
+    assert(track_read(output, sizeof output, &count) == TRACK_IO_ERROR);
+    assert(count == 0 && track_last_error() == FR_DISK_ERR);
+    read_result = FR_OK;
+    assert(track_close() == TRACK_OK);
+    assert(track_open("second.mp3") == TRACK_OK);
+    assert(mount_calls == 2 && unmount_calls == 0);
+    assert(track_close() == TRACK_OK);
+
+    assert(track_unmount() == TRACK_OK);
+    assert(unmount_calls == 1);
+    assert(track_unmount() == TRACK_OK);
+    assert(unmount_calls == 1);
+    assert(track_open("third.mp3") == TRACK_OK);
+    assert(mount_calls == 3 && unmount_calls == 1);
+    assert(track_close() == TRACK_OK);
+
+    open_result = FR_NO_FILE;
+    assert(track_open("missing.mp3") == TRACK_NOT_FOUND);
+    open_result = FR_OK;
+    assert(track_open("third.mp3") == TRACK_OK);
+    assert(mount_calls == 3);
+    assert(track_close() == TRACK_OK);
+
+    open_result = FR_INT_ERR;
+    assert(track_open("corrupt.mp3") == TRACK_IO_ERROR);
+    open_result = FR_OK;
+    assert(track_open("third.mp3") == TRACK_OK);
+    assert(mount_calls == 4);
+    assert(track_close() == TRACK_OK);
+}
+
 int main(void)
 {
     large_artwork_is_skipped_not_buffered();
     short_reads_preserve_the_untagged_prefix();
     failures_are_not_eof();
+    persistent_mount_reused_until_disk_error_or_unmount();
     {
         const uint8_t data[] = {0xFF, 0xFB, 0x90, 0};
         fixture(data, sizeof data);

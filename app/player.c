@@ -309,11 +309,13 @@ const TrackMetadata *player_get_metadata(void)
 
 static void scan_progress(void *context)
 {
-    (void)context;
+    uint32_t *steps = context;
     lock_shared();
     library_snapshot.count = library_index.count;
     unlock_shared();
-    os_delay_ms(1U);
+    if (steps != NULL && (++(*steps) & 15U) == 0U) {
+        os_delay_ms(1U);
+    }
 }
 
 static void reader_failed(PlayerSource source, uint32_t detail)
@@ -420,7 +422,8 @@ void player_reader_task(void *argument)
         scan_pending = false;
         unlock_shared();
         if (scan) {
-            (void)library_scan(&library_index, "0:", scan_progress, NULL);
+            uint32_t scan_steps = 0;
+            (void)library_scan(&library_index, "0:", scan_progress, &scan_steps);
             lock_shared();
             library_snapshot.status = library_index.status;
             library_snapshot.count = library_index.count;
