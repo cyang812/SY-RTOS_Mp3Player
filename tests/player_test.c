@@ -78,6 +78,7 @@ static uint32_t volume;
 static bool terminal_command_sent;
 static uint32_t metadata_calls;
 static bool metadata_waiting;
+static bool metadata_saw_audio_running;
 static uint32_t starts;
 static uint32_t stops;
 static uint32_t refills;
@@ -346,6 +347,9 @@ void metadata_load(const char *path, TrackMetadata *metadata)
 {
     assert(current_task == 1 && path != NULL && !mutex_locked);
     metadata_calls++;
+    if (audio_running) {
+        metadata_saw_audio_running = true;
+    }
     if (control_scenario == 8 && metadata_calls == 1) {
         metadata_waiting = true;
         os_delay_ms(10001U);
@@ -371,10 +375,11 @@ Mp3Result mp3_reset(void)
 Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
                      size_t capacity, Mp3PcmInfo *info)
 {
+    size_t frame_bytes = control_scenario == 11 ? 3072U : 4U;
     size_t index;
     assert(current_task == 0 && !mutex_locked && capacity >= 2304);
     memset(info, 0, sizeof *info);
-    if (*left < 4) {
+    if (*left < frame_bytes) {
         return MP3_NEED_INPUT;
     }
     if (fail_decode) {
@@ -384,8 +389,8 @@ Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
         injected = true;
         pump_dma();
     }
-    *input += 4;
-    *left -= 4;
+    *input += frame_bytes;
+    *left -= frame_bytes;
     frame_number++;
     for (index = 0; index < 2304; ++index) {
         pcm[index] = (int16_t)frame_number;
@@ -675,6 +680,9 @@ static void scenario(const char *name)
         control_scenario = 7;
     } else if (strcmp(name, "metadata-timeout-replay") == 0) {
         control_scenario = 8;
+    } else if (strcmp(name, "audio-before-metadata") == 0) {
+        control_scenario = 11;
+        file_length = 3U * 3072U;
     } else if (strcmp(name, "short-read") == 0) {
         read_chunk = 2;
     } else if (strcmp(name, "single-frame") == 0) {
@@ -717,7 +725,14 @@ static void scenario(const char *name)
         file_length = 4094 + 2 * bytes;
     }
 #endif
-    assert(player_init(control_scenario == 4 || control_scenario == 9 ? NULL : "demo.mp3"));
+    if (strcmp(name, "audio-before-metadata") == 0) {
+        /* Rapid PLAY supersedes pending PLAY before scheduler starts, then audio starts before metadata_load. */
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_PLAY, "skipped.mp3", 0) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_OK);
+    } else {
+        assert(player_init(control_scenario == 4 || control_scenario == 9 ? NULL : "demo.mp3"));
+    }
     if (control_scenario == 4 || control_scenario == 9) {
         assert(player_scan_library() == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_BUSY);
@@ -763,6 +778,9 @@ static void scenario(const char *name)
         } else if (control_scenario == 8) {
             assert(replay_requested && metadata_calls == 2 && starts == 1 && stops == 1 && played_count == 3);
             assert(diagnostics.generation == 2 && diagnostics.previous_error.code == PLAYER_ERROR_STORAGE);
+        } else if (control_scenario == 11) {
+            assert(metadata_saw_audio_running && metadata_calls == 1U);
+            assert(starts == 1U && stops == 1U && diagnostics.first_error.code == PLAYER_ERROR_NONE);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -863,7 +881,7 @@ int main(int argc, char **argv)
         "hardware-error", "bad-tag", "start-error", "init-read-error",
         "pause-resume", "replay", "volume", "library", "scan-throttle",
         "rescan-recovery", "stop-replay", "switch-active", "stop-paused",
-        "metadata-timeout-replay"
+        "metadata-timeout-replay", "audio-before-metadata"
 #endif
     };
     size_t index;

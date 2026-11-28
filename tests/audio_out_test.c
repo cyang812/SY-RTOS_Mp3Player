@@ -26,6 +26,8 @@ static bool fail_mute;
 static bool dma_buffer_coherent = true;
 static uint32_t coherency_checks;
 static uint32_t dma_starts;
+static uint32_t codec_resets;
+static uint32_t codec_delay_ms_total;
 static const int16_t pcm[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS] = {0};
 
 bool board_dma_buffer_coherent(const void *buffer, size_t size)
@@ -64,6 +66,7 @@ bool control_bus_write(uint16_t address, uint16_t reg, ControlBusRegister width,
         return false;
     }
     if (reg == 0) {
+        codec_resets++;
         memset(codec_registers, 0, sizeof codec_registers);
     } else {
         codec_registers[reg] = value;
@@ -79,7 +82,7 @@ void control_bus_get_diagnostics(ControlBusDiagnostics *out)
 
 void os_delay_ms(uint32_t delay)
 {
-    (void)delay;
+    codec_delay_ms_total += delay;
 }
 
 void board_fail_stop(uint32_t code)
@@ -214,22 +217,32 @@ int main(void)
 
     dma_buffer_coherent = true;
     prepare_track(44100U);
-    assert(coherency_checks == 2U);
-    assert(audio_out_start() == AUDIO_OUT_OK);
-    assert(audio_out_volume(0U) == AUDIO_OUT_OK);
-    assert(audio_out_stop() == AUDIO_OUT_OK);
+    assert(coherency_checks == 2U && codec_resets == 1U);
+    {
+        uint32_t cold_init_delay = codec_delay_ms_total;
+        assert(cold_init_delay >= 300U);
+        assert(audio_out_start() == AUDIO_OUT_OK);
+        assert(audio_out_volume(0U) == AUDIO_OUT_OK);
+        assert(audio_out_stop() == AUDIO_OUT_OK);
 
-    expected_muted = true;
-    prepare_track(48000U);
-    assert(audio_out_start() == AUDIO_OUT_OK);
-    assert(audio_out_stop() == AUDIO_OUT_OK);
-    prepare_track(44100U);
-    assert(audio_out_start() == AUDIO_OUT_OK);
-    assert(audio_out_stop() == AUDIO_OUT_OK);
+        expected_muted = true;
+        codec_delay_ms_total = 0U;
+        prepare_track(48000U);
+        assert(codec_resets == 1U && codec_delay_ms_total == 0U);
+        assert(audio_out_start() == AUDIO_OUT_OK);
+        assert(audio_out_stop() == AUDIO_OUT_OK);
+        codec_delay_ms_total = 0U;
+        prepare_track(44100U);
+        assert(codec_resets == 1U && codec_delay_ms_total == 0U);
+        assert(audio_out_start() == AUDIO_OUT_OK);
+        assert(audio_out_stop() == AUDIO_OUT_OK);
+    }
 
     assert(audio_out_volume(25U) == AUDIO_OUT_OK);
     expected_muted = false;
+    codec_delay_ms_total = 0U;
     prepare_track(48000U);
+    assert(codec_resets == 1U && codec_delay_ms_total == 0U);
     assert(audio_out_start() == AUDIO_OUT_OK);
     assert(audio_out_stop() == AUDIO_OUT_OK);
     assert(dma_starts == 4U);
@@ -242,6 +255,11 @@ int main(void)
     assert(dma_starts == 4U && diagnostics.last_result == AUDIO_OUT_HW_ERROR);
     assert((diagnostics.error_flags & AUDIO_OUT_ERROR_IO) != 0U);
     assert(diagnostics.i2c_status == HAL_TIMEOUT && diagnostics.i2c_error == 5U);
+
+    fail_mute = false;
+    expected_muted = true;
+    prepare_track(44100U);
+    assert(codec_resets == 2U);
     puts("PASS: actual WM8994 startup preserves zero volume across tracks before DMA");
     puts("PASS: startup mute I/O failure is reported without starting DMA");
     return 0;

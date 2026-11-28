@@ -12,6 +12,19 @@
 
 TestCoreControl test_core;
 FMC_Bank1_TypeDef test_fmc_bank1;
+LTDC_TypeDef test_ltdc;
+static uint32_t cpsr_reads;
+static bool advance_cpsr_on_read;
+
+uint32_t test_display_read_cpsr(const LTDC_TypeDef *instance)
+{
+    assert(instance == LTDC);
+    cpsr_reads++;
+    if (advance_cpsr_on_read) {
+        test_ltdc.CPSR++;
+    }
+    return test_ltdc.CPSR;
+}
 static MPU_Region_InitTypeDef regions[8];
 static bool mpu_enabled;
 static bool mpu_disabled_while_dcache_active;
@@ -351,12 +364,34 @@ static void assert_qspi_region(void)
 static void check_running_display(void)
 {
     const uint16_t pixels[] = {0x1234, 0x5678};
+    uint16_t tall_strip[46 * 2];
     DisplayTouch touch;
+    size_t i;
     speculative_read(0x60000000U);
     speculative_read(0x91000000U);
     assert(!external_bus_stalled);
+    test_ltdc.CPSR = 0U;
+    advance_cpsr_on_read = false;
+    cpsr_reads = 0U;
     assert(display_flush(0, 0, 1, 0, pixels));
     assert(memcmp((const void *)0xC0000000U, pixels, sizeof pixels) == 0);
+
+    /* Active scanline inside [12 + y1 - 6, 12 + y2] waits until beam passes y2. */
+    for (i = 0; i < sizeof tall_strip / sizeof tall_strip[0]; ++i) {
+        tall_strip[i] = 0x5AD0U;
+    }
+    test_ltdc.CPSR = 60U;
+    advance_cpsr_on_read = true;
+    cpsr_reads = 0U;
+    assert(display_flush(0, 42, 1, 87, tall_strip));
+    assert((test_ltdc.CPSR & LTDC_CPSR_CYPOS_Msk) > 99U && cpsr_reads >= 40U);
+
+    /* Bounded guard prevents hang if LTDC CPSR is stalled inside active band. */
+    test_ltdc.CPSR = 60U;
+    advance_cpsr_on_read = false;
+    cpsr_reads = 0U;
+    assert(display_flush(0, 42, 1, 87, tall_strip) && cpsr_reads > 1U);
+
     assert(display_touch(&touch) && touch.pressed && touch.x == 48U && touch.y == 32U);
 }
 

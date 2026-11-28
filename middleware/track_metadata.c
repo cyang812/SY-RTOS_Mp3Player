@@ -319,7 +319,7 @@ void metadata_load(const char *path, TrackMetadata *metadata)
         metadata->lyrics_result = LYRICS_INVALID;
         return;
     }
-    if (track_mount() != TRACK_OK) {
+    if (track_ensure_mounted() != TRACK_OK) {
         metadata->picture_result = METADATA_IO;
         metadata->lyrics_result = LYRICS_IO;
         metadata->fs_error = track_last_error();

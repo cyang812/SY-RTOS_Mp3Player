@@ -191,6 +191,7 @@ static void persistent_mount_reused_until_disk_error_or_unmount(void)
 
     assert(track_open("second.mp3") == TRACK_OK);
     assert(track_mount() == TRACK_IO_ERROR && track_last_error() == FR_LOCKED);
+    assert(track_ensure_mounted() == TRACK_OK);
     assert(track_unmount() == TRACK_IO_ERROR && track_last_error() == FR_LOCKED);
     assert(mount_calls == 1 && unmount_calls == 0);
 

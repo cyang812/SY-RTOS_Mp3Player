@@ -221,7 +221,9 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         return PLAYER_CONTROL_INVALID;
     }
     lock_shared();
-    if (command_pending || library_snapshot.status == LIBRARY_SCANNING) {
+    if ((command_pending &&
+         !(requested_command == PLAYER_COMMAND_PLAY && command == PLAYER_COMMAND_PLAY)) ||
+        library_snapshot.status == LIBRARY_SCANNING) {
         result = PLAYER_CONTROL_BUSY;
     } else if ((command == PLAYER_COMMAND_PAUSE &&
                 diagnostics.state != PLAYER_PLAYING && diagnostics.state != PLAYER_DRAINING) ||
@@ -333,28 +335,39 @@ static void reader_failed(PlayerSource source, uint32_t detail)
     require_os(os_event_set(&events, EVENT_DATA));
 }
 
+static bool load_current_metadata(void)
+{
+    unsigned int slot;
+    bool stop;
+    lock_shared();
+    stop = stop_requested;
+    slot = metadata_slot ^ 1U;
+    unlock_shared();
+    if (stop) {
+        return false;
+    }
+    metadata_load(track_path, &track_metadata[slot]);
+    lock_shared();
+    stop = stop_requested;
+    if (!stop) {
+        metadata_slot = slot;
+        metadata_ready = true;
+    }
+    unlock_shared();
+    return !stop;
+}
+
 static void read_track(void)
 {
     TrackReadResult value;
     TrackReadResult closed;
+    bool metadata_loaded = false;
     bool stop;
     lock_shared();
     stop = stop_requested;
     unlock_shared();
     if (stop) {
         return;
-    }
-    {
-        unsigned int slot = metadata_slot ^ 1U;
-        metadata_load(track_path, &track_metadata[slot]);
-        lock_shared();
-        metadata_slot = slot;
-        metadata_ready = true;
-        stop = stop_requested;
-        unlock_shared();
-        if (stop) {
-            return;
-        }
     }
     value = track_open(track_path);
     if (value != TRACK_OK) {
@@ -373,6 +386,14 @@ static void read_track(void)
             break;
         }
         if (space == 0) {
+            /* Stream ring is full and audio task is primed; load metadata now without delaying audio start. */
+            if (!metadata_loaded) {
+                metadata_loaded = true;
+                if (!load_current_metadata()) {
+                    break;
+                }
+                continue;
+            }
             require_os(await_events(EVENT_SPACE | EVENT_STOP, OS_WAIT_FOREVER));
             continue;
         }
@@ -404,6 +425,9 @@ static void read_track(void)
     closed = track_close();
     if (closed != TRACK_OK) {
         reader_failed(PLAYER_SOURCE_CLOSE, track_last_error());
+    }
+    if (!metadata_loaded && value == TRACK_EOF && !reader_error) {
+        (void)load_current_metadata();
     }
     lock_shared();
     reader_eof = value == TRACK_EOF && !reader_error;

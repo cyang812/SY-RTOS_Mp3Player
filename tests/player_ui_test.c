@@ -21,6 +21,8 @@ static bool lift_release;
 static uint16_t framebuffer[DISPLAY_WIDTH * DISPLAY_HEIGHT];
 static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
+static uint32_t max_flush_rows;
+static bool simulate_pending_switch;
 static jmp_buf fatal_return;
 static bool expected_fatal;
 static uint32_t fatal_code;
@@ -51,11 +53,16 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     if (command == PLAYER_COMMAND_PLAY) {
         assert(path != NULL);
         strcpy_s(selected_path, sizeof selected_path, path);
-        player.state = PLAYER_PLAYING;
-        player.generation++;
-        player.sample_rate = 44100;
-        player.completed = false;
-        player.consumed_frames = 0;
+        if (simulate_pending_switch) {
+            player.command_pending = true;
+        } else {
+            player.command_pending = false;
+            player.state = PLAYER_PLAYING;
+            player.generation++;
+            player.sample_rate = 44100;
+            player.completed = false;
+            player.consumed_frames = 0;
+        }
     } else if (command == PLAYER_COMMAND_PAUSE) {
         player.state = PLAYER_PAUSED;
     } else if (command == PLAYER_COMMAND_RESUME) {
@@ -73,7 +80,11 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
 bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
 {
     int32_t y;
+    uint32_t rows = (uint32_t)(y2 - y1 + 1);
     flush_count++;
+    if (rows > max_flush_rows) {
+        max_flush_rows = rows;
+    }
     assert(x1 >= 0 && y1 >= 0 && x2 < (int32_t)DISPLAY_WIDTH && y2 < (int32_t)DISPLAY_HEIGHT);
     for (y = y1; y <= y2; ++y) {
         memcpy(framebuffer + (size_t)y * DISPLAY_WIDTH + x1, pixels, (size_t)(x2-x1+1) * 2);
@@ -467,6 +478,30 @@ int main(int argc, char **argv)
     player.consumed_frames = 88200;
     advance(3);
     assert(label(lv_screen_active(), "Next line") != NULL);
+    assert(max_flush_rows >= 46U);
+    {
+        /* Rapid Next->Next while command_pending is still true must not disable Next or decode stale/skipped covers. */
+        uint8_t saved_byte = metadata.picture[0];
+        metadata.picture[0] = 0U;
+        simulate_pending_switch = true;
+        click("Next");
+        assert(strcmp(selected_path, paths[1]) == 0 && label(lv_screen_active(), "another.mp3") != NULL);
+        click("Next");
+        assert(strcmp(selected_path, paths[2]) == 0 && label(lv_screen_active(), "z.mp3") != NULL);
+        player_ui_get_diagnostics(&diagnostics);
+        assert(diagnostics.image_error == 0U);
+        metadata.picture[0] = saved_byte;
+        simulate_pending_switch = false;
+        player.command_pending = false;
+        player.generation++;
+        player.state = PLAYER_PLAYING;
+        advance(3);
+        player_ui_get_diagnostics(&diagnostics);
+        assert(diagnostics.image_error == 0U);
+        click("Previous");
+        click("Previous");
+        assert(strcmp(selected_path, paths[0]) == 0);
+    }
     click("Next");
     assert(label(lv_screen_active(), "another.mp3") != NULL);
     click("Previous");

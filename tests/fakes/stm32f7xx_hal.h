@@ -65,8 +65,11 @@ void test_control_bus_reset(void);
 
 #ifdef TEST_DISPLAY
 extern FMC_Bank1_TypeDef test_fmc_bank1;
+extern LTDC_TypeDef test_ltdc;
 #undef FMC_Bank1
 #define FMC_Bank1 (&test_fmc_bank1)
+#undef LTDC
+#define LTDC (&test_ltdc)
 #undef __HAL_RCC_LTDC_CLK_ENABLE
 #undef __HAL_RCC_GPIOE_CLK_ENABLE
 #undef __HAL_RCC_GPIOG_CLK_ENABLE

@@ -61,6 +61,11 @@ TrackReadResult track_mount(void)
     return TRACK_OK;
 }
 
+TrackReadResult track_ensure_mounted(void)
+{
+    return mounted ? TRACK_OK : track_mount();
+}
+
 TrackReadResult track_unmount(void)
 {
     FRESULT result;

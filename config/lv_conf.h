@@ -16,7 +16,7 @@
 #else
 #define LV_MEM_ADR 0
 #endif
-#define LV_DEF_REFR_PERIOD 33
+#define LV_DEF_REFR_PERIOD 16
 #define LV_DRAW_BUF_ALIGN 32
 #define LV_DRAW_SW_DRAW_UNIT_CNT 1
 #define LV_DRAW_SW_COMPLEX 1

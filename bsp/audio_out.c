@@ -30,6 +30,7 @@ static uint32_t pause_interrupts;
 static uint32_t codec_volume = 40U;
 static bool sai_ready;
 static bool codec_ready;
+static bool codec_initialized;
 static bool io_failed;
 static bool primed;
 static AudioOutNotify notification;
@@ -108,6 +109,9 @@ static void silence_on_fault(uint32_t flags)
     if ((flags & AUDIO_OUT_ERROR_LATE) != 0 &&
         (diagnostics.error_flags & AUDIO_OUT_ERROR_LATE) == 0) {
         diagnostics.deadline_misses++;
+    }
+    if ((flags & AUDIO_OUT_ERROR_IO) != 0) {
+        codec_initialized = false;
     }
     diagnostics.error_flags |= flags;
     quiet_transfer();
@@ -239,10 +243,20 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
     sai_ready = true;
     SET_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
     __HAL_SAI_ENABLE(&sai);
-    if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
-        wm8994_Reset(CODEC_ADDRESS) != 0 ||
-        wm8994_Init(CODEC_ADDRESS, OUTPUT_DEVICE_HEADPHONE, (uint8_t)codec_volume, rate) != 0 ||
-        wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+    if (!codec_initialized) {
+        if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
+            wm8994_Reset(CODEC_ADDRESS) != 0 ||
+            wm8994_Init(CODEC_ADDRESS, OUTPUT_DEVICE_HEADPHONE, (uint8_t)codec_volume, rate) != 0 ||
+            wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+            diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+        codec_initialized = true;
+    } else if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
+               wm8994_SetFrequency(CODEC_ADDRESS, rate) != 0 ||
+               wm8994_SetVolume(CODEC_ADDRESS, (uint8_t)codec_volume) != 0 ||
+               wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+        codec_initialized = false;
         diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
         return result(AUDIO_OUT_HW_ERROR);
     }
@@ -280,6 +294,7 @@ AudioOutResult audio_out_start(void)
     if (wm8994_Play(CODEC_ADDRESS, NULL, 0) != 0 ||
         (codec_volume == 0U && wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0) ||
         io_failed) {
+        codec_initialized = false;
         diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
         return result(AUDIO_OUT_HW_ERROR);
     }
@@ -346,6 +361,7 @@ AudioOutResult audio_out_volume(uint32_t volume)
         return result(AUDIO_OUT_INVALID);
     }
     if (codec_ready && (wm8994_SetVolume(CODEC_ADDRESS, (uint8_t)volume) != 0 || io_failed)) {
+        codec_initialized = false;
         return result(AUDIO_OUT_HW_ERROR);
     }
     codec_volume = volume;
@@ -463,6 +479,9 @@ AudioOutResult audio_out_stop(void)
     }
     if (codec_ready) {
         failed = wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed;
+        if (failed) {
+            codec_initialized = false;
+        }
     }
     if (sai_ready) {
         if (HAL_DMA_GetState(&dma) == HAL_DMA_STATE_BUSY &&
@@ -478,6 +497,7 @@ AudioOutResult audio_out_stop(void)
 
 void audio_out_emergency_stop(void)
 {
+    codec_initialized = false;
     if (sai_ready) {
         uint32_t mask = __get_PRIMASK();
         __disable_irq();

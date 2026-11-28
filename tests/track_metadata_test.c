@@ -24,6 +24,7 @@ static uint32_t noted_fs_errors;
 static uint32_t last_noted_fs_error;
 
 TrackReadResult track_mount(void) { return TRACK_OK; }
+TrackReadResult track_ensure_mounted(void) { return TRACK_OK; }
 uint32_t track_last_error(void) { return 0; }
 void track_note_fs_error(uint32_t error)
 {

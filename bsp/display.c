@@ -273,14 +273,35 @@ bool display_init(void)
     return true;
 }
 
+#ifdef TEST_DISPLAY
+uint32_t test_display_read_cpsr(const LTDC_TypeDef *instance);
+#define DISPLAY_READ_CPSR(instance) test_display_read_cpsr(instance)
+#else
+#define DISPLAY_READ_CPSR(instance) ((instance)->CPSR)
+#endif
+
 bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
 {
     uint16_t *framebuffer = (uint16_t *)0xC0000000U;
+    uint32_t active_top = RK043FN48H_VSYNC + RK043FN48H_VBP;
+    uint32_t first_line;
+    uint32_t last_line;
+    uint32_t guard = 65536U;
     int32_t row;
     size_t width;
     if (!ready || pixels == NULL || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 ||
         x2 >= (int32_t)DISPLAY_WIDTH || y2 >= (int32_t)DISPLAY_HEIGHT) {
         return failed(4, HAL_ERROR);
+    }
+    first_line = active_top + (uint32_t)y1 > 6U ? active_top + (uint32_t)y1 - 6U : 0U;
+    last_line = active_top + (uint32_t)y2;
+    /* Avoid writing rows currently being scanned out by LTDC to prevent horizontal tearing. */
+    while (guard != 0U) {
+        uint32_t line = DISPLAY_READ_CPSR(lcd.Instance) & LTDC_CPSR_CYPOS_Msk;
+        if (line < first_line || line > last_line) {
+            break;
+        }
+        --guard;
     }
     width = (size_t)(x2 - x1 + 1);
     for (row = y1; row <= y2; ++row) {
