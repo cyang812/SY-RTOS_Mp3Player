@@ -29,7 +29,7 @@ $storageTests = @(
     @{ Name = 'stream-buffer'; Sources = @('tests\stream_buffer_test.c', 'app\stream_buffer.c') },
     @{ Name = 'id3-skip'; Sources = @('tests\id3_skip_test.c', 'middleware\id3_skip.c') },
     @{ Name = 'track-reader'; Sources = @('tests\track_reader_test.c', 'middleware\track_reader.c', 'middleware\id3_skip.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
-    @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') }
+    @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') }
 )
 $defines = ''
 $core = @('mp3dec.c','mp3tabs.c','real\bitstream.c','real\dct32.c',

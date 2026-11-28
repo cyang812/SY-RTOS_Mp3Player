@@ -23,6 +23,10 @@ extern uint32_t test_faultmask;
 #define __get_FAULTMASK() test_faultmask
 #define __disable_irq() (test_primask = 1U)
 #define __set_PRIMASK(value) (test_primask = (value))
+#define __set_BASEPRI(value) (test_basepri = (value))
+#ifndef __ISB
+#define __ISB() ((void)0)
+#endif
 #else
 #define __get_PRIMASK() 0U
 #define __get_IPSR() 0U
@@ -63,10 +67,8 @@ typedef struct {
 extern TestSysTick test_systick;
 #define SysTick (&test_systick)
 #define __enable_irq() (test_primask = 0U)
-#define __set_BASEPRI(value) (test_basepri = (value))
 #define __set_FAULTMASK(value) (test_faultmask = (value))
 #define __DSB() ((void)0)
-#define __ISB() ((void)0)
 #define __WFI() ((void)0)
 #define __ASM(statement) ((void)(statement))
 
@@ -133,7 +135,9 @@ void test_board_wfi(void);
 
 #ifdef TEST_DISPLAY
 #define __DSB() ((void)0)
+#ifndef __ISB
 #define __ISB() ((void)0)
+#endif
 #endif
 
 #ifdef TEST_AUDIO_OUTPUT

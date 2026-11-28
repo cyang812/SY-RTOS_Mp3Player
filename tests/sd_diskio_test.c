@@ -16,6 +16,7 @@ TestCoreControl test_core;
 SDMMC_TypeDef test_sdmmc;
 DMA_Stream_TypeDef test_dma[2];
 GPIO_TypeDef test_gpio[2];
+uint32_t test_primask, test_ipsr, test_basepri, test_faultmask;
 
 static bool command_error;
 static bool card_busy;
@@ -23,6 +24,8 @@ static bool dma_buffer_coherent = true;
 static bool fail_abort;
 static bool fail_empty_take;
 static bool reset_during_transfer;
+static bool preempt_during_dma_launch;
+static SD_HandleTypeDef *deferred_rx_handle;
 static GPIO_PinState card_detect_pin = GPIO_PIN_RESET;
 static uint32_t coherency_checks;
 static bool completed;
@@ -31,6 +34,7 @@ static uint32_t ticks;
 static uint32_t aborts;
 static uint32_t sd_deinits;
 static uint32_t dma_deinits;
+static uint32_t irq_enabled_mask;
 static uint32_t irq_disabled_mask;
 static uint32_t irq_cleared_mask;
 static uint32_t irq_handler_calls;
@@ -45,6 +49,10 @@ bool board_dma_buffer_coherent(const void *buffer, size_t size)
 OsResult os_semaphore_take(OsSemaphore *semaphore, uint32_t timeout)
 {
     (void)semaphore;
+    assert(test_primask == 0U && test_basepri == 0U);
+    if (timeout != 0U) {
+        assert((irq_enabled_mask & 3U) == 3U);
+    }
     if (fail_empty_take) {
         assert(timeout == 0);
         fail_empty_take = false;
@@ -108,6 +116,20 @@ HAL_StatusTypeDef HAL_SD_ReadBlocks_DMA(SD_HandleTypeDef *handle, uint8_t *data,
     if (reset_during_transfer) {
         reset_during_transfer = false;
         sd_diskio_reset();
+    }
+    if (preempt_during_dma_launch) {
+        /* Reproduce STM32F7 race: if PendSV or SD DMA IRQ can preempt between
+         * SDMMC_SendCommand(CMD18) and SDMMC_GetCmdResp1(CMD18), SD_DMAReceiveCplt
+         * sends CMD12 and wipes CMDREND, causing SDMMC_ERROR_TIMEOUT (0x80000000). */
+        if (test_basepri < (15U << (8U - __NVIC_PRIO_BITS)) ||
+            (irq_enabled_mask & 3U) != 0U) {
+            handle->ErrorCode = HAL_SD_ERROR_TIMEOUT;
+            return HAL_ERROR;
+        }
+        handle->ErrorCode = HAL_SD_ERROR_NONE;
+        memset(data, 0x3C, count * 512U);
+        deferred_rx_handle = handle;
+        return HAL_OK;
     }
     handle->ErrorCode = HAL_SD_ERROR_NONE;
     memset(data, 0x3C, count * 512U);
@@ -183,8 +205,21 @@ static uint32_t irq_bit(IRQn_Type irq)
     return 4U;
 }
 void HAL_NVIC_ClearPendingIRQ(IRQn_Type irq) { irq_cleared_mask |= irq_bit(irq); }
-void HAL_NVIC_EnableIRQ(IRQn_Type irq) { (void)irq; }
-void HAL_NVIC_DisableIRQ(IRQn_Type irq) { irq_disabled_mask |= irq_bit(irq); }
+void HAL_NVIC_EnableIRQ(IRQn_Type irq)
+{
+    irq_enabled_mask |= irq_bit(irq);
+    if (irq == DMA2_Stream3_IRQn && deferred_rx_handle != NULL) {
+        SD_HandleTypeDef *ready_handle = deferred_rx_handle;
+        assert(test_basepri == 0U && test_primask == 0U);
+        deferred_rx_handle = NULL;
+        HAL_SD_RxCpltCallback(ready_handle);
+    }
+}
+void HAL_NVIC_DisableIRQ(IRQn_Type irq)
+{
+    irq_enabled_mask &= ~irq_bit(irq);
+    irq_disabled_mask |= irq_bit(irq);
+}
 void HAL_DMA_IRQHandler(DMA_HandleTypeDef *handle)
 {
     assert(handle != NULL && handle->Instance == DMA2_Stream3);
@@ -286,6 +321,7 @@ static void scenario(const char *name)
     dma_buffer_coherent = strcmp(name, "incoherent-dma") != 0;
     command_error = strcmp(name, "command-error") == 0;
     card_busy = strcmp(name, "busy-then-ready") == 0;
+    preempt_during_dma_launch = strcmp(name, "preempted-dma-launch") == 0;
     if (!dma_buffer_coherent) {
         assert(disk_initialize(0) == STA_NOINIT);
         sd_diskio_get_diagnostics(&diagnostics);
@@ -318,7 +354,8 @@ static void scenario(const char *name)
 int main(int argc, char **argv)
 {
     static const char *cases[] = {
-        "ready", "busy-then-ready", "command-error", "incoherent-dma", "hot-swap-recovery"
+        "ready", "busy-then-ready", "command-error", "incoherent-dma",
+        "hot-swap-recovery", "preempted-dma-launch"
     };
     size_t index;
     bool failed = false;

@@ -195,15 +195,30 @@ DRESULT disk_read(BYTE drive, BYTE *buffer, DWORD sector, UINT count)
     while (count != 0) {
         UINT blocks = count > SD_BOUNCE_BLOCKS ? SD_BOUNCE_BLOCKS : count;
         uint32_t start;
+        uint32_t saved_basepri;
+        HAL_StatusTypeDef dma_status;
         OsResult result;
         if (!empty_completion()) {
             return fail_read(10U);
         }
         transfer_failed = false;
         transfer_pending = true;
-        if (HAL_SD_ReadBlocks_DMA(&card, (uint8_t *)bounce, sector, blocks) != HAL_OK) {
+        /* Gate PendSV and SD IRQs across CMD18 launch so SD_DMAReceiveCplt cannot
+         * send CMD12 and clear CMDREND before SDMMC_GetCmdResp1 reads STA. */
+        HAL_NVIC_DisableIRQ(DMA2_Stream3_IRQn);
+        HAL_NVIC_DisableIRQ(SDMMC1_IRQn);
+        saved_basepri = __get_BASEPRI();
+        if (saved_basepri == 0U) {
+            __set_BASEPRI(15U << (8U - __NVIC_PRIO_BITS));
+        }
+        dma_status = HAL_SD_ReadBlocks_DMA(&card, (uint8_t *)bounce, sector, blocks);
+        __set_BASEPRI(saved_basepri);
+        __ISB();
+        if (dma_status != HAL_OK) {
             return fail_read(11U);
         }
+        HAL_NVIC_EnableIRQ(DMA2_Stream3_IRQn);
+        HAL_NVIC_EnableIRQ(SDMMC1_IRQn);
         result = os_semaphore_take(&completion, SD_TIMEOUT_MS);
         if (result != OS_SUCCESS) {
             diagnostics.os_error = (uint32_t)result;
