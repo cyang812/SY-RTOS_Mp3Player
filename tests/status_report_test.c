@@ -126,6 +126,17 @@ static void format_checks(void)
     assert(strstr(text, "uart_tx=4294967295/4294967295/4294967295/0xffffffff") != NULL);
     assert(strstr(text, "uart_max_ms=4294967295") != NULL);
 
+    console.fault = CONSOLE_FAULT_OS;
+    console.failures = 3;
+    console.hal_status = 0;
+    console.hal_error = 0;
+    length = status_format(text, sizeof text, &player, &console, SystemCoreClock);
+    assert(length > 0 && (size_t)length < sizeof text);
+    assert(strstr(text, "uart=OS/3/0/0x0") != NULL);
+    console.fault = (ConsoleFault)99;
+    assert(status_format(text, sizeof text, &player, &console, SystemCoreClock) < 0);
+    console.fault = CONSOLE_FAULT_TRANSMIT;
+
     memset(guarded, 0xA5, sizeof guarded);
     length = status_format((char *)guarded, 8, &player, &console, SystemCoreClock);
     assert(length >= 8 && guarded[7] == 0 && guarded[8] == 0xA5 && guarded[9] == 0xA5);

@@ -2,6 +2,7 @@
 #include "sd_diskio.h"
 #include "audio_out.h"
 #include "control_bus.h"
+#include "console.h"
 
 void DMA2_Stream3_IRQHandler(void)
 {
@@ -31,4 +32,9 @@ void I2C3_EV_IRQHandler(void)
 void I2C3_ER_IRQHandler(void)
 {
     control_bus_error_irq();
+}
+
+void USART1_IRQHandler(void)
+{
+    console_uart_irq();
 }

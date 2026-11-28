@@ -7,5 +7,6 @@ void DMA2_Stream4_IRQHandler(void);
 void SAI2_IRQHandler(void);
 void I2C3_EV_IRQHandler(void);
 void I2C3_ER_IRQHandler(void);
+void USART1_IRQHandler(void);
 
 #endif

@@ -5,6 +5,7 @@
 #include "lvgl.h"
 #include "os.h"
 #include "player.h"
+#include "console.h"
 #include "display.h"
 #include "font_pack.h"
 #include "ui_artwork.h"
@@ -62,6 +63,7 @@ void player_ui_assert_fault(void)
 {
     diagnostics.fault = 3;
     audio_out_emergency_stop();
+    console_enter_emergency();
     if (printf("[ui-fatal] file=%s line=%lu\r\n",
                diagnostics.assert_file != NULL ? diagnostics.assert_file : "<unknown>",
                (unsigned long)diagnostics.assert_line) < 0) {

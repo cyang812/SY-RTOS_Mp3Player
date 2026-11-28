@@ -15,12 +15,14 @@ possible calls released [audio_out.o] : audio_notification [player.o];
 possible calls HAL_SAI_IRQHandler : ;
 /* This bus uses only memory-register interrupt transfers, including aborts. */
 possible calls HAL_I2C_EV_IRQHandler : I2C_Mem_ISR_IT [stm32f7xx_hal_i2c.o];
+/* Console uses 8-bit TX-only interrupt transfers. */
+possible calls HAL_UART_IRQHandler : UART_TxISR_8BIT [stm32f7xx_hal_uart.o];
 
 call graph root [task] : player_audio_task, player_reader_task, status_report_task, player_ui_task,
     idle_entry [os.o];
 call graph root [interrupt] : DMA2_Stream3_IRQHandler, DMA2_Stream4_IRQHandler,
     SDMMC1_IRQHandler, SAI2_IRQHandler, I2C3_EV_IRQHandler, I2C3_ER_IRQHandler,
-    TIM6_DAC_IRQHandler, SysTick_Handler;
+    USART1_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
 call graph root [boot] : SystemInit, __iar_program_start;
 
 /* The application has at most five object ancestors and three class ancestors. */

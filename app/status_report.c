@@ -27,7 +27,7 @@ int status_format(char *buffer, size_t capacity, const PlayerDiagnostics *player
         "AUDIO_INIT", "AUDIO_START", "AUDIO_REFILL", "AUDIO_STOP", "TAG"
     };
     static const char *const console_faults[] = {
-        "NONE", "INIT", "NOT_READY", "ARGUMENT", "CONTEXT", "TRANSMIT"
+        "NONE", "INIT", "NOT_READY", "ARGUMENT", "CONTEXT", "TRANSMIT", "OS"
     };
     const char *state;
     const char *first_error;

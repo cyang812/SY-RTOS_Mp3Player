@@ -25,6 +25,7 @@ static jmp_buf fatal_return;
 static bool expected_fatal;
 static uint32_t fatal_code;
 static uint32_t emergency_stops;
+static uint32_t emergency_consoles;
 static const char *const paths[] = {
     "0:/Music/\xE4\xB8\xAD\xE6\x96\x87.mp3", "0:/Album/another.mp3", "0:/z.mp3"
 };
@@ -95,6 +96,7 @@ const uint8_t *display_font_memory(size_t *capacity) { *capacity = 0; return NUL
 uint32_t os_time_ms(void) { return 0; }
 void os_delay_ms(uint32_t milliseconds) { (void)milliseconds; }
 void audio_out_emergency_stop(void) { emergency_stops++; }
+void console_enter_emergency(void) { assert(emergency_stops == 1U); emergency_consoles++; }
 void board_fail_stop(uint32_t code)
 {
     PlayerUiDiagnostics state;
@@ -129,7 +131,7 @@ static void fatal_report_check(void)
     count = fread(text, 1, sizeof text - 1U, capture);
     assert(!ferror(capture) && fclose(capture) == 0);
     text[count] = '\0';
-    assert(fatal_code == 9U && emergency_stops == 1U);
+    assert(fatal_code == 9U && emergency_stops == 1U && emergency_consoles == 1U);
     assert(strstr(text, "[ui-fatal] file=fixture-ui.c line=123") != NULL);
 }
 
