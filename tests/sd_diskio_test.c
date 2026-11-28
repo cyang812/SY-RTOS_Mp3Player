@@ -20,11 +20,20 @@ GPIO_TypeDef test_gpio[2];
 static bool command_error;
 static bool card_busy;
 static bool dma_buffer_coherent = true;
+static bool fail_abort;
+static bool fail_empty_take;
+static bool reset_during_transfer;
+static GPIO_PinState card_detect_pin = GPIO_PIN_RESET;
 static uint32_t coherency_checks;
 static bool completed;
 static uint32_t queries;
 static uint32_t ticks;
 static uint32_t aborts;
+static uint32_t sd_deinits;
+static uint32_t dma_deinits;
+static uint32_t irq_disabled_mask;
+static uint32_t irq_cleared_mask;
+static uint32_t irq_handler_calls;
 
 bool board_dma_buffer_coherent(const void *buffer, size_t size)
 {
@@ -36,6 +45,11 @@ bool board_dma_buffer_coherent(const void *buffer, size_t size)
 OsResult os_semaphore_take(OsSemaphore *semaphore, uint32_t timeout)
 {
     (void)semaphore;
+    if (fail_empty_take) {
+        assert(timeout == 0);
+        fail_empty_take = false;
+        return OS_INVALID;
+    }
     if (completed) {
         completed = false;
         return OS_SUCCESS;
@@ -65,6 +79,25 @@ HAL_StatusTypeDef HAL_SD_Abort(SD_HandleTypeDef *handle)
 {
     (void)handle;
     aborts++;
+    return fail_abort ? HAL_ERROR : HAL_OK;
+}
+HAL_StatusTypeDef HAL_SD_DeInit(SD_HandleTypeDef *handle)
+{
+    assert(handle != NULL && handle->Instance == SDMMC1);
+    assert((handle->Instance->DCTRL & (SDMMC_DCTRL_DMAEN | SDMMC_DCTRL_DTEN)) == 0U);
+    handle->ErrorCode = HAL_SD_ERROR_NONE;
+    handle->State = HAL_SD_STATE_RESET;
+    sd_deinits++;
+    return HAL_OK;
+}
+HAL_StatusTypeDef HAL_DMA_DeInit(DMA_HandleTypeDef *handle)
+{
+    assert(handle != NULL &&
+           (handle->Instance == DMA2_Stream3 || handle->Instance == DMA2_Stream6));
+    assert(handle->State != HAL_DMA_STATE_BUSY);
+    handle->ErrorCode = HAL_DMA_ERROR_NONE;
+    handle->State = HAL_DMA_STATE_RESET;
+    dma_deinits++;
     return HAL_OK;
 }
 
@@ -72,6 +105,10 @@ HAL_StatusTypeDef HAL_SD_ReadBlocks_DMA(SD_HandleTypeDef *handle, uint8_t *data,
                                        uint32_t sector, uint32_t count)
 {
     assert(sector == 2 && count == 1);
+    if (reset_during_transfer) {
+        reset_during_transfer = false;
+        sd_diskio_reset();
+    }
     handle->ErrorCode = HAL_SD_ERROR_NONE;
     memset(data, 0x3C, count * 512U);
     HAL_SD_RxCpltCallback(handle);
@@ -126,9 +163,8 @@ void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *gpio)
 }
 GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *port, uint16_t pin)
 {
-    (void)port;
-    (void)pin;
-    return GPIO_PIN_RESET;
+    assert(port == GPIOC && pin == GPIO_PIN_13);
+    return card_detect_pin;
 }
 void HAL_NVIC_SetPriority(IRQn_Type irq, uint32_t priority, uint32_t subpriority)
 {
@@ -136,11 +172,105 @@ void HAL_NVIC_SetPriority(IRQn_Type irq, uint32_t priority, uint32_t subpriority
     (void)priority;
     (void)subpriority;
 }
-void HAL_NVIC_ClearPendingIRQ(IRQn_Type irq) { (void)irq; }
+static uint32_t irq_bit(IRQn_Type irq)
+{
+    if (irq == DMA2_Stream3_IRQn) {
+        return 1U;
+    }
+    if (irq == SDMMC1_IRQn) {
+        return 2U;
+    }
+    return 4U;
+}
+void HAL_NVIC_ClearPendingIRQ(IRQn_Type irq) { irq_cleared_mask |= irq_bit(irq); }
 void HAL_NVIC_EnableIRQ(IRQn_Type irq) { (void)irq; }
-void HAL_NVIC_DisableIRQ(IRQn_Type irq) { (void)irq; }
-void HAL_DMA_IRQHandler(DMA_HandleTypeDef *handle) { (void)handle; }
-void HAL_SD_IRQHandler(SD_HandleTypeDef *handle) { (void)handle; }
+void HAL_NVIC_DisableIRQ(IRQn_Type irq) { irq_disabled_mask |= irq_bit(irq); }
+void HAL_DMA_IRQHandler(DMA_HandleTypeDef *handle)
+{
+    assert(handle != NULL && handle->Instance == DMA2_Stream3);
+    irq_handler_calls++;
+}
+void HAL_SD_IRQHandler(SD_HandleTypeDef *handle)
+{
+    assert(handle != NULL && handle->Instance == SDMMC1);
+    irq_handler_calls++;
+}
+
+static void hot_swap_recovery_scenario(void)
+{
+    BYTE data[512];
+    SdDiskDiagnostics diagnostics;
+    size_t index;
+
+    command_error = true;
+    fail_abort = true;
+    memset(data, 0xA5, sizeof data);
+    assert(disk_initialize(0) == 0);
+    assert(disk_read(0, data, 2, 1) == RES_ERROR);
+    assert(disk_initialize(0) == STA_NOINIT);
+    sd_diskio_get_diagnostics(&diagnostics);
+    assert(diagnostics.stage == 3U &&
+           diagnostics.hal_error == HAL_SD_ERROR_CMD_CRC_FAIL &&
+           diagnostics.abort_status == (uint32_t)HAL_ERROR &&
+           diagnostics.resets == 0U);
+
+    HAL_SD_ErrorCallback(NULL);
+    completed = true;
+    test_sdmmc.DCTRL = SDMMC_DCTRL_DMAEN | SDMMC_DCTRL_DTEN;
+    irq_disabled_mask = 0U;
+    irq_cleared_mask = 0U;
+    card_detect_pin = GPIO_PIN_SET;
+    sd_diskio_reset();
+    assert(sd_deinits == 1U && dma_deinits == 2U && !completed);
+    assert(irq_disabled_mask == 3U && irq_cleared_mask == 3U);
+    sd_diskio_dma_irq();
+    sd_diskio_sd_irq();
+    assert(irq_handler_calls == 0U);
+    assert(disk_initialize(0) == (STA_NODISK | STA_NOINIT));
+    assert(disk_initialize(0) == (STA_NODISK | STA_NOINIT));
+    sd_diskio_get_diagnostics(&diagnostics);
+    assert(diagnostics.stage == 4U &&
+           diagnostics.resets == 1U &&
+           diagnostics.unexpected_callbacks == 1U);
+
+    fail_empty_take = true;
+    assert(disk_initialize(0) == STA_NOINIT);
+    sd_diskio_get_diagnostics(&diagnostics);
+    assert(diagnostics.os_error == (uint32_t)OS_INVALID);
+
+    completed = true;
+    card_detect_pin = GPIO_PIN_RESET;
+    command_error = false;
+    fail_abort = false;
+    queries = 0U;
+    sd_diskio_reset();
+    assert(sd_deinits == 1U && dma_deinits == 2U && !completed);
+    sd_diskio_get_diagnostics(&diagnostics);
+    assert(diagnostics.resets == 2U &&
+           diagnostics.stage == 0U &&
+           diagnostics.hal_error == 0U &&
+           diagnostics.os_error == 0U &&
+           diagnostics.abort_status == 0U &&
+           diagnostics.unexpected_callbacks == 1U);
+
+    assert(disk_initialize(0) == 0);
+    sd_diskio_dma_irq();
+    sd_diskio_sd_irq();
+    assert(irq_handler_calls == 2U);
+    reset_during_transfer = true;
+    assert(disk_read(0, data, 2, 1) == RES_OK);
+    for (index = 0; index < sizeof data; ++index) {
+        assert(data[index] == 0x3C);
+    }
+    sd_diskio_get_diagnostics(&diagnostics);
+    assert(diagnostics.resets == 2U &&
+           diagnostics.stage == 0U &&
+           diagnostics.hal_error == 0U &&
+           diagnostics.os_error == 0U &&
+           diagnostics.abort_status == 0U &&
+           diagnostics.unexpected_callbacks == 1U);
+    puts("PASS: SD disk hot-swap-recovery");
+}
 
 static void scenario(const char *name)
 {
@@ -149,6 +279,10 @@ static void scenario(const char *name)
     SdDiskDiagnostics diagnostics;
     size_t index;
     test_core.CCR = SCB_CCR_DC_Msk;
+    if (strcmp(name, "hot-swap-recovery") == 0) {
+        hot_swap_recovery_scenario();
+        return;
+    }
     dma_buffer_coherent = strcmp(name, "incoherent-dma") != 0;
     command_error = strcmp(name, "command-error") == 0;
     card_busy = strcmp(name, "busy-then-ready") == 0;
@@ -183,7 +317,9 @@ static void scenario(const char *name)
 
 int main(int argc, char **argv)
 {
-    static const char *cases[] = {"ready", "busy-then-ready", "command-error", "incoherent-dma"};
+    static const char *cases[] = {
+        "ready", "busy-then-ready", "command-error", "incoherent-dma", "hot-swap-recovery"
+    };
     size_t index;
     bool failed = false;
     _set_error_mode(_OUT_TO_STDERR);

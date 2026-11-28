@@ -423,6 +423,8 @@ void player_reader_task(void *argument)
         unlock_shared();
         if (scan) {
             uint32_t scan_steps = 0;
+            (void)track_unmount();
+            sd_diskio_reset();
             (void)library_scan(&library_index, "0:", scan_progress, &scan_steps);
             lock_shared();
             library_snapshot.status = library_index.status;

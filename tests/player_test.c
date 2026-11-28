@@ -28,11 +28,22 @@ typedef struct {
     bool expired;
 } ScriptTask;
 
+typedef enum {
+    SCAN_STEP_UNMOUNT = 1,
+    SCAN_STEP_SD_RESET = 2,
+    SCAN_STEP_LIBRARY_SCAN = 3
+} ScanStep;
+
 static ScriptTask tasks[2];
 static void *scheduler;
 static int current_task = -1;
 static bool in_isr;
 static bool mutex_locked;
+static ScanStep scan_sequence[8];
+static size_t scan_sequence_count;
+static unsigned int scans_requested;
+static bool card_missing;
+static bool sd_fault_latched;
 static uint8_t file_data[PLAYER_RING_CAPACITY + 8192];
 static size_t file_length;
 static size_t file_position;
@@ -223,6 +234,22 @@ void board_fail_stop(uint32_t error)
     abort();
 }
 
+TrackReadResult track_unmount(void)
+{
+    assert(current_task == 1 && !mutex_locked && !opened);
+    assert(scan_sequence_count < sizeof scan_sequence / sizeof scan_sequence[0]);
+    scan_sequence[scan_sequence_count++] = SCAN_STEP_UNMOUNT;
+    return TRACK_OK;
+}
+
+void sd_diskio_reset(void)
+{
+    assert(current_task == 1 && !mutex_locked && !opened);
+    assert(scan_sequence_count < sizeof scan_sequence / sizeof scan_sequence[0]);
+    scan_sequence[scan_sequence_count++] = SCAN_STEP_SD_RESET;
+    sd_fault_latched = false;
+}
+
 TrackReadResult track_open(const char *path)
 {
     assert(current_task == 1 && !mutex_locked && strcmp(path, "demo.mp3") == 0);
@@ -282,7 +309,15 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
                            void (*yield)(void *), void *context)
 {
     assert(current_task == 1 && strcmp(root, "0:") == 0 && !mutex_locked);
+    assert(scan_sequence_count < sizeof scan_sequence / sizeof scan_sequence[0]);
+    scan_sequence[scan_sequence_count++] = SCAN_STEP_LIBRARY_SCAN;
     memset(index, 0, sizeof *index);
+    if (sd_fault_latched || card_missing) {
+        sd_fault_latched = true;
+        index->status = LIBRARY_ERROR;
+        index->error = 3U;
+        return index->status;
+    }
     if (control_scenario == 9) {
         uint32_t step;
         assert(yield != NULL);
@@ -521,6 +556,29 @@ static void execute(void)
                 replay_requested = true;
             }
         }
+        if (control_scenario == 10) {
+            PlayerLibrary library;
+            char path[64];
+            player_get_library(&library);
+            if (snapshot.state == PLAYER_ERROR && scans_requested == 0) {
+                assert(player_scan_library() == PLAYER_CONTROL_OK);
+                scans_requested = 1;
+            } else if (scans_requested == 1 && library.status == LIBRARY_ERROR) {
+                assert(snapshot.state == PLAYER_ERROR &&
+                       library.error == 3U &&
+                       library.generation == 1U);
+                card_missing = false;
+                fail_open = false;
+                assert(player_scan_library() == PLAYER_CONTROL_OK);
+                scans_requested = 2;
+            } else if (scans_requested == 2 && library.status == LIBRARY_READY && !replay_requested) {
+                assert(snapshot.state == PLAYER_ERROR);
+                assert(library.count == 1U && library.error == 0U && library.generation == 2U);
+                assert(player_library_path(0, path, sizeof path));
+                assert(player_request(PLAYER_COMMAND_PLAY, path, 0) == PLAYER_CONTROL_OK);
+                replay_requested = true;
+            }
+        }
         if (control_scenario == 8 && snapshot.state == PLAYER_ERROR && !replay_requested) {
             assert(!metadata_waiting);
             assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_OK);
@@ -604,6 +662,11 @@ static void scenario(const char *name)
         control_scenario = 4;
     } else if (strcmp(name, "scan-throttle") == 0) {
         control_scenario = 9;
+    } else if (strcmp(name, "rescan-recovery") == 0) {
+        control_scenario = 10;
+        fail_open = true;
+        card_missing = true;
+        sd_fault_latched = true;
     } else if (strcmp(name, "stop-replay") == 0) {
         control_scenario = 5;
     } else if (strcmp(name, "switch-active") == 0) {
@@ -667,8 +730,13 @@ static void scenario(const char *name)
         assert(diagnostics.first_error.code == PLAYER_ERROR_NONE && diagnostics.underruns == 0);
         assert(!diagnostics.command_pending);
         if (control_scenario == 9) {
+            static const ScanStep expected_steps[] = {
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN
+            };
             PlayerLibrary library;
             player_get_library(&library);
+            assert(scan_sequence_count == 3U &&
+                   memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
             if (delay_1ms_calls != 2U) {
                 fprintf(stderr, "Expected 2 scan os_delay_ms(1U) calls, got %u\n",
                         (unsigned int)delay_1ms_calls);
@@ -676,6 +744,22 @@ static void scenario(const char *name)
             assert(delay_1ms_calls == 2U && ticks == 2U);
             assert(library.status == LIBRARY_READY && library.count == 33U);
             assert(starts == 0 && stops == 0 && played_count == 0);
+        } else if (control_scenario == 10) {
+            static const ScanStep expected_steps[] = {
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN,
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN
+            };
+            PlayerLibrary library;
+            player_get_library(&library);
+            assert(scan_sequence_count == 6U &&
+                   memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
+            assert(library.status == LIBRARY_READY && library.count == 1U &&
+                   library.error == 0U && library.generation == 2U);
+            assert(replay_requested && starts == 1 && stops == 1 && played_count == 3);
+            assert(played[0] == 1 && played[1] == 2 && played[2] == 3);
+            assert(diagnostics.generation == 2U &&
+                   diagnostics.previous_error.code == PLAYER_ERROR_STORAGE &&
+                   player_get_metadata() != NULL);
         } else if (control_scenario == 8) {
             assert(replay_requested && metadata_calls == 2 && starts == 1 && stops == 1 && played_count == 3);
             assert(diagnostics.generation == 2 && diagnostics.previous_error.code == PLAYER_ERROR_STORAGE);
@@ -700,6 +784,11 @@ static void scenario(const char *name)
             } else if (control_scenario == 3) {
                 assert(volume == 67 && diagnostics.volume == 67);
             } else {
+                static const ScanStep expected_steps[] = {
+                    SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN
+                };
+                assert(scan_sequence_count == 3U &&
+                       memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
                 assert(replay_requested && player_get_metadata() != NULL);
             }
         }
@@ -773,7 +862,7 @@ int main(int argc, char **argv)
         "truncated", "missed-dma", "decoder-error", "stop-error", "notify-error",
         "hardware-error", "bad-tag", "start-error", "init-read-error",
         "pause-resume", "replay", "volume", "library", "scan-throttle",
-        "stop-replay", "switch-active", "stop-paused",
+        "rescan-recovery", "stop-replay", "switch-active", "stop-paused",
         "metadata-timeout-replay"
 #endif
     };

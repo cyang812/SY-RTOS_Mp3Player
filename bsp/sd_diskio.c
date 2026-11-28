@@ -297,14 +297,66 @@ void HAL_SD_AbortCallback(SD_HandleTypeDef *handle)
     complete_transfer(handle, true);
 }
 
+void sd_diskio_reset(void)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    if (transfer_pending) {
+        __set_PRIMASK(mask);
+        return;
+    }
+    HAL_NVIC_DisableIRQ(DMA2_Stream3_IRQn);
+    HAL_NVIC_DisableIRQ(SDMMC1_IRQn);
+    HAL_NVIC_ClearPendingIRQ(DMA2_Stream3_IRQn);
+    HAL_NVIC_ClearPendingIRQ(SDMMC1_IRQn);
+    __set_PRIMASK(mask);
+    if (card.Instance != NULL) {
+        CLEAR_BIT(card.Instance->DCTRL, SDMMC_DCTRL_DMAEN | SDMMC_DCTRL_DTEN);
+        (void)HAL_SD_DeInit(&card);
+    }
+    if (receive_dma.Instance != NULL) {
+        if (HAL_DMA_GetState(&receive_dma) == HAL_DMA_STATE_BUSY) {
+            (void)HAL_DMA_Abort(&receive_dma);
+        }
+        (void)HAL_DMA_DeInit(&receive_dma);
+    }
+    if (transmit_dma.Instance != NULL) {
+        if (HAL_DMA_GetState(&transmit_dma) == HAL_DMA_STATE_BUSY) {
+            (void)HAL_DMA_Abort(&transmit_dma);
+        }
+        (void)HAL_DMA_DeInit(&transmit_dma);
+    }
+    memset(&card, 0, sizeof card);
+    memset(&receive_dma, 0, sizeof receive_dma);
+    memset(&transmit_dma, 0, sizeof transmit_dma);
+    memset(&card_info, 0, sizeof card_info);
+    (void)os_semaphore_take(&completion, 0U);
+    mask = __get_PRIMASK();
+    __disable_irq();
+    faulted = false;
+    transfer_pending = false;
+    transfer_failed = false;
+    status = STA_NOINIT;
+    diagnostics.stage = 0U;
+    diagnostics.hal_error = 0U;
+    diagnostics.os_error = 0U;
+    diagnostics.abort_status = 0U;
+    diagnostics.resets++;
+    __set_PRIMASK(mask);
+}
+
 void sd_diskio_dma_irq(void)
 {
-    HAL_DMA_IRQHandler(&receive_dma);
+    if (receive_dma.Instance != NULL) {
+        HAL_DMA_IRQHandler(&receive_dma);
+    }
 }
 
 void sd_diskio_sd_irq(void)
 {
-    HAL_SD_IRQHandler(&card);
+    if (card.Instance != NULL) {
+        HAL_SD_IRQHandler(&card);
+    }
 }
 
 void sd_diskio_get_diagnostics(SdDiskDiagnostics *out)
