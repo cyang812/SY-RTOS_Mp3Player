@@ -23,8 +23,18 @@ uint32_t SystemCoreClock = 216000000U;
 static uint16_t codec_registers[0x900];
 static bool expected_muted;
 static bool fail_mute;
+static bool dma_buffer_coherent = true;
+static uint32_t coherency_checks;
 static uint32_t dma_starts;
 static const int16_t pcm[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS] = {0};
+
+bool board_dma_buffer_coherent(const void *buffer, size_t size)
+{
+    assert(buffer != NULL &&
+           size == PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS * 2U * sizeof(int16_t));
+    coherency_checks++;
+    return dma_buffer_coherent;
+}
 
 bool control_bus_init(void)
 {
@@ -196,7 +206,15 @@ static void prepare_track(uint32_t rate)
 int main(void)
 {
     AudioOutDiagnostics diagnostics;
+    test_core.CCR = SCB_CCR_DC_Msk;
+    dma_buffer_coherent = false;
+    assert(audio_out_init(44100U, notification, NULL) == AUDIO_OUT_INVALID);
+    audio_out_get_diagnostics(&diagnostics);
+    assert(diagnostics.last_result == AUDIO_OUT_INVALID && coherency_checks == 1U);
+
+    dma_buffer_coherent = true;
     prepare_track(44100U);
+    assert(coherency_checks == 2U);
     assert(audio_out_start() == AUDIO_OUT_OK);
     assert(audio_out_volume(0U) == AUDIO_OUT_OK);
     assert(audio_out_stop() == AUDIO_OUT_OK);

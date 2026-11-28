@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "os.h"
+#include "board.h"
 #include "sd_diskio.h"
 #include "stm32f7xx_hal.h"
 
@@ -103,7 +104,7 @@ DSTATUS disk_initialize(BYTE drive)
     if (status == 0) {
         return status;
     }
-    if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U) {
+    if (!board_dma_buffer_coherent(bounce, sizeof bounce)) {
         diagnostics.stage = 5U;
         faulted = true;
         return STA_NOINIT;

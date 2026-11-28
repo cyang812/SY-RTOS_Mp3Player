@@ -14,6 +14,9 @@ TestCoreControl test_core;
 FMC_Bank1_TypeDef test_fmc_bank1;
 static MPU_Region_InitTypeDef regions[8];
 static bool mpu_enabled;
+static bool mpu_disabled_while_dcache_active;
+static bool dma_region_dropped;
+static bool region5_before_region4;
 static bool sdram_ready;
 static bool qspi_ready;
 static bool external_bus_stalled;
@@ -51,9 +54,27 @@ static bool normal_read(uint32_t address)
     const MPU_Region_InitTypeDef *region = region_at(address);
     if (region != NULL) {
         return region->AccessPermission != MPU_REGION_NO_ACCESS &&
-               region->TypeExtField == MPU_TEX_LEVEL1;
+               (region->TypeExtField == MPU_TEX_LEVEL1 ||
+                region->IsCacheable == MPU_ACCESS_CACHEABLE);
     }
     return address >= 0x60000000U && address < 0xA0000000U;
+}
+
+static bool dma_region_protected(void)
+{
+    const MPU_Region_InitTypeDef *region = region_at(0x2004C000U);
+    return region != NULL &&
+           region->Number == MPU_REGION_NUMBER3 &&
+           region->BaseAddress == 0x2004C000U &&
+           region->Size == MPU_REGION_SIZE_16KB &&
+           region->SubRegionDisable == 0U &&
+           region->AccessPermission == MPU_REGION_FULL_ACCESS &&
+           region->DisableExec == MPU_INSTRUCTION_ACCESS_DISABLE &&
+           region->TypeExtField == MPU_TEX_LEVEL1 &&
+           region->IsCacheable == MPU_ACCESS_NOT_CACHEABLE &&
+           region->IsBufferable == MPU_ACCESS_NOT_BUFFERABLE &&
+           region->IsShareable == MPU_ACCESS_SHAREABLE &&
+           region_at(0x20050000U) == NULL;
 }
 
 static void speculative_read(uint32_t address)
@@ -69,13 +90,25 @@ static void speculative_read(uint32_t address)
 
 void HAL_MPU_Disable(void)
 {
+    if ((test_core.CCR & SCB_CCR_DC_Msk) != 0U && mpu_enabled) {
+        mpu_disabled_while_dcache_active = true;
+    }
     mpu_enabled = false;
 }
 
 void HAL_MPU_ConfigRegion(MPU_Region_InitTypeDef *region)
 {
+    bool had_dma = mpu_enabled && dma_region_protected();
     assert(region->Number < sizeof regions / sizeof regions[0]);
+    assert(IS_MPU_REGION_SIZE(region->Size));
+    if (region->Number == MPU_REGION_NUMBER4 && region->Enable == MPU_REGION_ENABLE) {
+        region5_before_region4 = sdram_ready &&
+                                 regions[MPU_REGION_NUMBER5].Enable == MPU_REGION_ENABLE;
+    }
     regions[region->Number] = *region;
+    if (had_dma && !dma_region_protected()) {
+        dma_region_dropped = true;
+    }
 }
 
 void HAL_MPU_Enable(uint32_t control)
@@ -213,10 +246,44 @@ uint8_t BSP_QSPI_EnableMemoryMappedMode(void)
     return QSPI_OK;
 }
 
+static void seed_early_board_mpu(void)
+{
+    MPU_Region_InitTypeDef region = {0};
+    region.Enable = MPU_REGION_ENABLE;
+    region.Number = MPU_REGION_NUMBER0;
+    region.BaseAddress = 0x60000000U;
+    region.Size = MPU_REGION_SIZE_512MB;
+    region.AccessPermission = MPU_REGION_NO_ACCESS;
+    region.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
+    region.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
+    region.IsShareable = MPU_ACCESS_SHAREABLE;
+    region.TypeExtField = MPU_TEX_LEVEL0;
+    region.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
+    regions[0] = region;
+    region.Number = MPU_REGION_NUMBER1;
+    region.BaseAddress = 0x80000000U;
+    regions[1] = region;
+    region.Number = MPU_REGION_NUMBER2;
+    region.BaseAddress = 0xC0000000U;
+    region.Size = MPU_REGION_SIZE_256MB;
+    regions[2] = region;
+    region.Number = MPU_REGION_NUMBER3;
+    region.BaseAddress = 0x2004C000U;
+    region.Size = MPU_REGION_SIZE_16KB;
+    region.AccessPermission = MPU_REGION_FULL_ACCESS;
+    region.TypeExtField = MPU_TEX_LEVEL1;
+    regions[3] = region;
+    mpu_enabled = true;
+    test_core.CCR = SCB_CCR_DC_Msk;
+}
+
 static void reset_external_controller(void)
 {
     memset(regions, 0, sizeof regions);
     mpu_enabled = false;
+    mpu_disabled_while_dcache_active = false;
+    dma_region_dropped = false;
+    region5_before_region4 = false;
     sdram_ready = false;
     qspi_ready = false;
     external_bus_stalled = false;
@@ -229,6 +296,56 @@ static void reset_external_controller(void)
     touch_identity = 0x51U;
     first_identity_unstable = false;
     test_fmc_bank1.BTCR[0] = 0x000030DBU;
+    seed_early_board_mpu();
+}
+
+static void assert_sdram_and_framebuffer_regions(void)
+{
+    const MPU_Region_InitTypeDef *fb = region_at(0xC0000000U);
+    const MPU_Region_InitTypeDef *fb_end = region_at(0xC007FFFFU);
+    const MPU_Region_InitTypeDef *pool = region_at(0xC0080000U);
+    const MPU_Region_InitTypeDef *bss = region_at(0xC0500000U);
+
+    assert(dma_region_protected());
+    assert(!mpu_disabled_while_dcache_active && !dma_region_dropped);
+    assert(region5_before_region4);
+
+    assert(fb != NULL && fb_end == fb);
+    assert(fb->Number == MPU_REGION_NUMBER5);
+    assert(fb->BaseAddress == 0xC0000000U);
+    assert(fb->Size == MPU_REGION_SIZE_512KB);
+    assert(fb->AccessPermission == MPU_REGION_FULL_ACCESS);
+    assert(fb->DisableExec == MPU_INSTRUCTION_ACCESS_DISABLE);
+    assert(fb->TypeExtField == MPU_TEX_LEVEL1);
+    assert(fb->IsCacheable == MPU_ACCESS_NOT_CACHEABLE);
+    assert(fb->IsBufferable == MPU_ACCESS_NOT_BUFFERABLE);
+    assert(fb->IsShareable == MPU_ACCESS_SHAREABLE);
+
+    assert(pool != NULL && bss == pool);
+    assert(pool->Number == MPU_REGION_NUMBER4);
+    assert(pool->BaseAddress == 0xC0000000U);
+    assert(pool->Size == MPU_REGION_SIZE_8MB);
+    assert(pool->AccessPermission == MPU_REGION_FULL_ACCESS);
+    assert(pool->DisableExec == MPU_INSTRUCTION_ACCESS_DISABLE);
+    assert(pool->TypeExtField == MPU_TEX_LEVEL1);
+    assert(pool->IsCacheable == MPU_ACCESS_CACHEABLE);
+    assert(pool->IsBufferable == MPU_ACCESS_BUFFERABLE);
+    assert(pool->IsShareable == MPU_ACCESS_NOT_SHAREABLE);
+}
+
+static void assert_qspi_region(void)
+{
+    const MPU_Region_InitTypeDef *qspi = region_at(0x90000000U);
+    assert(qspi != NULL);
+    assert(qspi->Number == MPU_REGION_NUMBER6);
+    assert(qspi->BaseAddress == 0x90000000U);
+    assert(qspi->Size == MPU_REGION_SIZE_16MB);
+    assert(qspi->AccessPermission == MPU_REGION_PRIV_RO_URO);
+    assert(qspi->DisableExec == MPU_INSTRUCTION_ACCESS_DISABLE);
+    assert(qspi->TypeExtField == MPU_TEX_LEVEL0);
+    assert(qspi->IsCacheable == MPU_ACCESS_CACHEABLE);
+    assert(qspi->IsBufferable == MPU_ACCESS_NOT_BUFFERABLE);
+    assert(qspi->IsShareable == MPU_ACCESS_NOT_SHAREABLE);
 }
 
 static void check_running_display(void)
@@ -253,13 +370,24 @@ int main(void)
     reset_external_controller();
     assert(display_init() && !external_bus_stalled);
     check_running_display();
+    assert_sdram_and_framebuffer_regions();
+    assert_qspi_region();
     assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
     assert(!normal_read(0x60000000U) && !normal_read(0x91000000U));
     assert(normal_read(0xC0000000U) && normal_read(0x90000000U));
 
-    reset_external_controller();
+    /* Also verify cold MPU state when display_init() runs with MPU initially disabled. */
+    memset(regions, 0, sizeof regions);
+    mpu_enabled = false;
+    test_core.CCR = 0U;
+    sdram_ready = false;
+    qspi_ready = false;
+    commands = 0;
+    region5_before_region4 = false;
     assert(display_init() && !external_bus_stalled);
     check_running_display();
+    assert_sdram_and_framebuffer_regions();
+    assert_qspi_region();
 
     reset_external_controller();
     touch_startup_ms = 200U;
@@ -288,6 +416,7 @@ int main(void)
     assert(display_init() && !external_bus_stalled);
     assert(display_font_memory(&capacity) == NULL && capacity == 0U);
     assert(!normal_read(0x90000000U));
+    assert_sdram_and_framebuffer_regions();
     check_running_display();
 
     reset_external_controller();
@@ -296,6 +425,7 @@ int main(void)
     display_get_diagnostics(&diagnostics);
     assert(diagnostics.stage == 1U && diagnostics.hal_status == HAL_TIMEOUT);
     assert(!normal_read(0xC0000000U));
+    assert(dma_region_protected() && !mpu_disabled_while_dcache_active && !dma_region_dropped);
     assert(display_font_memory(&capacity) == NULL && capacity == 0U);
     assert(VirtualFree(framebuffer, 0, MEM_RELEASE));
     puts("PASS: display/touch startup survives reset-state FMC and unavailable QSPI without unsafe speculative access");

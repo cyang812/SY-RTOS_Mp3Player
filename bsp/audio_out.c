@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <string.h>
+#include "board.h"
 #include "player_config.h"
 #include "stm32f7xx_hal.h"
 #include "wm8994.h"
@@ -155,7 +156,7 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
     if ((rate != 44100U && rate != 48000U) || notify == NULL || running || paused) {
         return result(AUDIO_OUT_INVALID);
     }
-    if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U) {
+    if (!board_dma_buffer_coherent(samples, sizeof samples)) {
         return result(AUDIO_OUT_INVALID);
     }
     if (sai_ready) {

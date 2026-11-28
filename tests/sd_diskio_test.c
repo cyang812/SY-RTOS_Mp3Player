@@ -19,10 +19,19 @@ GPIO_TypeDef test_gpio[2];
 
 static bool command_error;
 static bool card_busy;
+static bool dma_buffer_coherent = true;
+static uint32_t coherency_checks;
 static bool completed;
 static uint32_t queries;
 static uint32_t ticks;
 static uint32_t aborts;
+
+bool board_dma_buffer_coherent(const void *buffer, size_t size)
+{
+    assert(buffer != NULL && size == 8U * 512U);
+    coherency_checks++;
+    return dma_buffer_coherent;
+}
 
 OsResult os_semaphore_take(OsSemaphore *semaphore, uint32_t timeout)
 {
@@ -139,10 +148,21 @@ static void scenario(const char *name)
     DRESULT result;
     SdDiskDiagnostics diagnostics;
     size_t index;
+    test_core.CCR = SCB_CCR_DC_Msk;
+    dma_buffer_coherent = strcmp(name, "incoherent-dma") != 0;
     command_error = strcmp(name, "command-error") == 0;
     card_busy = strcmp(name, "busy-then-ready") == 0;
+    if (!dma_buffer_coherent) {
+        assert(disk_initialize(0) == STA_NOINIT);
+        sd_diskio_get_diagnostics(&diagnostics);
+        assert(diagnostics.stage == 5U && coherency_checks == 1U);
+        assert((disk_status(0) & STA_NOINIT) != 0);
+        printf("PASS: SD disk %s\n", name);
+        return;
+    }
     memset(data, 0xA5, sizeof data);
     assert(disk_initialize(0) == 0);
+    assert(coherency_checks == 1U);
     result = disk_read(0, data, 2, 1);
     sd_diskio_get_diagnostics(&diagnostics);
     if (command_error) {
@@ -163,7 +183,7 @@ static void scenario(const char *name)
 
 int main(int argc, char **argv)
 {
-    static const char *cases[] = {"ready", "busy-then-ready", "command-error"};
+    static const char *cases[] = {"ready", "busy-then-ready", "command-error", "incoherent-dma"};
     size_t index;
     bool failed = false;
     _set_error_mode(_OUT_TO_STDERR);

@@ -57,7 +57,8 @@ static bool failed(uint32_t stage, HAL_StatusTypeDef status)
 static void memory_policy(void)
 {
     MPU_Region_InitTypeDef region = {0};
-    HAL_MPU_Disable();
+    uint8_t number;
+    __DSB();
     region.Enable = MPU_REGION_ENABLE;
     region.Number = MPU_REGION_NUMBER0;
     region.BaseAddress = 0x60000000U;
@@ -76,15 +77,25 @@ static void memory_policy(void)
     region.BaseAddress = 0xC0000000U;
     region.Size = MPU_REGION_SIZE_256MB;
     HAL_MPU_ConfigRegion(&region);
-    region.Enable = MPU_REGION_DISABLE;
     region.Number = MPU_REGION_NUMBER3;
+    region.BaseAddress = 0x2004C000U;
+    region.Size = MPU_REGION_SIZE_16KB;
+    region.AccessPermission = MPU_REGION_FULL_ACCESS;
+    region.TypeExtField = MPU_TEX_LEVEL1;
     HAL_MPU_ConfigRegion(&region);
-    region.Number = MPU_REGION_NUMBER4;
-    HAL_MPU_ConfigRegion(&region);
+    region.Enable = MPU_REGION_DISABLE;
+    region.BaseAddress = 0U;
+    for (number = MPU_REGION_NUMBER4; number <= MPU_REGION_NUMBER6; ++number) {
+        region.Number = number;
+        HAL_MPU_ConfigRegion(&region);
+    }
+    __DSB();
+    __ISB();
     HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
 }
 
-static void allow_memory(uint8_t number, uint32_t base, uint8_t size, uint8_t permission)
+static void allow_memory(uint8_t number, uint32_t base, uint8_t size, uint8_t permission,
+                         uint8_t tex, uint8_t cacheable, uint8_t bufferable, uint8_t shareable)
 {
     MPU_Region_InitTypeDef region = {0};
     region.Enable = MPU_REGION_ENABLE;
@@ -92,10 +103,10 @@ static void allow_memory(uint8_t number, uint32_t base, uint8_t size, uint8_t pe
     region.BaseAddress = base;
     region.Size = size;
     region.AccessPermission = permission;
-    region.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
-    region.IsCacheable = MPU_ACCESS_NOT_CACHEABLE;
-    region.IsShareable = MPU_ACCESS_SHAREABLE;
-    region.TypeExtField = MPU_TEX_LEVEL1;
+    region.TypeExtField = tex;
+    region.IsCacheable = cacheable;
+    region.IsBufferable = bufferable;
+    region.IsShareable = shareable;
     region.DisableExec = MPU_INSTRUCTION_ACCESS_DISABLE;
     __DSB();
     HAL_MPU_ConfigRegion(&region);
@@ -180,7 +191,14 @@ bool display_init(void)
     if (!memory_init()) {
         return false;
     }
-    allow_memory(MPU_REGION_NUMBER3, 0xC0000000U, MPU_REGION_SIZE_8MB, MPU_REGION_FULL_ACCESS);
+    allow_memory(MPU_REGION_NUMBER5, 0xC0000000U, MPU_REGION_SIZE_512KB,
+                 MPU_REGION_FULL_ACCESS, MPU_TEX_LEVEL1,
+                 MPU_ACCESS_NOT_CACHEABLE, MPU_ACCESS_NOT_BUFFERABLE,
+                 MPU_ACCESS_SHAREABLE);
+    allow_memory(MPU_REGION_NUMBER4, 0xC0000000U, MPU_REGION_SIZE_8MB,
+                 MPU_REGION_FULL_ACCESS, MPU_TEX_LEVEL1,
+                 MPU_ACCESS_CACHEABLE, MPU_ACCESS_BUFFERABLE,
+                 MPU_ACCESS_NOT_SHAREABLE);
     HAL_RCCEx_GetPeriphCLKConfig(&clocks);
     clocks.PeriphClockSelection = RCC_PERIPHCLK_LTDC;
     clocks.PLLSAI.PLLSAIN = 192;
@@ -244,8 +262,10 @@ bool display_init(void)
         diagnostics.qspi_error = BSP_QSPI_EnableMemoryMappedMode();
         font_mapped = diagnostics.qspi_error == QSPI_OK;
         if (font_mapped) {
-            allow_memory(MPU_REGION_NUMBER4, 0x90000000U, MPU_REGION_SIZE_16MB,
-                         MPU_REGION_PRIV_RO_URO);
+            allow_memory(MPU_REGION_NUMBER6, 0x90000000U, MPU_REGION_SIZE_16MB,
+                         MPU_REGION_PRIV_RO_URO, MPU_TEX_LEVEL0,
+                         MPU_ACCESS_CACHEABLE, MPU_ACCESS_NOT_BUFFERABLE,
+                         MPU_ACCESS_NOT_SHAREABLE);
         }
     }
     diagnostics.stage = 0;

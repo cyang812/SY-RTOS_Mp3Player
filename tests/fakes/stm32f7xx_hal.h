@@ -103,4 +103,16 @@ extern GPIO_TypeDef test_audio_gpio;
 #define __HAL_DMA_GET_TC_FLAG_INDEX(handle) 2U
 #endif
 
+#ifdef TEST_BOARD
+extern RCC_TypeDef test_board_rcc;
+extern PWR_TypeDef test_board_pwr;
+extern GPIO_TypeDef test_board_gpio;
+#undef RCC
+#undef PWR
+#undef GPIOI
+#define RCC (&test_board_rcc)
+#define PWR (&test_board_pwr)
+#define GPIOI (&test_board_gpio)
+#endif
+
 #endif
