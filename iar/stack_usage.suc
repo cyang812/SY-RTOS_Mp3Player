@@ -66,6 +66,6 @@ possible calls bitext [tjpgd.o] : jpeg_read [ui_artwork.o];
 possible calls huffext [tjpgd.o] : jpeg_read [ui_artwork.o];
 possible calls jd_restart : jpeg_read [ui_artwork.o];
 possible calls jd_mcu_output : jpeg_output [ui_artwork.o];
-/* Decoder settings do not install custom zlib or inflate callbacks. */
-possible calls zlib_decompress [lodepng.o] : ;
+/* PNG decoding places IDAT high via png_zlib; inflate uses built-in tables. */
+possible calls zlib_decompress [lodepng.o] : png_zlib [ui_artwork.o];
 possible calls inflatev [lodepng.o] : ;

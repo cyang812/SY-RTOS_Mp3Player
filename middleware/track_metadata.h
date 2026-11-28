@@ -4,8 +4,9 @@
 #include <stdint.h>
 #include "lyrics.h"
 
-#define METADATA_PICTURE_CAPACITY 262144U
+#define METADATA_PICTURE_CAPACITY (1280U * 1024U)
 #define METADATA_IMAGE_MAX_SIZE 512U
+#define METADATA_PNG_MAX_SIZE 672U
 #define METADATA_JPEG_MAX_SIZE 2048U
 
 typedef enum {

@@ -118,12 +118,14 @@ The filesystem owner reads metadata before streaming starts. The GUI never
 performs FatFs reads while rendering a glyph or artwork.
 
 - Embedded ID3v2.3/v2.4 APIC JPEG/PNG pictures are considered, preferring a
-  supported front cover. Maximum encoded picture size is 256 KiB and maximum
-  source dimensions are 2048x2048 for JPEG and 512x512 for PNG.
+  supported front cover, with format detected from payload magic bytes across
+  common `image/jpeg`, `image/jpg`, and `image/png` MIME strings (plus ID3v2.4
+  Data Length Indicator frames). Maximum encoded picture size is 1,280 KiB
+  (`1.25 MiB`) and maximum source dimensions are 2048x2048 for JPEG and 672x672
+  for PNG.
   JPEG is baseline 8-bit; progressive JPEG is unavailable.
-  Larger JPEGs are sampled at power-of-two intervals from decoded MCU output,
-  retaining an image no larger than 512x512 without allocating the full source
-  bitmap. Odd final rows/columns are retained when sampled, and the resulting
+  Larger JPEGs and PNGs (>512 px) are sampled at power-of-two intervals,
+  retaining an image no larger than 512x512. Odd final rows/columns are retained when sampled, and the resulting
   dimensions determine the fit into the 96x96 cover area.
   The pinned decoder remains unchanged with its native scaling disabled;
   this bounds image memory, not JPEG decoding time.
@@ -178,7 +180,7 @@ rather than generating per-pixel soft-double calls. Dependency sources stay
 unmodified; application debug optimization is unchanged.
 
 - RGB565 framebuffer: 0xC0000000, 480x272.
-- Fixed LVGL pool: 0xC0080000, 4 MiB, no expansion.
+- Fixed LVGL pool: 0xC0080000-0xC04FFFFF, 4.5 MiB, no expansion.
 - No-init metadata/library/draw storage: 0xC0500000-0xC07FFFFF.
 - Four application stacks plus idle: 5 x 16 KiB = 80 KiB. MSP: 4 KiB.
 

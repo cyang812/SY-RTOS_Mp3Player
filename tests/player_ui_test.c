@@ -348,6 +348,40 @@ int main(int argc, char **argv)
         image = ui_artwork_decode(&metadata, &error);
         assert(image == NULL && error != 0);
 
+        {
+            static const uint16_t png_dims[][4] = {
+                {640, 640, 320, 320}, {640, 640, 320, 320},
+                {672, 672, 336, 336}, {641, 513, 321, 257}
+            };
+            static const uint32_t min_insize[] = {1100000U, 354729U, 0U, 0U};
+            for (index = 0; index < sizeof png_dims / sizeof png_dims[0]; ++index) {
+                metadata.picture_format = METADATA_PNG;
+                metadata.picture_width = png_dims[index][0];
+                metadata.picture_height = png_dims[index][1];
+                metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+                    metadata.picture, sizeof metadata.picture,
+                    metadata.picture_width, metadata.picture_height);
+                if (metadata.picture_bytes < min_insize[index]) {
+                    memset(metadata.picture + metadata.picture_bytes, 0,
+                           min_insize[index] - metadata.picture_bytes);
+                    metadata.picture_bytes = min_insize[index];
+                }
+                image = ui_artwork_decode(&metadata, &error);
+                assert(image != NULL && error == 0 &&
+                       image->header.w == png_dims[index][2] &&
+                       image->header.h == png_dims[index][3]);
+                assert(image->data[0] == 0 && image->data[1] == 0 &&
+                       image->data[2] == 255 && image->data[3] == 255);
+                {
+                    const uint8_t *last = image->data +
+                        (image->header.h - 1U) * image->header.stride +
+                        (image->header.w - 1U) * 4U;
+                    assert(last[0] == 0 && last[1] == 0 && last[2] == 255 && last[3] == 255);
+                }
+                lv_draw_buf_destroy(image);
+            }
+        }
+
         metadata.picture_format = METADATA_JPEG;
         metadata.picture_width = 8;
         metadata.picture_height = 8;

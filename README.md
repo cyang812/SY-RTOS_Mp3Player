@@ -53,8 +53,10 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 - Output uses the green CN10 headphone jack; initial codec volume is 40.
   A solid error LED indicates failure; completion leaves it off.
 - JPEG/PNG embedded artwork and matching UTF-8 `.lrc` lyrics are optional.
-  JPEG sources up to 2048x2048 use thumbnails no larger than 512x512;
-  PNG sources remain limited to 512x512. Encoded pictures are capped at 256 KiB.
+  JPEG sources up to 2048x2048 and PNG sources up to 672x672 retain thumbnails
+  no larger than 512x512; image format is detected from payload magic bytes
+  across common `image/jpeg`, `image/jpg`, and `image/png` APIC tags.
+  Encoded pictures are capped at 1,280 KiB (`1.25 MiB`).
   Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
   Removing the card during active playback still fails fast to `ERROR` until
   a stopped **Rescan**; seeking, shuffle, repeat, and WAV are outside this phase.
@@ -207,7 +209,7 @@ display coherency before D-Cache activation:
 - Region `3`: `0x2004C000` (`16 KB` SRAM2 `.dma`) Full Access, Non-Cacheable
   (`TEX=1, C=0, B=0, S=1`, XN) for `audio_out` PCM halves and `sd_diskio` bounce.
 - Region `4`: `0xC0000000` (`8 MB` SDRAM) Full Access, Write-Back Write-Allocate
-  (`TEX=1, C=1, B=1, S=0`, XN) for the fixed 4 MiB LVGL pool (`0xC0080000`) and
+  (`TEX=1, C=1, B=1, S=0`, XN) for the fixed 4.5 MiB LVGL pool (`0xC0080000..0xC04FFFFF`) and
   `.sdram` metadata/library/draw storage (`0xC0500000..0xC07FFFFF`).
 - Region `5`: `0xC0000000` (`512 KB`) Full Access, Non-Cacheable
   (`TEX=1, C=0, B=0, S=1`, XN), enabled before Region 4 to override

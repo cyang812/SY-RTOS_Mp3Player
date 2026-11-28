@@ -16,6 +16,34 @@ typedef struct {
 __no_init
 #endif
 static uint8_t jpeg_workspace[6144];
+static void *png_front_runway;
+static size_t png_scan_reserve;
+
+static unsigned png_zlib(unsigned char **out, size_t *outsize,
+                         const unsigned char *in, size_t insize,
+                         const LodePNGDecompressSettings *settings)
+{
+    LodePNGDecompressSettings local = *settings;
+    void *small_bin;
+    void *fence;
+    unsigned result;
+    if (png_front_runway != NULL) {
+        lv_free(png_front_runway);
+        png_front_runway = NULL;
+    }
+    small_bin = lv_malloc(65536U);
+    fence = lv_malloc(64U);
+    *out = lv_malloc(png_scan_reserve);
+    if (small_bin != NULL) {
+        lv_free(small_bin);
+    }
+    local.custom_zlib = NULL;
+    result = lodepng_zlib_decompress(out, outsize, in, insize, &local);
+    if (fence != NULL) {
+        lv_free(fence);
+    }
+    return result;
+}
 
 static size_t jpeg_read(JDEC *decoder, uint8_t *data, size_t bytes)
 {
@@ -63,7 +91,7 @@ lv_draw_buf_t *ui_artwork_decode(const TrackMetadata *metadata, uint32_t *error)
 {
     lv_draw_buf_t *output = NULL;
     uint32_t maximum = metadata->picture_format == METADATA_JPEG ?
-                       METADATA_JPEG_MAX_SIZE : METADATA_IMAGE_MAX_SIZE;
+                       METADATA_JPEG_MAX_SIZE : METADATA_PNG_MAX_SIZE;
     *error = 0;
     if (metadata->picture_result != METADATA_READY || metadata->picture_width == 0 ||
         metadata->picture_height == 0 || metadata->picture_width > maximum ||
@@ -76,29 +104,79 @@ lv_draw_buf_t *ui_artwork_decode(const TrackMetadata *metadata, uint32_t *error)
         LodePNGState state;
         unsigned int width = 0, height = 0;
         unsigned char *decoded = NULL;
+        /* Pin IDAT at the top of the LVGL pool so scanlines and decoded buffers keep a single contiguous region. */
+        {
+            size_t raw_bytes = ((size_t)metadata->picture_width * 4U + 1U) * metadata->picture_height;
+            size_t idat_need = (size_t)metadata->picture_bytes + 131072U;
+            size_t target = LV_MEM_SIZE > idat_need + 262144U ?
+                            LV_MEM_SIZE - idat_need - 262144U : 0U;
+            png_scan_reserve = raw_bytes + (raw_bytes >> 1U) + 65536U;
+            png_front_runway = NULL;
+            while (target >= 1048576U && png_front_runway == NULL) {
+                png_front_runway = lv_malloc(target);
+                target -= 65536U;
+            }
+        }
         lodepng_state_init(&state);
         state.info_raw.colortype = LCT_RGBA;
         state.info_raw.bitdepth = 8;
+        state.decoder.zlibsettings.custom_zlib = png_zlib;
         state.decoder.zlibsettings.max_output_size =
             ((size_t)metadata->picture_width * 4U + 16U) * metadata->picture_height + 65536U;
         *error = lodepng_decode(&decoded, &width, &height, &state,
                                 metadata->picture, metadata->picture_bytes);
         lodepng_state_cleanup(&state);
+        if (png_front_runway != NULL) {
+            lv_free(png_front_runway);
+            png_front_runway = NULL;
+        }
         /* The pinned LVGL LodePNG port returns a draw buffer, not raw pixel memory. */
         output = (lv_draw_buf_t *)decoded;
         if (*error == 0 && output != NULL &&
             width == metadata->picture_width && height == metadata->picture_height) {
+            uint32_t step = 1U;
             uint32_t y;
-            for (y = 0; y < height; ++y) {
-                uint32_t x;
-                uint8_t *row = output->data + y * output->header.stride;
-                for (x = 0; x < width; ++x) {
-                    uint8_t red = row[x * 4U];
-                    row[x * 4U] = row[x * 4U + 2U];
-                    row[x * 4U + 2U] = red;
-                }
+            while ((width + step - 1U) / step > METADATA_IMAGE_MAX_SIZE ||
+                   (height + step - 1U) / step > METADATA_IMAGE_MAX_SIZE) {
+                step <<= 1;
             }
-            return output;
+            if (step == 1U) {
+                for (y = 0; y < height; ++y) {
+                    uint32_t x;
+                    uint8_t *row = output->data + y * output->header.stride;
+                    for (x = 0; x < width; ++x) {
+                        uint8_t red = row[x * 4U];
+                        row[x * 4U] = row[x * 4U + 2U];
+                        row[x * 4U + 2U] = red;
+                    }
+                }
+                return output;
+            } else {
+                uint32_t sampled_w = (width + step - 1U) / step;
+                uint32_t sampled_h = (height + step - 1U) / step;
+                lv_draw_buf_t *sampled = lv_draw_buf_create(sampled_w, sampled_h,
+                                                            LV_COLOR_FORMAT_ARGB8888, LV_STRIDE_AUTO);
+                if (sampled == NULL) {
+                    *error = 83U;
+                    lv_draw_buf_destroy(output);
+                    return NULL;
+                }
+                for (y = 0; y < sampled_h; ++y) {
+                    uint32_t x;
+                    const uint8_t *src_row = output->data + (size_t)(y * step) * output->header.stride;
+                    uint8_t *dst_row = sampled->data + (size_t)y * sampled->header.stride;
+                    for (x = 0; x < sampled_w; ++x) {
+                        const uint8_t *src = src_row + (size_t)(x * step) * 4U;
+                        uint8_t *dst = dst_row + (size_t)x * 4U;
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = src[3];
+                    }
+                }
+                lv_draw_buf_destroy(output);
+                return sampled;
+            }
         }
         if (*error == 0) {
             *error = 1;
