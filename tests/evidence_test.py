@@ -4,6 +4,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
 import phase1_check as check
+import phase2_check
 
 
 FRAME128 = b"\xff\xfb\x90\x00" + bytes(413)
@@ -141,6 +142,123 @@ class EvidenceTests(unittest.TestCase):
         ):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 check.extract_memory(invalid, start, size)
+
+
+PHASE2_MAP = """
+os_task_stacks       0x2001'0000  0x10000 Data Lc os.o
+os_idle_stack        0x2002'0000   0x4000 Data Lc os.o
+CSTACK$$Base         0x2000'f000        -- Gb Linker
+CSTACK$$Limit        0x2001'0000        -- Gb Linker
+"""
+
+
+def phase2_snapshot(
+    played=26460288,
+    refill=4231836,
+    uart="NONE/0/0/0x0",
+    decoded=22971,
+    dma=22969,
+    gen=1,
+    ui_frames=600,
+    ui_fault=0,
+    fatal_uart_err=0,
+    ui_assert="-:0",
+    audio_used=512,
+    reader_used=2048,
+    status_used=1536,
+    ui_used=6144,
+    idle_used=256,
+    msp_used=768,
+):
+    return (
+        log_pair(played=played, refill=refill, uart=uart, decoded=decoded, dma=dma)
+        + f"[ui] gen={gen} pending=0 completed=0 frames={ui_frames} fault={ui_fault} "
+        f"font=0 image=0 assert={ui_assert} fatal_uart_err={fatal_uart_err} "
+        "lib_status=1 lib_tracks=8 lib_err=0 display=3/0 touch_err=0 touch_id=0x51 "
+        "qspi=0 bus=0/0/0/0x0/0 bus_isr=0x0 bus_abort=0 bus_reset=0/0\n"
+        f"[stack] audio={audio_used}/16384 reader={reader_used}/16384 "
+        f"status={status_used}/16384 ui={ui_used}/16384 "
+        f"idle={idle_used}/16384 msp={msp_used}/4096\n"
+    )
+
+
+class Phase2EvidenceTests(unittest.TestCase):
+    def test_phase2_stack_layout_and_raw_dumps(self):
+        ranges = phase2_check.stack_layout(PHASE2_MAP, 0x2000FF00)
+        self.assertEqual([item["name"] for item in ranges],
+                         ["audio", "reader", "status", "ui", "idle", "MSP"])
+        self.assertEqual(ranges[0]["base"], 0x20010000)
+        self.assertEqual(ranges[0]["limit"], 0x20014000)
+        self.assertEqual(ranges[0]["paint_limit"], 0x20013FC0)
+        self.assertEqual(ranges[3]["base"], 0x2001C000)
+        self.assertEqual(ranges[3]["limit"], 0x20020000)
+        self.assertEqual(ranges[4]["base"], 0x20020000)
+        self.assertEqual(ranges[4]["limit"], 0x20024000)
+        self.assertEqual(ranges[5]["paint_limit"], 0x2000FEC0)
+        for bad_map, bad_msp in (
+            (MAP, 0x2000FF00),
+            (PHASE2_MAP, 0x2000F020),
+            (PHASE2_MAP, 0x2000FF04),
+            (PHASE2_MAP + PHASE2_MAP, 0x2000FF00),
+        ):
+            with self.subTest(msp=bad_msp), self.assertRaises(ValueError):
+                phase2_check.stack_layout(bad_map, bad_msp)
+
+        task_dump = b"\xa5" * 4096 + bytes(12288)
+        msp_dump = b"\xa5" * 1024 + bytes(3072)
+        self.assertEqual(phase2_check.check_stack(task_dump, 16384, 64)["headroom_bytes"], 4096)
+        self.assertEqual(phase2_check.check_stack(msp_dump, 4096, 64)["headroom_bytes"], 1024)
+        for bad_dump, alloc in (
+            (b"\xa5" * 4092 + bytes(12292), 16384),
+            (b"\xa5" * 1020 + bytes(3076), 4096),
+            (b"\xa5" * 2048 + bytes(6144), 8192),
+        ):
+            with self.subTest(alloc=alloc), self.assertRaises(ValueError):
+                phase2_check.check_stack(bad_dump, alloc, 64)
+
+    def test_phase2_run_accepts_healthy_snapshots_and_track_switches(self):
+        boot = (
+            "[boot] SY-RTOS MP3 player uart=115200 8N1 no-FPU fw=UI-VISUALS-TRACE7\n"
+            "[boot] display begin\n"
+            "[boot] display=ready stage=3 hal=0 qspi=0 touch_id=0x51 bus=0/0/0/0x0\n"
+        )
+        start = boot + phase2_snapshot(played=0, refill=0, decoded=2, dma=0, ui_frames=10)
+        final = phase2_snapshot(audio_used=12288, msp_used=3072, ui_frames=610)
+        report = phase2_check.check_run(start + final, 44100, 600)
+        self.assertGreaterEqual(report["sample_frames"], 26460000)
+        self.assertEqual(report["stack_high_water_bytes"]["audio"], 12288)
+        self.assertEqual(report["stack_min_free_bytes"]["audio"], 4096)
+        self.assertEqual(report["stack_high_water_bytes"]["msp"], 3072)
+        self.assertEqual(report["stack_min_free_bytes"]["msp"], 1024)
+
+        switched = (
+            boot
+            + phase2_snapshot(played=0, refill=0, decoded=2, dma=0, gen=1, ui_frames=10, ui_used=6000)
+            + phase2_snapshot(played=13230720, decoded=11487, dma=11485, gen=1, ui_frames=310, ui_used=6144)
+            + phase2_snapshot(played=13230720, decoded=11487, dma=11485, gen=2, ui_frames=610, ui_used=6400)
+        )
+        switched_report = phase2_check.check_run(switched, 44100, 600)
+        self.assertEqual(switched_report["sample_frames"], 26461440)
+
+    def test_phase2_run_rejects_margin_monotonicity_and_ui_fault_violations(self):
+        boot = "[boot] SY-RTOS MP3 player uart=115200 8N1 no-FPU fw=UI-VISUALS-TRACE7\n"
+        start = boot + phase2_snapshot(played=0, refill=0, decoded=2, dma=0, ui_frames=10, ui_used=6144, msp_used=768)
+        for bad in (
+            start + phase2_snapshot(audio_used=12289),
+            start + phase2_snapshot(ui_used=12289),
+            start + phase2_snapshot(idle_used=12289),
+            start + phase2_snapshot(msp_used=3073),
+            start + phase2_snapshot(ui_used=6140),
+            start + phase2_snapshot(msp_used=764),
+            start + phase2_snapshot(ui_fault=1),
+            start + phase2_snapshot(fatal_uart_err=1),
+            start + phase2_snapshot(ui_assert="player_ui.c:42"),
+            start + phase2_snapshot(uart="OS/1/0/0x0"),
+            start + phase2_snapshot().split("[stack]")[0],
+            start + log_pair(),
+        ):
+            with self.subTest(bad=bad[-90:]), self.assertRaises(ValueError):
+                phase2_check.check_run(bad, 44100, 600)
 
 
 if __name__ == "__main__":

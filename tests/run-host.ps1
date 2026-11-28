@@ -57,6 +57,7 @@ if ($Suite -eq 'Decoder') {
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
         @{ Name = 'console'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\console_test.c', 'bsp\console.c') },
+        @{ Name = 'os-stack'; Defines = ('/DSTM32F746xx /DTEST_CORE_CONTEXT=1 /DTEST_OS_KERNEL=1 /DOS_MAX_TASKS=4U /DOS_TASK_STACK_WORDS=4096U /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\os_stack_test.c', 'third_party\sy-rtos\kernel\os.c') },
         @{ Name = 'status-report'; Defines = ('/I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\status_report_test.c', 'app\status_report.c') }
     )
 } elseif ($Suite -eq 'Ui') {

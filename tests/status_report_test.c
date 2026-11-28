@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include "board.h"
 #include "os.h"
 #include "status_report.h"
 #include "control_bus.h"
@@ -21,6 +22,52 @@ static FILE *capture;
 static unsigned int phase;
 static unsigned int delays;
 static bool io_failure;
+static OsStackUsage fake_stacks[5];
+static uint32_t fake_stack_count;
+static bool fake_msp_ok;
+static uint32_t fake_msp_used;
+static uint32_t fake_msp_total;
+
+static void reset_fake_stacks(void)
+{
+    /* Deliberately ordered differently from output to verify name-based lookup. */
+    static const OsStackUsage defaults[5] = {
+        {"ui", 16384U, 6144U, 10240U},
+        {"status", 16384U, 1536U, 14848U},
+        {"reader", 16384U, 2048U, 14336U},
+        {"audio", 16384U, 512U, 15872U},
+        {"idle", 16384U, 256U, 16128U},
+    };
+    memcpy(fake_stacks, defaults, sizeof defaults);
+    fake_stack_count = 5U;
+    fake_msp_ok = true;
+    fake_msp_used = 768U;
+    fake_msp_total = 4096U;
+}
+
+uint32_t os_stack_count(void)
+{
+    return fake_stack_count;
+}
+
+bool os_stack_usage(uint32_t index, OsStackUsage *usage)
+{
+    if (usage == NULL || index >= fake_stack_count) {
+        return false;
+    }
+    *usage = fake_stacks[index];
+    return true;
+}
+
+bool board_msp_stack_usage(uint32_t *used_bytes, uint32_t *total_bytes)
+{
+    if (!fake_msp_ok || used_bytes == NULL || total_bytes == NULL) {
+        return false;
+    }
+    *used_bytes = fake_msp_used;
+    *total_bytes = fake_msp_total;
+    return true;
+}
 
 static void __cdecl expected_io_fault(const wchar_t *expression, const wchar_t *function,
                                      const wchar_t *file, unsigned int line, uintptr_t reserved)
@@ -146,6 +193,28 @@ static void format_checks(void)
     assert(status_format(text, sizeof text, NULL, &console, SystemCoreClock) < 0);
     player.state = (PlayerState)99;
     assert(status_format(text, sizeof text, &player, &console, SystemCoreClock) < 0);
+
+    reset_fake_stacks();
+    length = status_format_stacks(text, sizeof text);
+    assert(length > 0 && (size_t)length < sizeof text);
+    assert(strcmp(text,
+        "[stack] audio=512/16384 reader=2048/16384 status=1536/16384 "
+        "ui=6144/16384 idle=256/16384 msp=768/4096\r\n") == 0);
+    assert(status_format_stacks(NULL, sizeof text) < 0);
+    assert(status_format_stacks(text, 0) < 0);
+    memset(guarded, 0xA5, sizeof guarded);
+    length = status_format_stacks((char *)guarded, 8);
+    assert(length >= 8 && guarded[7] == 0 && guarded[8] == 0xA5 && guarded[9] == 0xA5);
+
+    fake_stacks[0].name = "other";
+    assert(status_format_stacks(text, sizeof text) < 0);
+    reset_fake_stacks();
+    fake_stack_count = 0U;
+    assert(status_format_stacks(text, sizeof text) < 0);
+    reset_fake_stacks();
+    fake_msp_ok = false;
+    assert(status_format_stacks(text, sizeof text) < 0);
+    reset_fake_stacks();
     puts("PASS: bounded status, typed faults and overflow-safe integer timing");
 }
 
@@ -197,6 +266,11 @@ void display_get_diagnostics(DisplayDiagnostics *out)
 void control_bus_get_diagnostics(ControlBusDiagnostics *out)
 {
     memset(out, 0, sizeof *out);
+    if (phase == 1 && !io_failure) {
+        fake_msp_ok = false;
+    } else {
+        fake_msp_ok = true;
+    }
     if (phase == 1) {
         out->fault = CONTROL_BUS_IO;
         out->failures = 9;
@@ -233,6 +307,7 @@ static void reporter_check(bool fail_output)
     int saved;
     size_t count;
     _invalid_parameter_handler previous;
+    reset_fake_stacks();
     io_failure = fail_output;
     phase = 0;
     delays = 0;
@@ -261,6 +336,9 @@ static void reporter_check(bool fail_output)
     assert(strstr(text, "pending=0 completed=1") != NULL);
     assert(strstr(text, "frames=42 fault=0") != NULL);
     assert(strstr(text, "lib_tracks=3 lib_err=0") != NULL);
+    assert(strstr(text,
+        "[stack] audio=512/16384 reader=2048/16384 status=1536/16384 "
+        "ui=6144/16384 idle=256/16384 msp=768/4096") != NULL);
     if (!fail_output) {
         assert(strstr(text, "state=ERROR") != NULL);
         assert(strstr(text, "first=STORAGE/READ:1") != NULL);
@@ -270,6 +348,7 @@ static void reporter_check(bool fail_output)
         assert(strstr(text, "touch_err=9") != NULL);
         assert(strstr(text, "touch_id=0x11") != NULL);
         assert(strstr(text, "bus=5/9/3/0x20/0") != NULL);
+        assert(strstr(text, "[console] stack format failed count=1") != NULL);
     }
     assert(fclose(capture) == 0);
     printf("PASS: reporter periodic snapshots%s\n", fail_output ? " after output failure" : "");

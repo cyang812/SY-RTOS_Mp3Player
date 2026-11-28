@@ -1,8 +1,91 @@
 #include "board.h"
 #include "stm32f7xx_hal.h"
 
+#define BOARD_STACK_PATTERN 0xA5A5A5A5UL
+#define BOARD_MSP_CUSHION_BYTES 64U
+
+#ifdef __ICCARM__
+#pragma section = "CSTACK"
+#endif
+
 static volatile uint32_t startup_error;
 static bool dma_mpu_ready;
+static uint32_t *msp_stack_base;
+static uint32_t msp_stack_words;
+
+#if defined(__ICCARM__) || defined(TEST_BOARD)
+static void paint_msp_window(uint32_t *base, uint32_t *limit, uintptr_t sp)
+{
+    uintptr_t base_addr = (uintptr_t)base;
+    uintptr_t limit_addr = (uintptr_t)limit;
+    uintptr_t paint_end;
+    size_t total_words;
+    size_t paint_words;
+    size_t i;
+
+    if (base == NULL || limit == NULL || (base_addr & 3U) != 0U ||
+        (limit_addr & 3U) != 0U || limit_addr <= base_addr ||
+        sp < base_addr + BOARD_MSP_CUSHION_BYTES || sp > limit_addr) {
+        msp_stack_base = NULL;
+        msp_stack_words = 0U;
+        return;
+    }
+    total_words = (size_t)((limit_addr - base_addr) / sizeof(uint32_t));
+    if (total_words == 0U || total_words > (size_t)(UINT32_MAX / sizeof(uint32_t))) {
+        msp_stack_base = NULL;
+        msp_stack_words = 0U;
+        return;
+    }
+    paint_end = (sp & ~(uintptr_t)3U) - BOARD_MSP_CUSHION_BYTES;
+    paint_words = (size_t)((paint_end - base_addr) / sizeof(uint32_t));
+    for (i = 0U; i < paint_words; ++i) {
+        base[i] = BOARD_STACK_PATTERN;
+    }
+    msp_stack_base = base;
+    msp_stack_words = (uint32_t)total_words;
+}
+#endif
+
+#ifdef TEST_BOARD
+void board_test_configure_msp(uint32_t *words, size_t word_count, size_t active_top_bytes)
+{
+    size_t total_bytes;
+
+    if (words == NULL || word_count == 0U ||
+        word_count > (size_t)(UINT32_MAX / sizeof(uint32_t))) {
+        msp_stack_base = NULL;
+        msp_stack_words = 0U;
+        return;
+    }
+    total_bytes = word_count * sizeof(uint32_t);
+    if (active_top_bytes > total_bytes) {
+        msp_stack_base = NULL;
+        msp_stack_words = 0U;
+        return;
+    }
+    paint_msp_window(words, words + word_count,
+                     (uintptr_t)(words + word_count) - active_top_bytes);
+}
+#endif
+
+bool board_msp_stack_usage(uint32_t *used_bytes, uint32_t *total_bytes)
+{
+    const volatile uint32_t *base = msp_stack_base;
+    uint32_t words = msp_stack_words;
+    uint32_t free_words = 0U;
+    uint32_t total;
+
+    if (used_bytes == NULL || total_bytes == NULL || base == NULL || words == 0U) {
+        return false;
+    }
+    while (free_words < words && base[free_words] == BOARD_STACK_PATTERN) {
+        ++free_words;
+    }
+    total = words * (uint32_t)sizeof(uint32_t);
+    *used_bytes = total - (free_words * (uint32_t)sizeof(uint32_t));
+    *total_bytes = total;
+    return true;
+}
 
 static void configure_early_mpu(void)
 {
@@ -112,6 +195,11 @@ bool board_init(void)
     RCC_ClkInitTypeDef clocks = {0};
     GPIO_InitTypeDef led = {0};
 
+#ifdef __ICCARM__
+    paint_msp_window((uint32_t *)__section_begin("CSTACK"),
+                     (uint32_t *)__section_end("CSTACK"),
+                     (uintptr_t)__get_MSP());
+#endif
     FPU->FPCCR &= ~(FPU_FPCCR_ASPEN_Msk | FPU_FPCCR_LSPEN_Msk);
     SCB->CPACR &= ~(0xFUL << 20);
     __DSB();

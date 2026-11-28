@@ -1,6 +1,8 @@
 #include "status_report.h"
 #include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
+#include "board.h"
 #include "os.h"
 #include "system_stm32f7xx.h"
 #include "control_bus.h"
@@ -84,6 +86,68 @@ int status_format(char *buffer, size_t capacity, const PlayerDiagnostics *player
         console->status_flags, console->max_write_ms);
 }
 
+static bool find_task_stack(const char *target_name, uint32_t count, OsStackUsage *out)
+{
+    uint32_t index;
+    for (index = 0U; index < count; ++index) {
+        OsStackUsage usage;
+        if (!os_stack_usage(index, &usage)) {
+            return false;
+        }
+        if (usage.name != NULL && strcmp(usage.name, target_name) == 0) {
+            if (usage.stack_bytes == 0U || usage.used_bytes > usage.stack_bytes ||
+                usage.free_bytes != usage.stack_bytes - usage.used_bytes) {
+                return false;
+            }
+            *out = usage;
+            return true;
+        }
+    }
+    return false;
+}
+
+int status_format_stacks(char *buffer, size_t capacity)
+{
+    static const char *const required_names[5] = {
+        "audio", "reader", "status", "ui", "idle"
+    };
+    OsStackUsage stacks[5];
+    uint32_t msp_used = 0U;
+    uint32_t msp_total = 0U;
+    uint32_t count;
+    size_t i;
+
+    if (buffer == NULL || capacity == 0U) {
+        return -1;
+    }
+    count = os_stack_count();
+    if (count < 5U) {
+        return -1;
+    }
+    for (i = 0U; i < 5U; ++i) {
+        if (!find_task_stack(required_names[i], count, &stacks[i])) {
+            return -1;
+        }
+    }
+    if (!board_msp_stack_usage(&msp_used, &msp_total) ||
+        msp_total == 0U || msp_used > msp_total) {
+        return -1;
+    }
+    return snprintf(buffer, capacity,
+        "[stack] audio=%" PRIu32 "/%" PRIu32
+        " reader=%" PRIu32 "/%" PRIu32
+        " status=%" PRIu32 "/%" PRIu32
+        " ui=%" PRIu32 "/%" PRIu32
+        " idle=%" PRIu32 "/%" PRIu32
+        " msp=%" PRIu32 "/%" PRIu32 "\r\n",
+        stacks[0].used_bytes, stacks[0].stack_bytes,
+        stacks[1].used_bytes, stacks[1].stack_bytes,
+        stacks[2].used_bytes, stacks[2].stack_bytes,
+        stacks[3].used_bytes, stacks[3].stack_bytes,
+        stacks[4].used_bytes, stacks[4].stack_bytes,
+        msp_used, msp_total);
+}
+
 void status_report_task(void *argument)
 {
     static char buffer[768];
@@ -128,6 +192,16 @@ void status_report_task(void *argument)
             display.qspi_error,
             (unsigned int)bus.fault, bus.failures, bus.hal_status, bus.hal_error, bus.os_error,
             bus.status_flags, bus.abort_status, bus.recoveries, bus.recovery_status);
+        if (result < 0) {
+            report_failures++;
+        }
+        length = status_format_stacks(buffer, sizeof buffer);
+        if (length < 0 || (size_t)length >= sizeof buffer) {
+            report_failures++;
+            result = printf("[console] stack format failed count=%" PRIu32 "\r\n", report_failures);
+        } else {
+            result = printf("%s", buffer);
+        }
         if (result < 0) {
             report_failures++;
         }

@@ -37,11 +37,50 @@ extern uint32_t test_faultmask;
 
 /* Only the CPU boundary is replaced; HAL/device structures remain SDK-owned. */
 typedef struct {
+    uint32_t ICSR;
     uint32_t CCR;
     uint32_t CPACR;
 } TestCoreControl;
 extern TestCoreControl test_core;
 #define SCB (&test_core)
+
+#ifdef TEST_OS_KERNEL
+#define __ALIGNED(x) __declspec(align(x))
+#define SCB_ICSR_PENDSVSET_Msk (1UL << 28)
+#define SCB_ICSR_PENDSVCLR_Msk (1UL << 27)
+#define SCB_ICSR_PENDSTCLR_Msk (1UL << 25)
+#define SCB_CCR_STKALIGN_Msk (1UL << 9)
+#define SysTick_CTRL_CLKSOURCE_Msk (1UL << 2)
+#define SysTick_CTRL_TICKINT_Msk (1UL << 1)
+#define SysTick_CTRL_ENABLE_Msk 1UL
+
+typedef struct {
+    volatile uint32_t CTRL;
+    volatile uint32_t LOAD;
+    volatile uint32_t VAL;
+} TestSysTick;
+
+extern TestSysTick test_systick;
+#define SysTick (&test_systick)
+#define __enable_irq() (test_primask = 0U)
+#define __set_BASEPRI(value) (test_basepri = (value))
+#define __set_FAULTMASK(value) (test_faultmask = (value))
+#define __DSB() ((void)0)
+#define __ISB() ((void)0)
+#define __WFI() ((void)0)
+#define __ASM(statement) ((void)(statement))
+
+static inline void NVIC_SetPriorityGrouping(uint32_t priority_group)
+{
+    (void)priority_group;
+}
+
+static inline void NVIC_SetPriority(IRQn_Type IRQn, uint32_t priority)
+{
+    (void)IRQn;
+    (void)priority;
+}
+#endif
 
 #ifdef TEST_BOARD
 #define MPU_CTRL_ENABLE_Msk 1UL

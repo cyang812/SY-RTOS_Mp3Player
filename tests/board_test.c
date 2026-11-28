@@ -207,6 +207,64 @@ static void reset_state(void)
     dcache_clean_invalidates = 0U;
     icache_enables = 0U;
     mpu_disabled_while_dcache_active = false;
+    board_test_configure_msp(NULL, 0U, 0U);
+}
+
+static void check_msp_stack_watermarks(void)
+{
+    uint32_t msp_words[1024];
+    uint32_t used = 0U;
+    uint32_t total = 0U;
+    size_t i;
+
+    reset_state();
+    assert(!board_msp_stack_usage(&used, &total));
+    assert(!board_msp_stack_usage(NULL, &total));
+    assert(!board_msp_stack_usage(&used, NULL));
+
+    for (i = 0U; i < 1024U; ++i) {
+        msp_words[i] = 0x55AA55AAUL;
+    }
+    /* Active frame leaving less than 64-byte cushion must be rejected cleanly. */
+    board_test_configure_msp(msp_words, 1024U, 4096U - 32U);
+    assert(!board_msp_stack_usage(&used, &total));
+
+    /* 4096-byte CSTACK with active_top_bytes = 0 preserves top 64-byte live cushion. */
+    for (i = 0U; i < 1024U; ++i) {
+        msp_words[i] = 0x55AA55AAUL;
+    }
+    board_test_configure_msp(msp_words, 1024U, 0U);
+    for (i = 0U; i < 1008U; ++i) {
+        assert(msp_words[i] == 0xA5A5A5A5UL);
+    }
+    for (i = 1008U; i < 1024U; ++i) {
+        assert(msp_words[i] == 0x55AA55AAUL);
+    }
+    assert(!board_msp_stack_usage(NULL, &total));
+    assert(!board_msp_stack_usage(&used, NULL));
+    assert(board_msp_stack_usage(&used, &total));
+    assert(total == 4096U && used == 64U);
+
+    /* Non-zero active top frame (128 B) + 64 B live cushion = 192 B preserved. */
+    for (i = 0U; i < 1024U; ++i) {
+        msp_words[i] = 0x55AA55AAUL;
+    }
+    board_test_configure_msp(msp_words, 1024U, 128U);
+    for (i = 976U; i < 1024U; ++i) {
+        assert(msp_words[i] == 0x55AA55AAUL);
+    }
+    assert(board_msp_stack_usage(&used, &total));
+    assert(total == 4096U && used == 192U);
+
+    /* Simulated deeper exception/ISR frame overwriting down to word 832 (768 B used). */
+    msp_words[832] = 0xDEADBEEFUL;
+    assert(board_msp_stack_usage(&used, &total));
+    assert(total == 4096U && used == 768U);
+
+    /* Zero untouched words remaining -> exact 4096 B used. */
+    msp_words[0] = 0xCAFEBABEUL;
+    assert(board_msp_stack_usage(&used, &total));
+    assert(total == 4096U && used == 4096U);
 }
 
 int main(void)
@@ -264,6 +322,8 @@ int main(void)
     assert((test_core.CCR & SCB_CCR_DC_Msk) != 0U);
     assert(!mpu_disabled_while_dcache_active);
     assert(board_dma_buffer_coherent(dma_ptr(0x2004C000U), 16384U));
+
+    check_msp_stack_watermarks();
 
     puts("PASS: board_init configures early MPU before D-Cache and enforces .dma coherency");
     return 0;
