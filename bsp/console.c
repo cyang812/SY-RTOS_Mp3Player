@@ -28,6 +28,7 @@ static UART_HandleTypeDef uart;
 static OsMutex mutex;
 static OsEventFlags completion;
 static volatile bool task_tx;
+static volatile bool polling_busy;
 static volatile TransferPhase phase;
 static volatile HAL_StatusTypeDef completion_status;
 static volatile uint32_t completion_error;
@@ -66,14 +67,20 @@ static void quiesce_uart(void)
     if (uart.gState != HAL_UART_STATE_READY) {
         if (HAL_UART_AbortTransmit(&uart) != HAL_OK ||
             uart.gState != HAL_UART_STATE_READY) {
-            HAL_StatusTypeDef status = HAL_UART_DeInit(&uart);
-            uint32_t mask;
-            if (status == HAL_OK) {
-                status = HAL_UART_Init(&uart);
+            HAL_StatusTypeDef reinit;
+            bool ready_after;
+            uint32_t mask = __get_PRIMASK();
+            __disable_irq();
+            diagnostics.ready = false;
+            __set_PRIMASK(mask);
+            reinit = HAL_UART_DeInit(&uart);
+            if (reinit == HAL_OK) {
+                reinit = HAL_UART_Init(&uart);
             }
+            ready_after = reinit == HAL_OK && uart.gState == HAL_UART_STATE_READY;
             mask = __get_PRIMASK();
             __disable_irq();
-            diagnostics.ready = status == HAL_OK && uart.gState == HAL_UART_STATE_READY;
+            diagnostics.ready = ready_after;
             __set_PRIMASK(mask);
         }
     }
@@ -85,6 +92,7 @@ bool console_init(void)
     RCC_PeriphCLKInitTypeDef clocks = {0};
     GPIO_InitTypeDef gpio = {0};
     HAL_StatusTypeDef result;
+    uint32_t mask;
     if (invalid_context()) {
         return fail(CONSOLE_FAULT_CONTEXT, 0, 0);
     }
@@ -123,17 +131,21 @@ bool console_init(void)
     if (result != HAL_OK) {
         return fail(CONSOLE_FAULT_INIT, (uint32_t)result, HAL_UART_GetError(&uart));
     }
+    mask = __get_PRIMASK();
+    __disable_irq();
     diagnostics.ready = true;
     if (task_tx) {
         HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
         HAL_NVIC_EnableIRQ(USART1_IRQn);
     }
+    __set_PRIMASK(mask);
     return true;
 }
 
 bool console_enable_task_tx(void)
 {
     OsResult result;
+    uint32_t mask;
     if (invalid_context()) {
         return fail(CONSOLE_FAULT_CONTEXT, 0, 0);
     }
@@ -150,21 +162,36 @@ bool console_enable_task_tx(void)
     if (result != OS_SUCCESS) {
         return fail(CONSOLE_FAULT_OS, (uint32_t)result, 0);
     }
+    mask = __get_PRIMASK();
+    __disable_irq();
     phase = TRANSFER_IDLE;
     task_tx = true;
     HAL_NVIC_SetPriority(USART1_IRQn, 7U, 0U);
     HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
     HAL_NVIC_EnableIRQ(USART1_IRQn);
+    __set_PRIMASK(mask);
     return true;
 }
 
 void console_enter_emergency(void)
 {
-    HAL_NVIC_DisableIRQ(USART1_IRQn);
+    uint32_t mask = __get_PRIMASK();
+    bool quiesce = false;
+    __disable_irq();
     task_tx = false;
     phase = TRANSFER_IDLE;
-    if (diagnostics.ready) {
+    HAL_NVIC_DisableIRQ(USART1_IRQn);
+    if (diagnostics.ready && !polling_busy) {
+        polling_busy = true;
+        quiesce = true;
+    }
+    __set_PRIMASK(mask);
+    if (quiesce) {
         quiesce_uart();
+        mask = __get_PRIMASK();
+        __disable_irq();
+        polling_busy = false;
+        __set_PRIMASK(mask);
     } else {
         HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
     }
@@ -202,10 +229,81 @@ void console_uart_irq(void)
     }
 }
 
+static bool polling_write(const unsigned char *bytes, uint16_t count)
+{
+    HAL_StatusTypeDef result;
+    uint32_t start;
+    uint32_t elapsed;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    if (!diagnostics.ready) {
+        record_fault_locked(CONSOLE_FAULT_NOT_READY, 0U, 0U);
+        __set_PRIMASK(mask);
+        return false;
+    }
+    if (polling_busy) {
+        diagnostics.requested_bytes = count;
+        diagnostics.remaining_bytes = count;
+        diagnostics.elapsed_ms = 0U;
+        diagnostics.status_flags = uart.Instance != NULL ? uart.Instance->ISR : 0U;
+        record_fault_locked(CONSOLE_FAULT_TRANSMIT, (uint32_t)HAL_BUSY, HAL_UART_ERROR_NONE);
+        __set_PRIMASK(mask);
+        return false;
+    }
+    polling_busy = true;
+    __set_PRIMASK(mask);
+
+    start = HAL_GetTick();
+    result = HAL_UART_Transmit(&uart, bytes, count, CONSOLE_TX_TIMEOUT_MS);
+    elapsed = HAL_GetTick() - start;
+
+    mask = __get_PRIMASK();
+    __disable_irq();
+    polling_busy = false;
+    if (elapsed > diagnostics.max_write_ms) {
+        diagnostics.max_write_ms = elapsed;
+    }
+    if (result != HAL_OK) {
+        diagnostics.requested_bytes = count;
+        diagnostics.remaining_bytes = uart.TxXferCount;
+        diagnostics.elapsed_ms = elapsed;
+        diagnostics.status_flags = uart.Instance->ISR;
+        record_fault_locked(CONSOLE_FAULT_TRANSMIT, (uint32_t)result, HAL_UART_GetError(&uart));
+    }
+    __set_PRIMASK(mask);
+    return result == HAL_OK;
+}
+
+static void recover_interrupt_tx(bool capture_error, uint32_t *error,
+                                 uint32_t *remaining, uint32_t *flags)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    if (!task_tx) {
+        __set_PRIMASK(mask);
+        return;
+    }
+    HAL_NVIC_DisableIRQ(USART1_IRQn);
+    phase = TRANSFER_IDLE;
+    if (capture_error) {
+        *error = HAL_UART_GetError(&uart);
+    }
+    *remaining = uart.TxXferCount;
+    *flags = uart.Instance->ISR;
+    __set_PRIMASK(mask);
+    quiesce_uart();
+    mask = __get_PRIMASK();
+    __disable_irq();
+    if (diagnostics.ready && task_tx) {
+        HAL_NVIC_EnableIRQ(USART1_IRQn);
+    }
+    __set_PRIMASK(mask);
+}
+
 static bool interrupt_write(const unsigned char *bytes, uint16_t count)
 {
     HAL_StatusTypeDef status;
-    uint32_t error;
+    uint32_t error = HAL_UART_ERROR_NONE;
     uint32_t matched;
     uint32_t start;
     uint32_t elapsed;
@@ -216,10 +314,22 @@ static bool interrupt_write(const unsigned char *bytes, uint16_t count)
     if (os_result != OS_SUCCESS) {
         return fail(CONSOLE_FAULT_OS, (uint32_t)os_result, 0U);
     }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    if (!diagnostics.ready) {
+        record_fault_locked(CONSOLE_FAULT_NOT_READY, 0U, 0U);
+        __set_PRIMASK(mask);
+        return false;
+    }
+    if (!task_tx) {
+        __set_PRIMASK(mask);
+        return polling_write(bytes, count);
+    }
     notification_error = OS_SUCCESS;
     completion_status = HAL_OK;
     completion_error = HAL_UART_ERROR_NONE;
     phase = TRANSFER_IO;
+    __set_PRIMASK(mask);
     start = HAL_GetTick();
     status = HAL_UART_Transmit_IT(&uart, bytes, count);
     if (status == HAL_OK) {
@@ -230,33 +340,13 @@ static bool interrupt_write(const unsigned char *bytes, uint16_t count)
             status = completion_status;
             error = completion_error;
             if (status != HAL_OK) {
-                HAL_NVIC_DisableIRQ(USART1_IRQn);
-                phase = TRANSFER_IDLE;
-                remaining = uart.TxXferCount;
-                flags = uart.Instance->ISR;
-                quiesce_uart();
-                if (diagnostics.ready && task_tx) {
-                    HAL_NVIC_EnableIRQ(USART1_IRQn);
-                }
+                recover_interrupt_tx(false, &error, &remaining, &flags);
             }
         } else if (os_result == OS_TIMEOUT && notification_error == OS_SUCCESS) {
-            HAL_NVIC_DisableIRQ(USART1_IRQn);
-            phase = TRANSFER_IDLE;
             status = HAL_TIMEOUT;
-            error = HAL_UART_GetError(&uart);
-            remaining = uart.TxXferCount;
-            flags = uart.Instance->ISR;
-            quiesce_uart();
-            if (diagnostics.ready && task_tx) {
-                HAL_NVIC_EnableIRQ(USART1_IRQn);
-            }
+            recover_interrupt_tx(true, &error, &remaining, &flags);
         } else {
-            HAL_NVIC_DisableIRQ(USART1_IRQn);
-            phase = TRANSFER_IDLE;
-            quiesce_uart();
-            if (diagnostics.ready && task_tx) {
-                HAL_NVIC_EnableIRQ(USART1_IRQn);
-            }
+            recover_interrupt_tx(false, &error, &remaining, &flags);
             return fail(CONSOLE_FAULT_OS,
                         (uint32_t)(notification_error != OS_SUCCESS ?
                                    notification_error : os_result),
@@ -264,15 +354,7 @@ static bool interrupt_write(const unsigned char *bytes, uint16_t count)
         }
     } else {
         elapsed = HAL_GetTick() - start;
-        HAL_NVIC_DisableIRQ(USART1_IRQn);
-        phase = TRANSFER_IDLE;
-        error = HAL_UART_GetError(&uart);
-        remaining = uart.TxXferCount;
-        flags = uart.Instance->ISR;
-        quiesce_uart();
-        if (diagnostics.ready && task_tx) {
-            HAL_NVIC_EnableIRQ(USART1_IRQn);
-        }
+        recover_interrupt_tx(true, &error, &remaining, &flags);
     }
     mask = __get_PRIMASK();
     __disable_irq();
@@ -292,11 +374,7 @@ static bool interrupt_write(const unsigned char *bytes, uint16_t count)
 
 bool console_write(const unsigned char *bytes, size_t count)
 {
-    HAL_StatusTypeDef result;
     OsResult os_result;
-    uint32_t start;
-    uint32_t elapsed;
-    uint32_t mask;
     bool locked_mutex = false;
     bool ok;
     if (count == 0) {
@@ -323,23 +401,7 @@ bool console_write(const unsigned char *bytes, size_t count)
     } else if (locked_mutex && task_tx) {
         ok = interrupt_write(bytes, (uint16_t)count);
     } else {
-        start = HAL_GetTick();
-        result = HAL_UART_Transmit(&uart, bytes, (uint16_t)count, CONSOLE_TX_TIMEOUT_MS);
-        elapsed = HAL_GetTick() - start;
-        mask = __get_PRIMASK();
-        __disable_irq();
-        if (elapsed > diagnostics.max_write_ms) {
-            diagnostics.max_write_ms = elapsed;
-        }
-        if (result != HAL_OK) {
-            diagnostics.requested_bytes = (uint32_t)count;
-            diagnostics.remaining_bytes = uart.TxXferCount;
-            diagnostics.elapsed_ms = elapsed;
-            diagnostics.status_flags = uart.Instance->ISR;
-            record_fault_locked(CONSOLE_FAULT_TRANSMIT, (uint32_t)result, HAL_UART_GetError(&uart));
-        }
-        __set_PRIMASK(mask);
-        ok = result == HAL_OK;
+        ok = polling_write(bytes, (uint16_t)count);
     }
     if (locked_mutex) {
         os_result = os_mutex_unlock(&mutex);

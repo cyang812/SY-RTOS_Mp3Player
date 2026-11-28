@@ -39,6 +39,7 @@ static HAL_StatusTypeDef tx_result = HAL_OK;
 static HAL_StatusTypeDef it_start_result = HAL_OK;
 static uint32_t tx_error;
 static uint32_t transmissions;
+static uint32_t transmit_entries;
 static uint32_t it_transmissions;
 static uint32_t aborts;
 static uint32_t inits;
@@ -48,6 +49,8 @@ static uint16_t pending_count;
 static bool pending_tx;
 static bool early_completion;
 static bool tx_timeout;
+static bool emergency_on_wait;
+static bool preempt_polling_tx;
 static bool stuck_abort;
 static bool irq_tx_error;
 static uint16_t timeout_remaining;
@@ -120,7 +123,14 @@ OsResult os_event_wait(OsEventFlags *events, uint32_t bits, OsEventMode mode,
     wait_calls++;
     ticks += transmit_ms;
     if ((events->bits & bits) == 0U && pending_tx) {
-        if (tx_timeout) {
+        if (emergency_on_wait) {
+            console_enter_emergency();
+            assert(!uart_irq_enabled && aborts == 1U && deinits == 0U);
+            assert(active_uart->gState == HAL_UART_STATE_READY && active_uart->TxXferCount == 0U);
+            active_uart->gState = HAL_UART_STATE_BUSY_TX;
+            active_uart->TxXferCount = timeout_remaining;
+            active_uart->ErrorCode = HAL_UART_ERROR_FE;
+        } else if (tx_timeout) {
             active_uart->TxXferCount = timeout_remaining;
         } else {
             test_ipsr = (uint32_t)USART1_IRQn + 16U;
@@ -150,13 +160,13 @@ void HAL_NVIC_ClearPendingIRQ(IRQn_Type irq)
 
 void HAL_NVIC_EnableIRQ(IRQn_Type irq)
 {
-    assert(irq == USART1_IRQn);
+    assert(irq == USART1_IRQn && test_primask != 0U);
     uart_irq_enabled = true;
 }
 
 void HAL_NVIC_DisableIRQ(IRQn_Type irq)
 {
-    assert(irq == USART1_IRQn);
+    assert(irq == USART1_IRQn && test_primask != 0U);
     uart_irq_enabled = false;
 }
 
@@ -188,6 +198,9 @@ void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *gpio)
 
 HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *handle)
 {
+    ConsoleDiagnostics snapshot;
+    console_get_diagnostics(&snapshot);
+    assert(!snapshot.ready);
     assert(handle->Instance == USART1 && pins == 3U);
     assert(handle->Init.BaudRate == 115200U);
     assert(handle->Init.WordLength == UART_WORDLENGTH_8B);
@@ -211,6 +224,9 @@ HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *handle)
 
 HAL_StatusTypeDef HAL_UART_DeInit(UART_HandleTypeDef *handle)
 {
+    ConsoleDiagnostics snapshot;
+    console_get_diagnostics(&snapshot);
+    assert(!snapshot.ready);
     assert(handle == active_uart && !uart_irq_enabled);
     deinits++;
     pending_tx = false;
@@ -230,14 +246,41 @@ HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *handle,
 {
     assert(test_ipsr == 0 && test_primask == 0);
     assert(timeout == 100U && count <= sizeof sent && bytes != NULL);
+    transmit_entries++;
     if (handle->gState != HAL_UART_STATE_READY) {
         return HAL_BUSY;
     }
     transmissions++;
+    handle->ErrorCode = HAL_UART_ERROR_NONE;
+    handle->gState = HAL_UART_STATE_BUSY_TX;
+    handle->TxXferSize = count;
+    handle->TxXferCount = count;
+    if (preempt_polling_tx) {
+        static const unsigned char nested[] = "xy";
+        ConsoleDiagnostics nested_diag;
+        preempt_polling_tx = false;
+        handle->TxXferCount = (uint16_t)(count - 1U);
+        test_usart.ISR = UART_FLAG_TXE;
+        console_enter_emergency();
+        assert(!uart_irq_enabled && aborts == 1U && deinits == 0U);
+        assert(handle->gState == HAL_UART_STATE_BUSY_TX);
+        assert(handle->TxXferCount == (uint16_t)(count - 1U));
+        assert(__write(1, nested, 2) == SIZE_MAX);
+        assert(transmit_entries == 1U && transmissions == 1U && aborts == 1U);
+        assert(handle->gState == HAL_UART_STATE_BUSY_TX);
+        assert(handle->TxXferCount == (uint16_t)(count - 1U));
+        console_get_diagnostics(&nested_diag);
+        assert(nested_diag.ready && nested_diag.fault == CONSOLE_FAULT_TRANSMIT);
+        assert(nested_diag.hal_status == HAL_BUSY && nested_diag.hal_error == HAL_UART_ERROR_NONE);
+        assert(nested_diag.requested_bytes == 2U && nested_diag.remaining_bytes == 2U);
+        assert(nested_diag.elapsed_ms == 0U && nested_diag.status_flags == UART_FLAG_TXE);
+    }
+    assert(handle->gState == HAL_UART_STATE_BUSY_TX && handle->TxXferCount > 0U);
     sent_count = count;
     memcpy(sent, bytes, count);
     handle->TxXferCount = tx_result == HAL_OK ? 0U : (uint16_t)(count - 1U);
     handle->ErrorCode = tx_error;
+    handle->gState = HAL_UART_STATE_READY;
     ticks += transmit_ms;
     return tx_result;
 }
@@ -491,26 +534,40 @@ static void scenario(const char *name)
             assert(__write(1, data, 3) == 3);
             assert(!locked && sent_count == 3U && memcmp(sent, data, 3) == 0);
         } else if (strcmp(name, "emergency-mid-tx") == 0) {
+            static const unsigned char fatal_msg[] = "fatal";
             assert(console_enable_task_tx());
+            emergency_on_wait = true;
+            timeout_remaining = 4U;
+            transmit_ms = 100U;
+            test_usart.ISR = UART_FLAG_TXE;
+            assert(__write(1, data, 3) == SIZE_MAX);
+            emergency_on_wait = false;
+            assert(!locked && lock_calls == 1U && unlock_calls == 1U);
+            assert(!uart_irq_enabled && aborts == 1U && deinits == 0U);
+            assert(it_transmissions == 1U && transmissions == 0U && transmit_entries == 0U);
+            assert(active_uart->gState == HAL_UART_STATE_BUSY_TX && active_uart->TxXferCount == 4U);
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_TRANSMIT);
+            assert(diagnostics.hal_status == HAL_TIMEOUT && diagnostics.hal_error == HAL_UART_ERROR_NONE);
+            assert(diagnostics.requested_bytes == 3U && diagnostics.remaining_bytes == 0U);
+            assert(diagnostics.status_flags == 0U);
+
+            active_uart->gState = HAL_UART_STATE_READY;
+            active_uart->TxXferCount = 0U;
+            active_uart->ErrorCode = HAL_UART_ERROR_NONE;
             locked = true;
-            pending_tx = true;
-            active_uart->gState = HAL_UART_STATE_BUSY_TX;
-            active_uart->TxXferCount = 2U;
             lock_calls = 0U;
             unlock_calls = 0U;
-            aborts = 0U;
-            transmissions = 0U;
-            it_transmissions = 0U;
-
-            console_enter_emergency();
+            transmit_ms = 5U;
+            preempt_polling_tx = true;
+            assert(__write(1, fatal_msg, 5) == 5);
             assert(!uart_irq_enabled && aborts == 1U && deinits == 0U);
             assert(lock_calls == 0U && unlock_calls == 0U && locked);
-            assert(active_uart->gState == HAL_UART_STATE_READY);
+            assert(transmit_entries == 1U && transmissions == 1U && it_transmissions == 1U);
+            assert(sent_count == 5U && memcmp(sent, fatal_msg, 5) == 0);
 
             assert(__write(1, data, 3) == 3);
-            assert(!uart_irq_enabled);
-            assert(lock_calls == 0U && unlock_calls == 0U && locked);
-            assert(transmissions == 1U && it_transmissions == 0U);
+            assert(transmit_entries == 2U && transmissions == 2U && it_transmissions == 1U);
             assert(sent_count == 3U && memcmp(sent, data, 3) == 0);
 
             stuck_abort = true;
@@ -518,8 +575,20 @@ static void scenario(const char *name)
             console_enter_emergency();
             assert(!uart_irq_enabled && aborts == 2U && deinits == 1U && inits == 2U);
             assert(active_uart->gState == HAL_UART_STATE_READY);
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.ready);
             assert(__write(1, data, 3) == 3);
-            assert(transmissions == 2U && it_transmissions == 0U);
+            assert(transmissions == 3U && it_transmissions == 1U);
+
+            init_error = true;
+            active_uart->gState = HAL_UART_STATE_BUSY_TX;
+            console_enter_emergency();
+            assert(!uart_irq_enabled && aborts == 3U && deinits == 2U && inits == 3U);
+            console_get_diagnostics(&diagnostics);
+            assert(!diagnostics.ready);
+            assert(__write(1, data, 3) == SIZE_MAX);
+            console_get_diagnostics(&diagnostics);
+            assert(!diagnostics.ready && diagnostics.fault == CONSOLE_FAULT_NOT_READY);
         } else {
             tx_result = strcmp(name, "timeout") == 0 || strcmp(name, "tick-wrap") == 0 ?
                         HAL_TIMEOUT : HAL_ERROR;
