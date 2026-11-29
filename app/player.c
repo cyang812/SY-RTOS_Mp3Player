@@ -17,9 +17,19 @@
 #define EVENT_CONTROL 16U
 #define EVENT_START 32U
 #define EVENT_SCAN 64U
+#define EVENT_SEEK 128U
 #define REFILL_GUARD (PLAYER_PCM_FRAMES / 4U + 32U)
 
 typedef enum { PCM_READY, PCM_END, PCM_FAILED, PCM_CANCELLED } PcmResult;
+
+typedef struct {
+    bool valid[2];
+    bool exhausted;
+    bool drain_target_set;
+    uint32_t drain_target;
+    uint32_t handled;
+    uint32_t last_dma_tick;
+} PlaybackRuntime;
 
 static OsMutex shared;
 static OsEventFlags events;
@@ -57,6 +67,13 @@ static bool reader_eof;
 static bool reader_error;
 static bool stop_requested;
 static bool audio_attempted;
+static uint32_t seek_epoch;
+static uint32_t reader_epoch;
+static uint32_t seek_target_ms;
+static uint32_t seek_landed_ms;
+static uint32_t seek_resync_bytes;
+static bool seek_pending;
+static bool synced_since_seek;
 static volatile uint32_t isr_error;
 static volatile uint32_t fatal_stop_result;
 static volatile PlayerDiagnostics diagnostics;
@@ -204,7 +221,8 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
 {
     size_t length = 0;
     PlayerControlResult result = PLAYER_CONTROL_OK;
-    if (!initialized || (unsigned int)command > PLAYER_COMMAND_VOLUME) {
+    bool supersedes;
+    if (!initialized || (unsigned int)command > PLAYER_COMMAND_SEEK) {
         return PLAYER_CONTROL_INVALID;
     }
     if (command == PLAYER_COMMAND_PLAY) {
@@ -221,14 +239,20 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         return PLAYER_CONTROL_INVALID;
     }
     lock_shared();
-    if ((command_pending &&
-         !(requested_command == PLAYER_COMMAND_PLAY && command == PLAYER_COMMAND_PLAY)) ||
-        library_snapshot.status == LIBRARY_SCANNING) {
-        result = PLAYER_CONTROL_BUSY;
-    } else if ((command == PLAYER_COMMAND_PAUSE &&
-                diagnostics.state != PLAYER_PLAYING && diagnostics.state != PLAYER_DRAINING) ||
-               (command == PLAYER_COMMAND_RESUME && diagnostics.state != PLAYER_PAUSED)) {
+    supersedes = (requested_command == PLAYER_COMMAND_PLAY && command == PLAYER_COMMAND_PLAY) ||
+                 (requested_command == PLAYER_COMMAND_SEEK && command == PLAYER_COMMAND_SEEK);
+    if ((command == PLAYER_COMMAND_PAUSE &&
+         diagnostics.state != PLAYER_PLAYING && diagnostics.state != PLAYER_DRAINING) ||
+        (command == PLAYER_COMMAND_RESUME && diagnostics.state != PLAYER_PAUSED) ||
+        (command == PLAYER_COMMAND_SEEK &&
+         ((diagnostics.state != PLAYER_PLAYING &&
+           diagnostics.state != PLAYER_PAUSED &&
+           diagnostics.state != PLAYER_DRAINING) ||
+          !diagnostics.seekable))) {
         result = PLAYER_CONTROL_INVALID;
+    } else if ((command_pending && !supersedes) ||
+               library_snapshot.status == LIBRARY_SCANNING) {
+        result = PLAYER_CONTROL_BUSY;
     } else {
         requested_command = command;
         requested_value = value;
@@ -357,11 +381,69 @@ static bool load_current_metadata(void)
     return !stop;
 }
 
+static void publish_stream_info(bool *published)
+{
+    TrackStreamInfo info;
+    if (*published) {
+        return;
+    }
+    track_get_stream_info(&info);
+    lock_shared();
+    diagnostics.duration_ms = info.duration_ms;
+    diagnostics.seekable = info.seekable;
+    unlock_shared();
+    *published = true;
+}
+
+static bool service_pending_seek(void)
+{
+    for (;;) {
+        uint32_t target_ms;
+        uint32_t epoch;
+        uint32_t landed_ms = 0;
+        bool pending;
+        bool stop;
+        TrackReadResult seek_result;
+
+        lock_shared();
+        stop = stop_requested;
+        pending = seek_pending;
+        target_ms = seek_target_ms;
+        epoch = seek_epoch;
+        unlock_shared();
+        if (stop || !pending) {
+            return !stop;
+        }
+        seek_result = track_seek_ms(target_ms, &landed_ms);
+        if (seek_result != TRACK_OK) {
+            reader_failed(PLAYER_SOURCE_READ, track_last_error());
+            return false;
+        }
+        lock_shared();
+        stop = stop_requested;
+        if (!stop && seek_epoch == epoch) {
+            stream_buffer_init(&ring, encoded, sizeof encoded);
+            reader_eof = false;
+            seek_pending = false;
+            seek_landed_ms = landed_ms;
+            reader_epoch = epoch;
+            unlock_shared();
+            require_os(os_event_set(&events, EVENT_DATA));
+            return true;
+        }
+        unlock_shared();
+        if (stop) {
+            return false;
+        }
+    }
+}
+
 static void read_track(void)
 {
     TrackReadResult value;
     TrackReadResult closed;
     bool metadata_loaded = false;
+    bool stream_info_published = false;
     bool stop;
     lock_shared();
     stop = stop_requested;
@@ -389,6 +471,10 @@ static void read_track(void)
         size_t space;
         size_t count = 0;
         size_t written;
+        bool retry_seek;
+        if (!service_pending_seek()) {
+            break;
+        }
         lock_shared();
         stop = stop_requested;
         space = stream_buffer_free(&ring);
@@ -405,7 +491,7 @@ static void read_track(void)
                 }
                 continue;
             }
-            require_os(await_events(EVENT_SPACE | EVENT_STOP, OS_WAIT_FOREVER));
+            require_os(await_events(EVENT_SPACE | EVENT_STOP | EVENT_SEEK, OS_WAIT_FOREVER));
             continue;
         }
         if (space > sizeof read_buffer) {
@@ -413,7 +499,46 @@ static void read_track(void)
         }
         value = track_read(read_buffer, space, &count);
         if (value == TRACK_EOF) {
-            break;
+            publish_stream_info(&stream_info_published);
+            if (!metadata_loaded && !reader_error) {
+                metadata_loaded = true;
+                if (!load_current_metadata()) {
+                    break;
+                }
+            }
+            lock_shared();
+            stop = stop_requested;
+            retry_seek = seek_pending;
+            if (!stop && !retry_seek && !reader_error) {
+                reader_eof = true;
+            }
+            unlock_shared();
+            if (stop || reader_error) {
+                break;
+            }
+            if (retry_seek) {
+                value = TRACK_OK;
+                continue;
+            }
+            require_os(os_event_set(&events, EVENT_DATA));
+            for (;;) {
+                lock_shared();
+                stop = stop_requested;
+                retry_seek = seek_pending;
+                unlock_shared();
+                if (stop || retry_seek) {
+                    break;
+                }
+                require_os(await_events(EVENT_STOP | EVENT_SEEK, OS_WAIT_FOREVER));
+            }
+            if (stop) {
+                break;
+            }
+            if (!service_pending_seek()) {
+                break;
+            }
+            value = TRACK_OK;
+            continue;
         }
         if (value != TRACK_OK) {
             reader_failed(PLAYER_SOURCE_READ, track_last_error());
@@ -424,9 +549,18 @@ static void read_track(void)
             reader_failed(PLAYER_SOURCE_READ, UINT32_MAX);
             break;
         }
+        publish_stream_info(&stream_info_published);
         lock_shared();
-        written = stream_buffer_write(&ring, read_buffer, count);
+        stop = stop_requested;
+        retry_seek = seek_pending;
+        written = (!stop && !retry_seek) ? stream_buffer_write(&ring, read_buffer, count) : count;
         unlock_shared();
+        if (stop) {
+            break;
+        }
+        if (retry_seek) {
+            continue;
+        }
         if (written != count) {
             reader_failed(PLAYER_SOURCE_READ, UINT32_MAX);
             break;
@@ -437,11 +571,10 @@ static void read_track(void)
     if (closed != TRACK_OK) {
         reader_failed(PLAYER_SOURCE_CLOSE, track_last_error());
     }
-    if (!metadata_loaded && value == TRACK_EOF && !reader_error) {
-        (void)load_current_metadata();
-    }
     lock_shared();
-    reader_eof = value == TRACK_EOF && !reader_error;
+    if (reader_error) {
+        reader_eof = false;
+    }
     unlock_shared();
     require_os(os_event_set(&events, EVENT_DATA));
 }
@@ -538,6 +671,28 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
         remaining = input_used;
         value = mp3_decode(&cursor, &remaining, pcm,
                             PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+        if (seek_epoch != 0U && !synced_since_seek &&
+            (value == MP3_UNSUPPORTED || value == MP3_CORRUPT) &&
+            input_used > 0U && seek_resync_bytes < 4096U) {
+            size_t step = 1U;
+            if (value == MP3_UNSUPPORTED && (size_t)(cursor - input) < input_used) {
+                step = (size_t)(cursor - input) + 1U;
+            } else {
+                while (step < input_used && input[step - 1U] != 0xFFU) {
+                    step++;
+                }
+            }
+            if (seek_resync_bytes + step <= 4096U) {
+                memmove(input, input + step, input_used - step);
+                input_used -= step;
+                seek_resync_bytes += (uint32_t)step;
+                if (value == MP3_CORRUPT && mp3_reset() != MP3_OK) {
+                    record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+                    return PCM_FAILED;
+                }
+                continue;
+            }
+        }
         consumed = input_used - remaining;
         if (consumed != 0) {
             memmove(input, cursor, remaining);
@@ -553,6 +708,7 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
                 return PCM_FAILED;
             }
             stream_rate = info.sample_rate;
+            synced_since_seek = true;
             lock_shared();
             diagnostics.sample_rate = stream_rate;
             diagnostics.input_channels = info.input_channels;
@@ -574,7 +730,8 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
             return PCM_FAILED;
         }
         if (eof) {
-            if (input_used == 0) {
+            if (input_used == 0 || (seek_epoch != 0U && !synced_since_seek)) {
+                input_used = 0;
                 return PCM_END;
             }
             record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER, mp3_last_error());
@@ -621,7 +778,152 @@ static void audio_notification(void *context)
     }
 }
 
-static bool active_control(uint32_t handled)
+static bool perform_seek(PlaybackRuntime *rt, uint32_t initial_target_ms, PlayerState state)
+{
+    bool was_paused = (state == PLAYER_PAUSED);
+    uint32_t target_ms = initial_target_ms;
+    uint32_t landed_ms = 0;
+    PcmResult pcm0;
+    PcmResult pcm1 = PCM_END;
+    AudioOutResult output;
+    PlayerState post_state;
+
+    if (!was_paused) {
+        output = audio_out_pause();
+        if (output != AUDIO_OUT_OK) {
+            record_error(PLAYER_ERROR_AUDIO, PLAYER_SOURCE_AUDIO_START, (int32_t)output);
+            return false;
+        }
+    }
+
+    for (;;) {
+        uint32_t expected_epoch;
+        bool superseded = false;
+
+        lock_shared();
+        expected_epoch = ++seek_epoch;
+        seek_target_ms = target_ms;
+        seek_pending = true;
+        reader_eof = false;
+        stream_buffer_init(&ring, encoded, sizeof encoded);
+        unlock_shared();
+        require_os(os_event_set(&events, EVENT_SEEK | EVENT_SPACE));
+
+        input_used = 0;
+        synced_since_seek = false;
+        seek_resync_bytes = 0;
+        if (mp3_reset() != MP3_OK) {
+            record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+            return false;
+        }
+
+        for (;;) {
+            size_t buffered;
+            bool eof;
+            bool error;
+            bool stop;
+            bool epoch_ready;
+
+            lock_shared();
+            stop = stop_requested ||
+                   (command_pending &&
+                    (requested_command == PLAYER_COMMAND_PLAY ||
+                     requested_command == PLAYER_COMMAND_STOP));
+            error = reader_error;
+            if (!stop && !error &&
+                command_pending && requested_command == PLAYER_COMMAND_SEEK) {
+                target_ms = requested_value;
+                command_pending = false;
+                diagnostics.command_pending = false;
+                superseded = true;
+            }
+            epoch_ready = !seek_pending && (reader_epoch == expected_epoch);
+            buffered = stream_buffer_used(&ring);
+            eof = reader_eof;
+            landed_ms = seek_landed_ms;
+            unlock_shared();
+
+            if (stop || error) {
+                return false;
+            }
+            if (superseded) {
+                break;
+            }
+            if (epoch_ready && (buffered >= PLAYER_PREFILL_BYTES || eof)) {
+                break;
+            }
+            if (await_events(EVENT_DATA | EVENT_CONTROL, 10000U) == OS_TIMEOUT) {
+                record_error(PLAYER_ERROR_STORAGE, PLAYER_SOURCE_READ, OS_TIMEOUT);
+                return false;
+            }
+        }
+        if (!superseded) {
+            break;
+        }
+    }
+
+    pcm0 = next_pcm(prime[0], false, 0);
+    if (pcm0 == PCM_FAILED || pcm0 == PCM_CANCELLED) {
+        return false;
+    }
+    if (pcm0 == PCM_END) {
+        memset(prime[0], 0, sizeof prime[0]);
+        memset(prime[1], 0, sizeof prime[1]);
+        rt->valid[0] = false;
+        rt->valid[1] = false;
+        rt->exhausted = true;
+    } else {
+        pcm1 = next_pcm(prime[1], false, 0);
+        if (pcm1 == PCM_FAILED || pcm1 == PCM_CANCELLED) {
+            return false;
+        }
+        rt->valid[0] = true;
+        rt->valid[1] = (pcm1 == PCM_READY);
+        rt->exhausted = (pcm1 == PCM_END);
+        if (rt->exhausted) {
+            memset(prime[1], 0, sizeof prime[1]);
+        }
+    }
+
+    {
+        bool failed;
+        lock_shared();
+        failed = reader_error || stop_requested;
+        unlock_shared();
+        if (failed) {
+            return false;
+        }
+    }
+
+    output = audio_out_reprime(prime[0], prime[1], PLAYER_PCM_FRAMES, !was_paused);
+    if (output != AUDIO_OUT_OK) {
+        record_error(PLAYER_ERROR_AUDIO, PLAYER_SOURCE_AUDIO_START, (int32_t)output);
+        return false;
+    }
+
+    rt->handled = audio_out_progress().sequence;
+    if (!rt->valid[0] && !rt->valid[1]) {
+        rt->drain_target = rt->handled + 1U;
+        rt->drain_target_set = true;
+    } else {
+        rt->drain_target = 0;
+        rt->drain_target_set = false;
+    }
+    rt->last_dma_tick = os_time_ms();
+
+    post_state = rt->exhausted ? PLAYER_DRAINING : PLAYER_PLAYING;
+    if (was_paused) {
+        resume_state = post_state;
+    }
+    lock_shared();
+    diagnostics.dma_sequence = rt->handled;
+    diagnostics.consumed_frames = ((uint64_t)landed_ms * (uint64_t)stream_rate) / 1000ULL;
+    diagnostics.state = was_paused ? PLAYER_PAUSED : post_state;
+    unlock_shared();
+    return true;
+}
+
+static bool active_control(PlaybackRuntime *rt)
 {
     PlayerCommand command = PLAYER_COMMAND_PLAY;
     uint32_t value = 0;
@@ -641,13 +943,16 @@ static bool active_control(uint32_t handled)
     if (stop || (pending && (command == PLAYER_COMMAND_PLAY || command == PLAYER_COMMAND_STOP))) {
         return false;
     }
-    if (!pending || (state != PLAYER_PAUSED && audio_out_progress().sequence != handled)) {
+    if (!pending || (state != PLAYER_PAUSED && audio_out_progress().sequence != rt->handled)) {
         return true;
     }
     lock_shared();
     command_pending = false;
     diagnostics.command_pending = false;
     unlock_shared();
+    if (command == PLAYER_COMMAND_SEEK) {
+        return perform_seek(rt, value, state);
+    }
     if (command == PLAYER_COMMAND_PAUSE) {
         result = audio_out_pause();
         if (result == AUDIO_OUT_OK) {
@@ -680,12 +985,7 @@ static bool active_control(uint32_t handled)
 
 static void play_track(void)
 {
-    bool valid[2] = {true, false};
-    bool exhausted = false;
-    bool drain_target_set = false;
-    uint32_t drain_target = 0;
-    uint32_t handled = 0;
-    uint32_t last_dma_tick;
+    PlaybackRuntime rt = {{true, false}, false, false, 0, 0, 0};
     uint32_t dma_timeout;
     AudioOutResult output;
     PlayerSource output_source = PLAYER_SOURCE_AUDIO_INIT;
@@ -732,9 +1032,9 @@ static void play_track(void)
         finish_player();
         return;
     }
-    valid[1] = pcm == PCM_READY;
-    exhausted = pcm == PCM_END;
-    if (exhausted) {
+    rt.valid[1] = pcm == PCM_READY;
+    rt.exhausted = pcm == PCM_END;
+    if (rt.exhausted) {
         memset(prime[1], 0, sizeof prime[1]);
     }
     audio_attempted = true;
@@ -760,9 +1060,9 @@ static void play_track(void)
         return;
     }
     lock_shared();
-    diagnostics.state = exhausted ? PLAYER_DRAINING : PLAYER_PLAYING;
+    diagnostics.state = rt.exhausted ? PLAYER_DRAINING : PLAYER_PLAYING;
     unlock_shared();
-    last_dma_tick = os_time_ms();
+    rt.last_dma_tick = os_time_ms();
     dma_timeout = (PLAYER_PCM_FRAMES * 1500U + stream_rate - 1U) / stream_rate;
     for (;;) {
         AudioDmaSnapshot progress;
@@ -770,7 +1070,7 @@ static void play_track(void)
         bool paused;
         uint32_t elapsed;
         uint8_t half;
-        if (!active_control(handled)) {
+        if (!active_control(&rt)) {
             finish_player();
             return;
         }
@@ -779,10 +1079,10 @@ static void play_track(void)
         unlock_shared();
         if (paused) {
             require_os(await_events(EVENT_CONTROL | EVENT_DATA, OS_WAIT_FOREVER));
-            last_dma_tick = os_time_ms();
+            rt.last_dma_tick = os_time_ms();
             continue;
         }
-        elapsed = os_time_ms() - last_dma_tick;
+        elapsed = os_time_ms() - rt.last_dma_tick;
         if (elapsed < dma_timeout) {
             (void)await_events(EVENT_DATA | EVENT_DMA | EVENT_CONTROL, dma_timeout - elapsed);
         }
@@ -800,53 +1100,61 @@ static void play_track(void)
             return;
         }
         if (progress.error_flags != 0 ||
-            (progress.sequence != handled && progress.sequence - handled != 1U)) {
-            (void)progress_valid(&progress, handled + 1U);
+            (progress.sequence != rt.handled && progress.sequence - rt.handled != 1U)) {
+            (void)progress_valid(&progress, rt.handled + 1U);
             finish_player();
             return;
         }
-        if (progress.sequence == handled) {
-            if (os_time_ms() - last_dma_tick >= dma_timeout) {
+        if (progress.sequence == rt.handled) {
+            if (os_time_ms() - rt.last_dma_tick >= dma_timeout) {
                 record_error(PLAYER_ERROR_DEADLINE, PLAYER_SOURCE_AUDIO_REFILL, OS_TIMEOUT);
                 finish_player();
                 return;
             }
             continue;
         }
-        last_dma_tick = os_time_ms();
+        rt.last_dma_tick = os_time_ms();
         half = (uint8_t)((progress.sequence - 1U) & 1U);
         lock_shared();
         diagnostics.dma_sequence = progress.sequence;
-        if (valid[half]) {
+        if (rt.valid[half]) {
             diagnostics.played_frames += PLAYER_PCM_FRAMES;
             diagnostics.consumed_frames += PLAYER_PCM_FRAMES;
         }
         unlock_shared();
-        valid[half] = false;
-        if (drain_target_set && progress.sequence == drain_target) {
+        rt.valid[half] = false;
+        if (rt.drain_target_set && progress.sequence == rt.drain_target) {
+            bool seek_queued;
             lock_shared();
-            diagnostics.completed = true;
+            seek_queued = command_pending && requested_command == PLAYER_COMMAND_SEEK;
+            if (!seek_queued) {
+                diagnostics.completed = true;
+            }
             unlock_shared();
+            if (seek_queued) {
+                rt.handled = progress.sequence;
+                continue;
+            }
             finish_player();
             return;
         }
-        if (!exhausted) {
+        if (!rt.exhausted) {
             pcm = next_pcm(staging, true, progress.sequence);
             if (pcm == PCM_FAILED || pcm == PCM_CANCELLED) {
                 finish_player();
                 return;
             }
-            exhausted = pcm == PCM_END;
-            valid[half] = pcm == PCM_READY;
+            rt.exhausted = pcm == PCM_END;
+            rt.valid[half] = pcm == PCM_READY;
         }
-        if (exhausted) {
+        if (rt.exhausted) {
             memset(staging, 0, sizeof staging);
             lock_shared();
             diagnostics.state = PLAYER_DRAINING;
             unlock_shared();
-            if (!valid[0] && !valid[1] && !drain_target_set) {
-                drain_target = progress.sequence + 1U;
-                drain_target_set = true;
+            if (!rt.valid[0] && !rt.valid[1] && !rt.drain_target_set) {
+                rt.drain_target = progress.sequence + 1U;
+                rt.drain_target_set = true;
             }
         }
         {
@@ -863,7 +1171,7 @@ static void play_track(void)
             finish_player();
             return;
         }
-        handled = progress.sequence;
+        rt.handled = progress.sequence;
         refresh_audio_statistics();
     }
 }
@@ -908,6 +1216,13 @@ void player_audio_task(void *argument)
             reader_error = false;
             stop_requested = false;
             audio_attempted = false;
+            seek_epoch = 0;
+            reader_epoch = 0;
+            seek_target_ms = 0;
+            seek_landed_ms = 0;
+            seek_resync_bytes = 0;
+            seek_pending = false;
+            synced_since_seek = false;
             isr_error = 0;
             reader_active = true;
             metadata_ready = false;

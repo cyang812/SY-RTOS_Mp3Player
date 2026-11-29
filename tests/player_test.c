@@ -70,6 +70,8 @@ static bool audio_running;
 static bool audio_paused;
 static bool pause_requested;
 static bool resumed;
+static bool seek_requested;
+static bool seek_verified;
 static bool replay_requested;
 static int control_scenario;
 static uint32_t paused_decoded;
@@ -80,6 +82,8 @@ static uint32_t metadata_calls;
 static bool metadata_waiting;
 static bool metadata_saw_audio_running;
 static uint32_t starts;
+static uint32_t reprimes;
+static uint32_t seek_calls;
 static uint32_t stops;
 static uint32_t refills;
 static uint32_t refills_at_failure;
@@ -299,6 +303,28 @@ TrackReadResult track_read(uint8_t *destination, size_t capacity, size_t *count)
     return TRACK_OK;
 }
 
+void track_get_stream_info(TrackStreamInfo *info)
+{
+    assert(current_task == 1 && opened && !mutex_locked && info != NULL);
+    memset(info, 0, sizeof *info);
+    if (file_length != 0) {
+        info->sample_rate = 44100U;
+        info->duration_ms = 6000U;
+        info->seekable = true;
+    }
+}
+
+TrackReadResult track_seek_ms(uint32_t target_ms, uint32_t *landed_ms)
+{
+    uint32_t clamped = target_ms > 6000U ? 6000U : target_ms;
+    assert(current_task == 1 && opened && !mutex_locked && landed_ms != NULL);
+    assert(file_length != 0);
+    seek_calls++;
+    file_position = (size_t)(((uint64_t)clamped * file_length) / 6000U);
+    *landed_ms = clamped;
+    return TRACK_OK;
+}
+
 TrackReadResult track_close(void)
 {
     assert(current_task == 1 && !mutex_locked);
@@ -453,6 +479,32 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
     return AUDIO_OUT_OK;
 }
 
+AudioOutResult audio_out_reprime(const int16_t *first, const int16_t *second,
+                                 size_t frames, bool resume_now)
+{
+    assert(!mutex_locked && frames == 1152 && first != NULL && second != NULL);
+    assert(audio_running || audio_paused);
+    reprimes++;
+    if ((dma_progress.sequence & 1U) != 0U) {
+        dma_progress.sequence++;
+    }
+    dma_progress.active_half = 0;
+    dma_progress.remaining_frames = PLAYER_PCM_FRAMES;
+    committed = dma_progress.sequence;
+#ifdef PLAYER_USE_HELIX
+    (void)block_label(first);
+    (void)block_label(second);
+    halves[0] = 1;
+    halves[1] = 2;
+#else
+    halves[0] = block_label(first);
+    halves[1] = block_label(second);
+#endif
+    audio_running = resume_now;
+    audio_paused = !resume_now;
+    return AUDIO_OUT_OK;
+}
+
 AudioOutResult audio_out_start(void)
 {
     assert(!mutex_locked && halves[0] == 1 && !audio_running);
@@ -544,6 +596,10 @@ static void execute(void)
 {
     unsigned int step;
     unsigned int index;
+    uint32_t prev_played = 0;
+    uint32_t prev_decoded = 0;
+    uint32_t prev_dma_seq = 0;
+    uint32_t prev_gen = 0;
     scheduler = ConvertThreadToFiber(NULL);
     assert(scheduler != NULL);
     tasks[0].entry = player_audio_task;
@@ -556,6 +612,15 @@ static void execute(void)
         PlayerDiagnostics snapshot;
         current_task = -1;
         player_get_diagnostics(&snapshot);
+        if (snapshot.generation == prev_gen && snapshot.generation != 0) {
+            assert(snapshot.played_frames >= prev_played);
+            assert(snapshot.decoded_frames >= prev_decoded);
+            assert(snapshot.dma_sequence >= prev_dma_seq);
+        }
+        prev_gen = snapshot.generation;
+        prev_played = snapshot.played_frames;
+        prev_decoded = snapshot.decoded_frames;
+        prev_dma_seq = snapshot.dma_sequence;
         if (control_scenario == 4 && !replay_requested) {
             PlayerLibrary library;
             char path[64];
@@ -628,6 +693,44 @@ static void execute(void)
             replay_requested = true;
         } else if (control_scenario == 3 && audio_running && volume != 67) {
             assert(player_request(PLAYER_COMMAND_VOLUME, NULL, 67) == PLAYER_CONTROL_OK);
+        } else if (control_scenario == 12 && snapshot.state == PLAYER_PLAYING &&
+                   dma_progress.sequence == 1 && !seek_requested) {
+            /* Short 12B file already hit TRACK_EOF in reader; back-to-back seeks coalesce. */
+            assert(opened && metadata_calls == 1U);
+            assert(snapshot.duration_ms == 6000U && snapshot.seekable);
+            assert(player_request(PLAYER_COMMAND_SEEK, NULL, 4000U) == PLAYER_CONTROL_OK);
+            assert(player_request(PLAYER_COMMAND_SEEK, NULL, 2000U) == PLAYER_CONTROL_OK);
+            seek_requested = true;
+        } else if (control_scenario == 15 && snapshot.state == PLAYER_PLAYING &&
+                   dma_progress.sequence == 1 && !seek_requested) {
+            assert(player_request(PLAYER_COMMAND_SEEK, NULL, 2050U) == PLAYER_CONTROL_OK);
+            seek_requested = true;
+        } else if (control_scenario == 12 && seek_requested && !snapshot.command_pending &&
+                   reprimes == 1U && !seek_verified) {
+            assert(snapshot.state == PLAYER_PLAYING && snapshot.generation == 1U);
+            assert(snapshot.consumed_frames == (2000ULL * 44100ULL) / 1000ULL);
+            seek_verified = true;
+        } else if ((control_scenario == 13 || control_scenario == 14) &&
+                   dma_progress.sequence == 1 && !pause_requested) {
+            assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0) == PLAYER_CONTROL_OK);
+            pause_requested = true;
+        } else if ((control_scenario == 13 || control_scenario == 14) &&
+                   snapshot.state == PLAYER_PAUSED && !seek_requested) {
+            uint32_t target = control_scenario == 13 ? 3000U : 6000U;
+            assert(player_request(PLAYER_COMMAND_SEEK, NULL, target) == PLAYER_CONTROL_OK);
+            seek_requested = true;
+        } else if ((control_scenario == 13 || control_scenario == 14) &&
+                   seek_requested && !snapshot.command_pending &&
+                   reprimes == 1U && !resumed) {
+            uint64_t expected_consumed = control_scenario == 13 ?
+                (3000ULL * 44100ULL) / 1000ULL : (6000ULL * 44100ULL) / 1000ULL;
+            assert(snapshot.state == PLAYER_PAUSED && !audio_running && audio_paused);
+            assert(snapshot.consumed_frames == expected_consumed);
+            ticks += 5000;
+            player_get_diagnostics(&snapshot);
+            assert(snapshot.state == PLAYER_PAUSED && snapshot.consumed_frames == expected_consumed);
+            assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0) == PLAYER_CONTROL_OK);
+            resumed = true;
         }
         if (ready(&tasks[0])) {
             current_task = 0;
@@ -688,6 +791,15 @@ static void scenario(const char *name)
     } else if (strcmp(name, "audio-before-metadata") == 0) {
         control_scenario = 11;
         file_length = 3U * 3072U;
+    } else if (strcmp(name, "seek-active") == 0) {
+        control_scenario = 12;
+    } else if (strcmp(name, "seek-paused") == 0) {
+        control_scenario = 13;
+        file_length = 24;
+    } else if (strcmp(name, "seek-paused-eof") == 0) {
+        control_scenario = 14;
+    } else if (strcmp(name, "helix-seek") == 0) {
+        control_scenario = 15;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -724,7 +836,22 @@ static void scenario(const char *name)
     }
     memset(file_data, 0x55, sizeof file_data);
 #ifdef PLAYER_USE_HELIX
-    {
+    if (control_scenario == 15) {
+        size_t f;
+        size_t bytes = mp3_fixture(file_data, sizeof file_data, 44100, 2, 128, false, 0);
+        assert(bytes == 417);
+        for (f = 1; f < 6; ++f) {
+            memcpy(file_data + f * bytes, file_data, bytes);
+        }
+        file_length = 6 * bytes;
+        /* Inject false sync words inside mid-frame 2 (seek at 2050 ms lands at byte 854). */
+        file_data[860] = 0xFFU;
+        file_data[861] = 0xE4U;
+        file_data[870] = 0xFFU;
+        file_data[871] = 0xFBU;
+        file_data[872] = 0x90U;
+        file_data[873] = 0x00U;
+    } else {
         size_t bytes = mp3_fixture(file_data + 4094, sizeof file_data - 4094,
                                    44100, 2, 128, false, 0);
         assert(bytes == 417);
@@ -743,6 +870,9 @@ static void scenario(const char *name)
     if (control_scenario == 4 || control_scenario == 9) {
         assert(player_scan_library() == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_BUSY);
+    } else if (control_scenario == 12) {
+        /* Reject seek before playback is active / seekable. */
+        assert(player_request(PLAYER_COMMAND_SEEK, NULL, 1000U) == PLAYER_CONTROL_INVALID);
     }
     execute();
     player_get_diagnostics(&diagnostics);
@@ -788,6 +918,36 @@ static void scenario(const char *name)
         } else if (control_scenario == 11) {
             assert(metadata_saw_audio_running && metadata_calls == 1U);
             assert(starts == 1U && stops == 1U && diagnostics.first_error.code == PLAYER_ERROR_NONE);
+        } else if (control_scenario == 12) {
+            static const uint32_t expected[] = {1, 1, 2};
+            assert(seek_requested && seek_verified && diagnostics.completed);
+            assert(diagnostics.generation == 1U && metadata_calls == 1U && seek_calls == 1U);
+            assert(starts == 1U && reprimes == 1U && stops == 1U);
+            assert(played_count == 3U && memcmp(played, expected, sizeof expected) == 0);
+            assert(diagnostics.played_frames == 3U * 1152U && diagnostics.decoded_frames == 5U);
+            assert(diagnostics.consumed_frames == (2000ULL * 44100ULL) / 1000ULL + 2ULL * 1152ULL);
+            assert(player_request(PLAYER_COMMAND_SEEK, NULL, 1000U) == PLAYER_CONTROL_INVALID);
+        } else if (control_scenario == 13) {
+            static const uint32_t expected[] = {1, 1, 2, 3};
+            assert(pause_requested && seek_requested && resumed && diagnostics.completed);
+            assert(diagnostics.generation == 1U && metadata_calls == 1U && seek_calls == 1U);
+            assert(starts == 1U && reprimes == 1U && stops == 1U);
+            assert(played_count == 4U && memcmp(played, expected, sizeof expected) == 0);
+            assert(diagnostics.played_frames == 4U * 1152U);
+            assert(diagnostics.consumed_frames == (3000ULL * 44100ULL) / 1000ULL + 3ULL * 1152ULL);
+        } else if (control_scenario == 14) {
+            assert(pause_requested && seek_requested && resumed && diagnostics.completed);
+            assert(diagnostics.generation == 1U && metadata_calls == 1U && seek_calls == 1U);
+            assert(starts == 1U && reprimes == 1U && stops == 1U);
+            assert(played_count == 1U && played[0] == 1U);
+            assert(diagnostics.played_frames == 1152U);
+            assert(diagnostics.consumed_frames == (6000ULL * 44100ULL) / 1000ULL);
+        } else if (control_scenario == 15) {
+            assert(seek_requested && diagnostics.completed);
+            assert(diagnostics.generation == 1U && metadata_calls == 1U && seek_calls == 1U);
+            assert(starts == 1U && reprimes == 1U && stops == 1U);
+            assert(diagnostics.played_frames == 4U * 1152U);
+            assert(diagnostics.consumed_frames == (2050ULL * 44100ULL) / 1000ULL + 3ULL * 1152ULL);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -889,14 +1049,15 @@ int main(int argc, char **argv)
 {
     static const char *cases[] = {
 #ifdef PLAYER_USE_HELIX
-        "buffered-resync"
+        "buffered-resync", "helix-seek"
 #else
         "normal", "short-read", "single-frame", "empty", "missing", "read-error",
         "truncated", "missed-dma", "decoder-error", "stop-error", "notify-error",
         "hardware-error", "bad-tag", "start-error", "init-read-error",
         "pause-resume", "replay", "volume", "library", "scan-throttle",
         "rescan-recovery", "stop-replay", "switch-active", "stop-paused",
-        "metadata-timeout-replay", "audio-before-metadata", "open-io-recovery"
+        "metadata-timeout-replay", "audio-before-metadata", "open-io-recovery",
+        "seek-active", "seek-paused", "seek-paused-eof"
 #endif
     };
     size_t index;

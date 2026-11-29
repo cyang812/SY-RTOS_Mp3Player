@@ -288,6 +288,88 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second,
     return result(AUDIO_OUT_OK);
 }
 
+AudioOutResult audio_out_reprime(const int16_t *first, const int16_t *second,
+                                 size_t frames_per_half, bool resume_now)
+{
+    uint32_t mask;
+    if (!sai_ready || !codec_ready || (!running && !paused) ||
+        diagnostics.error_flags != 0 || first == NULL || second == NULL ||
+        frames_per_half != PLAYER_PCM_FRAMES) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTEVAL);
+    SET_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+    CLEAR_BIT(sai.Instance->IMR, SAI_IT_OVRUDR);
+    CLEAR_BIT(sai.Instance->CR1, SAI_xCR1_DMAEN);
+    __DSB();
+    running = false;
+    paused = false;
+    __set_PRIMASK(mask);
+
+    HAL_NVIC_DisableIRQ(DMA2_Stream4_IRQn);
+    HAL_NVIC_DisableIRQ(SAI2_IRQn);
+    if (HAL_DMA_GetState(&dma) == HAL_DMA_STATE_BUSY &&
+        HAL_SAI_DMAStop(&sai) != HAL_OK) {
+        diagnostics.hal_error = HAL_SAI_GetError(&sai);
+        silence_on_fault(AUDIO_OUT_ERROR_IO);
+        HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
+        HAL_NVIC_EnableIRQ(SAI2_IRQn);
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    HAL_NVIC_ClearPendingIRQ(DMA2_Stream4_IRQn);
+    HAL_NVIC_ClearPendingIRQ(SAI2_IRQn);
+
+    memcpy(samples[0], first, sizeof samples[0]);
+    memcpy(samples[1], second, sizeof samples[1]);
+    if ((sequence & 1U) != 0U) {
+        sequence++;
+    }
+    ownership.last_committed = sequence;
+    primed = true;
+    __DMB();
+    __HAL_SAI_CLEAR_FLAG(&sai, SAI_FLAG_OVRUDR);
+
+    if (HAL_SAI_Transmit_DMA(&sai, (uint8_t *)samples,
+                            (uint16_t)(HALF_SAMPLES * 2U)) != HAL_OK) {
+        diagnostics.hal_error = HAL_SAI_GetError(&sai);
+        silence_on_fault(AUDIO_OUT_ERROR_IO);
+        HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
+        HAL_NVIC_EnableIRQ(SAI2_IRQn);
+        return result(AUDIO_OUT_HW_ERROR);
+    }
+    /* HAL_DMA_Start_IT unconditionally sets FEIE; mask non-fatal FIFO flags like SD_DMAError. */
+    CLEAR_BIT(dma.Instance->FCR, DMA_SxFCR_FEIE);
+
+    mask = __get_PRIMASK();
+    __disable_irq();
+    if (resume_now) {
+        release_cycles = DWT->CYCCNT;
+        paused = false;
+        running = true;
+        SET_BIT(sai.Instance->CR1, SAI_xCR1_DMAEN);
+        CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+        __DMB();
+    } else {
+        pause_cycles = DWT->CYCCNT;
+        release_cycles = pause_cycles;
+        pause_interrupts = sai.Instance->IMR;
+        CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTEVAL);
+        SET_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
+        CLEAR_BIT(sai.Instance->IMR, SAI_IT_OVRUDR);
+        CLEAR_BIT(sai.Instance->CR1, SAI_xCR1_DMAEN);
+        __DSB();
+        paused = true;
+        running = false;
+    }
+    __set_PRIMASK(mask);
+
+    HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
+    HAL_NVIC_EnableIRQ(SAI2_IRQn);
+    return result(AUDIO_OUT_OK);
+}
+
 AudioOutResult audio_out_start(void)
 {
     if (!primed || running || diagnostics.error_flags != 0) {

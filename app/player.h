@@ -22,7 +22,8 @@ typedef enum {
     PLAYER_COMMAND_PAUSE,
     PLAYER_COMMAND_RESUME,
     PLAYER_COMMAND_STOP,
-    PLAYER_COMMAND_VOLUME
+    PLAYER_COMMAND_VOLUME,
+    PLAYER_COMMAND_SEEK
 } PlayerCommand;
 
 typedef enum {
@@ -91,6 +92,8 @@ typedef struct {
     bool command_pending;
     PlayerFault previous_error;
     uint64_t consumed_frames;
+    uint32_t duration_ms;
+    bool seekable;
 } PlayerDiagnostics;
 
 typedef struct {
@@ -102,7 +105,7 @@ typedef struct {
 
 /* Startup-only: initialize once before os_start; the path is copied. */
 bool player_init(const char *path);
-/* Task-only; accepted commands are asynchronous and never replace a pending command. */
+/* Task-only; accepted commands are asynchronous; PLAY and SEEK supersede matching pending requests. */
 PlayerControlResult player_request(PlayerCommand command, const char *path, uint32_t value);
 PlayerControlResult player_scan_library(void);
 void player_get_library(PlayerLibrary *snapshot);

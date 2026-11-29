@@ -1,6 +1,7 @@
 #ifndef AUDIO_OUT_H
 #define AUDIO_OUT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "audio_dma_state.h"
@@ -34,6 +35,8 @@ typedef void (*AudioOutNotify)(void *context);
 AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *context);
 AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second,
                                size_t frames_per_half);
+AudioOutResult audio_out_reprime(const int16_t *first, const int16_t *second,
+                                 size_t frames_per_half, bool resume_now);
 AudioOutResult audio_out_start(void);
 AudioOutResult audio_out_pause(void);
 AudioOutResult audio_out_resume(void);

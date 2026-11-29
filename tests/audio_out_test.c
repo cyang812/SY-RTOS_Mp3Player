@@ -26,12 +26,15 @@ static bool fail_mute;
 static bool dma_buffer_coherent = true;
 static uint32_t coherency_checks;
 static uint32_t dma_starts;
+static uint32_t sai_deinits;
+static uint32_t i2c_writes;
 static uint32_t codec_resets;
 static uint32_t codec_delay_ms_total;
 static uint32_t notifications;
 static bool allow_notifications;
 static SAI_HandleTypeDef *active_sai_handle;
 static DMA_HandleTypeDef *active_dma_handle;
+static const int16_t *last_dma_samples;
 static const int16_t pcm[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS] = {0};
 
 bool board_dma_buffer_coherent(const void *buffer, size_t size)
@@ -66,6 +69,7 @@ bool control_bus_write(uint16_t address, uint16_t reg, ControlBusRegister width,
     assert(address == 0x34 && width == CONTROL_BUS_REG16 && count == 2);
     assert(reg < sizeof codec_registers / sizeof codec_registers[0]);
     value = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
+    i2c_writes++;
     if (fail_mute && reg == 0x420 && value == 0x0200) {
         return false;
     }
@@ -148,6 +152,7 @@ HAL_StatusTypeDef HAL_SAI_Init(SAI_HandleTypeDef *handle)
 HAL_StatusTypeDef HAL_SAI_DeInit(SAI_HandleTypeDef *handle)
 {
     assert(handle->Instance == SAI2_Block_A);
+    sai_deinits++;
     return HAL_OK;
 }
 
@@ -163,6 +168,7 @@ HAL_StatusTypeDef HAL_SAI_Transmit_DMA(SAI_HandleTypeDef *handle, uint8_t *data,
     assert(((codec_registers[0x420] & 0x0200U) != 0U) == expected_muted);
     assert(((codec_registers[0x422] & 0x0200U) != 0U) == expected_muted);
     dma_starts++;
+    last_dma_samples = (const int16_t *)data;
     handle->hdmatx->State = HAL_DMA_STATE_BUSY;
     handle->hdmatx->Instance->NDTR = size;
     /* Simulate STM32CubeF7 HAL_DMA_Start_IT unconditionally setting DMA_IT_FE. */
@@ -294,6 +300,94 @@ int main(void)
     assert(diagnostics.error_flags == (AUDIO_OUT_ERROR_IO | HAL_SAI_ERROR_DMA) &&
            notifications == 1U);
     assert(audio_out_stop() == AUDIO_OUT_OK);
+
+    {
+        static int16_t pcm_a[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+        static int16_t pcm_b[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+        size_t i;
+        uint32_t deinits_before;
+        uint32_t resets_before;
+        uint32_t i2c_before;
+        uint32_t seq_before;
+
+        for (i = 0; i < PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS; ++i) {
+            pcm_a[i] = 0x1234;
+            pcm_b[i] = -0x2345;
+        }
+        assert(audio_out_volume(25U) == AUDIO_OUT_OK);
+        expected_muted = false;
+        prepare_track(44100U);
+        assert(audio_out_start() == AUDIO_OUT_OK);
+
+        /* Simulate half 0 completing so sequence == 1 (odd) before reprime. */
+        test_audio_dma.NDTR = PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS;
+        allow_notifications = true;
+        HAL_SAI_TxHalfCpltCallback(active_sai_handle);
+        allow_notifications = false;
+        assert(audio_out_progress().sequence == 1U);
+        assert(audio_out_refill(1U, pcm, PLAYER_PCM_FRAMES) == AUDIO_OUT_OK);
+        test_audio_dma.NDTR = 512U;
+
+        deinits_before = sai_deinits;
+        resets_before = codec_resets;
+        i2c_before = i2c_writes;
+        seq_before = audio_out_progress().sequence;
+
+        assert(audio_out_reprime(pcm_a, pcm_b, PLAYER_PCM_FRAMES, true) == AUDIO_OUT_OK);
+        assert(test_audio_dma.NDTR == PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS * 2U);
+        assert((test_audio_dma.FCR & DMA_SxFCR_FEIE) == 0U);
+        assert((test_audio_sai.CR2 & SAI_xCR2_MUTE) == 0U);
+        assert((test_audio_sai.CR1 & SAI_xCR1_DMAEN) != 0U);
+        assert(sai_deinits == deinits_before &&
+               codec_resets == resets_before &&
+               i2c_writes == i2c_before);
+        assert(audio_out_progress().sequence >= seq_before);
+        assert(last_dma_samples != NULL &&
+               last_dma_samples[0] == 0x1234 &&
+               last_dma_samples[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS] == -0x2345);
+
+        /* Next HalfCplt after reprime must stay aligned with half 0 without late fault. */
+        test_audio_dma.NDTR = PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS;
+        allow_notifications = true;
+        HAL_SAI_TxHalfCpltCallback(active_sai_handle);
+        allow_notifications = false;
+        audio_out_get_diagnostics(&diagnostics);
+        assert(diagnostics.error_flags == 0U);
+        assert(audio_out_refill(audio_out_progress().sequence, pcm, PLAYER_PCM_FRAMES) == AUDIO_OUT_OK);
+
+        /* Pause, then reprime with resume_now == false: stays muted & paused until resume. */
+        assert(audio_out_pause() == AUDIO_OUT_OK);
+        assert((test_audio_sai.CR2 & SAI_xCR2_MUTE) != 0U);
+        assert((test_audio_sai.CR1 & SAI_xCR1_DMAEN) == 0U);
+        deinits_before = sai_deinits;
+        resets_before = codec_resets;
+        i2c_before = i2c_writes;
+        seq_before = audio_out_progress().sequence;
+
+        assert(audio_out_reprime(pcm_b, pcm_a, PLAYER_PCM_FRAMES, false) == AUDIO_OUT_OK);
+        assert(test_audio_dma.NDTR == PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS * 2U);
+        assert((test_audio_dma.FCR & DMA_SxFCR_FEIE) == 0U);
+        assert((test_audio_sai.CR2 & SAI_xCR2_MUTE) != 0U);
+        assert((test_audio_sai.CR1 & SAI_xCR1_DMAEN) == 0U);
+        assert(sai_deinits == deinits_before &&
+               codec_resets == resets_before &&
+               i2c_writes == i2c_before);
+        assert(audio_out_progress().sequence >= seq_before);
+        assert(last_dma_samples[0] == -0x2345 &&
+               last_dma_samples[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS] == 0x1234);
+
+        assert(audio_out_resume() == AUDIO_OUT_OK);
+        assert((test_audio_sai.CR2 & SAI_xCR2_MUTE) == 0U);
+        assert((test_audio_sai.CR1 & SAI_xCR1_DMAEN) != 0U);
+        test_audio_dma.NDTR = PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS;
+        allow_notifications = true;
+        HAL_SAI_TxHalfCpltCallback(active_sai_handle);
+        allow_notifications = false;
+        audio_out_get_diagnostics(&diagnostics);
+        assert(diagnostics.error_flags == 0U);
+        assert(audio_out_stop() == AUDIO_OUT_OK);
+    }
+
     puts("PASS: actual WM8994 startup preserves zero volume across tracks before DMA");
     puts("PASS: startup mute I/O failure is reported without starting DMA");
     return 0;
