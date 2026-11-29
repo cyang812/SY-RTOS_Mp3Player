@@ -14,11 +14,21 @@
 #define PAGE_TRACKS 8U
 #define BOOT_DURATION_MS 1200U
 
-static lv_obj_t *library_view, *now_view, *boot_view, *navigation, *screen_title;
+typedef enum {
+    PLAY_MODE_SEQUENTIAL = 0,
+    PLAY_MODE_REPEAT_ALL,
+    PLAY_MODE_REPEAT_ONE,
+    PLAY_MODE_SHUFFLE
+} PlayMode;
+
+static lv_obj_t *library_view, *now_view, *boot_view, *navigation, *lyrics_toggle, *screen_title;
 static lv_obj_t *boot_pulse, *boot_vinyl, *boot_bar;
 static lv_obj_t *library_status, *track_list, *page_text, *rescan, *previous_page, *next_page;
-static lv_obj_t *track_title, *track_folder, *playback_status, *lyric_label, *cover;
-static lv_obj_t *play_button, *previous_button, *next_button, *stop_button, *volume_slider, *volume_text;
+static lv_obj_t *track_title, *track_artist, *lyric_preview, *cover;
+static lv_obj_t *lyrics_curtain, *lyric_prev, *lyric_curr, *lyric_next;
+static lv_obj_t *time_elapsed, *seek_slider, *time_total;
+static lv_obj_t *play_button, *previous_button, *next_button, *stop_button, *mode_button;
+static lv_obj_t *playback_status, *volume_slider, *volume_text;
 static lv_draw_buf_t *cover_pixels;
 static lv_image_dsc_t cover_descriptor;
 static lv_image_dsc_t default_cover_descriptor;
@@ -48,7 +58,15 @@ static bool boot_active;
 static bool pending_switch;
 static bool decoding_cover;
 static bool cancel_cover_decode;
-static uint32_t advanced_generation;
+static bool lyrics_expanded;
+static bool seek_in_flight;
+static PlayMode play_mode;
+static uint16_t shuffle_order[LIBRARY_MAX_TRACKS];
+static uint32_t shuffle_count;
+static uint32_t shuffle_pos;
+static uint32_t shuffle_library_generation = UINT32_MAX;
+static uint32_t shuffle_rng_state;
+static uint32_t advanced_generation = UINT32_MAX;
 static const TrackMetadata *visuals;
 static char current_path[PLAYER_PATH_CAPACITY];
 static bool initialized;
@@ -199,8 +217,15 @@ static lv_obj_t *label(lv_obj_t *parent, int32_t x, int32_t y, int32_t width, in
                        const char *text, const lv_font_t *font)
 {
     lv_obj_t *object = lv_label_create(parent);
+    int32_t font_h = lv_font_get_line_height(font);
     lv_obj_set_pos(object, x, y);
     lv_obj_set_size(object, width, height);
+    if (font_h > height) {
+        int32_t top_trim = (font_h - height) / 2;
+        int32_t bottom_trim = (font_h - height) - top_trim;
+        lv_obj_set_style_pad_top(object, -top_trim, 0);
+        lv_obj_set_style_pad_bottom(object, -bottom_trim, 0);
+    }
     lv_obj_set_style_text_font(object, font, 0);
     lv_obj_set_style_text_color(object, lv_color_hex(0xE8EEF4), 0);
     lv_obj_set_style_anim_duration(object, lv_anim_speed(62), 0);
@@ -232,6 +257,119 @@ static void set_button_text(lv_obj_t *object, const char *text)
     if (strcmp(lv_label_get_text(caption), text) != 0) {
         lv_label_set_text(caption, text);
     }
+}
+
+static void set_button_accent(lv_obj_t *object, bool highlighted)
+{
+    lv_obj_t *caption = lv_obj_get_child(object, 0);
+    lv_obj_set_style_bg_color(object, lv_color_hex(highlighted ? 0x1F3B4DU : 0x176B72U), 0);
+    lv_obj_set_style_text_color(caption, lv_color_hex(highlighted ? 0x58DBCAU : 0xFFFFFFU), 0);
+}
+
+static const char *mode_caption(PlayMode mode)
+{
+    if (mode == PLAY_MODE_REPEAT_ALL) return "All";
+    if (mode == PLAY_MODE_REPEAT_ONE) return "One";
+    if (mode == PLAY_MODE_SHUFFLE) return "Shuf";
+    return "Seq";
+}
+
+static uint32_t next_shuffle_random(void)
+{
+    uint32_t x = shuffle_rng_state;
+    if (x == 0U) {
+        x = 0x9E3779B9U;
+    }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    shuffle_rng_state = x;
+    return x;
+}
+
+static void build_shuffle_cycle(uint32_t count, int32_t anchor_first, int32_t avoid_first)
+{
+    uint32_t i;
+    if (count > LIBRARY_MAX_TRACKS) {
+        count = LIBRARY_MAX_TRACKS;
+    }
+    shuffle_rng_state ^= (lv_tick_get() ^ (count << 16) ^ 0x9E3779B9U) | 1U;
+    if (shuffle_rng_state == 0U) {
+        shuffle_rng_state = 0x9E3779B9U;
+    }
+    for (i = 0U; i < count; ++i) {
+        shuffle_order[i] = (uint16_t)i;
+    }
+    for (i = count; i > 1U; --i) {
+        uint32_t j = next_shuffle_random() % i;
+        uint16_t tmp = shuffle_order[i - 1U];
+        shuffle_order[i - 1U] = shuffle_order[j];
+        shuffle_order[j] = tmp;
+    }
+    if (anchor_first >= 0 && (uint32_t)anchor_first < count) {
+        for (i = 0U; i < count; ++i) {
+            if (shuffle_order[i] == (uint16_t)anchor_first) {
+                uint16_t tmp = shuffle_order[0];
+                shuffle_order[0] = shuffle_order[i];
+                shuffle_order[i] = tmp;
+                break;
+            }
+        }
+    } else if (count > 1U && avoid_first >= 0 &&
+               shuffle_order[0] == (uint16_t)avoid_first) {
+        uint32_t swap_idx = 1U + (next_shuffle_random() % (count - 1U));
+        uint16_t tmp = shuffle_order[0];
+        shuffle_order[0] = shuffle_order[swap_idx];
+        shuffle_order[swap_idx] = tmp;
+    }
+    shuffle_count = count;
+    shuffle_pos = 0U;
+}
+
+static void ensure_shuffle_ready(const PlayerLibrary *library)
+{
+    if (library->count == 0U) {
+        shuffle_count = 0U;
+        shuffle_pos = 0U;
+        return;
+    }
+    if (shuffle_library_generation != library->generation ||
+        shuffle_count != library->count) {
+        build_shuffle_cycle(library->count, selected, -1);
+        shuffle_library_generation = library->generation;
+    }
+}
+
+static void apply_lyrics_curtain(void)
+{
+    if (lyrics_expanded) {
+        lv_obj_add_flag(cover, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(track_title, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(track_artist, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(lyric_preview, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(lyrics_curtain, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(lyrics_curtain, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(cover, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(track_title, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(track_artist, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(lyric_preview, LV_OBJ_FLAG_HIDDEN);
+    }
+    set_button_accent(lyrics_toggle, lyrics_expanded);
+}
+
+static void lyrics_toggle_event(lv_event_t *event)
+{
+    (void)event;
+    lyrics_expanded = !lyrics_expanded;
+    apply_lyrics_curtain();
+}
+
+static void format_mmss(char *buffer, size_t capacity, uint32_t total_seconds)
+{
+    (void)snprintf(buffer, capacity, "%02lu:%02lu",
+                   (unsigned long)(total_seconds / 60U),
+                   (unsigned long)(total_seconds % 60U));
 }
 
 static void set_text(lv_obj_t *object, const char *text)
@@ -282,7 +420,11 @@ static void clear_visuals(void)
     lyrics_generation = UINT32_MAX;
     cover_generation = UINT32_MAX;
     title_drawn_generation = UINT32_MAX;
-    lv_label_set_text(lyric_label, "");
+    seek_in_flight = false;
+    lv_label_set_text(lyric_preview, "");
+    lv_label_set_text(lyric_prev, "");
+    lv_label_set_text(lyric_curr, "");
+    lv_label_set_text(lyric_next, "");
 }
 
 static void show_now(bool value)
@@ -290,10 +432,12 @@ static void show_now(bool value)
     if (value) {
         lv_obj_add_flag(library_view, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(now_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(lyrics_toggle, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(screen_title, "Now playing");
         set_button_text(navigation, "Library");
     } else {
         lv_obj_add_flag(now_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(lyrics_toggle, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(library_view, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(screen_title, "Music library");
         set_button_text(navigation, "Now");
@@ -335,23 +479,79 @@ static void track_event(lv_event_t *event)
 {
     const uint32_t *index = lv_event_get_user_data(event);
     start_track(*index);
+    if (play_mode == PLAY_MODE_SHUFFLE && selected == (int32_t)*index) {
+        PlayerLibrary library;
+        player_get_library(&library);
+        if (library.count > 0U) {
+            build_shuffle_cycle(library.count, selected, -1);
+            shuffle_library_generation = library.generation;
+        }
+    }
+}
+
+static void mode_event(lv_event_t *event)
+{
+    PlayerLibrary library;
+    (void)event;
+    play_mode = (PlayMode)(((unsigned int)play_mode + 1U) % 4U);
+    if (play_mode == PLAY_MODE_SHUFFLE) {
+        player_get_library(&library);
+        if (library.count > 0U) {
+            build_shuffle_cycle(library.count, selected, -1);
+            shuffle_library_generation = library.generation;
+        }
+    }
+    set_button_text(mode_button, mode_caption(play_mode));
+    set_button_accent(mode_button, play_mode != PLAY_MODE_SEQUENTIAL);
 }
 
 static void control_event(lv_event_t *event)
 {
     lv_obj_t *target = lv_event_get_target(event);
     PlayerDiagnostics player;
+    PlayerLibrary library;
     PlayerCommand command;
     player_get_diagnostics(&player);
+    player_get_library(&library);
     if (target == previous_button) {
-        if (selected > 0) start_track((uint32_t)(selected - 1));
+        if (selected < 0 || library.count == 0U) {
+            return;
+        }
+        if (play_mode == PLAY_MODE_SHUFFLE) {
+            ensure_shuffle_ready(&library);
+            if (shuffle_count > 0U) {
+                shuffle_pos = shuffle_pos > 0U ? shuffle_pos - 1U : shuffle_count - 1U;
+                start_track(shuffle_order[shuffle_pos]);
+            }
+        } else if (play_mode == PLAY_MODE_REPEAT_ALL) {
+            start_track(((uint32_t)selected + library.count - 1U) % library.count);
+        } else if (selected > 0) {
+            start_track((uint32_t)(selected - 1));
+        }
         return;
     }
     if (target == next_button) {
-        if (selected >= 0) start_track((uint32_t)(selected + 1));
+        if (selected < 0 || library.count == 0U) {
+            return;
+        }
+        if (play_mode == PLAY_MODE_SHUFFLE) {
+            ensure_shuffle_ready(&library);
+            if (shuffle_count > 0U) {
+                ++shuffle_pos;
+                if (shuffle_pos >= shuffle_count) {
+                    build_shuffle_cycle(library.count, -1, selected);
+                }
+                start_track(shuffle_order[shuffle_pos]);
+            }
+        } else if (play_mode == PLAY_MODE_REPEAT_ALL) {
+            start_track(((uint32_t)selected + 1U) % library.count);
+        } else if ((uint32_t)(selected + 1) < library.count) {
+            start_track((uint32_t)(selected + 1));
+        }
         return;
     }
     if (target == stop_button) {
+        seek_in_flight = false;
         command = PLAYER_COMMAND_STOP;
     } else if (player.state == PLAYER_PAUSED) {
         command = PLAYER_COMMAND_RESUME;
@@ -362,6 +562,37 @@ static void control_event(lv_event_t *event)
         return;
     }
     notify_result(player_request(command, NULL, 0));
+}
+
+static void seek_event(lv_event_t *event)
+{
+    lv_event_code_t code = lv_event_get_code(event);
+    PlayerDiagnostics player;
+    int32_t permille = lv_slider_get_value(seek_slider);
+    uint32_t target_ms;
+    if (permille < 0) permille = 0;
+    if (permille > 1000) permille = 1000;
+    player_get_diagnostics(&player);
+    if (player.duration_ms == 0U) {
+        return;
+    }
+    target_ms = (uint32_t)(((uint64_t)(uint32_t)permille * player.duration_ms) / 1000ULL);
+    if (code == LV_EVENT_VALUE_CHANGED) {
+        char text[16];
+        format_mmss(text, sizeof text, target_ms / 1000U);
+        set_text(time_elapsed, text);
+    } else if (code == LV_EVENT_RELEASED) {
+        bool active = player.state == PLAYER_PLAYING ||
+                      player.state == PLAYER_PAUSED ||
+                      player.state == PLAYER_DRAINING;
+        if (active && !pending_switch && player.seekable) {
+            PlayerControlResult result = player_request(PLAYER_COMMAND_SEEK, NULL, target_ms);
+            if (result == PLAYER_CONTROL_OK) {
+                seek_in_flight = true;
+            }
+            notify_result(result);
+        }
+    }
 }
 
 static void volume_event(lv_event_t *event)
@@ -432,27 +663,33 @@ static void rescan_event(lv_event_t *event)
     if (result == PLAYER_CONTROL_OK) {
         selected = -1;
         page = 0;
+        current_path[0] = '\0';
         clear_visuals();
+        set_text(track_title, "Select a track");
+        set_text(track_artist, "");
     }
 }
 
 static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLibrary *library)
 {
-    char status[180];
+    char status[48];
+    char time_buf[16];
     bool active;
-    uint64_t seconds = player->sample_rate != 0 ? player->consumed_frames / player->sample_rate : 0;
+    bool seek_dragging;
+    bool wrap_nav;
     const char *state = pending_switch ? "Opening" :
                         player->state == PLAYER_PLAYING ? "Playing" :
                         player->state == PLAYER_PAUSED ? "Paused" :
                         player->state == PLAYER_DRAINING ? "Finishing" :
                         player->state == PLAYER_STARTING ? "Opening" :
                         player->state == PLAYER_ERROR ? "Error" : "Stopped";
-    (void)snprintf(status, sizeof status, "%s | %02lu:%02lu", state,
-                   (unsigned long)(seconds / 60U), (unsigned long)(seconds % 60U));
+    if (seek_in_flight && !player->command_pending) {
+        seek_in_flight = false;
+    }
     if (notice[0] != '\0' && (int32_t)(notice_until - lv_tick_get()) > 0) {
         set_text(playback_status, notice);
     } else {
-        set_text(playback_status, status);
+        set_text(playback_status, state);
     }
     active = player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING ||
              player->state == PLAYER_PAUSED;
@@ -461,10 +698,45 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     enabled(play_button, selected >= 0 && !player->command_pending &&
                          player->state != PLAYER_STARTING);
     enabled(stop_button, active && !player->command_pending);
-    enabled(previous_button, selected > 0);
-    enabled(next_button, selected >= 0 && (uint32_t)(selected + 1) < library->count);
+    wrap_nav = play_mode == PLAY_MODE_REPEAT_ALL || play_mode == PLAY_MODE_SHUFFLE;
+    enabled(previous_button, wrap_nav ? (selected >= 0 && library->count > 0U) : (selected > 0));
+    enabled(next_button, wrap_nav ? (selected >= 0 && library->count > 0U) :
+                                    (selected >= 0 && (uint32_t)(selected + 1) < library->count));
+    enabled(seek_slider, active && !pending_switch && player->seekable && player->duration_ms != 0U);
     set_button_text(play_button, player->state == PLAYER_PAUSED ? "Resume" :
                                  active ? "Pause" : "Play");
+
+    seek_dragging = lv_obj_has_state(seek_slider, LV_STATE_PRESSED) ||
+                    (seek_in_flight && player->command_pending);
+    if (seek_dragging && !pending_switch && player->duration_ms != 0U) {
+        int32_t permille = lv_slider_get_value(seek_slider);
+        uint32_t preview_ms;
+        if (permille < 0) permille = 0;
+        if (permille > 1000) permille = 1000;
+        preview_ms = (uint32_t)(((uint64_t)(uint32_t)permille * player->duration_ms) / 1000ULL);
+        format_mmss(time_buf, sizeof time_buf, preview_ms / 1000U);
+        set_text(time_elapsed, time_buf);
+    } else {
+        uint32_t seconds = (!pending_switch && player->sample_rate != 0U) ?
+                           (uint32_t)(player->consumed_frames / player->sample_rate) : 0U;
+        format_mmss(time_buf, sizeof time_buf, seconds);
+        set_text(time_elapsed, time_buf);
+        if (!pending_switch && player->duration_ms != 0U && player->sample_rate != 0U) {
+            uint64_t elapsed_ms = (player->consumed_frames * 1000ULL) / player->sample_rate;
+            uint64_t permille = (elapsed_ms * 1000ULL) / player->duration_ms;
+            if (permille > 1000ULL) permille = 1000ULL;
+            lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
+        } else {
+            lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+        }
+    }
+    if (!pending_switch && player->duration_ms != 0U) {
+        format_mmss(time_buf, sizeof time_buf, player->duration_ms / 1000U);
+        set_text(time_total, time_buf);
+    } else {
+        set_text(time_total, "--:--");
+    }
+
     (void)snprintf(status, sizeof status, "Vol %lu", (unsigned long)player->volume);
     set_text(volume_text, status);
     if (!lv_obj_has_state(volume_slider, LV_STATE_PRESSED)) {
@@ -474,11 +746,31 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
         if (visuals->lyrics_result == LYRICS_OK) {
             int32_t line = lyrics_current(&visuals->lyrics, player->consumed_frames,
                                           player->sample_rate);
-            set_text(lyric_label, line >= 0 ?
-                     visuals->lyrics.text + visuals->lyrics.lines[line].offset : "");
+            if (line >= 0) {
+                const char *curr = visuals->lyrics.text + visuals->lyrics.lines[line].offset;
+                const char *prev = line > 0 ?
+                                   visuals->lyrics.text + visuals->lyrics.lines[line - 1].offset : "";
+                const char *next = (uint32_t)(line + 1) < visuals->lyrics.count ?
+                                   visuals->lyrics.text + visuals->lyrics.lines[line + 1].offset : "";
+                set_text(lyric_preview, curr);
+                set_text(lyric_prev, prev);
+                set_text(lyric_curr, curr);
+                set_text(lyric_next, next);
+            } else {
+                const char *upcoming = visuals->lyrics.count > 0U ?
+                                       visuals->lyrics.text + visuals->lyrics.lines[0].offset : "";
+                set_text(lyric_preview, "");
+                set_text(lyric_prev, "");
+                set_text(lyric_curr, "");
+                set_text(lyric_next, upcoming);
+            }
         } else {
-            set_text(lyric_label, visuals->lyrics_result == LYRICS_EMPTY ?
-                     "No lyrics" : "Lyrics unavailable");
+            const char *fallback = visuals->lyrics_result == LYRICS_EMPTY ?
+                                   "No lyrics" : "Lyrics unavailable";
+            set_text(lyric_preview, fallback);
+            set_text(lyric_prev, "");
+            set_text(lyric_curr, fallback);
+            set_text(lyric_next, "");
         }
     }
 }
@@ -616,21 +908,59 @@ static void update(void)
     if (player.completed && player.state == PLAYER_STOPPED && !player.command_pending &&
         !pending_switch && selected >= 0 && player.generation != advanced_generation) {
         advanced_generation = player.generation;
-        if ((uint32_t)(selected + 1) < library.count) {
+        if (play_mode == PLAY_MODE_REPEAT_ONE) {
+            start_track((uint32_t)selected);
+            return;
+        }
+        if (play_mode == PLAY_MODE_REPEAT_ALL) {
+            if (library.count > 0U) {
+                start_track(((uint32_t)selected + 1U) % library.count);
+                return;
+            }
+        } else if (play_mode == PLAY_MODE_SHUFFLE) {
+            if (library.count > 0U) {
+                ensure_shuffle_ready(&library);
+                ++shuffle_pos;
+                if (shuffle_pos >= shuffle_count) {
+                    build_shuffle_cycle(library.count, -1, selected);
+                }
+                start_track(shuffle_order[shuffle_pos]);
+                return;
+            }
+        } else if ((uint32_t)(selected + 1) < library.count) {
             start_track((uint32_t)(selected + 1));
             return;
         }
     }
+    metadata = (!pending_switch && !player.command_pending) ? player_get_metadata() : NULL;
     if (current_path[0] != '\0') {
         const char *separator = strrchr(current_path, '/');
+        const char *filename = separator != NULL ? separator + 1 : current_path;
         char folder[PLAYER_PATH_CAPACITY];
         size_t bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
         memcpy(folder, current_path, bytes);
         folder[bytes] = '\0';
-        set_text(track_title, separator != NULL ? separator + 1 : current_path);
-        set_text(track_folder, folder);
+        if (selected >= 0 && metadata != NULL && metadata->title[0] != '\0') {
+            set_text(track_title, metadata->title);
+        } else {
+            set_text(track_title, filename);
+        }
+        if (selected >= 0 && metadata != NULL &&
+            (metadata->artist[0] != '\0' || metadata->album[0] != '\0')) {
+            if (metadata->artist[0] != '\0' && metadata->album[0] != '\0') {
+                char artist_album[METADATA_TEXT_CAPACITY * 2U + 8U];
+                (void)snprintf(artist_album, sizeof artist_album, "%s \xC2\xB7 %s",
+                               metadata->artist, metadata->album);
+                set_text(track_artist, artist_album);
+            } else if (metadata->artist[0] != '\0') {
+                set_text(track_artist, metadata->artist);
+            } else {
+                set_text(track_artist, metadata->album);
+            }
+        } else {
+            set_text(track_artist, folder);
+        }
     }
-    metadata = (!pending_switch && !player.command_pending) ? player_get_metadata() : NULL;
     if (selected >= 0 && metadata != NULL) {
         if (player.generation != lyrics_generation) {
             visuals = metadata;
@@ -686,7 +1016,8 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     root = lv_screen_active();
     lv_obj_set_style_bg_color(root, lv_color_hex(0x101B27), 0);
     lv_obj_set_style_text_font(root, &lv_font_montserrat_16, 0);
-    screen_title = label(root, 12, 4, 300, 28, "Music library", &lv_font_montserrat_20);
+    screen_title = label(root, 12, 4, 240, 28, "Music library", &lv_font_montserrat_20);
+    lyrics_toggle = button(root, 282, 2, 84, 30, "Lyrics", lyrics_toggle_event, NULL);
     navigation = button(root, 374, 2, 98, 30, "Now", navigation_event, NULL);
     library_view = lv_obj_create(root);
     now_view = lv_obj_create(root);
@@ -734,23 +1065,84 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     boot_vinyl_descriptor.data = (const uint8_t *)boot_vinyl_pixels;
 
     cover = lv_image_create(now_view);
-    lv_obj_set_pos(cover, 10, 10);
+    lv_obj_set_pos(cover, 10, 6);
     bind_default_cover();
-    track_title = label(now_view, 122, 6, 346, 46, "Select a track", text_font);
-    track_folder = label(now_view, 122, 52, 346, 46, "", text_font);
-    playback_status = label(now_view, 122, 100, 346, 24, "Stopped", &lv_font_montserrat_16);
-    lyric_label = label(now_view, 12, 125, 456, 46, "", text_font);
-    lv_obj_set_style_text_color(lyric_label, lv_color_hex(0x58DBCA), 0);
-    previous_button = button(now_view, 12, 176, 72, 34, "Previous", control_event, NULL);
-    play_button = button(now_view, 90, 176, 110, 34, "Play", control_event, NULL);
-    next_button = button(now_view, 206, 176, 72, 34, "Next", control_event, NULL);
-    stop_button = button(now_view, 284, 176, 72, 34, "Stop", control_event, NULL);
-    volume_text = label(now_view, 366, 183, 104, 24, "Vol 40", &lv_font_montserrat_16);
+    track_title = label(now_view, 116, 4, 352, 34, "Select a track", text_font);
+    lv_obj_set_style_text_color(track_title, lv_color_hex(0xFFFFFF), 0);
+    track_artist = label(now_view, 116, 38, 352, 34, "", text_font);
+    lv_obj_set_style_text_color(track_artist, lv_color_hex(0x9BB8CD), 0);
+    lyric_preview = label(now_view, 116, 72, 352, 34, "", text_font);
+    lv_obj_set_style_text_color(lyric_preview, lv_color_hex(0x58DBCA), 0);
+    lv_obj_add_flag(lyric_preview, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(lyric_preview, lyrics_toggle_event, LV_EVENT_CLICKED, NULL);
+
+    lyrics_curtain = lv_obj_create(now_view);
+    lv_obj_set_pos(lyrics_curtain, 10, 4);
+    lv_obj_set_size(lyrics_curtain, 460, 100);
+    lv_obj_set_style_pad_all(lyrics_curtain, 0, 0);
+    lv_obj_set_style_border_width(lyrics_curtain, 0, 0);
+    lv_obj_set_style_radius(lyrics_curtain, 6, 0);
+    lv_obj_set_style_bg_color(lyrics_curtain, lv_color_hex(0x132231), 0);
+    lv_obj_set_style_bg_opa(lyrics_curtain, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(lyrics_curtain, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(lyrics_curtain, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(lyrics_curtain, lyrics_toggle_event, LV_EVENT_CLICKED, NULL);
+    lyric_prev = label(lyrics_curtain, 8, 2, 444, 30, "", text_font);
+    lv_obj_set_style_text_color(lyric_prev, lv_color_hex(0x67849B), 0);
+    lv_obj_set_style_text_align(lyric_prev, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(lyric_prev, LV_LABEL_LONG_CLIP);
+    lyric_curr = label(lyrics_curtain, 8, 34, 444, 32, "", text_font);
+    lv_obj_set_style_text_color(lyric_curr, lv_color_hex(0x58DBCA), 0);
+    lv_obj_set_style_text_align(lyric_curr, LV_TEXT_ALIGN_CENTER, 0);
+    lyric_next = label(lyrics_curtain, 8, 68, 444, 30, "", text_font);
+    lv_obj_set_style_text_color(lyric_next, lv_color_hex(0x67849B), 0);
+    lv_obj_set_style_text_align(lyric_next, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(lyric_next, LV_LABEL_LONG_CLIP);
+
+    time_elapsed = label(now_view, 10, 114, 52, 20, "00:00", &lv_font_montserrat_16);
+    lv_obj_set_style_text_color(time_elapsed, lv_color_hex(0xD6E2EC), 0);
+    lv_label_set_long_mode(time_elapsed, LV_LABEL_LONG_CLIP);
+    seek_slider = lv_slider_create(now_view);
+    lv_obj_set_pos(seek_slider, 66, 120);
+    lv_obj_set_size(seek_slider, 348, 8);
+    lv_slider_set_range(seek_slider, 0, 1000);
+    lv_obj_set_style_bg_color(seek_slider, lv_color_hex(0x1E3246), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(seek_slider, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(seek_slider, lv_color_hex(0x58DBCA), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(seek_slider, lv_color_hex(0x58DBCA), LV_PART_KNOB);
+    lv_obj_add_event_cb(seek_slider, seek_event, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(seek_slider, seek_event, LV_EVENT_RELEASED, NULL);
+    time_total = label(now_view, 420, 114, 50, 20, "--:--", &lv_font_montserrat_16);
+    lv_obj_set_style_text_color(time_total, lv_color_hex(0x9BB8CD), 0);
+    lv_obj_set_style_text_align(time_total, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(time_total, LV_LABEL_LONG_CLIP);
+
+    previous_button = button(now_view, 10, 150, 62, 34, "Prev", control_event, NULL);
+    play_button = button(now_view, 78, 150, 92, 34, "Play", control_event, NULL);
+    next_button = button(now_view, 176, 150, 62, 34, "Next", control_event, NULL);
+    stop_button = button(now_view, 244, 150, 62, 34, "Stop", control_event, NULL);
+    mode_button = button(now_view, 312, 150, 64, 34, "Seq", mode_event, NULL);
+    volume_text = label(now_view, 382, 157, 88, 22, "Vol 40", &lv_font_montserrat_16);
+    playback_status = label(now_view, 10, 192, 110, 22, "Stopped", &lv_font_montserrat_16);
     volume_slider = lv_slider_create(now_view);
-    lv_obj_set_pos(volume_slider, 20, 218);
-    lv_obj_set_size(volume_slider, 440, 6);
+    lv_obj_set_pos(volume_slider, 126, 199);
+    lv_obj_set_size(volume_slider, 338, 6);
     lv_slider_set_range(volume_slider, 0, 100);
+    lv_obj_set_style_bg_color(volume_slider, lv_color_hex(0x1E3246), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(volume_slider, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(volume_slider, lv_color_hex(0x58DBCA), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(volume_slider, lv_color_hex(0x58DBCA), LV_PART_KNOB);
     lv_obj_add_event_cb(volume_slider, volume_event, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lyrics_expanded = false;
+    seek_in_flight = false;
+    play_mode = PLAY_MODE_SEQUENTIAL;
+    shuffle_count = 0U;
+    shuffle_pos = 0U;
+    shuffle_library_generation = UINT32_MAX;
+    advanced_generation = UINT32_MAX;
+    apply_lyrics_curtain();
+    set_button_accent(mode_button, false);
 
     boot_view = lv_obj_create(root);
     lv_obj_set_pos(boot_view, 0, 0);

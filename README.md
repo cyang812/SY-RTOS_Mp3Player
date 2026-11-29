@@ -40,26 +40,36 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
   levels, and paths shorter than 1,024 UTF-8 bytes; incomplete scans are visible.
 - MPEG-1 Layer III, standard bitrate headers, 44.1/48 kHz, mono/stereo, CBR/VBR.
   Output is 16-bit stereo; mono is duplicated. No resampling or rate changes.
-- Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered.
-  A trailing ID3v1 tag is accepted.
-- Boot opens the library; tap a track to start. Touch controls provide
-  pause/resume, stop, previous/next, and volume. Normal EOF advances to the next
-  sorted track and stops at the end. Rescanning is allowed while stopped or in
+- Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered;
+  `TIT2` (Title), `TPE1` (Artist), and `TALB` (Album) text frames (`ISO-8859-1`,
+  `UTF-16` BOM, `UTF-16BE`, `UTF-8`) populate `Now playing` (`Title` and
+  `Artist · Album`, falling back to filename and parent folder when absent).
+  A trailing ID3v1 tag is accepted and excluded from CBR byte-seek bounds.
+- Boot opens the library; tap a track to start. Touch controls on `Now playing`
+  provide `Prev`, `Play`/`Pause`/`Resume`, `Next`, `Stop`, playback mode cycling
+  (`Seq` sequential, `All` repeat-all, `One` repeat-one, `Shuf` non-repeating
+  Fisher-Yates shuffle), volume `0-100`, an interactive touch seek bar
+  (`MM:SS` elapsed / `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR headers with
+  drag preview and in-place release seek), and a `Lyrics` button (or lyric tap)
+  that toggles between the `96x96` cover card and a 3-line highlighted `.lrc`
+  lyrics curtain. Rescanning is allowed while stopped or in
   an error state: pressing **Rescan** unmounts FatFs and resets the SDMMC/DMA
   driver (`sd_diskio_reset()`), recovering cleanly from an absent card, microSD
   hot-swap while stopped, or prior SD read faults into `LIBRARY_READY`.
   Valid short tracks are padded; EOF drains
-  queued PCM plus one silent half to flush the SAI FIFO, then stops.
+  queued PCM plus one silent half to flush the SAI FIFO, then stops or advances
+  according to the active playback mode.
 - Output uses the green CN10 headphone jack; initial codec volume is 40.
   A solid error LED indicates failure; completion leaves it off.
-- JPEG/PNG embedded artwork and matching UTF-8 `.lrc` lyrics are optional.
+- JPEG/PNG embedded artwork and synchronized UTF-8 `.lrc` lyrics (from a matching
+  sidecar `.lrc` file or embedded ID3v2 `USLT` fallback) are optional.
   JPEG sources up to 2048x2048 and PNG sources up to 672x672 retain thumbnails
   no larger than 512x512; image format is detected from payload magic bytes
   across common `image/jpeg`, `image/jpg`, and `image/png` APIC tags.
   Encoded pictures are capped at 1,280 KiB (`1.25 MiB`).
   Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
   Removing the card during active playback still fails fast to `ERROR` until
-  a stopped **Rescan**; seeking, shuffle, repeat, and WAV are outside this phase.
+  a stopped **Rescan**; WAV remains outside this phase.
 
 ## Dependencies
 
