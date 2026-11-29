@@ -107,13 +107,19 @@ static void parse_probe_buffer(void)
         uint32_t sample_rate;
         uint32_t padding;
         uint32_t frame_size;
+        uint32_t hdr_len;
         uint32_t side_info;
         uint32_t xing_off;
+        uint32_t vbri_off;
 
         if (hdr[0] != 0xFFU || (hdr[1] & 0xE0U) != 0xE0U) {
             continue;
         }
         if (((hdr[1] >> 3) & 3U) != 3U || ((hdr[1] >> 1) & 3U) != 1U) {
+            continue;
+        }
+        hdr_len = ((hdr[1] & 0x01U) == 0U) ? 6U : 4U;
+        if (probe_used - pos < hdr_len) {
             continue;
         }
         br_idx = ((uint32_t)hdr[2] >> 4) & 0x0FU;
@@ -131,7 +137,8 @@ static void parse_probe_buffer(void)
 
         stream_info.sample_rate = sample_rate;
         side_info = (((hdr[3] >> 6) & 3U) == 3U) ? 17U : 32U;
-        xing_off = pos + 4U + side_info;
+        xing_off = pos + hdr_len + side_info;
+        vbri_off = pos + hdr_len + 32U;
 
         if (xing_off + 8U <= probe_used &&
             (memcmp(probe_buf + xing_off, "Xing", 4) == 0 ||
@@ -171,10 +178,10 @@ static void parse_probe_buffer(void)
                 return;
             }
             has_toc = false;
-        } else if (pos + 54U <= probe_used &&
-                   memcmp(probe_buf + pos + 36U, "VBRI", 4) == 0) {
-            uint32_t vbri_bytes = read_be32(probe_buf + pos + 46U);
-            uint32_t total_frames = read_be32(probe_buf + pos + 50U);
+        } else if (vbri_off + 18U <= probe_used &&
+                   memcmp(probe_buf + vbri_off, "VBRI", 4) == 0) {
+            uint32_t vbri_bytes = read_be32(probe_buf + vbri_off + 10U);
+            uint32_t total_frames = read_be32(probe_buf + vbri_off + 14U);
 
             if (vbri_bytes > 0U && vbri_bytes <= audio_bytes) {
                 audio_bytes = vbri_bytes;

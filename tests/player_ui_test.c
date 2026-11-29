@@ -106,7 +106,13 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         assert(path == NULL && player.seekable);
         seek_calls++;
         last_seek_ms = value;
-        player.consumed_frames = ((uint64_t)value * player.sample_rate) / 1000ULL;
+        if (simulate_pending_switch) {
+            /* Simulate hardware async seek: command_pending cleared by audio task while seeking is in progress. */
+            player.command_pending = false;
+            player.seeking = true;
+        } else {
+            player.consumed_frames = ((uint64_t)value * player.sample_rate) / 1000ULL;
+        }
     }
     return PLAYER_CONTROL_OK;
 }
@@ -741,6 +747,42 @@ int main(int argc, char **argv)
         input.pressed = false;
         advance(3);
         assert(player.state == PLAYER_PAUSED && seek_calls == 1U && last_seek_ms < 2000U);
+
+        /* Async hardware seek (command_pending == false && seeking == true) must not snap slider/MM:SS back,
+         * and transient command_pending on same generation must not revert ID3 Title/Artist to path fallback. */
+        strcpy_s(metadata.title, sizeof metadata.title, "Missing");
+        strcpy_s(metadata.artist, sizeof metadata.artist, "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94");
+        strcpy_s(metadata.album, sizeof metadata.album, "Golden Best");
+        player_ui_step(16);
+        player.command_pending = true;
+        player_ui_step(16);
+        assert(label(lv_screen_active(), "Missing") != NULL &&
+               label(lv_screen_active(), "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94") != NULL);
+        player.command_pending = false;
+        metadata.title[0] = '\0';
+        metadata.artist[0] = '\0';
+        metadata.album[0] = '\0';
+        player_ui_step(16);
+
+        player.consumed_frames = 10ULL * 44100ULL;
+        advance(2);
+        simulate_pending_switch = true;
+        seek_calls = 0U;
+        lv_obj_get_coords(slider, &area);
+        input.x = (uint16_t)((area.x1 + area.x2) / 2);
+        input.y = (uint16_t)((area.y1 + area.y2) / 2);
+        input.pressed = true;
+        advance(2);
+        input.pressed = false;
+        player_ui_step(16);
+        player_ui_step(16);
+        assert(seek_calls == 1U && player.seeking);
+        assert(lv_slider_get_value(slider) >= 450 && lv_slider_get_value(slider) <= 550);
+        assert(label(lv_screen_active(), "00:10") == NULL);
+        simulate_pending_switch = false;
+        player.seeking = false;
+        player.consumed_frames = ((uint64_t)last_seek_ms * player.sample_rate) / 1000ULL;
+        advance(2);
 
         player.duration_ms = 0U;
         player.seekable = false;

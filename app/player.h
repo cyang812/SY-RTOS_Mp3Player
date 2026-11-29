@@ -94,6 +94,7 @@ typedef struct {
     uint64_t consumed_frames;
     uint32_t duration_ms;
     bool seekable;
+    bool seeking;
 } PlayerDiagnostics;
 
 typedef struct {

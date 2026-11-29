@@ -339,6 +339,21 @@ static void xing_info_header_duration_and_nonlinear_toc_seek(void)
     track_get_stream_info(&info);
     assert(info.sample_rate == 44100U && info.duration_ms == 26122U && info.seekable);
     assert(track_close() == TRACK_OK);
+
+    /* CRC-protected MPEG-1 frame (0xFF 0xFA -> 2-byte CRC after 4-byte header) shifts Xing by +2 bytes. */
+    memset(data + 14, 0, 200);
+    data[11] = 0xFAU;
+    data[12] = 0xE0U;
+    data[13] = 0x00U;
+    memcpy(data + 10U + 6U + 32U, "Xing", 4);
+    write_be32(data + 10U + 6U + 36U, 0x03U);
+    write_be32(data + 10U + 6U + 40U, 1000U);
+    write_be32(data + 10U + 6U + 44U, 40000U);
+    fixture(data, sizeof data);
+    assert(track_open("xing_crc.mp3") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.sample_rate == 44100U && info.duration_ms == 26122U && info.seekable);
+    assert(track_close() == TRACK_OK);
 }
 
 static void vbri_header_duration_and_linear_seek(void)

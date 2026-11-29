@@ -724,6 +724,7 @@ static void execute(void)
                    reprimes == 0U && !resumed) {
             /* Enqueue RESUME while perform_seek() is blocked waiting on reader I/O;
              * perform_seek() clears EVENT_CONTROL, which must not strand RESUME in PAUSED. */
+            assert(snapshot.seeking);
             assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0) == PLAYER_CONTROL_OK);
             resumed = true;
         } else if ((control_scenario == 13 || control_scenario == 14) &&
@@ -890,7 +891,7 @@ static void scenario(const char *name)
     if (control_scenario != 0) {
         assert(diagnostics.state == PLAYER_STOPPED && !led);
         assert(diagnostics.first_error.code == PLAYER_ERROR_NONE && diagnostics.underruns == 0);
-        assert(!diagnostics.command_pending);
+        assert(!diagnostics.command_pending && !diagnostics.seeking);
         if (control_scenario == 9) {
             static const ScanStep expected_steps[] = {
                 SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN

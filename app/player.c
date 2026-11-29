@@ -169,6 +169,7 @@ static void finish_player(void)
     }
     refresh_audio_statistics();
     lock_shared();
+    diagnostics.seeking = false;
     failed = diagnostics.first_error.code != PLAYER_ERROR_NONE;
     diagnostics.state = failed ? PLAYER_ERROR : PLAYER_STOPPED;
     unlock_shared();
@@ -916,6 +917,7 @@ static bool perform_seek(PlaybackRuntime *rt, uint32_t initial_target_ms, Player
         resume_state = post_state;
     }
     lock_shared();
+    diagnostics.seeking = false;
     diagnostics.dma_sequence = rt->handled;
     diagnostics.consumed_frames = ((uint64_t)landed_ms * (uint64_t)stream_rate) / 1000ULL;
     diagnostics.state = was_paused ? PLAYER_PAUSED : post_state;
@@ -949,6 +951,7 @@ static bool active_control(PlaybackRuntime *rt)
     lock_shared();
     command_pending = false;
     diagnostics.command_pending = false;
+    diagnostics.seeking = (command == PLAYER_COMMAND_SEEK);
     unlock_shared();
     if (command == PLAYER_COMMAND_SEEK) {
         return perform_seek(rt, value, state);

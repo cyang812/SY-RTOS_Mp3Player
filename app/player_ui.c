@@ -683,7 +683,7 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
                         player->state == PLAYER_DRAINING ? "Finishing" :
                         player->state == PLAYER_STARTING ? "Opening" :
                         player->state == PLAYER_ERROR ? "Error" : "Stopped";
-    if (seek_in_flight && !player->command_pending) {
+    if (seek_in_flight && !player->command_pending && !player->seeking) {
         seek_in_flight = false;
     }
     if (notice[0] != '\0' && (int32_t)(notice_until - lv_tick_get()) > 0) {
@@ -707,7 +707,7 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
                                  active ? "Pause" : "Play");
 
     seek_dragging = lv_obj_has_state(seek_slider, LV_STATE_PRESSED) ||
-                    (seek_in_flight && player->command_pending);
+                    (seek_in_flight && (player->command_pending || player->seeking));
     if (seek_dragging && !pending_switch && player->duration_ms != 0U) {
         int32_t permille = lv_slider_get_value(seek_slider);
         uint32_t preview_ms;
@@ -934,28 +934,30 @@ static void update(void)
     }
     metadata = (!pending_switch && !player.command_pending) ? player_get_metadata() : NULL;
     if (current_path[0] != '\0') {
+        const TrackMetadata *active_meta = metadata != NULL ? metadata :
+            (!pending_switch && player.generation == lyrics_generation ? visuals : NULL);
         const char *separator = strrchr(current_path, '/');
         const char *filename = separator != NULL ? separator + 1 : current_path;
         char folder[PLAYER_PATH_CAPACITY];
         size_t bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
         memcpy(folder, current_path, bytes);
         folder[bytes] = '\0';
-        if (selected >= 0 && metadata != NULL && metadata->title[0] != '\0') {
-            set_text(track_title, metadata->title);
+        if (selected >= 0 && active_meta != NULL && active_meta->title[0] != '\0') {
+            set_text(track_title, active_meta->title);
         } else {
             set_text(track_title, filename);
         }
-        if (selected >= 0 && metadata != NULL &&
-            (metadata->artist[0] != '\0' || metadata->album[0] != '\0')) {
-            if (metadata->artist[0] != '\0' && metadata->album[0] != '\0') {
+        if (selected >= 0 && active_meta != NULL &&
+            (active_meta->artist[0] != '\0' || active_meta->album[0] != '\0')) {
+            if (active_meta->artist[0] != '\0' && active_meta->album[0] != '\0') {
                 char artist_album[METADATA_TEXT_CAPACITY * 2U + 8U];
                 (void)snprintf(artist_album, sizeof artist_album, "%s \xC2\xB7 %s",
-                               metadata->artist, metadata->album);
+                               active_meta->artist, active_meta->album);
                 set_text(track_artist, artist_album);
-            } else if (metadata->artist[0] != '\0') {
-                set_text(track_artist, metadata->artist);
+            } else if (active_meta->artist[0] != '\0') {
+                set_text(track_artist, active_meta->artist);
             } else {
-                set_text(track_artist, metadata->album);
+                set_text(track_artist, active_meta->album);
             }
         } else {
             set_text(track_artist, folder);
