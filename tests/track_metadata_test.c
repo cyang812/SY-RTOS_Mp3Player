@@ -5,6 +5,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "ff.h"
+#include "text_encoding.h"
 #include "track_reader.h"
 #include "track_metadata.h"
 #include "cover_fixture.h"
@@ -20,6 +21,7 @@ static size_t read_bytes;
 static bool open_error;
 static bool seek_error;
 static bool read_error;
+static bool lrc_missing;
 static uint32_t noted_fs_errors;
 static uint32_t last_noted_fs_error;
 
@@ -34,11 +36,13 @@ void track_note_fs_error(uint32_t error)
 
 FRESULT f_open(FIL *file, const TCHAR *path, BYTE mode)
 {
+    bool is_lrc = wcsstr(path, L".lrc") != NULL;
     assert(mode == FA_READ);
     if (open_error) return FR_DISK_ERR;
+    if (is_lrc && lrc_missing) return FR_NO_FILE;
     memset(file, 0, sizeof *file);
     file->obj.fs = &filesystem;
-    file->obj.sclust = wcsstr(path, L".lrc") != NULL ? 2 : 1;
+    file->obj.sclust = is_lrc ? 2 : 1;
     file->obj.objsize = (FSIZE_t)(file->obj.sclust == 2 ? sizeof lrc - 1U : mp3_bytes);
     handles++;
     return FR_OK;
@@ -167,6 +171,343 @@ static void apic_jpeg_mime_fixture(const char *mime)
     memcpy(mp3 + offset, test_cover_jpeg, sizeof test_cover_jpeg);
     mp3_bytes = offset + sizeof test_cover_jpeg + 4U;
     read_bytes = 0;
+}
+
+static size_t append_id3_frame(size_t offset, uint8_t version, const char id[4],
+                               uint8_t format_flags, const uint8_t *payload, size_t payload_len)
+{
+    size_t frame_len = payload_len + ((version == 4U && (format_flags & 0x01U) != 0U) ? 4U : 0U);
+    assert(offset + 10U + frame_len + 4U <= sizeof mp3);
+    memcpy(mp3 + offset, id, 4U);
+    if (version == 4U) {
+        syncsafe(mp3 + offset + 4U, frame_len);
+    } else {
+        mp3[offset + 4U] = (uint8_t)(frame_len >> 24);
+        mp3[offset + 5U] = (uint8_t)(frame_len >> 16);
+        mp3[offset + 6U] = (uint8_t)(frame_len >> 8);
+        mp3[offset + 7U] = (uint8_t)frame_len;
+    }
+    mp3[offset + 8U] = 0U;
+    mp3[offset + 9U] = format_flags;
+    offset += 10U;
+    if (version == 4U && (format_flags & 0x01U) != 0U) {
+        syncsafe(mp3 + offset, payload_len);
+        offset += 4U;
+    }
+    memcpy(mp3 + offset, payload, payload_len);
+    return offset + payload_len;
+}
+
+static void finish_id3_tag(uint8_t version, size_t end_offset)
+{
+    assert(end_offset >= 10U && end_offset + 4U <= sizeof mp3);
+    memcpy(mp3, "ID3", 3U);
+    mp3[3] = version;
+    mp3[4] = 0U;
+    mp3[5] = 0U;
+    syncsafe(mp3 + 6U, end_offset - 10U);
+    mp3[end_offset] = 0xFFU;
+    mp3[end_offset + 1U] = 0xFBU;
+    mp3[end_offset + 2U] = 0x90U;
+    mp3[end_offset + 3U] = 0x00U;
+    mp3_bytes = end_offset + 4U;
+    read_bytes = 0;
+}
+
+static void test_id3_text_and_uslt(void)
+{
+    /* 1a. ID3v2.3 UTF-16LE with BOM (FF FE): TIT2="Missing", TPE1="小林香織", TALB="Golden Best". */
+    {
+        static const uint8_t tit2_le[] = {
+            1, 0xFF, 0xFE,
+            'M',0, 'i',0, 's',0, 's',0, 'i',0, 'n',0, 'g',0, 0,0
+        };
+        static const uint8_t tpe1_le[] = {
+            1, 0xFF, 0xFE,
+            0x0F,0x5C, 0x97,0x67, 0x99,0x99, 0x54,0x7E, 0,0
+        };
+        static const uint8_t talb_le[] = {
+            1, 0xFF, 0xFE,
+            'G',0, 'o',0, 'l',0, 'd',0, 'e',0, 'n',0, ' ',0, 'B',0, 'e',0, 's',0, 't',0, 0,0
+        };
+        static const uint8_t tit2_second[] = { 3, 'I', 'g', 'n', 'o', 'r', 'e', 'd', 0 };
+        size_t pos = 10U;
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(pos, 3U, "TIT2", 0U, tit2_le, sizeof tit2_le);
+        pos = append_id3_frame(pos, 3U, "TIT2", 0U, tit2_second, sizeof tit2_second);
+        pos = append_id3_frame(pos, 3U, "TPE1", 0U, tpe1_le, sizeof tpe1_le);
+        pos = append_id3_frame(pos, 3U, "TALB", 0U, talb_le, sizeof talb_le);
+        finish_id3_tag(3U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(METADATA_TEXT_CAPACITY == 128U);
+        assert(strcmp(metadata.title, "Missing") == 0);
+        assert(strcmp(metadata.artist, "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94") == 0);
+        assert(strcmp(metadata.album, "Golden Best") == 0);
+        assert(text_utf8_valid(metadata.title, strlen(metadata.title)));
+        assert(text_utf8_valid(metadata.artist, strlen(metadata.artist)));
+        assert(text_utf8_valid(metadata.album, strlen(metadata.album)));
+        assert(metadata.picture_result == METADATA_NONE && handles == 0);
+    }
+
+    /* 1b. ID3v2.3 UTF-16BE with BOM (FE FF) + surrogate pair + BOM-less UTF-16 default LE. */
+    {
+        static const uint8_t tit2_be[] = {
+            1, 0xFE, 0xFF,
+            0x5C,0x0F, 0x67,0x97, 0xD8,0x3C, 0xDF,0xB5, 0,0
+        };
+        static const uint8_t tpe1_be[] = {
+            1, 0xFE, 0xFF,
+            0,'K', 0,'a', 0,'o', 0,'r', 0,'i', 0,0
+        };
+        static const uint8_t talb_bomless_le[] = {
+            1, 'B',0, 'O',0, 'M',0, 'l',0, 'e',0, 's',0, 's',0
+        };
+        size_t pos = 10U;
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(pos, 3U, "TIT2", 0U, tit2_be, sizeof tit2_be);
+        pos = append_id3_frame(pos, 3U, "TPE1", 0U, tpe1_be, sizeof tpe1_be);
+        pos = append_id3_frame(pos, 3U, "TALB", 0U, talb_bomless_le, sizeof talb_bomless_le);
+        finish_id3_tag(3U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(strcmp(metadata.title, "\xE5\xB0\x8F\xE6\x9E\x97\xF0\x9F\x8E\xB5") == 0);
+        assert(strcmp(metadata.artist, "Kaori") == 0);
+        assert(strcmp(metadata.album, "BOMless") == 0);
+        assert(text_utf8_valid(metadata.title, strlen(metadata.title)));
+        assert(handles == 0);
+    }
+
+    /* 2. ID3v2.4 UTF-8 (enc=3 + DLI 0x01), UTF-16BE (enc=2), and ISO-8859-1 (enc=0, 0xE9 -> "é"). */
+    {
+        static const uint8_t tit2_empty[] = { 3, ' ', '\r', '\n', 0 };
+        static const uint8_t tit2_utf8[] = {
+            3, ' ', 'N', 'i', 'g', 'h', 't', 0, 'D', 'r', 'i', 'v', 'e', '\r', '\n', ' ', 0, 0
+        };
+        static const uint8_t tpe1_u16be[] = {
+            2, 0x5C,0x0F, 0x67,0x97, 0x99,0x99, 0x7E,0x54, 0,' ', 0,'\n', 0,0
+        };
+        static const uint8_t talb_latin1[] = {
+            0, ' ', 'C', 'a', 'f', 0xE9, '\n', 'N', 'o', 'i', 'r', ' ', '\r', 0, 0
+        };
+        size_t pos = 10U;
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(pos, 4U, "TIT2", 0U, tit2_empty, sizeof tit2_empty);
+        pos = append_id3_frame(pos, 4U, "TIT2", 0x01U, tit2_utf8, sizeof tit2_utf8);
+        pos = append_id3_frame(pos, 4U, "TPE1", 0x01U, tpe1_u16be, sizeof tpe1_u16be);
+        pos = append_id3_frame(pos, 4U, "TALB", 0U, talb_latin1, sizeof talb_latin1);
+        finish_id3_tag(4U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(strcmp(metadata.title, "Night Drive") == 0);
+        assert(strcmp(metadata.artist, "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94") == 0);
+        assert(strcmp(metadata.album, "Caf\xC3\xA9 Noir") == 0);
+        assert(text_utf8_valid(metadata.album, strlen(metadata.album)));
+        assert(handles == 0);
+    }
+
+    /* 3. Overlong CJK UTF-16 & UTF-8 TIT2 (>128 UTF-8 bytes) + 4-byte codepoint boundary truncation. */
+    {
+        uint8_t long_u16[3U + 60U * 2U];
+        uint8_t long_utf8[1U + 60U * 3U];
+        uint8_t boundary_surrogate[3U + 125U * 2U + 4U];
+        size_t i;
+        size_t pos;
+
+        long_u16[0] = 1U;
+        long_u16[1] = 0xFFU;
+        long_u16[2] = 0xFEU;
+        long_utf8[0] = 3U;
+        for (i = 0; i < 60U; ++i) {
+            long_u16[3U + i * 2U] = 0x2DU;
+            long_u16[3U + i * 2U + 1U] = 0x4EU;
+            long_utf8[1U + i * 3U] = 0xE4U;
+            long_utf8[1U + i * 3U + 1U] = 0xB8U;
+            long_utf8[1U + i * 3U + 2U] = 0xADU;
+        }
+
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(10U, 3U, "TIT2", 0U, long_u16, sizeof long_u16);
+        pos = append_id3_frame(pos, 3U, "TPE1", 0U, long_utf8, sizeof long_utf8);
+        finish_id3_tag(3U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(strlen(metadata.title) == 126U && strlen(metadata.title) <= 127U);
+        assert(text_utf8_valid(metadata.title, strlen(metadata.title)));
+        assert(strlen(metadata.artist) == 126U && strlen(metadata.artist) <= 127U);
+        assert(text_utf8_valid(metadata.artist, strlen(metadata.artist)));
+
+        boundary_surrogate[0] = 1U;
+        boundary_surrogate[1] = 0xFEU;
+        boundary_surrogate[2] = 0xFFU;
+        for (i = 0; i < 125U; ++i) {
+            boundary_surrogate[3U + i * 2U] = 0U;
+            boundary_surrogate[3U + i * 2U + 1U] = 'a';
+        }
+        boundary_surrogate[3U + 250U] = 0xD8U;
+        boundary_surrogate[3U + 251U] = 0x3CU;
+        boundary_surrogate[3U + 252U] = 0xDFU;
+        boundary_surrogate[3U + 253U] = 0xB5U;
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(10U, 3U, "TIT2", 0U, boundary_surrogate, sizeof boundary_surrogate);
+        finish_id3_tag(3U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(strlen(metadata.title) == 125U);
+        assert(text_utf8_valid(metadata.title, strlen(metadata.title)));
+    }
+
+    /* 4a & 4b. Embedded USLT (UTF-16 BOM + "eng" + empty descriptor + LRC) fallback vs .lrc precedence. */
+    {
+        static const char synced_lrc[] = "[00:01.00]Embedded line\n[00:02.50]Second line\n";
+        uint8_t uslt_u16[8U + (sizeof synced_lrc - 1U) * 2U + 2U];
+        static const uint8_t tit2_utf8[] = { 3, 'U', 'S', 'L', 'T', ' ', 'S', 'o', 'n', 'g' };
+        size_t i;
+        size_t pos;
+
+        uslt_u16[0] = 1U;
+        memcpy(uslt_u16 + 1U, "eng", 3U);
+        uslt_u16[4] = 0U;
+        uslt_u16[5] = 0U;
+        uslt_u16[6] = 0xFFU;
+        uslt_u16[7] = 0xFEU;
+        for (i = 0; i < sizeof synced_lrc - 1U; ++i) {
+            uslt_u16[8U + i * 2U] = (uint8_t)synced_lrc[i];
+            uslt_u16[8U + i * 2U + 1U] = 0U;
+        }
+        uslt_u16[8U + (sizeof synced_lrc - 1U) * 2U] = 0U;
+        uslt_u16[8U + (sizeof synced_lrc - 1U) * 2U + 1U] = 0U;
+
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(10U, 3U, "TIT2", 0U, tit2_utf8, sizeof tit2_utf8);
+        pos = append_id3_frame(pos, 3U, "USLT", 0U, uslt_u16, sizeof uslt_u16);
+        finish_id3_tag(3U, pos);
+
+        /* No sidecar .lrc -> embedded USLT populates LYRICS_OK. */
+        lrc_missing = true;
+        noted_fs_errors = 0U;
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(metadata.lyrics_result == LYRICS_OK && metadata.lyrics.count == 2U);
+        assert(metadata.lyrics.lines[0].milliseconds == 1000U);
+        assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[0].offset, "Embedded line") == 0);
+        assert(metadata.lyrics.lines[1].milliseconds == 2500U);
+        assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[1].offset, "Second line") == 0);
+        assert(strcmp(metadata.title, "USLT Song") == 0);
+        assert(noted_fs_errors == 0U && handles == 0);
+
+        /* Sidecar .lrc exists -> sidecar takes precedence over USLT. */
+        lrc_missing = false;
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(metadata.lyrics_result == LYRICS_OK && metadata.lyrics.count == 1U);
+        assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[0].offset, "Music \xE4\xB8\xAD\xE6\x96\x87") == 0);
+        assert(handles == 0);
+    }
+
+    /* 4b-extra. USLT UTF-16 with BOM on descriptor (Mutagen/Mp3tag layout: FF FE 00 00 FF FE ...). */
+    {
+        static const uint8_t uslt_bom_desc[] = {
+            1, 'e','n','g',
+            0xFF,0xFE, 0,0,
+            0xFF,0xFE,
+            '[',0, '0',0, '0',0, ':',0, '0',0, '3',0, '.',0, '2',0, '5',0, ']',0,
+            0x0F,0x5C, 0x97,0x67, '\n',0, 0,0
+        };
+        size_t pos;
+        lrc_missing = true;
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(10U, 3U, "USLT", 0U, uslt_bom_desc, sizeof uslt_bom_desc);
+        finish_id3_tag(3U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(metadata.lyrics_result == LYRICS_OK && metadata.lyrics.count == 1U);
+        assert(metadata.lyrics.lines[0].milliseconds == 3250U);
+        assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[0].offset, "\xE5\xB0\x8F\xE6\x9E\x97") == 0);
+        lrc_missing = false;
+    }
+
+    /* 4b-chunk. Multi-chunk USLT (>512 B) with 3-byte UTF-8 CJK straddling the 512-byte refill boundary. */
+    {
+        uint8_t uslt_large[1024];
+        size_t cur = 0U;
+        size_t pos;
+
+        memset(uslt_large, 'x', sizeof uslt_large);
+        uslt_large[cur++] = 3U;
+        memcpy(uslt_large + cur, "eng", 3U);
+        cur += 3U;
+        uslt_large[cur++] = 0U;
+        memcpy(uslt_large + cur, "[00:01.00]", 10U);
+        cur += 10U;
+        /* Pad ASCII up to payload offset 510 so a 3-byte CJK char spans offsets 510..512 across chunk[512]. */
+        while (cur < 510U) {
+            uslt_large[cur++] = 'a';
+        }
+        uslt_large[cur++] = 0xE5U;
+        uslt_large[cur++] = 0xB0U;
+        uslt_large[cur++] = 0x8FU;
+        uslt_large[cur++] = '\n';
+        memcpy(uslt_large + cur, "[00:09.50]Tail after 512B\r[00:12.00]Final CR line\0", 50U);
+        cur += 50U;
+
+        lrc_missing = true;
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(10U, 3U, "USLT", 0U, uslt_large, cur);
+        finish_id3_tag(3U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(metadata.lyrics_result == LYRICS_OK && metadata.lyrics.count == 3U);
+        assert(metadata.lyrics.lines[0].milliseconds == 1000U);
+        assert(strstr(metadata.lyrics.text + metadata.lyrics.lines[0].offset, "\xE5\xB0\x8F") != NULL);
+        assert(metadata.lyrics.lines[1].milliseconds == 9500U);
+        assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[1].offset, "Tail after 512B") == 0);
+        assert(metadata.lyrics.lines[2].milliseconds == 12000U);
+        assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[2].offset, "Final CR line") == 0);
+        lrc_missing = false;
+    }
+
+    /* 4c & 5. Unsynced USLT -> LYRICS_EMPTY; mutual frame isolation between APIC, text, and USLT. */
+    {
+        static const uint8_t apic_prefix[] = { 3, 'i','m','a','g','e','/','p','n','g', 0, 3, 0 };
+        static const uint8_t apic_bad_mime[] = { 0, '-','-','>', 0, 3, 0, 0xFF, 0xD8, 0xFF, 0xD9 };
+        static const uint8_t uslt_plain[] = {
+            3, 'e','n','g', 0,
+            'J','u','s','t',' ','p','l','a','i','n',' ','u','n','s','y','n','c','e','d','\n',
+            '[','1',']',' ','V','e','r','s','e',' ','w','i','t','h','o','u','t',' ','c','o','l','o','n','\n'
+        };
+        static const uint8_t uslt_corrupt_enc[] = { 9, 'e','n','g', 0, '[','0','0',':','0','1','.','0','0',']','X' };
+        static const uint8_t tit2_compressed[] = { 3, 'B','a','d' };
+        static const uint8_t tit2_good[] = { 3, 'A','f','t','e','r',' ','C','o','v','e','r' };
+        static const uint8_t uslt_utf8_desc[] = {
+            3, 'j','p','n', 'D','e','s','c', 0,
+            '[','0','0',':','0','5','.','0','0',']','A','f','t','e','r',' ','A','P','I','C','\n'
+        };
+        uint8_t apic_good[sizeof apic_prefix + sizeof test_cover_png];
+        size_t pos;
+
+        memcpy(apic_good, apic_prefix, sizeof apic_prefix);
+        memcpy(apic_good + sizeof apic_prefix, test_cover_png, sizeof test_cover_png);
+
+        /* Plain/unsynced USLT + encrypted/corrupt frames do not disturb valid front-cover APIC or later TIT2. */
+        lrc_missing = true;
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(10U, 4U, "APIC", 0U, apic_good, sizeof apic_good);
+        pos = append_id3_frame(pos, 4U, "TIT2", 0x08U, tit2_compressed, sizeof tit2_compressed);
+        pos = append_id3_frame(pos, 4U, "USLT", 0U, uslt_corrupt_enc, sizeof uslt_corrupt_enc);
+        pos = append_id3_frame(pos, 4U, "USLT", 0x01U, uslt_plain, sizeof uslt_plain);
+        pos = append_id3_frame(pos, 4U, "TIT2", 0U, tit2_good, sizeof tit2_good);
+        finish_id3_tag(4U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(metadata.picture_result == METADATA_READY && metadata.picture_format == METADATA_PNG);
+        assert(strcmp(metadata.title, "After Cover") == 0);
+        assert(metadata.lyrics_result == LYRICS_EMPTY && metadata.lyrics.count == 0U && handles == 0);
+
+        /* Unsupported APIC does not disturb valid TIT2 or valid USLT. */
+        memset(mp3, 0, sizeof mp3);
+        pos = append_id3_frame(10U, 4U, "APIC", 0U, apic_bad_mime, sizeof apic_bad_mime);
+        pos = append_id3_frame(pos, 4U, "TIT2", 0U, tit2_good, sizeof tit2_good);
+        pos = append_id3_frame(pos, 4U, "USLT", 0x01U, uslt_utf8_desc, sizeof uslt_utf8_desc);
+        finish_id3_tag(4U, pos);
+        metadata_load("0:/Music/demo.mp3", &metadata);
+        assert(metadata.picture_result == METADATA_UNSUPPORTED && metadata.picture_bytes == 0U);
+        assert(strcmp(metadata.title, "After Cover") == 0);
+        assert(metadata.lyrics_result == LYRICS_OK && metadata.lyrics.count == 1U);
+        assert(metadata.lyrics.lines[0].milliseconds == 5000U);
+        assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[0].offset, "After APIC") == 0);
+        lrc_missing = false;
+    }
 }
 
 int main(int argc, char **argv)
@@ -306,6 +647,7 @@ int main(int argc, char **argv)
     assert(metadata.fs_error == FR_DISK_ERR && handles == 0);
     assert(noted_fs_errors == 2U && last_noted_fs_error == FR_DISK_ERR);
     open_error = false;
+    test_id3_text_and_uslt();
     assert(argc >= 1 && argc <= 3);
     if (argc >= 2) {
         FILE *file = NULL;
@@ -330,6 +672,9 @@ int main(int argc, char **argv)
                (unsigned int)metadata.picture_height, (unsigned long)metadata.fs_error);
         assert(fflush(stdout) == 0);
         assert(metadata.picture_result == METADATA_READY && handles == 0);
+        assert(text_utf8_valid(metadata.title, strlen(metadata.title)));
+        assert(text_utf8_valid(metadata.artist, strlen(metadata.artist)));
+        assert(text_utf8_valid(metadata.album, strlen(metadata.album)));
         if (argc == 3) {
             assert(fopen_s(&file, argv[2], "wb") == 0);
             assert(fwrite(&metadata, sizeof metadata, 1, file) == 1 && fclose(file) == 0);

@@ -4,6 +4,7 @@
 #include <string.h>
 #include "filesystem_path.h"
 #include "id3_skip.h"
+#include "text_encoding.h"
 #include "track_reader.h"
 #include "player_config.h"
 
@@ -215,7 +216,423 @@ static MetadataResult picture_frame(FIL *file, uint32_t offset, uint32_t bytes,
     return image_dimensions(metadata);
 }
 
-static void artwork(FIL *file, TrackMetadata *metadata)
+static size_t encode_utf8(uint32_t cp, char out[4])
+{
+    if (cp < 0x80U) {
+        out[0] = (char)cp;
+        return 1U;
+    }
+    if (cp < 0x800U) {
+        out[0] = (char)(0xC0U | (cp >> 6));
+        out[1] = (char)(0x80U | (cp & 0x3FU));
+        return 2U;
+    }
+    if (cp < 0x10000U) {
+        out[0] = (char)(0xE0U | (cp >> 12));
+        out[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        out[2] = (char)(0x80U | (cp & 0x3FU));
+        return 3U;
+    }
+    out[0] = (char)(0xF0U | (cp >> 18));
+    out[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+    out[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+    out[3] = (char)(0x80U | (cp & 0x3FU));
+    return 4U;
+}
+
+static bool next_id3_codepoint(uint8_t enc, bool big_endian,
+                               const uint8_t *src, size_t len,
+                               size_t *consumed, uint32_t *codepoint)
+{
+    if (len == 0U) {
+        *consumed = 0U;
+        return false;
+    }
+    if (enc == 0U) {
+        *consumed = 1U;
+        *codepoint = src[0];
+        return true;
+    }
+    if (enc == 1U || enc == 2U) {
+        uint16_t units[3];
+        char utf8[5];
+        if (len < 2U) {
+            *consumed = 0U;
+            return false;
+        }
+        units[0] = big_endian ?
+                   (uint16_t)(((uint16_t)src[0] << 8) | src[1]) :
+                   (uint16_t)(((uint16_t)src[1] << 8) | src[0]);
+        if (units[0] == 0U) {
+            *consumed = 2U;
+            *codepoint = 0U;
+            return true;
+        }
+        if (units[0] >= 0xD800U && units[0] <= 0xDBFFU) {
+            if (len < 4U) {
+                *consumed = 0U;
+                return false;
+            }
+            units[1] = big_endian ?
+                       (uint16_t)(((uint16_t)src[2] << 8) | src[3]) :
+                       (uint16_t)(((uint16_t)src[3] << 8) | src[2]);
+            units[2] = 0U;
+            if (text_utf16_to_utf8(units, utf8, sizeof utf8) != TEXT_OK) {
+                *consumed = 2U;
+                return false;
+            }
+            *consumed = 4U;
+            *codepoint = 0x10000U + (((uint32_t)(units[0] - 0xD800U)) << 10) +
+                         (uint32_t)(units[1] - 0xDC00U);
+            return true;
+        }
+        units[1] = 0U;
+        if (text_utf16_to_utf8(units, utf8, sizeof utf8) != TEXT_OK) {
+            *consumed = 2U;
+            return false;
+        }
+        *consumed = 2U;
+        *codepoint = units[0];
+        return true;
+    }
+    {
+        uint8_t first = src[0];
+        size_t width;
+        if (first < 0x80U) {
+            *consumed = 1U;
+            *codepoint = first;
+            return true;
+        }
+        width = (first >= 0xC2U && first <= 0xDFU) ? 2U :
+                (first >= 0xE0U && first <= 0xEFU) ? 3U :
+                (first >= 0xF0U && first <= 0xF4U) ? 4U : 0U;
+        if (width == 0U) {
+            *consumed = 1U;
+            return false;
+        }
+        if (len < width) {
+            *consumed = 0U;
+            return false;
+        }
+        if (!text_utf8_valid((const char *)src, width)) {
+            *consumed = 1U;
+            return false;
+        }
+        if (width == 2U) {
+            *codepoint = (((uint32_t)(first & 0x1FU)) << 6) | (uint32_t)(src[1] & 0x3FU);
+        } else if (width == 3U) {
+            *codepoint = (((uint32_t)(first & 0x0FU)) << 12) |
+                         (((uint32_t)(src[1] & 0x3FU)) << 6) |
+                         (uint32_t)(src[2] & 0x3FU);
+        } else {
+            *codepoint = (((uint32_t)(first & 0x07U)) << 18) |
+                         (((uint32_t)(src[1] & 0x3FU)) << 12) |
+                         (((uint32_t)(src[2] & 0x3FU)) << 6) |
+                         (uint32_t)(src[3] & 0x3FU);
+        }
+        *consumed = width;
+        return true;
+    }
+}
+
+static void decode_id3_text(const uint8_t *payload, uint32_t bytes, char *out, size_t capacity)
+{
+    uint8_t enc;
+    bool big_endian = false;
+    size_t pos = 1U;
+    size_t written = 0U;
+    bool pending_space = false;
+
+    if (out == NULL || capacity == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (payload == NULL || bytes <= 1U) {
+        return;
+    }
+    enc = payload[0];
+    if (enc > 3U) {
+        return;
+    }
+    if (enc == 1U) {
+        if ((size_t)bytes - pos >= 2U) {
+            if (payload[pos] == 0xFFU && payload[pos + 1U] == 0xFEU) {
+                big_endian = false;
+                pos += 2U;
+            } else if (payload[pos] == 0xFEU && payload[pos + 1U] == 0xFFU) {
+                big_endian = true;
+                pos += 2U;
+            }
+        }
+    } else if (enc == 2U) {
+        big_endian = true;
+    }
+
+    while (pos < (size_t)bytes) {
+        size_t consumed = 0U;
+        uint32_t cp = 0U;
+        char utf8[4];
+        size_t utf8_len;
+        size_t space_len;
+
+        if (!next_id3_codepoint(enc, big_endian, payload + pos, (size_t)bytes - pos,
+                                &consumed, &cp)) {
+            if (consumed != 0U) {
+                written = 0U;
+            }
+            break;
+        }
+        pos += consumed;
+        if (cp == 0xFEFFU) {
+            continue;
+        }
+        if (cp == 0U || cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n') {
+            if (written > 0U) {
+                pending_space = true;
+            }
+            if (cp == 0U && enc == 1U && (size_t)bytes - pos >= 2U) {
+                if (payload[pos] == 0xFFU && payload[pos + 1U] == 0xFEU) {
+                    big_endian = false;
+                    pos += 2U;
+                } else if (payload[pos] == 0xFEU && payload[pos + 1U] == 0xFFU) {
+                    big_endian = true;
+                    pos += 2U;
+                }
+            }
+            continue;
+        }
+        utf8_len = encode_utf8(cp, utf8);
+        space_len = pending_space ? 1U : 0U;
+        if (written + space_len + utf8_len > capacity - 1U) {
+            break;
+        }
+        if (pending_space) {
+            out[written++] = ' ';
+            pending_space = false;
+        }
+        memcpy(out + written, utf8, utf8_len);
+        written += utf8_len;
+    }
+    out[written] = '\0';
+    assert(text_utf8_valid(out, written));
+}
+
+static MetadataResult text_frame(FIL *file, uint32_t offset, uint32_t bytes,
+                                 char *target, size_t capacity, TrackMetadata *metadata)
+{
+    uint8_t raw[512];
+    uint32_t read_len;
+    MetadataResult result;
+
+    if (target[0] != '\0') {
+        return METADATA_READY;
+    }
+    read_len = bytes < sizeof raw ? bytes : (uint32_t)sizeof raw;
+    result = read_at(file, offset, raw, read_len, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    decode_id3_text(raw, read_len, target, capacity);
+    return METADATA_READY;
+}
+
+static MetadataResult uslt_frame(FIL *file, uint32_t offset, uint32_t bytes,
+                                 TrackMetadata *metadata)
+{
+    uint8_t buf[512];
+    uint32_t first_bytes;
+    uint32_t desc_pos = 4U;
+    uint8_t enc;
+    bool big_endian = false;
+    uint32_t cur_offset;
+    uint32_t remaining_file;
+    size_t avail;
+    size_t idx;
+    size_t written = 0U;
+    bool bom_checked = false;
+    bool skip_lf = false;
+    MetadataResult result;
+    LyricsResult lr;
+
+    if (metadata->lyrics_result != LYRICS_EMPTY || bytes < 5U) {
+        return METADATA_READY;
+    }
+    first_bytes = bytes < sizeof buf ? bytes : (uint32_t)sizeof buf;
+    result = read_at(file, offset, buf, first_bytes, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    enc = buf[0];
+    if (enc > 3U) {
+        return METADATA_READY;
+    }
+    if (enc == 0U || enc == 3U) {
+        while (desc_pos < first_bytes && buf[desc_pos] != 0U) {
+            desc_pos++;
+        }
+        if (desc_pos >= first_bytes) {
+            return METADATA_READY;
+        }
+        desc_pos += 1U;
+    } else {
+        big_endian = (enc == 2U);
+        if (enc == 1U && desc_pos + 2U <= first_bytes) {
+            if (buf[desc_pos] == 0xFFU && buf[desc_pos + 1U] == 0xFEU) {
+                big_endian = false;
+                desc_pos += 2U;
+            } else if (buf[desc_pos] == 0xFEU && buf[desc_pos + 1U] == 0xFFU) {
+                big_endian = true;
+                desc_pos += 2U;
+            }
+        }
+        while (desc_pos + 2U <= first_bytes &&
+               (buf[desc_pos] != 0U || buf[desc_pos + 1U] != 0U)) {
+            desc_pos += 2U;
+        }
+        if (desc_pos + 2U > first_bytes) {
+            return METADATA_READY;
+        }
+        desc_pos += 2U;
+    }
+
+    idx = desc_pos;
+    avail = first_bytes;
+    cur_offset = offset + first_bytes;
+    remaining_file = bytes - first_bytes;
+
+    for (;;) {
+        if (avail - idx < 4U && remaining_file > 0U) {
+            size_t leftover = avail - idx;
+            uint32_t space = (uint32_t)(sizeof buf - leftover);
+            uint32_t to_read = remaining_file < space ? remaining_file : space;
+            if (leftover > 0U) {
+                memmove(buf, buf + idx, leftover);
+            }
+            idx = 0U;
+            avail = leftover;
+            result = read_at(file, cur_offset, buf + avail, to_read, metadata);
+            if (result != METADATA_READY) {
+                return result;
+            }
+            cur_offset += to_read;
+            remaining_file -= to_read;
+            avail += to_read;
+        }
+        if (!bom_checked) {
+            bom_checked = true;
+            if (enc == 1U && avail - idx >= 2U) {
+                if (buf[idx] == 0xFFU && buf[idx + 1U] == 0xFEU) {
+                    big_endian = false;
+                    idx += 2U;
+                } else if (buf[idx] == 0xFEU && buf[idx + 1U] == 0xFFU) {
+                    big_endian = true;
+                    idx += 2U;
+                }
+            } else if (enc == 3U && avail - idx >= 3U &&
+                       buf[idx] == 0xEFU && buf[idx + 1U] == 0xBBU && buf[idx + 2U] == 0xBFU) {
+                idx += 3U;
+            }
+            continue;
+        }
+        if (idx >= avail) {
+            break;
+        }
+        if (avail - idx < 4U && remaining_file > 0U) {
+            continue;
+        }
+        {
+            size_t consumed = 0U;
+            uint32_t cp = 0U;
+            char utf8[4];
+            size_t utf8_len;
+
+            if (!next_id3_codepoint(enc, big_endian, buf + idx, avail - idx, &consumed, &cp)) {
+                if (consumed != 0U) {
+                    return METADATA_READY;
+                }
+                break;
+            }
+            idx += consumed;
+            if (cp == 0U) {
+                break;
+            }
+            if (cp == 0xFEFFU && written == 0U) {
+                continue;
+            }
+            if (cp == '\n' && skip_lf) {
+                skip_lf = false;
+                continue;
+            }
+            skip_lf = false;
+            if (cp == '\r') {
+                cp = '\n';
+                skip_lf = true;
+            }
+            utf8_len = encode_utf8(cp, utf8);
+            if (written + utf8_len > LYRICS_MAX_BYTES) {
+                break;
+            }
+            memcpy(lyrics_input + written, utf8, utf8_len);
+            written += utf8_len;
+        }
+    }
+
+    lyrics_input[written] = '\0';
+    if (written == 0U) {
+        return METADATA_READY;
+    }
+    lr = lyrics_parse(lyrics_input, written, &metadata->lyrics);
+    if (lr == LYRICS_OK) {
+        metadata->lyrics_result = LYRICS_OK;
+    } else if (lr == LYRICS_LIMIT) {
+        memset(&metadata->lyrics, 0, sizeof metadata->lyrics);
+        metadata->lyrics_result = LYRICS_LIMIT;
+    } else {
+        memset(&metadata->lyrics, 0, sizeof metadata->lyrics);
+        metadata->lyrics_result = LYRICS_EMPTY;
+    }
+    return METADATA_READY;
+}
+
+static bool unwrap_frame_payload(FIL *file, uint8_t version, const uint8_t frame[10],
+                                 uint32_t position, uint32_t length,
+                                 uint32_t *payload_offset, uint32_t *payload_length,
+                                 MetadataResult *out_result, TrackMetadata *metadata)
+{
+    *payload_offset = position;
+    *payload_length = length;
+    if (version == 4U) {
+        if ((frame[9] & ~0x01U) != 0U) {
+            *out_result = METADATA_UNSUPPORTED;
+            return false;
+        }
+        if ((frame[9] & 0x01U) != 0U) {
+            uint8_t dli[4];
+            uint32_t dli_len;
+            if (length <= 4U) {
+                *out_result = METADATA_INVALID;
+                return false;
+            }
+            *out_result = read_at(file, position, dli, sizeof dli, metadata);
+            if (*out_result != METADATA_READY) {
+                return false;
+            }
+            if (!syncsafe(dli, &dli_len)) {
+                *out_result = METADATA_INVALID;
+                return false;
+            }
+            *payload_offset = position + 4U;
+            *payload_length = length - 4U;
+        }
+    } else if (frame[9] != 0U) {
+        *out_result = METADATA_UNSUPPORTED;
+        return false;
+    }
+    *out_result = METADATA_READY;
+    return true;
+}
+
+static void id3_frames(FIL *file, TrackMetadata *metadata)
 {
     uint8_t header[10];
     uint32_t bytes = f_size(file) < sizeof header ? (uint32_t)f_size(file) : (uint32_t)sizeof header;
@@ -242,9 +659,13 @@ static void artwork(FIL *file, TrackMetadata *metadata)
     while (position <= end && end - position >= 10U) {
         uint8_t frame[10];
         uint32_t length;
+        uint32_t payload_offset;
+        uint32_t payload_length;
         result = read_at(file, position, frame, sizeof frame, metadata);
         if (result != METADATA_READY) {
-            metadata->picture_result = result;
+            if (result == METADATA_IO || metadata->picture_result != METADATA_READY) {
+                metadata->picture_result = result;
+            }
             break;
         }
         if (frame[0] == 0) {
@@ -252,7 +673,9 @@ static void artwork(FIL *file, TrackMetadata *metadata)
         }
         if (header[3] == 4) {
             if (!syncsafe(frame + 4, &length)) {
-                metadata->picture_result = METADATA_INVALID;
+                if (metadata->picture_result != METADATA_READY) {
+                    metadata->picture_result = METADATA_INVALID;
+                }
                 break;
             }
         } else {
@@ -260,39 +683,62 @@ static void artwork(FIL *file, TrackMetadata *metadata)
         }
         position += 10U;
         if (length > end - position || length == 0) {
-            metadata->picture_result = METADATA_INVALID;
+            if (metadata->picture_result != METADATA_READY) {
+                metadata->picture_result = METADATA_INVALID;
+            }
             break;
         }
         if (memcmp(frame, "APIC", 4) == 0) {
-            bool touched = false;
-            uint32_t apic_offset = position;
-            uint32_t apic_length = length;
-            if (header[3] == 4 && (frame[9] & ~0x01U) == 0U && (frame[9] & 0x01U) != 0U) {
-                uint8_t dli[4];
-                uint32_t dli_len;
-                result = length <= 4U ? METADATA_INVALID :
-                         read_at(file, position, dli, sizeof dli, metadata);
-                if (result == METADATA_READY && !syncsafe(dli, &dli_len)) {
-                    result = METADATA_INVALID;
+            if (metadata->picture_result != METADATA_READY || metadata->picture_type != 3U) {
+                bool touched = false;
+                if (unwrap_frame_payload(file, header[3], frame, position, length,
+                                         &payload_offset, &payload_length, &result, metadata)) {
+                    result = picture_frame(file, payload_offset, payload_length, metadata, &touched);
                 }
-                if (result == METADATA_READY) {
-                    apic_offset += 4U;
-                    apic_length -= 4U;
-                    result = picture_frame(file, apic_offset, apic_length, metadata, &touched);
+                if (result == METADATA_READY || metadata->picture_result != METADATA_READY ||
+                    touched || result == METADATA_IO) {
+                    metadata->picture_result = result;
                 }
-            } else {
-                result = frame[9] != 0 ? METADATA_UNSUPPORTED :
-                         picture_frame(file, apic_offset, apic_length, metadata, &touched);
+                if (result == METADATA_IO) {
+                    break;
+                }
             }
-            if (result == METADATA_READY || metadata->picture_result != METADATA_READY ||
-                touched || result == METADATA_IO) {
-                metadata->picture_result = result;
+        } else if (memcmp(frame, "TIT2", 4) == 0 ||
+                   memcmp(frame, "TPE1", 4) == 0 ||
+                   memcmp(frame, "TALB", 4) == 0) {
+            char *target = memcmp(frame, "TIT2", 4) == 0 ? metadata->title :
+                           memcmp(frame, "TPE1", 4) == 0 ? metadata->artist :
+                           metadata->album;
+            if (target[0] == '\0') {
+                if (unwrap_frame_payload(file, header[3], frame, position, length,
+                                         &payload_offset, &payload_length, &result, metadata)) {
+                    result = text_frame(file, payload_offset, payload_length,
+                                        target, METADATA_TEXT_CAPACITY, metadata);
+                }
+                if (result == METADATA_IO) {
+                    metadata->picture_result = METADATA_IO;
+                    break;
+                }
             }
-            if (result == METADATA_IO || (result == METADATA_READY && metadata->picture_type == 3)) {
-                break;
+        } else if (memcmp(frame, "USLT", 4) == 0) {
+            if (metadata->lyrics_result == LYRICS_EMPTY) {
+                if (unwrap_frame_payload(file, header[3], frame, position, length,
+                                         &payload_offset, &payload_length, &result, metadata)) {
+                    result = uslt_frame(file, payload_offset, payload_length, metadata);
+                }
+                if (result == METADATA_IO) {
+                    metadata->picture_result = METADATA_IO;
+                    metadata->lyrics_result = LYRICS_IO;
+                    break;
+                }
             }
         }
         position += length;
+        if (metadata->picture_result == METADATA_READY && metadata->picture_type == 3U &&
+            metadata->title[0] != '\0' && metadata->artist[0] != '\0' &&
+            metadata->album[0] != '\0' && metadata->lyrics_result != LYRICS_EMPTY) {
+            break;
+        }
     }
     if (metadata->picture_result != METADATA_READY) {
         metadata->picture_bytes = 0;
@@ -302,41 +748,15 @@ static void artwork(FIL *file, TrackMetadata *metadata)
     }
 }
 
-void metadata_load(const char *path, TrackMetadata *metadata)
+static void load_sidecar_lyrics(const char *path, FIL *file, TrackMetadata *metadata)
 {
-    FIL file;
     FRESULT result;
     MetadataResult read_result;
     uint32_t bytes;
-    const char *extension;
-    const char *separator;
+    const char *extension = strrchr(path, '.');
+    const char *separator = strrchr(path, '/');
     size_t length;
-    assert(metadata != NULL);
-    memset(metadata, 0, sizeof *metadata);
-    metadata->lyrics_result = LYRICS_EMPTY;
-    if (path == NULL || filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY) != TEXT_OK) {
-        metadata->picture_result = METADATA_INVALID;
-        metadata->lyrics_result = LYRICS_INVALID;
-        return;
-    }
-    if (track_ensure_mounted() != TRACK_OK) {
-        metadata->picture_result = METADATA_IO;
-        metadata->lyrics_result = LYRICS_IO;
-        metadata->fs_error = track_last_error();
-        return;
-    }
-    result = f_open(&file, native_path, FA_READ);
-    if (result == FR_OK) {
-        artwork(&file, metadata);
-        result = f_close(&file);
-    }
-    if (result != FR_OK) {
-        track_note_fs_error((uint32_t)result);
-        metadata->picture_result = METADATA_IO;
-        metadata->fs_error = (uint32_t)result;
-    }
-    extension = strrchr(path, '.');
-    separator = strrchr(path, '/');
+
     if (extension == NULL || (separator != NULL && extension < separator)) {
         metadata->lyrics_result = LYRICS_INVALID;
         return;
@@ -352,28 +772,61 @@ void metadata_load(const char *path, TrackMetadata *metadata)
         metadata->lyrics_result = LYRICS_INVALID;
         return;
     }
-    result = f_open(&file, native_path, FA_READ);
+    result = f_open(file, native_path, FA_READ);
     if (result != FR_OK) {
-        track_note_fs_error((uint32_t)result);
         if (result != FR_NO_FILE && result != FR_NO_PATH) {
+            track_note_fs_error((uint32_t)result);
             metadata->lyrics_result = LYRICS_IO;
             metadata->fs_error = (uint32_t)result;
         }
         return;
     }
-    if (f_size(&file) > LYRICS_MAX_BYTES) {
+    if (f_size(file) > LYRICS_MAX_BYTES) {
         metadata->lyrics_result = LYRICS_LIMIT;
     } else {
-        bytes = (uint32_t)f_size(&file);
-        read_result = read_at(&file, 0, (uint8_t *)lyrics_input, bytes, metadata);
+        bytes = (uint32_t)f_size(file);
+        read_result = read_at(file, 0, (uint8_t *)lyrics_input, bytes, metadata);
         metadata->lyrics_result = read_result == METADATA_READY ?
                                   lyrics_parse(lyrics_input, bytes, &metadata->lyrics) :
                                   read_result == METADATA_IO ? LYRICS_IO : LYRICS_INVALID;
     }
-    result = f_close(&file);
+    result = f_close(file);
     if (result != FR_OK) {
         track_note_fs_error((uint32_t)result);
         metadata->lyrics_result = LYRICS_IO;
+        metadata->fs_error = (uint32_t)result;
+    }
+}
+
+void metadata_load(const char *path, TrackMetadata *metadata)
+{
+    FIL file;
+    FRESULT result;
+
+    assert(metadata != NULL);
+    memset(metadata, 0, sizeof *metadata);
+    metadata->lyrics_result = LYRICS_EMPTY;
+    if (path == NULL || filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY) != TEXT_OK) {
+        metadata->picture_result = METADATA_INVALID;
+        metadata->lyrics_result = LYRICS_INVALID;
+        return;
+    }
+    if (track_ensure_mounted() != TRACK_OK) {
+        metadata->picture_result = METADATA_IO;
+        metadata->lyrics_result = LYRICS_IO;
+        metadata->fs_error = track_last_error();
+        return;
+    }
+    load_sidecar_lyrics(path, &file, metadata);
+    (void)filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY);
+    result = f_open(&file, native_path, FA_READ);
+    if (result == FR_OK) {
+        id3_frames(&file, metadata);
+        result = f_close(&file);
+    }
+    if (result != FR_OK) {
+        track_note_fs_error((uint32_t)result);
+        metadata->picture_result = METADATA_IO;
         metadata->fs_error = (uint32_t)result;
     }
 }

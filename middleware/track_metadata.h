@@ -8,6 +8,7 @@
 #define METADATA_IMAGE_MAX_SIZE 512U
 #define METADATA_PNG_MAX_SIZE 672U
 #define METADATA_JPEG_MAX_SIZE 2048U
+#define METADATA_TEXT_CAPACITY 128U
 
 typedef enum {
     METADATA_NONE,
@@ -33,6 +34,9 @@ typedef struct {
     uint16_t picture_width;
     uint16_t picture_height;
     uint8_t picture_type;
+    char title[METADATA_TEXT_CAPACITY];
+    char artist[METADATA_TEXT_CAPACITY];
+    char album[METADATA_TEXT_CAPACITY];
     uint8_t picture[METADATA_PICTURE_CAPACITY];
     Lyrics lyrics;
 } TrackMetadata;
