@@ -515,6 +515,8 @@ int main(int argc, char **argv)
         assert(flush_count > flushes_before);
         assert(label(lv_screen_active(), "SY-RTOS") != NULL);
         assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") != NULL);
+        /* Pulse ring rendered at 150 ms (r ~ 40.3 px) must be unclipped across boot_vinyl's 88x88 diagonal corner. */
+        assert(framebuffer[114U * DISPLAY_WIDTH + 268U] != 0x10C4U);
         /* Boot splash holds past 1200 ms while library is still scanning. */
         advance(24);
         assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") != NULL);

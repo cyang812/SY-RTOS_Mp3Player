@@ -572,7 +572,7 @@ static void update_boot_overlay(const PlayerLibrary *library)
         lv_obj_invalidate(boot_vinyl);
     }
     phase = elapsed % 800U;
-    pulse_size = BOOT_SPLASH_VINYL_SIZE + (phase * 26U) / 800U;
+    pulse_size = 76U + 2U * ((phase * 18U) / 800U);
     pulse_opa = 180U - (phase * 180U) / 800U;
     lv_obj_set_size(boot_pulse, (int32_t)pulse_size, (int32_t)pulse_size);
     lv_obj_set_pos(boot_pulse,
@@ -760,18 +760,18 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_radius(boot_view, 0, 0);
     lv_obj_set_style_bg_color(boot_view, lv_color_hex(0x101B27), 0);
     lv_obj_remove_flag(boot_view, LV_OBJ_FLAG_SCROLLABLE);
-    boot_pulse = lv_obj_create(boot_view);
-    lv_obj_set_style_bg_opa(boot_pulse, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(boot_pulse, 2, 0);
-    lv_obj_set_style_border_color(boot_pulse, lv_color_hex(0x58DBCA), 0);
-    lv_obj_set_style_radius(boot_pulse, LV_RADIUS_CIRCLE, 0);
-    lv_obj_remove_flag(boot_pulse, LV_OBJ_FLAG_SCROLLABLE);
     boot_vinyl = lv_image_create(boot_view);
     lv_obj_set_pos(boot_vinyl,
                    (int32_t)(DISPLAY_WIDTH / 2U - BOOT_SPLASH_VINYL_SIZE / 2U),
                    (int32_t)(86U - BOOT_SPLASH_VINYL_SIZE / 2U));
     lv_obj_set_size(boot_vinyl, BOOT_SPLASH_VINYL_SIZE, BOOT_SPLASH_VINYL_SIZE);
     lv_image_set_src(boot_vinyl, &boot_vinyl_descriptor);
+    boot_pulse = lv_obj_create(boot_view);
+    lv_obj_set_style_bg_opa(boot_pulse, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(boot_pulse, 2, 0);
+    lv_obj_set_style_border_color(boot_pulse, lv_color_hex(0x58DBCA), 0);
+    lv_obj_set_style_radius(boot_pulse, LV_RADIUS_CIRCLE, 0);
+    lv_obj_remove_flag(boot_pulse, LV_OBJ_FLAG_SCROLLABLE);
     {
         lv_obj_t *boot_title = lv_label_create(boot_view);
         lv_obj_t *boot_subtitle = lv_label_create(boot_view);
