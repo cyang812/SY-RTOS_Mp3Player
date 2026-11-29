@@ -1068,6 +1068,7 @@ static void play_track(void)
         AudioDmaSnapshot progress;
         bool error;
         bool paused;
+        bool pending;
         uint32_t elapsed;
         uint8_t half;
         if (!active_control(&rt)) {
@@ -1076,14 +1077,18 @@ static void play_track(void)
         }
         lock_shared();
         paused = diagnostics.state == PLAYER_PAUSED;
+        pending = command_pending || stop_requested;
         unlock_shared();
         if (paused) {
-            require_os(await_events(EVENT_CONTROL | EVENT_DATA, OS_WAIT_FOREVER));
+            if (!pending) {
+                require_os(await_events(EVENT_CONTROL | EVENT_DATA, OS_WAIT_FOREVER));
+            }
             rt.last_dma_tick = os_time_ms();
             continue;
         }
         elapsed = os_time_ms() - rt.last_dma_tick;
-        if (elapsed < dma_timeout) {
+        if (!(pending && audio_out_progress().sequence == rt.handled) &&
+            elapsed < dma_timeout) {
             (void)await_events(EVENT_DATA | EVENT_DMA | EVENT_CONTROL, dma_timeout - elapsed);
         }
         lock_shared();

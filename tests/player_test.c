@@ -710,15 +710,22 @@ static void execute(void)
             assert(snapshot.state == PLAYER_PLAYING && snapshot.generation == 1U);
             assert(snapshot.consumed_frames == (2000ULL * 44100ULL) / 1000ULL);
             seek_verified = true;
-        } else if ((control_scenario == 13 || control_scenario == 14) &&
+        } else if ((control_scenario == 13 || control_scenario == 14 || control_scenario == 16) &&
                    dma_progress.sequence == 1 && !pause_requested) {
             assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0) == PLAYER_CONTROL_OK);
             pause_requested = true;
-        } else if ((control_scenario == 13 || control_scenario == 14) &&
+        } else if ((control_scenario == 13 || control_scenario == 14 || control_scenario == 16) &&
                    snapshot.state == PLAYER_PAUSED && !seek_requested) {
-            uint32_t target = control_scenario == 13 ? 3000U : 6000U;
+            uint32_t target = control_scenario == 14 ? 6000U : 3000U;
             assert(player_request(PLAYER_COMMAND_SEEK, NULL, target) == PLAYER_CONTROL_OK);
             seek_requested = true;
+        } else if (control_scenario == 16 &&
+                   seek_requested && !snapshot.command_pending &&
+                   reprimes == 0U && !resumed) {
+            /* Enqueue RESUME while perform_seek() is blocked waiting on reader I/O;
+             * perform_seek() clears EVENT_CONTROL, which must not strand RESUME in PAUSED. */
+            assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0) == PLAYER_CONTROL_OK);
+            resumed = true;
         } else if ((control_scenario == 13 || control_scenario == 14) &&
                    seek_requested && !snapshot.command_pending &&
                    reprimes == 1U && !resumed) {
@@ -798,6 +805,9 @@ static void scenario(const char *name)
         file_length = 24;
     } else if (strcmp(name, "seek-paused-eof") == 0) {
         control_scenario = 14;
+    } else if (strcmp(name, "seek-paused-resume-mid-io") == 0) {
+        control_scenario = 16;
+        file_length = 24;
     } else if (strcmp(name, "helix-seek") == 0) {
         control_scenario = 15;
     } else if (strcmp(name, "open-io-recovery") == 0) {
@@ -927,7 +937,7 @@ static void scenario(const char *name)
             assert(diagnostics.played_frames == 3U * 1152U && diagnostics.decoded_frames == 5U);
             assert(diagnostics.consumed_frames == (2000ULL * 44100ULL) / 1000ULL + 2ULL * 1152ULL);
             assert(player_request(PLAYER_COMMAND_SEEK, NULL, 1000U) == PLAYER_CONTROL_INVALID);
-        } else if (control_scenario == 13) {
+        } else if (control_scenario == 13 || control_scenario == 16) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(pause_requested && seek_requested && resumed && diagnostics.completed);
             assert(diagnostics.generation == 1U && metadata_calls == 1U && seek_calls == 1U);
@@ -1057,7 +1067,7 @@ int main(int argc, char **argv)
         "pause-resume", "replay", "volume", "library", "scan-throttle",
         "rescan-recovery", "stop-replay", "switch-active", "stop-paused",
         "metadata-timeout-replay", "audio-before-metadata", "open-io-recovery",
-        "seek-active", "seek-paused", "seek-paused-eof"
+        "seek-active", "seek-paused", "seek-paused-eof", "seek-paused-resume-mid-io"
 #endif
     };
     size_t index;
