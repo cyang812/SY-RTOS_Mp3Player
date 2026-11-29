@@ -370,6 +370,17 @@ static void read_track(void)
         return;
     }
     value = track_open(track_path);
+    if (value != TRACK_OK && value != TRACK_BAD_TAG && value != TRACK_NOT_FOUND) {
+        lock_shared();
+        stop = stop_requested;
+        unlock_shared();
+        if (!stop) {
+            (void)track_close();
+            (void)track_unmount();
+            sd_diskio_reset();
+            value = track_open(track_path);
+        }
+    }
     if (value != TRACK_OK) {
         reader_failed(value == TRACK_BAD_TAG ? PLAYER_SOURCE_TAG : PLAYER_SOURCE_OPEN,
                       track_last_error());

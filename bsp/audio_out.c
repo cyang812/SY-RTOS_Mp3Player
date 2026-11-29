@@ -208,7 +208,10 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
     dma.Init.MemDataAlignment = DMA_MDATAALIGN_HALFWORD;
     dma.Init.Mode = DMA_CIRCULAR;
     dma.Init.Priority = DMA_PRIORITY_VERY_HIGH;
-    dma.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+    dma.Init.FIFOMode = DMA_FIFOMODE_ENABLE;
+    dma.Init.FIFOThreshold = DMA_FIFO_THRESHOLD_FULL;
+    dma.Init.MemBurst = DMA_MBURST_SINGLE;
+    dma.Init.PeriphBurst = DMA_PBURST_SINGLE;
     if (HAL_DMA_Init(&dma) != HAL_OK) {
         diagnostics.hal_error = HAL_DMA_GetError(&dma);
         return result(AUDIO_OUT_HW_ERROR);
@@ -299,13 +302,19 @@ AudioOutResult audio_out_start(void)
         return result(AUDIO_OUT_HW_ERROR);
     }
     __DMB();
+    __HAL_SAI_CLEAR_FLAG(&sai, SAI_FLAG_OVRUDR);
     running = true;
+    HAL_NVIC_DisableIRQ(DMA2_Stream4_IRQn);
     if (HAL_SAI_Transmit_DMA(&sai, (uint8_t *)samples,
                             (uint16_t)(HALF_SAMPLES * 2U)) != HAL_OK) {
         diagnostics.hal_error = HAL_SAI_GetError(&sai);
         silence_on_fault(AUDIO_OUT_ERROR_IO);
+        HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
         return result(AUDIO_OUT_HW_ERROR);
     }
+    /* HAL_DMA_Start_IT unconditionally sets FEIE; mask non-fatal FIFO flags like SD_DMAError. */
+    CLEAR_BIT(dma.Instance->FCR, DMA_SxFCR_FEIE);
+    HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
     CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
     return result(AUDIO_OUT_OK);
 }
@@ -460,7 +469,13 @@ void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *handle)
 void HAL_SAI_ErrorCallback(SAI_HandleTypeDef *handle)
 {
     if (handle == &sai && (running || paused)) {
-        diagnostics.hal_error = HAL_SAI_GetError(handle);
+        uint32_t sai_error = HAL_SAI_GetError(handle);
+        if (sai_error == HAL_SAI_ERROR_DMA && HAL_DMA_GetError(&dma) == HAL_DMA_ERROR_FE) {
+            dma.ErrorCode = HAL_DMA_ERROR_NONE;
+            handle->ErrorCode = HAL_SAI_ERROR_NONE;
+            return;
+        }
+        diagnostics.hal_error = sai_error;
         silence_on_fault(diagnostics.hal_error | AUDIO_OUT_ERROR_IO);
         notification(notification_context);
     } else {

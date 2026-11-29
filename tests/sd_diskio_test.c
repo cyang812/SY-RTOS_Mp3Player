@@ -25,6 +25,7 @@ static bool fail_abort;
 static bool fail_empty_take;
 static bool reset_during_transfer;
 static bool preempt_during_dma_launch;
+static bool sticky_illegal_cmd_once;
 static SD_HandleTypeDef *deferred_rx_handle;
 static GPIO_PinState card_detect_pin = GPIO_PIN_RESET;
 static uint32_t coherency_checks;
@@ -116,6 +117,17 @@ HAL_StatusTypeDef HAL_SD_ReadBlocks_DMA(SD_HandleTypeDef *handle, uint8_t *data,
     if (reset_during_transfer) {
         reset_during_transfer = false;
         sd_diskio_reset();
+    }
+    if (sticky_illegal_cmd_once) {
+        sticky_illegal_cmd_once = false;
+        /* Reproduce STM32F7 HAL_SD_ReadBlocks_DMA returning 0x2000 (ILLEGAL_CMD)
+         * after arming receive_dma + DCTRL when a Clear-Condition 'B' R1 bit was latched. */
+        handle->hdmarx->State = HAL_DMA_STATE_BUSY;
+        handle->Instance->DCTRL = SDMMC_DCTRL_DMAEN | SDMMC_DCTRL_DTEN;
+        handle->ErrorCode = HAL_SD_ERROR_ILLEGAL_CMD;
+        handle->State = HAL_SD_STATE_READY;
+        handle->Context = SD_CONTEXT_NONE;
+        return HAL_ERROR;
     }
     if (preempt_during_dma_launch) {
         /* Reproduce STM32F7 race: if PendSV or SD DMA IRQ can preempt between
@@ -322,6 +334,7 @@ static void scenario(const char *name)
     command_error = strcmp(name, "command-error") == 0;
     card_busy = strcmp(name, "busy-then-ready") == 0;
     preempt_during_dma_launch = strcmp(name, "preempted-dma-launch") == 0;
+    sticky_illegal_cmd_once = strcmp(name, "sticky-illegal-cmd") == 0;
     if (!dma_buffer_coherent) {
         assert(disk_initialize(0) == STA_NOINIT);
         sd_diskio_get_diagnostics(&diagnostics);
@@ -342,6 +355,12 @@ static void scenario(const char *name)
         for (index = 0; index < sizeof data; ++index) {
             assert(data[index] == 0xA5);
         }
+    } else if (strcmp(name, "sticky-illegal-cmd") == 0) {
+        assert(result == RES_OK && diagnostics.hal_error == 0 && aborts == 1U);
+        assert((test_sdmmc.DCTRL & (SDMMC_DCTRL_DMAEN | SDMMC_DCTRL_DTEN)) == 0U);
+        for (index = 0; index < sizeof data; ++index) {
+            assert(data[index] == 0x3C);
+        }
     } else {
         assert(result == RES_OK && diagnostics.hal_error == 0 && aborts == 0);
         for (index = 0; index < sizeof data; ++index) {
@@ -355,7 +374,7 @@ int main(int argc, char **argv)
 {
     static const char *cases[] = {
         "ready", "busy-then-ready", "command-error", "incoherent-dma",
-        "hot-swap-recovery", "preempted-dma-launch"
+        "hot-swap-recovery", "preempted-dma-launch", "sticky-illegal-cmd"
     };
     size_t index;
     bool failed = false;

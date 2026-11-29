@@ -258,6 +258,11 @@ TrackReadResult track_open(const char *path)
         track_error = 4;
         return TRACK_NOT_FOUND;
     }
+    if (sd_fault_latched) {
+        opened = true; /* Simulate f_open succeeding and header f_read hitting FR_DISK_ERR. */
+        track_error = 1;
+        return TRACK_IO_ERROR;
+    }
     if (bad_tag) {
         track_error = 3;
         return TRACK_BAD_TAG;
@@ -683,6 +688,8 @@ static void scenario(const char *name)
     } else if (strcmp(name, "audio-before-metadata") == 0) {
         control_scenario = 11;
         file_length = 3U * 3072U;
+    } else if (strcmp(name, "open-io-recovery") == 0) {
+        sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
         read_chunk = 2;
     } else if (strcmp(name, "single-frame") == 0) {
@@ -811,11 +818,19 @@ static void scenario(const char *name)
             }
         }
     } else if (strcmp(name, "normal") == 0 || strcmp(name, "short-read") == 0 ||
-        strcmp(name, "single-frame") == 0 || strcmp(name, "buffered-resync") == 0) {
+        strcmp(name, "single-frame") == 0 || strcmp(name, "buffered-resync") == 0 ||
+        strcmp(name, "open-io-recovery") == 0) {
         uint32_t expected = strcmp(name, "single-frame") == 0 ? 1U :
                             strcmp(name, "buffered-resync") == 0 ? 2U : 3U;
         assert(diagnostics.state == PLAYER_STOPPED && !led);
         assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+        if (strcmp(name, "open-io-recovery") == 0) {
+            static const ScanStep expected_steps[] = {
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET
+            };
+            assert(scan_sequence_count == 2U &&
+                   memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
+        }
         assert(starts == 1 && stops == 1 && played_count == expected);
         assert(stop_sequence == expected + 1U);
         assert(diagnostics.played_frames == expected * 1152U);
@@ -881,7 +896,7 @@ int main(int argc, char **argv)
         "hardware-error", "bad-tag", "start-error", "init-read-error",
         "pause-resume", "replay", "volume", "library", "scan-throttle",
         "rescan-recovery", "stop-replay", "switch-active", "stop-paused",
-        "metadata-timeout-replay", "audio-before-metadata"
+        "metadata-timeout-replay", "audio-before-metadata", "open-io-recovery"
 #endif
     };
     size_t index;

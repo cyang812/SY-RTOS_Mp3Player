@@ -179,6 +179,24 @@ DSTATUS disk_initialize(BYTE drive)
     return status;
 }
 
+static HAL_StatusTypeDef launch_read_dma(DWORD sector, UINT blocks)
+{
+    uint32_t saved_basepri;
+    HAL_StatusTypeDef dma_status;
+    /* Gate PendSV and SD IRQs across CMD18 launch so SD_DMAReceiveCplt cannot
+     * send CMD12 and clear CMDREND before SDMMC_GetCmdResp1 reads STA. */
+    HAL_NVIC_DisableIRQ(DMA2_Stream3_IRQn);
+    HAL_NVIC_DisableIRQ(SDMMC1_IRQn);
+    saved_basepri = __get_BASEPRI();
+    if (saved_basepri == 0U) {
+        __set_BASEPRI(15U << (8U - __NVIC_PRIO_BITS));
+    }
+    dma_status = HAL_SD_ReadBlocks_DMA(&card, (uint8_t *)bounce, sector, blocks);
+    __set_BASEPRI(saved_basepri);
+    __ISB();
+    return dma_status;
+}
+
 DRESULT disk_read(BYTE drive, BYTE *buffer, DWORD sector, UINT count)
 {
     if (drive != 0 || buffer == NULL || count == 0) {
@@ -195,7 +213,6 @@ DRESULT disk_read(BYTE drive, BYTE *buffer, DWORD sector, UINT count)
     while (count != 0) {
         UINT blocks = count > SD_BOUNCE_BLOCKS ? SD_BOUNCE_BLOCKS : count;
         uint32_t start;
-        uint32_t saved_basepri;
         HAL_StatusTypeDef dma_status;
         OsResult result;
         if (!empty_completion()) {
@@ -203,19 +220,38 @@ DRESULT disk_read(BYTE drive, BYTE *buffer, DWORD sector, UINT count)
         }
         transfer_failed = false;
         transfer_pending = true;
-        /* Gate PendSV and SD IRQs across CMD18 launch so SD_DMAReceiveCplt cannot
-         * send CMD12 and clear CMDREND before SDMMC_GetCmdResp1 reads STA. */
-        HAL_NVIC_DisableIRQ(DMA2_Stream3_IRQn);
-        HAL_NVIC_DisableIRQ(SDMMC1_IRQn);
-        saved_basepri = __get_BASEPRI();
-        if (saved_basepri == 0U) {
-            __set_BASEPRI(15U << (8U - __NVIC_PRIO_BITS));
-        }
-        dma_status = HAL_SD_ReadBlocks_DMA(&card, (uint8_t *)bounce, sector, blocks);
-        __set_BASEPRI(saved_basepri);
-        __ISB();
+        dma_status = launch_read_dma(sector, blocks);
         if (dma_status != HAL_OK) {
-            return fail_read(11U);
+            uint32_t err = HAL_SD_GetError(&card);
+            /* Clear-Condition 'B' R1 bits (ILLEGAL_CMD / COM_CRC_FAIL) reflect an earlier
+             * idle bus command and clear on read while the card still starts the transfer. */
+            if (err != HAL_SD_ERROR_NONE &&
+                (err & ~(HAL_SD_ERROR_ILLEGAL_CMD | HAL_SD_ERROR_COM_CRC_FAILED)) == 0U) {
+                CLEAR_BIT(card.Instance->DCTRL, SDMMC_DCTRL_DMAEN | SDMMC_DCTRL_DTEN);
+                if (HAL_DMA_GetState(&receive_dma) == HAL_DMA_STATE_BUSY) {
+                    (void)HAL_DMA_Abort(&receive_dma);
+                }
+                card.ErrorCode = HAL_SD_ERROR_NONE;
+                (void)HAL_SD_Abort(&card);
+                HAL_NVIC_ClearPendingIRQ(DMA2_Stream3_IRQn);
+                HAL_NVIC_ClearPendingIRQ(SDMMC1_IRQn);
+                transfer_pending = false;
+                (void)os_semaphore_take(&completion, 0);
+                start = HAL_GetTick();
+                while (HAL_SD_GetCardState(&card) != HAL_SD_CARD_TRANSFER) {
+                    if (HAL_GetTick() - start >= SD_TIMEOUT_MS) {
+                        break;
+                    }
+                    os_delay_ms(1U);
+                }
+                card.ErrorCode = HAL_SD_ERROR_NONE;
+                transfer_failed = false;
+                transfer_pending = true;
+                dma_status = launch_read_dma(sector, blocks);
+            }
+            if (dma_status != HAL_OK) {
+                return fail_read(11U);
+            }
         }
         HAL_NVIC_EnableIRQ(DMA2_Stream3_IRQn);
         HAL_NVIC_EnableIRQ(SDMMC1_IRQn);
