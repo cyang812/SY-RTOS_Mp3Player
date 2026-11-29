@@ -65,8 +65,11 @@ void test_control_bus_reset(void);
 
 #ifdef TEST_DISPLAY
 extern FMC_Bank1_TypeDef test_fmc_bank1;
+extern LTDC_TypeDef test_ltdc;
 #undef FMC_Bank1
 #define FMC_Bank1 (&test_fmc_bank1)
+#undef LTDC
+#define LTDC (&test_ltdc)
 #undef __HAL_RCC_LTDC_CLK_ENABLE
 #undef __HAL_RCC_GPIOE_CLK_ENABLE
 #undef __HAL_RCC_GPIOG_CLK_ENABLE
@@ -101,6 +104,18 @@ extern GPIO_TypeDef test_audio_gpio;
 #define __HAL_DMA_GET_FLAG(handle, flag) 0U
 #define __HAL_DMA_GET_HT_FLAG_INDEX(handle) 1U
 #define __HAL_DMA_GET_TC_FLAG_INDEX(handle) 2U
+#endif
+
+#ifdef TEST_BOARD
+extern RCC_TypeDef test_board_rcc;
+extern PWR_TypeDef test_board_pwr;
+extern GPIO_TypeDef test_board_gpio;
+#undef RCC
+#undef PWR
+#undef GPIOI
+#define RCC (&test_board_rcc)
+#define PWR (&test_board_pwr)
+#define GPIOI (&test_board_gpio)
 #endif
 
 #endif

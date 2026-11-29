@@ -10,8 +10,10 @@
 #error "The Phase 1 track reader requires 32-bit FAT file sizes."
 #endif
 
+static const TCHAR drive[] = {'0', ':', 0};
 static FATFS filesystem;
 static FIL file;
+static bool mounted;
 static bool opened;
 static uint32_t last_error;
 static TCHAR native_path[PLAYER_PATH_CAPACITY];
@@ -20,9 +22,19 @@ static TCHAR native_path[PLAYER_PATH_CAPACITY];
 #error "The library requires Unicode long filenames."
 #endif
 
+void track_note_fs_error(uint32_t error)
+{
+    FRESULT fs_error = (FRESULT)error;
+    if (fs_error == FR_DISK_ERR || fs_error == FR_NOT_READY ||
+        fs_error == FR_INVALID_DRIVE || fs_error == FR_INT_ERR) {
+        mounted = false;
+    }
+}
+
 static TrackReadResult record_error(FRESULT error)
 {
     last_error = (uint32_t)error;
+    track_note_fs_error((uint32_t)error);
     if (error == FR_NOT_READY || error == FR_INVALID_DRIVE) {
         return TRACK_NO_MEDIA;
     }
@@ -34,12 +46,37 @@ static TrackReadResult record_error(FRESULT error)
 
 TrackReadResult track_mount(void)
 {
-    static const TCHAR drive[] = {'0', ':', 0};
     FRESULT result;
     if (opened) {
         return record_error(FR_LOCKED);
     }
+    if (mounted) {
+        return TRACK_OK;
+    }
     result = f_mount(&filesystem, drive, 1);
+    if (result != FR_OK) {
+        return record_error(result);
+    }
+    mounted = true;
+    return TRACK_OK;
+}
+
+TrackReadResult track_ensure_mounted(void)
+{
+    return mounted ? TRACK_OK : track_mount();
+}
+
+TrackReadResult track_unmount(void)
+{
+    FRESULT result;
+    if (opened) {
+        return record_error(FR_LOCKED);
+    }
+    if (!mounted) {
+        return TRACK_OK;
+    }
+    result = f_mount(NULL, drive, 0);
+    mounted = false;
     return result == FR_OK ? TRACK_OK : record_error(result);
 }
 

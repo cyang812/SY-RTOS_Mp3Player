@@ -29,7 +29,7 @@ $storageTests = @(
     @{ Name = 'stream-buffer'; Sources = @('tests\stream_buffer_test.c', 'app\stream_buffer.c') },
     @{ Name = 'id3-skip'; Sources = @('tests\id3_skip_test.c', 'middleware\id3_skip.c') },
     @{ Name = 'track-reader'; Sources = @('tests\track_reader_test.c', 'middleware\track_reader.c', 'middleware\id3_skip.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
-    @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') }
+    @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') }
 )
 $defines = ''
 $core = @('mp3dec.c','mp3tabs.c','real\bitstream.c','real\dct32.c',
@@ -44,6 +44,7 @@ if ($Suite -eq 'Decoder') {
     )
 } elseif ($Suite -eq 'Dma') {
     $tests = @(
+        @{ Name = 'board'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_BOARD=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\board_test.c','bsp\board.c') },
         @{ Name = 'audio-dma-state'; Sources = @('tests\audio_dma_state_test.c','bsp\audio_dma_state.c') },
         @{ Name = 'audio-out'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_AUDIO_OUTPUT=1 /wd4068 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\audio_out_test.c','bsp\audio_out.c','bsp\audio_dma_state.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') },
         @{ Name = 'wm8994-io'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\wm8994_io_test.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') }
@@ -56,6 +57,7 @@ if ($Suite -eq 'Decoder') {
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
         @{ Name = 'console'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\console_test.c', 'bsp\console.c') },
+        @{ Name = 'os-stack'; Defines = ('/DSTM32F746xx /DTEST_CORE_CONTEXT=1 /DTEST_OS_KERNEL=1 /DOS_MAX_TASKS=4U /DOS_TASK_STACK_WORDS=4096U /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\os_stack_test.c', 'third_party\sy-rtos\kernel\os.c') },
         @{ Name = 'status-report'; Defines = ('/I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\status_report_test.c', 'app\status_report.c') }
     )
 } elseif ($Suite -eq 'Ui') {
@@ -63,10 +65,10 @@ if ($Suite -eq 'Decoder') {
         ForEach-Object { $_.FullName.Substring($root.Length + 1) }
     $tests = @(
         @{ Name = 'control-bus'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_CONTROL_BUS=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\control_bus_test.c','bsp\control_bus.c') },
-        @{ Name = 'display-startup'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_DISPLAY=1 /wd4312 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include" /I"{0}\third_party\stm32cubef7\Drivers\BSP\STM32746G-Discovery" /I"{0}\third_party\stm32cubef7\Drivers\BSP\Components\rk043fn48h"' -f $root); Sources = @('tests\display_startup_test.c','bsp\display.c','bsp\display_touch.c') },
+        @{ Name = 'display-startup'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_DISPLAY=1 /wd4312 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include" /I"{0}\third_party\stm32cubef7\Drivers\BSP\STM32746G-Discovery" /I"{0}\third_party\stm32cubef7\Drivers\BSP\Components\rk043fn48h"' -f $root); Sources = @('tests\display_startup_test.c','bsp\display.c','bsp\display_touch.c','middleware\boot_splash.c') },
         @{ Name = 'font-pack'; Sources = @('tests\font_pack_test.c','middleware\font_pack.c') },
         @{ Name = 'display-touch'; Sources = @('tests\display_touch_test.c','bsp\display_touch.c') },
-        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','bsp\display_touch.c','middleware\font_pack.c','middleware\lyrics.c','middleware\text_encoding.c'); VendorSources = $lvgl }
+        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\font_pack.c','middleware\lyrics.c','middleware\text_encoding.c'); VendorSources = $lvgl }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(

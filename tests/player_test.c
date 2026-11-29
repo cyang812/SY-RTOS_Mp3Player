@@ -28,11 +28,22 @@ typedef struct {
     bool expired;
 } ScriptTask;
 
+typedef enum {
+    SCAN_STEP_UNMOUNT = 1,
+    SCAN_STEP_SD_RESET = 2,
+    SCAN_STEP_LIBRARY_SCAN = 3
+} ScanStep;
+
 static ScriptTask tasks[2];
 static void *scheduler;
 static int current_task = -1;
 static bool in_isr;
 static bool mutex_locked;
+static ScanStep scan_sequence[8];
+static size_t scan_sequence_count;
+static unsigned int scans_requested;
+static bool card_missing;
+static bool sd_fault_latched;
 static uint8_t file_data[PLAYER_RING_CAPACITY + 8192];
 static size_t file_length;
 static size_t file_position;
@@ -67,6 +78,7 @@ static uint32_t volume;
 static bool terminal_command_sent;
 static uint32_t metadata_calls;
 static bool metadata_waiting;
+static bool metadata_saw_audio_running;
 static uint32_t starts;
 static uint32_t stops;
 static uint32_t refills;
@@ -74,6 +86,7 @@ static uint32_t refills_at_failure;
 static uint32_t stop_sequence;
 static uint32_t committed;
 static uint32_t ticks;
+static uint32_t delay_1ms_calls;
 static uint32_t played[32];
 static size_t played_count;
 static int16_t halves[2];
@@ -130,6 +143,9 @@ void os_delay_ms(uint32_t delay)
     OsEventFlags timer;
     uint32_t matched;
     assert(current_task >= 0 && current_task < 2 && !mutex_locked && !in_isr);
+    if (delay == 1U) {
+        delay_1ms_calls++;
+    }
     assert(os_event_init(&timer, 0) == OS_SUCCESS);
     assert(os_event_wait(&timer, 1U, OS_EVENT_ANY, true, delay, &matched) == OS_TIMEOUT);
 }
@@ -219,12 +235,33 @@ void board_fail_stop(uint32_t error)
     abort();
 }
 
+TrackReadResult track_unmount(void)
+{
+    assert(current_task == 1 && !mutex_locked && !opened);
+    assert(scan_sequence_count < sizeof scan_sequence / sizeof scan_sequence[0]);
+    scan_sequence[scan_sequence_count++] = SCAN_STEP_UNMOUNT;
+    return TRACK_OK;
+}
+
+void sd_diskio_reset(void)
+{
+    assert(current_task == 1 && !mutex_locked && !opened);
+    assert(scan_sequence_count < sizeof scan_sequence / sizeof scan_sequence[0]);
+    scan_sequence[scan_sequence_count++] = SCAN_STEP_SD_RESET;
+    sd_fault_latched = false;
+}
+
 TrackReadResult track_open(const char *path)
 {
     assert(current_task == 1 && !mutex_locked && strcmp(path, "demo.mp3") == 0);
     if (fail_open) {
         track_error = 4;
         return TRACK_NOT_FOUND;
+    }
+    if (sd_fault_latched) {
+        opened = true; /* Simulate f_open succeeding and header f_read hitting FR_DISK_ERR. */
+        track_error = 1;
+        return TRACK_IO_ERROR;
     }
     if (bad_tag) {
         track_error = 3;
@@ -278,7 +315,30 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
                            void (*yield)(void *), void *context)
 {
     assert(current_task == 1 && strcmp(root, "0:") == 0 && !mutex_locked);
+    assert(scan_sequence_count < sizeof scan_sequence / sizeof scan_sequence[0]);
+    scan_sequence[scan_sequence_count++] = SCAN_STEP_LIBRARY_SCAN;
     memset(index, 0, sizeof *index);
+    if (sd_fault_latched || card_missing) {
+        sd_fault_latched = true;
+        index->status = LIBRARY_ERROR;
+        index->error = 3U;
+        return index->status;
+    }
+    if (control_scenario == 9) {
+        uint32_t step;
+        assert(yield != NULL);
+        for (step = 1U; step <= 33U; ++step) {
+            PlayerLibrary snapshot;
+            index->count = step;
+            player_get_library(&snapshot);
+            assert(snapshot.status == LIBRARY_SCANNING && snapshot.count == step - 1U);
+            yield(context);
+            player_get_library(&snapshot);
+            assert(snapshot.status == LIBRARY_SCANNING && snapshot.count == step);
+        }
+        index->status = LIBRARY_READY;
+        return index->status;
+    }
     index->status = LIBRARY_READY;
     index->count = 1;
     memcpy(index->paths[0], "demo.mp3", 9);
@@ -292,6 +352,9 @@ void metadata_load(const char *path, TrackMetadata *metadata)
 {
     assert(current_task == 1 && path != NULL && !mutex_locked);
     metadata_calls++;
+    if (audio_running) {
+        metadata_saw_audio_running = true;
+    }
     if (control_scenario == 8 && metadata_calls == 1) {
         metadata_waiting = true;
         os_delay_ms(10001U);
@@ -317,10 +380,11 @@ Mp3Result mp3_reset(void)
 Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
                      size_t capacity, Mp3PcmInfo *info)
 {
+    size_t frame_bytes = control_scenario == 11 ? 3072U : 4U;
     size_t index;
     assert(current_task == 0 && !mutex_locked && capacity >= 2304);
     memset(info, 0, sizeof *info);
-    if (*left < 4) {
+    if (*left < frame_bytes) {
         return MP3_NEED_INPUT;
     }
     if (fail_decode) {
@@ -330,8 +394,8 @@ Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
         injected = true;
         pump_dma();
     }
-    *input += 4;
-    *left -= 4;
+    *input += frame_bytes;
+    *left -= frame_bytes;
     frame_number++;
     for (index = 0; index < 2304; ++index) {
         pcm[index] = (int16_t)frame_number;
@@ -502,6 +566,29 @@ static void execute(void)
                 replay_requested = true;
             }
         }
+        if (control_scenario == 10) {
+            PlayerLibrary library;
+            char path[64];
+            player_get_library(&library);
+            if (snapshot.state == PLAYER_ERROR && scans_requested == 0) {
+                assert(player_scan_library() == PLAYER_CONTROL_OK);
+                scans_requested = 1;
+            } else if (scans_requested == 1 && library.status == LIBRARY_ERROR) {
+                assert(snapshot.state == PLAYER_ERROR &&
+                       library.error == 3U &&
+                       library.generation == 1U);
+                card_missing = false;
+                fail_open = false;
+                assert(player_scan_library() == PLAYER_CONTROL_OK);
+                scans_requested = 2;
+            } else if (scans_requested == 2 && library.status == LIBRARY_READY && !replay_requested) {
+                assert(snapshot.state == PLAYER_ERROR);
+                assert(library.count == 1U && library.error == 0U && library.generation == 2U);
+                assert(player_library_path(0, path, sizeof path));
+                assert(player_request(PLAYER_COMMAND_PLAY, path, 0) == PLAYER_CONTROL_OK);
+                replay_requested = true;
+            }
+        }
         if (control_scenario == 8 && snapshot.state == PLAYER_ERROR && !replay_requested) {
             assert(!metadata_waiting);
             assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_OK);
@@ -583,6 +670,13 @@ static void scenario(const char *name)
         control_scenario = 3;
     } else if (strcmp(name, "library") == 0) {
         control_scenario = 4;
+    } else if (strcmp(name, "scan-throttle") == 0) {
+        control_scenario = 9;
+    } else if (strcmp(name, "rescan-recovery") == 0) {
+        control_scenario = 10;
+        fail_open = true;
+        card_missing = true;
+        sd_fault_latched = true;
     } else if (strcmp(name, "stop-replay") == 0) {
         control_scenario = 5;
     } else if (strcmp(name, "switch-active") == 0) {
@@ -591,6 +685,11 @@ static void scenario(const char *name)
         control_scenario = 7;
     } else if (strcmp(name, "metadata-timeout-replay") == 0) {
         control_scenario = 8;
+    } else if (strcmp(name, "audio-before-metadata") == 0) {
+        control_scenario = 11;
+        file_length = 3U * 3072U;
+    } else if (strcmp(name, "open-io-recovery") == 0) {
+        sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
         read_chunk = 2;
     } else if (strcmp(name, "single-frame") == 0) {
@@ -633,8 +732,15 @@ static void scenario(const char *name)
         file_length = 4094 + 2 * bytes;
     }
 #endif
-    assert(player_init(control_scenario == 4 ? NULL : "demo.mp3"));
-    if (control_scenario == 4) {
+    if (strcmp(name, "audio-before-metadata") == 0) {
+        /* Rapid PLAY supersedes pending PLAY before scheduler starts, then audio starts before metadata_load. */
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_PLAY, "skipped.mp3", 0) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_OK);
+    } else {
+        assert(player_init(control_scenario == 4 || control_scenario == 9 ? NULL : "demo.mp3"));
+    }
+    if (control_scenario == 4 || control_scenario == 9) {
         assert(player_scan_library() == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_BUSY);
     }
@@ -645,9 +751,43 @@ static void scenario(const char *name)
         assert(diagnostics.state == PLAYER_STOPPED && !led);
         assert(diagnostics.first_error.code == PLAYER_ERROR_NONE && diagnostics.underruns == 0);
         assert(!diagnostics.command_pending);
-        if (control_scenario == 8) {
+        if (control_scenario == 9) {
+            static const ScanStep expected_steps[] = {
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN
+            };
+            PlayerLibrary library;
+            player_get_library(&library);
+            assert(scan_sequence_count == 3U &&
+                   memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
+            if (delay_1ms_calls != 2U) {
+                fprintf(stderr, "Expected 2 scan os_delay_ms(1U) calls, got %u\n",
+                        (unsigned int)delay_1ms_calls);
+            }
+            assert(delay_1ms_calls == 2U && ticks == 2U);
+            assert(library.status == LIBRARY_READY && library.count == 33U);
+            assert(starts == 0 && stops == 0 && played_count == 0);
+        } else if (control_scenario == 10) {
+            static const ScanStep expected_steps[] = {
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN,
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN
+            };
+            PlayerLibrary library;
+            player_get_library(&library);
+            assert(scan_sequence_count == 6U &&
+                   memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
+            assert(library.status == LIBRARY_READY && library.count == 1U &&
+                   library.error == 0U && library.generation == 2U);
+            assert(replay_requested && starts == 1 && stops == 1 && played_count == 3);
+            assert(played[0] == 1 && played[1] == 2 && played[2] == 3);
+            assert(diagnostics.generation == 2U &&
+                   diagnostics.previous_error.code == PLAYER_ERROR_STORAGE &&
+                   player_get_metadata() != NULL);
+        } else if (control_scenario == 8) {
             assert(replay_requested && metadata_calls == 2 && starts == 1 && stops == 1 && played_count == 3);
             assert(diagnostics.generation == 2 && diagnostics.previous_error.code == PLAYER_ERROR_STORAGE);
+        } else if (control_scenario == 11) {
+            assert(metadata_saw_audio_running && metadata_calls == 1U);
+            assert(starts == 1U && stops == 1U && diagnostics.first_error.code == PLAYER_ERROR_NONE);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -669,15 +809,28 @@ static void scenario(const char *name)
             } else if (control_scenario == 3) {
                 assert(volume == 67 && diagnostics.volume == 67);
             } else {
+                static const ScanStep expected_steps[] = {
+                    SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN
+                };
+                assert(scan_sequence_count == 3U &&
+                       memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
                 assert(replay_requested && player_get_metadata() != NULL);
             }
         }
     } else if (strcmp(name, "normal") == 0 || strcmp(name, "short-read") == 0 ||
-        strcmp(name, "single-frame") == 0 || strcmp(name, "buffered-resync") == 0) {
+        strcmp(name, "single-frame") == 0 || strcmp(name, "buffered-resync") == 0 ||
+        strcmp(name, "open-io-recovery") == 0) {
         uint32_t expected = strcmp(name, "single-frame") == 0 ? 1U :
                             strcmp(name, "buffered-resync") == 0 ? 2U : 3U;
         assert(diagnostics.state == PLAYER_STOPPED && !led);
         assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+        if (strcmp(name, "open-io-recovery") == 0) {
+            static const ScanStep expected_steps[] = {
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET
+            };
+            assert(scan_sequence_count == 2U &&
+                   memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
+        }
         assert(starts == 1 && stops == 1 && played_count == expected);
         assert(stop_sequence == expected + 1U);
         assert(diagnostics.played_frames == expected * 1152U);
@@ -741,8 +894,9 @@ int main(int argc, char **argv)
         "normal", "short-read", "single-frame", "empty", "missing", "read-error",
         "truncated", "missed-dma", "decoder-error", "stop-error", "notify-error",
         "hardware-error", "bad-tag", "start-error", "init-read-error",
-        "pause-resume", "replay", "volume", "library", "stop-replay", "switch-active", "stop-paused",
-        "metadata-timeout-replay"
+        "pause-resume", "replay", "volume", "library", "scan-throttle",
+        "rescan-recovery", "stop-replay", "switch-active", "stop-paused",
+        "metadata-timeout-replay", "audio-before-metadata", "open-io-recovery"
 #endif
     };
     size_t index;

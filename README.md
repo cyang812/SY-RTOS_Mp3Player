@@ -44,21 +44,27 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
   A trailing ID3v1 tag is accepted.
 - Boot opens the library; tap a track to start. Touch controls provide
   pause/resume, stop, previous/next, and volume. Normal EOF advances to the next
-  sorted track and stops at the end. Rescanning is allowed only while stopped.
+  sorted track and stops at the end. Rescanning is allowed while stopped or in
+  an error state: pressing **Rescan** unmounts FatFs and resets the SDMMC/DMA
+  driver (`sd_diskio_reset()`), recovering cleanly from an absent card, microSD
+  hot-swap while stopped, or prior SD read faults into `LIBRARY_READY`.
   Valid short tracks are padded; EOF drains
   queued PCM plus one silent half to flush the SAI FIFO, then stops.
 - Output uses the green CN10 headphone jack; initial codec volume is 40.
   A solid error LED indicates failure; completion leaves it off.
 - JPEG/PNG embedded artwork and matching UTF-8 `.lrc` lyrics are optional.
-  JPEG sources up to 2048x2048 use thumbnails no larger than 512x512;
-  PNG sources remain limited to 512x512. Encoded pictures are capped at 256 KiB.
+  JPEG sources up to 2048x2048 and PNG sources up to 672x672 retain thumbnails
+  no larger than 512x512; image format is detected from payload magic bytes
+  across common `image/jpeg`, `image/jpg`, and `image/png` APIC tags.
+  Encoded pictures are capped at 1,280 KiB (`1.25 MiB`).
   Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
-  Seeking, shuffle, repeat, WAV, and SD hot-swap recovery are outside this phase.
+  Removing the card during active playback still fails fast to `ERROR` until
+  a stopped **Rescan**; seeking, shuffle, repeat, and WAV are outside this phase.
 
 ## Dependencies
 
-The Git links pin SY-RTOS main at
-`a61c10dda022111ca0de19565f933ebcf5cc0646` and STM32CubeF7 v1.17.4 at
+The Git links pin SY-RTOS (`main`) at
+`18c438b00810628ab39be9a121c411a6d5e16328` and STM32CubeF7 v1.17.4 at
 `e5939c26775f313f376b68c80c2a212a795a2993`. From this checkout:
 
 ```powershell
@@ -143,9 +149,11 @@ and protects unused external-memory windows before allowing CPU access.
 Illustrative console output; the counters depend on the actual file:
 
 ```text
-[boot] SY-RTOS MP3 player uart=115200 8N1 no-FPU
-[mp3] state=PLAYING fs=48000 decoded=... played=... dma=... underrun=0 sd_err=0 dec_err=0 ring_min=... refill_us=... copy_us=...
-[fault] first=NONE/NONE:0 last=NONE/NONE:0 sd=0/0x0/0/0 audio=0x0/0x0 i2c=0/0x0 uart=NONE/0/0/0x0
+[boot] SY-RTOS MP3 player uart=115200 8N1 no-FPU fw=UI-VISUALS-TRACE7
+[mp3] state=PLAYING fs=48000 ch=2 br=128000/160000 decoded=... played=... dma=... underrun=0 sd_err=0 dec_err=0 ring_min=... refill_us=... copy_us=... clk=216000000 refill_cycles=... copy_cycles=...
+[fault] first=NONE/NONE:0 last=NONE/NONE:0 sd=0/0x0/0/0 audio=0x0/0x0 i2c=0/0x0 uart=NONE/0/0/0x0 uart_tx=0/0/0/0x0 uart_max_ms=...
+[ui] gen=1 pending=0 completed=0 frames=... fault=0 font=0 image=0 assert=-:0 fatal_uart_err=0 lib_status=1 lib_tracks=... lib_err=0 display=3/0 touch_err=0 touch_id=0x51 qspi=0 bus=0/0/0/0x0/0 bus_isr=0x0 bus_abort=0 bus_reset=0/0
+[stack] audio=512/16384 reader=2048/16384 status=1536/16384 ui=6144/16384 idle=256/16384 msp=768/4096
 ```
 
 - During a sufficiently long track, `decoded`, `played`, and `dma` should
@@ -182,19 +190,38 @@ ring low-water mark, `max_refill_cycles`, and `max_copy_cycles`.
 Metadata, storage, decode, hardware, and deadline failures remain distinct.
 
 USART1 uses PA9/PB7 and reports approximately once per second from priority 2.
-Audio/reader tasks and IRQs never print. This is a single-writer console, not a
-general thread-safe logger. UART errors remain sticky and are retried only on
-later reports; they do not stop healthy playback. Polling calls reject ISR
-context and all interrupt masks, preserving the HAL timeout's tick source.
+Audio/reader tasks and IRQs never print. Pre-scheduler boot banners use bounded
+polling; after `os_init()`, `console_enable_task_tx()` switches `USART1` to
+non-blocking interrupt TX (`USART1_IRQn` priority 7) serialized by an OS mutex
+and event flag so UART output yields CPU time to the LVGL UI task. Fatal UI
+assertions invoke `console_enter_emergency()` to disable `USART1_IRQn`, abort
+any in-flight transfer without deadlocking on the mutex, and transmit
+`[ui-fatal]` via polling. UART errors remain sticky (`NONE`, `INIT`, `NOT_READY`,
+`ARGUMENT`, `CONTEXT`, `TRANSMIT`, `OS`) and do not stop healthy playback.
 Unexpected DLib termination latches board fault code 7 instead of executing
 a debugger-dependent semihost trap.
 
-I-Cache is enabled; D-Cache and FPU are disabled. The target uses internal
-DTCM/SRAM only, fixed decoder storage, a 32 KiB compressed ring, and two
-1,152-frame PCM halves. DMA storage is 13,312 bytes in dedicated SRAM2.
-Four application stacks plus idle now total 80 KiB (16 KiB each); MSP remains
-a separate 4 KiB allocation. LCD/metadata resources use non-cacheable SDRAM;
-LVGL uses a fixed 4 MiB pool rather than the C heap. Fonts are read from QSPI.
+I-Cache and Cortex-M7 D-Cache are enabled; FPU remains disabled (`FPU = None`)
+and the C heap remains zero. A 7-region ARMv7-M MPU policy enforces DMA and
+display coherency before D-Cache activation:
+- Regions `0..2`: `0x60000000` (`512 MB`), `0x80000000` (`512 MB`), and
+  `0xC0000000` (`256 MB`) No Access + XN guards against speculative external reads.
+- Region `3`: `0x2004C000` (`16 KB` SRAM2 `.dma`) Full Access, Non-Cacheable
+  (`TEX=1, C=0, B=0, S=1`, XN) for `audio_out` PCM halves and `sd_diskio` bounce.
+- Region `4`: `0xC0000000` (`8 MB` SDRAM) Full Access, Write-Back Write-Allocate
+  (`TEX=1, C=1, B=1, S=0`, XN) for the fixed 4.5 MiB LVGL pool (`0xC0080000..0xC04FFFFF`) and
+  `.sdram` metadata/library/draw storage (`0xC0500000..0xC07FFFFF`).
+- Region `5`: `0xC0000000` (`512 KB`) Full Access, Non-Cacheable
+  (`TEX=1, C=0, B=0, S=1`, XN), enabled before Region 4 to override
+  `0xC0000000..0xC007FFFF` for the LTDC RGB565 framebuffer.
+- Region `6`: `0x90000000` (`16 MB` QSPI) Read-Only, Write-Through Cacheable
+  (`TEX=0, C=1, B=0, S=0`, XN) for the memory-mapped CJK font asset.
+
+Four application stacks (`audio`, `reader`, `status`, `ui`) plus `idle` total
+80 KiB (16 KiB each), painted with `0xA5A5A5A5` at task creation and inspected
+through `SY-RTOS` `os_stack_count()` / `os_stack_usage()`. `MSP` (`CSTACK`,
+4 KiB) is painted at `board_init()` entry up to `(MSP & ~3) - 64` and reported
+alongside task high-water marks in `[stack]` once per second.
 IAR stack analysis is enabled using [explicit roots/callback sets](iar/stack_usage.suc).
 Update those controls when changing peripheral modes or callbacks. Static C
 chains are not measured PSP/interrupt headroom or an exception-nesting proof.
@@ -209,11 +236,15 @@ Follow-up validation retained after user acceptance (not yet completed):
 
 The [follow-up board guide](docs/phase-one-validation.md) supplies original
 negative/EOF fixtures, exact UART-log/profile/PCM/stack checks and safe
-user-operated debugger steps. The new diagnostics retain UART request/
-remaining/elapsed/ISR failure context and raw timing/profile observations.
-Their presence is not a UART fix or a completed physical acceptance run.
-The Phase 1 checker/paint guide targets the old three-task image and its stack
-sizes; use the separate Phase 2 guide for the current image.
+user-operated debugger steps. `tools\phase1_check.py` remains untouched for
+historical three-task Phase 1 artifacts; validate current firmware captures,
+5x16 KiB + 4 KiB `.map` layouts, and raw stack dumps with `tools\phase2_check.py`:
+
+```powershell
+python .\tools\phase2_check.py run <capture.log> --rate 44100 --seconds 600
+python .\tools\phase2_check.py stack-layout .\iar\Debug\List\SY-RTOS-MP3Player.map --msp <boot_msp>
+python .\tools\phase2_check.py stack <raw_stack.bin> --allocation 16384 --preserved 64
+```
 
 - At least ten continuous minutes each of 48 kHz stereo CBR and 44.1 kHz mono
   VBR, plus short complementary rate/channel checks using lawful test media.

@@ -42,7 +42,7 @@ int main(void)
         board_fail_stop(8U);
     }
     os_init();
-    if (!control_bus_enable_task_locking() || !player_init(NULL)) {
+    if (!console_enable_task_tx() || !control_bus_enable_task_locking() || !player_init(NULL)) {
         board_fail_stop(2U);
     }
     if (!os_create_task(player_audio_task, "audio", NULL, 0U) ||

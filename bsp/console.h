@@ -11,7 +11,8 @@ typedef enum {
     CONSOLE_FAULT_NOT_READY,
     CONSOLE_FAULT_ARGUMENT,
     CONSOLE_FAULT_CONTEXT,
-    CONSOLE_FAULT_TRANSMIT
+    CONSOLE_FAULT_TRANSMIT,
+    CONSOLE_FAULT_OS
 } ConsoleFault;
 
 typedef struct {
@@ -25,11 +26,15 @@ typedef struct {
     uint32_t elapsed_ms;
     uint32_t status_flags;
     uint32_t max_write_ms;
+    uint32_t os_error;
 } ConsoleDiagnostics;
 
 bool console_init(void);
+bool console_enable_task_tx(void);
+void console_enter_emergency(void);
 /* Nonempty writes require thread mode with every interrupt mask clear. */
 bool console_write(const unsigned char *bytes, size_t count);
 void console_get_diagnostics(ConsoleDiagnostics *snapshot);
+void console_uart_irq(void);
 
 #endif

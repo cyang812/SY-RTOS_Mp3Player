@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <string.h>
+#include "board.h"
 #include "player_config.h"
 #include "stm32f7xx_hal.h"
 #include "wm8994.h"
@@ -29,6 +30,7 @@ static uint32_t pause_interrupts;
 static uint32_t codec_volume = 40U;
 static bool sai_ready;
 static bool codec_ready;
+static bool codec_initialized;
 static bool io_failed;
 static bool primed;
 static AudioOutNotify notification;
@@ -108,6 +110,9 @@ static void silence_on_fault(uint32_t flags)
         (diagnostics.error_flags & AUDIO_OUT_ERROR_LATE) == 0) {
         diagnostics.deadline_misses++;
     }
+    if ((flags & AUDIO_OUT_ERROR_IO) != 0) {
+        codec_initialized = false;
+    }
     diagnostics.error_flags |= flags;
     quiet_transfer();
 }
@@ -155,7 +160,7 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
     if ((rate != 44100U && rate != 48000U) || notify == NULL || running || paused) {
         return result(AUDIO_OUT_INVALID);
     }
-    if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U) {
+    if (!board_dma_buffer_coherent(samples, sizeof samples)) {
         return result(AUDIO_OUT_INVALID);
     }
     if (sai_ready) {
@@ -203,7 +208,10 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
     dma.Init.MemDataAlignment = DMA_MDATAALIGN_HALFWORD;
     dma.Init.Mode = DMA_CIRCULAR;
     dma.Init.Priority = DMA_PRIORITY_VERY_HIGH;
-    dma.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+    dma.Init.FIFOMode = DMA_FIFOMODE_ENABLE;
+    dma.Init.FIFOThreshold = DMA_FIFO_THRESHOLD_FULL;
+    dma.Init.MemBurst = DMA_MBURST_SINGLE;
+    dma.Init.PeriphBurst = DMA_PBURST_SINGLE;
     if (HAL_DMA_Init(&dma) != HAL_OK) {
         diagnostics.hal_error = HAL_DMA_GetError(&dma);
         return result(AUDIO_OUT_HW_ERROR);
@@ -238,10 +246,20 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
     sai_ready = true;
     SET_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
     __HAL_SAI_ENABLE(&sai);
-    if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
-        wm8994_Reset(CODEC_ADDRESS) != 0 ||
-        wm8994_Init(CODEC_ADDRESS, OUTPUT_DEVICE_HEADPHONE, (uint8_t)codec_volume, rate) != 0 ||
-        wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+    if (!codec_initialized) {
+        if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
+            wm8994_Reset(CODEC_ADDRESS) != 0 ||
+            wm8994_Init(CODEC_ADDRESS, OUTPUT_DEVICE_HEADPHONE, (uint8_t)codec_volume, rate) != 0 ||
+            wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+            diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+        codec_initialized = true;
+    } else if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
+               wm8994_SetFrequency(CODEC_ADDRESS, rate) != 0 ||
+               wm8994_SetVolume(CODEC_ADDRESS, (uint8_t)codec_volume) != 0 ||
+               wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+        codec_initialized = false;
         diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
         return result(AUDIO_OUT_HW_ERROR);
     }
@@ -279,17 +297,24 @@ AudioOutResult audio_out_start(void)
     if (wm8994_Play(CODEC_ADDRESS, NULL, 0) != 0 ||
         (codec_volume == 0U && wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0) ||
         io_failed) {
+        codec_initialized = false;
         diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
         return result(AUDIO_OUT_HW_ERROR);
     }
     __DMB();
+    __HAL_SAI_CLEAR_FLAG(&sai, SAI_FLAG_OVRUDR);
     running = true;
+    HAL_NVIC_DisableIRQ(DMA2_Stream4_IRQn);
     if (HAL_SAI_Transmit_DMA(&sai, (uint8_t *)samples,
                             (uint16_t)(HALF_SAMPLES * 2U)) != HAL_OK) {
         diagnostics.hal_error = HAL_SAI_GetError(&sai);
         silence_on_fault(AUDIO_OUT_ERROR_IO);
+        HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
         return result(AUDIO_OUT_HW_ERROR);
     }
+    /* HAL_DMA_Start_IT unconditionally sets FEIE; mask non-fatal FIFO flags like SD_DMAError. */
+    CLEAR_BIT(dma.Instance->FCR, DMA_SxFCR_FEIE);
+    HAL_NVIC_EnableIRQ(DMA2_Stream4_IRQn);
     CLEAR_BIT(sai.Instance->CR2, SAI_xCR2_MUTE);
     return result(AUDIO_OUT_OK);
 }
@@ -345,6 +370,7 @@ AudioOutResult audio_out_volume(uint32_t volume)
         return result(AUDIO_OUT_INVALID);
     }
     if (codec_ready && (wm8994_SetVolume(CODEC_ADDRESS, (uint8_t)volume) != 0 || io_failed)) {
+        codec_initialized = false;
         return result(AUDIO_OUT_HW_ERROR);
     }
     codec_volume = volume;
@@ -443,7 +469,13 @@ void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *handle)
 void HAL_SAI_ErrorCallback(SAI_HandleTypeDef *handle)
 {
     if (handle == &sai && (running || paused)) {
-        diagnostics.hal_error = HAL_SAI_GetError(handle);
+        uint32_t sai_error = HAL_SAI_GetError(handle);
+        if (sai_error == HAL_SAI_ERROR_DMA && HAL_DMA_GetError(&dma) == HAL_DMA_ERROR_FE) {
+            dma.ErrorCode = HAL_DMA_ERROR_NONE;
+            handle->ErrorCode = HAL_SAI_ERROR_NONE;
+            return;
+        }
+        diagnostics.hal_error = sai_error;
         silence_on_fault(diagnostics.hal_error | AUDIO_OUT_ERROR_IO);
         notification(notification_context);
     } else {
@@ -462,6 +494,9 @@ AudioOutResult audio_out_stop(void)
     }
     if (codec_ready) {
         failed = wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed;
+        if (failed) {
+            codec_initialized = false;
+        }
     }
     if (sai_ready) {
         if (HAL_DMA_GetState(&dma) == HAL_DMA_STATE_BUSY &&
@@ -477,6 +512,7 @@ AudioOutResult audio_out_stop(void)
 
 void audio_out_emergency_stop(void)
 {
+    codec_initialized = false;
     if (sai_ready) {
         uint32_t mask = __get_PRIMASK();
         __disable_irq();

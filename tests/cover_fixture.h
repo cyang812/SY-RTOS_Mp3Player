@@ -76,4 +76,153 @@ static size_t test_cover_jpeg_tiled(uint8_t *data, size_t capacity,
     return bytes;
 }
 
+static uint32_t test_png_crc32(const uint8_t *data, size_t length)
+{
+    uint32_t crc = 0xFFFFFFFFU;
+    size_t index;
+    for (index = 0; index < length; ++index) {
+        uint32_t bit;
+        crc ^= data[index];
+        for (bit = 0; bit < 8U; ++bit) {
+            crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+        }
+    }
+    return ~crc;
+}
+
+static void test_png_be32(uint8_t *dst, uint32_t value)
+{
+    dst[0] = (uint8_t)(value >> 24);
+    dst[1] = (uint8_t)(value >> 16);
+    dst[2] = (uint8_t)(value >> 8);
+    dst[3] = (uint8_t)value;
+}
+
+static uint16_t test_png_rev(uint16_t value, unsigned int bits)
+{
+    uint16_t out = 0;
+    unsigned int i;
+    for (i = 0; i < bits; ++i) {
+        out = (uint16_t)((out << 1) | (value & 1U));
+        value >>= 1;
+    }
+    return out;
+}
+
+/* Generates a valid 8-bit RGBA solid-red PNG of arbitrary width x height. */
+static size_t test_cover_png_solid(uint8_t *data, size_t capacity,
+                                   uint16_t width, uint16_t height)
+{
+    static const uint8_t sig_ihdr_head[] = {
+        0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,
+        0,0,0,13,'I','H','D','R'
+    };
+    size_t raw_len = (size_t)height * ((size_t)width * 4U + 1U);
+    size_t pos = 0;
+    size_t idat_len_pos;
+    size_t idat_type_pos;
+    uint32_t acc = 0;
+    unsigned int nbits = 0;
+    uint32_t s1 = 1U;
+    uint32_t s2 = 0U;
+    size_t idx = 0;
+    uint8_t prev = 0;
+
+    assert(width != 0 && height != 0 && capacity >= 128U);
+    memcpy(data, sig_ihdr_head, sizeof sig_ihdr_head);
+    pos = sizeof sig_ihdr_head;
+    test_png_be32(data + pos, width);
+    test_png_be32(data + pos + 4U, height);
+    data[pos + 8U] = 8U;
+    data[pos + 9U] = 6U;
+    data[pos + 10U] = 0U;
+    data[pos + 11U] = 0U;
+    data[pos + 12U] = 0U;
+    pos += 13U;
+    test_png_be32(data + pos, test_png_crc32(data + 12U, 17U));
+    pos += 4U;
+
+    idat_len_pos = pos;
+    pos += 4U;
+    idat_type_pos = pos;
+    memcpy(data + pos, "IDAT", 4U);
+    pos += 4U;
+    data[pos++] = 0x78U;
+    data[pos++] = 0x01U;
+
+    acc |= 3U << nbits;
+    nbits += 3U;
+
+    while (idx < raw_len) {
+        size_t stride = (size_t)width * 4U + 1U;
+        size_t col = idx % stride;
+        size_t row = idx / stride;
+        uint8_t byte = col == 0U ? (row == 0U ? 1U : 2U) :
+                       (row == 0U && (col == 1U || col == 4U) ? 255U : 0U);
+        if (idx > 0U && byte == prev && byte == 0U && idx + 258U <= raw_len) {
+            size_t end_row_col = (idx + 257U) % stride;
+            size_t same_zeros = stride - col;
+            if (col > 4U && same_zeros >= 258U) {
+                size_t k;
+                for (k = 0; k < 258U; ++k) {
+                    s2 = (s2 + s1) % 65521U;
+                }
+                acc |= (uint32_t)test_png_rev(0xC5U, 8U) << nbits;
+                nbits += 8U;
+                nbits += 5U; /* distance 1 = 5 zero bits */
+                while (nbits >= 8U) {
+                    assert(pos + 16U <= capacity);
+                    data[pos++] = (uint8_t)(acc & 0xFFU);
+                    acc >>= 8;
+                    nbits -= 8U;
+                }
+                idx += 258U;
+                (void)end_row_col;
+                continue;
+            }
+        }
+        s1 = (s1 + byte) % 65521U;
+        s2 = (s2 + s1) % 65521U;
+        if (byte < 144U) {
+            acc |= (uint32_t)test_png_rev((uint16_t)(0x30U + byte), 8U) << nbits;
+            nbits += 8U;
+        } else {
+            acc |= (uint32_t)test_png_rev((uint16_t)(0x190U + (byte - 144U)), 9U) << nbits;
+            nbits += 9U;
+        }
+        while (nbits >= 8U) {
+            assert(pos + 16U <= capacity);
+            data[pos++] = (uint8_t)(acc & 0xFFU);
+            acc >>= 8;
+            nbits -= 8U;
+        }
+        prev = byte;
+        idx++;
+    }
+    nbits += 7U; /* EOB symbol 256 = 7 zero bits */
+    while (nbits >= 8U) {
+        assert(pos + 16U <= capacity);
+        data[pos++] = (uint8_t)(acc & 0xFFU);
+        acc >>= 8;
+        nbits -= 8U;
+    }
+    if (nbits != 0U) {
+        assert(pos + 16U <= capacity);
+        data[pos++] = (uint8_t)(acc & 0xFFU);
+    }
+    test_png_be32(data + pos, (s2 << 16) | s1);
+    pos += 4U;
+
+    test_png_be32(data + idat_len_pos, (uint32_t)(pos - idat_type_pos - 4U));
+    test_png_be32(data + pos, test_png_crc32(data + idat_type_pos, pos - idat_type_pos));
+    pos += 4U;
+
+    assert(pos + 12U <= capacity);
+    test_png_be32(data + pos, 0U);
+    memcpy(data + pos + 4U, "IEND", 4U);
+    test_png_be32(data + pos + 8U, 0xAE426082U);
+    pos += 12U;
+    return pos;
+}
+
 #endif

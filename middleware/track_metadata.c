@@ -41,6 +41,7 @@ static MetadataResult read_at(FIL *file, uint32_t offset, uint8_t *data,
     }
     result = f_lseek(file, (FSIZE_t)offset);
     if (result != FR_OK) {
+        track_note_fs_error((uint32_t)result);
         metadata->fs_error = (uint32_t)result;
         return METADATA_IO;
     }
@@ -48,6 +49,7 @@ static MetadataResult read_at(FIL *file, uint32_t offset, uint8_t *data,
         UINT got = 0;
         result = f_read(file, data + used, bytes - used, &got);
         if (result != FR_OK) {
+            track_note_fs_error((uint32_t)result);
             metadata->fs_error = (uint32_t)result;
             return METADATA_IO;
         }
@@ -59,30 +61,57 @@ static MetadataResult read_at(FIL *file, uint32_t offset, uint8_t *data,
     return METADATA_READY;
 }
 
+static bool mime_equals_ci(const uint8_t *mime, size_t len, const char *expected)
+{
+    size_t i;
+    for (i = 0; i < len; ++i) {
+        uint8_t ch = mime[i];
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = (uint8_t)(ch - 'A' + 'a');
+        }
+        if (expected[i] == '\0' || ch != (uint8_t)expected[i]) {
+            return false;
+        }
+    }
+    return expected[len] == '\0';
+}
+
+static bool supported_image_mime(const uint8_t *mime, size_t len)
+{
+    return len == 0U ||
+           mime_equals_ci(mime, len, "image/jpeg") ||
+           mime_equals_ci(mime, len, "image/jpg") ||
+           mime_equals_ci(mime, len, "image/pjpeg") ||
+           mime_equals_ci(mime, len, "image/png") ||
+           mime_equals_ci(mime, len, "image/x-png") ||
+           mime_equals_ci(mime, len, "jpeg") ||
+           mime_equals_ci(mime, len, "jpg") ||
+           mime_equals_ci(mime, len, "png");
+}
+
 static MetadataResult image_dimensions(TrackMetadata *metadata)
 {
     const uint8_t *data = metadata->picture;
     uint32_t bytes = metadata->picture_bytes;
     uint32_t width = 0;
     uint32_t height = 0;
-    uint32_t maximum = metadata->picture_format == METADATA_JPEG ?
-                       METADATA_JPEG_MAX_SIZE : METADATA_IMAGE_MAX_SIZE;
-    if (metadata->picture_format == METADATA_PNG) {
-        if (bytes < 29 || memcmp(data, "\x89PNG\r\n\x1A\n", 8) != 0 ||
-            memcmp(data + 12, "IHDR", 4) != 0) {
+    uint32_t maximum;
+    if (bytes >= 8U && memcmp(data, "\x89PNG\r\n\x1A\n", 8) == 0) {
+        if (bytes < 29 || memcmp(data + 12, "IHDR", 4) != 0) {
             return METADATA_INVALID;
         }
+        metadata->picture_format = METADATA_PNG;
+        maximum = METADATA_PNG_MAX_SIZE;
         width = big32(data + 16);
         height = big32(data + 20);
         if (data[24] > 8) {
             return METADATA_UNSUPPORTED;
         }
-    } else {
+    } else if (bytes >= 4U && data[0] == 0xFF && data[1] == 0xD8) {
         uint32_t position = 2;
-        if (bytes < 4 || data[0] != 0xFF || data[1] != 0xD8) {
-            return METADATA_INVALID;
-        }
-        while (position + 4U <= bytes) {
+        metadata->picture_format = METADATA_JPEG;
+        maximum = METADATA_JPEG_MAX_SIZE;
+        while (position + 2U <= bytes) {
             uint8_t marker;
             uint32_t length;
             if (data[position++] != 0xFF) {
@@ -91,10 +120,16 @@ static MetadataResult image_dimensions(TrackMetadata *metadata)
             while (position < bytes && data[position] == 0xFF) {
                 position++;
             }
-            if (position + 3U > bytes) {
+            if (position >= bytes) {
                 return METADATA_INVALID;
             }
             marker = data[position++];
+            if (marker == 0x01U || (marker >= 0xD0U && marker <= 0xD8U)) {
+                continue;
+            }
+            if (marker == 0xD9U || marker == 0xDAU || position + 2U > bytes) {
+                break;
+            }
             length = ((uint32_t)data[position] << 8) | data[position + 1U];
             if (length < 2 || length > bytes - position) {
                 return METADATA_INVALID;
@@ -112,6 +147,8 @@ static MetadataResult image_dimensions(TrackMetadata *metadata)
             }
             position += length;
         }
+    } else {
+        return METADATA_INVALID;
     }
     if (width == 0 || height == 0) {
         return METADATA_INVALID;
@@ -125,14 +162,14 @@ static MetadataResult image_dimensions(TrackMetadata *metadata)
 }
 
 static MetadataResult picture_frame(FIL *file, uint32_t offset, uint32_t bytes,
-                                    TrackMetadata *metadata)
+                                    TrackMetadata *metadata, bool *touched_picture)
 {
     uint8_t prefix[512];
     uint32_t prefix_bytes = bytes < sizeof prefix ? bytes : (uint32_t)sizeof prefix;
     uint32_t position = 1;
     uint8_t type;
-    MetadataImage format;
     MetadataResult result = read_at(file, offset, prefix, prefix_bytes, metadata);
+    *touched_picture = false;
     if (result != METADATA_READY) {
         return result;
     }
@@ -142,10 +179,7 @@ static MetadataResult picture_frame(FIL *file, uint32_t offset, uint32_t bytes,
     if (position + 2U >= prefix_bytes) {
         return METADATA_UNSUPPORTED;
     }
-    format = position == 10 && memcmp(prefix + 1, "image/png", 9) == 0 ? METADATA_PNG :
-             position == 11 && memcmp(prefix + 1, "image/jpeg", 10) == 0 ? METADATA_JPEG :
-             METADATA_NO_IMAGE;
-    if (format == METADATA_NO_IMAGE || prefix[0] > 3) {
+    if (prefix[0] > 3 || !supported_image_mime(prefix + 1U, position - 1U)) {
         return METADATA_UNSUPPORTED;
     }
     type = prefix[++position];
@@ -171,12 +205,12 @@ static MetadataResult picture_frame(FIL *file, uint32_t offset, uint32_t bytes,
     if (bytes - position > sizeof metadata->picture) {
         return METADATA_LIMIT;
     }
+    *touched_picture = true;
     result = read_at(file, offset + position, metadata->picture, bytes - position, metadata);
     if (result != METADATA_READY) {
         return result;
     }
     metadata->picture_bytes = bytes - position;
-    metadata->picture_format = format;
     metadata->picture_type = type;
     return image_dimensions(metadata);
 }
@@ -230,8 +264,28 @@ static void artwork(FIL *file, TrackMetadata *metadata)
             break;
         }
         if (memcmp(frame, "APIC", 4) == 0) {
-            result = frame[9] != 0 ? METADATA_UNSUPPORTED : picture_frame(file, position, length, metadata);
-            if (result != METADATA_READY || metadata->picture_result != METADATA_READY) {
+            bool touched = false;
+            uint32_t apic_offset = position;
+            uint32_t apic_length = length;
+            if (header[3] == 4 && (frame[9] & ~0x01U) == 0U && (frame[9] & 0x01U) != 0U) {
+                uint8_t dli[4];
+                uint32_t dli_len;
+                result = length <= 4U ? METADATA_INVALID :
+                         read_at(file, position, dli, sizeof dli, metadata);
+                if (result == METADATA_READY && !syncsafe(dli, &dli_len)) {
+                    result = METADATA_INVALID;
+                }
+                if (result == METADATA_READY) {
+                    apic_offset += 4U;
+                    apic_length -= 4U;
+                    result = picture_frame(file, apic_offset, apic_length, metadata, &touched);
+                }
+            } else {
+                result = frame[9] != 0 ? METADATA_UNSUPPORTED :
+                         picture_frame(file, apic_offset, apic_length, metadata, &touched);
+            }
+            if (result == METADATA_READY || metadata->picture_result != METADATA_READY ||
+                touched || result == METADATA_IO) {
                 metadata->picture_result = result;
             }
             if (result == METADATA_IO || (result == METADATA_READY && metadata->picture_type == 3)) {
@@ -242,6 +296,9 @@ static void artwork(FIL *file, TrackMetadata *metadata)
     }
     if (metadata->picture_result != METADATA_READY) {
         metadata->picture_bytes = 0;
+        metadata->picture_format = METADATA_NO_IMAGE;
+        metadata->picture_width = 0;
+        metadata->picture_height = 0;
     }
 }
 
@@ -262,7 +319,7 @@ void metadata_load(const char *path, TrackMetadata *metadata)
         metadata->lyrics_result = LYRICS_INVALID;
         return;
     }
-    if (track_mount() != TRACK_OK) {
+    if (track_ensure_mounted() != TRACK_OK) {
         metadata->picture_result = METADATA_IO;
         metadata->lyrics_result = LYRICS_IO;
         metadata->fs_error = track_last_error();
@@ -274,6 +331,7 @@ void metadata_load(const char *path, TrackMetadata *metadata)
         result = f_close(&file);
     }
     if (result != FR_OK) {
+        track_note_fs_error((uint32_t)result);
         metadata->picture_result = METADATA_IO;
         metadata->fs_error = (uint32_t)result;
     }
@@ -295,12 +353,12 @@ void metadata_load(const char *path, TrackMetadata *metadata)
         return;
     }
     result = f_open(&file, native_path, FA_READ);
-    if (result == FR_NO_FILE || result == FR_NO_PATH) {
-        return;
-    }
     if (result != FR_OK) {
-        metadata->lyrics_result = LYRICS_IO;
-        metadata->fs_error = (uint32_t)result;
+        track_note_fs_error((uint32_t)result);
+        if (result != FR_NO_FILE && result != FR_NO_PATH) {
+            metadata->lyrics_result = LYRICS_IO;
+            metadata->fs_error = (uint32_t)result;
+        }
         return;
     }
     if (f_size(&file) > LYRICS_MAX_BYTES) {
@@ -314,6 +372,7 @@ void metadata_load(const char *path, TrackMetadata *metadata)
     }
     result = f_close(&file);
     if (result != FR_OK) {
+        track_note_fs_error((uint32_t)result);
         metadata->lyrics_result = LYRICS_IO;
         metadata->fs_error = (uint32_t)result;
     }
