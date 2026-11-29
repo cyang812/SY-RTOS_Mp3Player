@@ -63,8 +63,8 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 
 ## Dependencies
 
-The Git links pin SY-RTOS (`feat/stack-watermarks`) at
-`87713c210b24d5184b739120dd4f4256390c627a` and STM32CubeF7 v1.17.4 at
+The Git links pin SY-RTOS (`main`) at
+`18c438b00810628ab39be9a121c411a6d5e16328` and STM32CubeF7 v1.17.4 at
 `e5939c26775f313f376b68c80c2a212a795a2993`. From this checkout:
 
 ```powershell
