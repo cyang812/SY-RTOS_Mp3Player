@@ -385,4 +385,3 @@ After Tasks 1–5 pass all host (`Debug` / `Release`) and IAR `Debug` verificati
 1. Flash `iar\Debug\Exe\SY-RTOS-MP3Player.out` and capture ST-LINK VCP (`115200 8N1`). Verify clean `[boot]`, `[mp3]`, `[fault]`, `[ui]`, and `[stack]` lines with `underrun=0` and responsive touch UI during UART output and cover art decoding.
 2. Run a 10-minute `44.1 kHz` / `48 kHz` capture with cover/lyric track switches and validate with `python .\tools\phase2_check.py run <capture.log> --rate 44100 --seconds 600` and `python .\tools\phase2_check.py stack-layout .\iar\Debug\List\SY-RTOS-MP3Player.map --msp <boot_msp>` (`>= 25%` untouched headroom across all 5 stacks + `MSP`).
 3. Remove and reinsert the microSD card while stopped (or after an induced read error) and press **Rescan** on the LCD to confirm clean recovery to `LIBRARY_READY`.
-

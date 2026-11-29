@@ -1,9 +1,9 @@
 # SY-RTOS MP3 Player — Phase 1 Improvements & Phase 2 Feature Roadmap
 
-Date: 2026-11-28  
-Status: Draft pending user approval  
-Target branch (Phase 1): `feat/phase1-improvements` (branched from `main` at `7d9dbd7`)  
-Target platform: STM32F746G-DISCO (`STM32F746NGH6`, IAR Arm 9.32.1, `FPU = None`, zero C heap)
+- Date: 2026-11-28
+- Status: Approved & implemented
+- Target branch (Phase 1): `feat/phase1-improvements` (branched from `main` at `7d9dbd7`)
+- Target platform: STM32F746G-DISCO (`STM32F746NGH6`, IAR Arm 9.32.1, `FPU = None`, zero C heap)
 
 ---
 
@@ -190,4 +190,3 @@ Each Phase 2 feature will be planned and implemented sequentially in follow-up b
    - Boot banner + `[mp3]`, `[fault]`, `[ui]`, and `[stack]` UART lines print cleanly at 115200 baud with `underrun=0` and smooth LVGL touch/UI responsiveness during UART output and cover decoding.
    - All 5 stacks + `MSP` report `>= 25%` untouched headroom during 10-minute 44.1/48 kHz playback and cover/lyric switching.
    - Removing/reinserting the microSD card and pressing **Rescan** recovers cleanly into `LIBRARY_READY`.
-

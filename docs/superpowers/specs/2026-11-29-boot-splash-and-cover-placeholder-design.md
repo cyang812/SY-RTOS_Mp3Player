@@ -1,8 +1,8 @@
 # Boot Splash Animation & Default Album Placeholder Design
 
-**Date:** 2026-11-29  
-**Branch:** `feat/phase1-improvements`  
-**Target:** STM32F746G-DISCO (`480×272` RGB565 LTDC, `SY-RTOS`, LVGL 9, `FPU = None`, zero C heap)
+- **Date:** 2026-11-29
+- **Branch:** `feat/phase1-improvements`
+- **Target:** STM32F746G-DISCO (`480×272` RGB565 LTDC, `SY-RTOS`, LVGL 9, `FPU = None`, zero C heap)
 
 ## 1. Intent & Why
 
