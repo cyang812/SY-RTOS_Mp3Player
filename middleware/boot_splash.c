@@ -203,10 +203,7 @@ static void render_vinyl_strided(uint16_t *pixels, uint32_t size, uint32_t strid
                     }
                     blend_rgb(&r, &g, &b, cr, cg, cb, outer_cov);
                 }
-            } else {
-                r = 16U;
-                g = 27U;
-                b = 39U;
+            } else if (stride > size) {
                 backdrop_rgb_at(dx_q4 / 16, dy_q4 / 16, &r, &g, &b);
             }
 

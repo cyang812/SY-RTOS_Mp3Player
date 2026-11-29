@@ -9,6 +9,7 @@
 #include "console.h"
 #include "player.h"
 #include "player_ui.h"
+#include "boot_splash.h"
 #include "display.h"
 #include "ui_artwork.h"
 #include "cover_fixture.h"
@@ -279,34 +280,50 @@ static void volume_release_check(bool lift)
     lift_release = false;
 }
 
-static void cover_render_check(bool red_fixture)
+static lv_obj_t *now_cover_image(void)
 {
     lv_obj_t *status = label(lv_screen_active(), "Playing");
     lv_obj_t *view;
-    lv_obj_t *image = NULL;
-    const lv_image_dsc_t *source;
-    lv_area_t area;
-    PlayerUiDiagnostics snapshot;
     uint32_t index;
-    uint32_t longest;
-    int32_t scale;
+    if (status == NULL) {
+        status = label(lv_screen_active(), "Opening");
+    }
     assert(status != NULL);
     view = lv_obj_get_parent(status);
     for (index = 0; index < lv_obj_get_child_count(view); ++index) {
         lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
         if (lv_obj_check_type(child, &lv_image_class)) {
-            image = child;
-            break;
+            return child;
         }
     }
+    return NULL;
+}
+
+static void assert_no_cover_status_labels(void)
+{
+    assert(label(lv_screen_active(), "No artwork") == NULL);
+    assert(label(lv_screen_active(), "Loading...") == NULL);
+    assert(label(lv_screen_active(), "Cover limited") == NULL);
+    assert(label(lv_screen_active(), "Cover error") == NULL);
+}
+
+static void cover_render_check(bool red_fixture)
+{
+    lv_obj_t *image = now_cover_image();
+    const lv_image_dsc_t *source;
+    lv_area_t area;
+    PlayerUiDiagnostics snapshot;
+    uint32_t longest;
+    int32_t scale;
+    assert_no_cover_status_labels();
     assert(image != NULL && lv_obj_is_visible(image));
     source = lv_image_get_src(image);
     assert(source != NULL && source->header.w != 0 && source->header.h != 0);
     longest = source->header.w > source->header.h ? source->header.w : source->header.h;
     scale = lv_image_get_scale_x(image);
     assert(scale > 0 && longest <= 512U);
-    assert(longest * (uint32_t)scale <= 96U * LV_SCALE_NONE);
-    assert(longest * (uint32_t)scale > 94U * LV_SCALE_NONE);
+    assert(longest * (uint32_t)scale <= BOOT_SPLASH_COVER_SIZE * LV_SCALE_NONE);
+    assert(longest * (uint32_t)scale > (BOOT_SPLASH_COVER_SIZE - 3U) * LV_SCALE_NONE);
     player_ui_get_diagnostics(&snapshot);
     assert(snapshot.image_error == 0);
     if (red_fixture) {
@@ -361,6 +378,7 @@ int main(int argc, char **argv)
         assert(font != NULL && fread(font, 1, font_bytes, file) == font_bytes && fclose(file) == 0);
     }
     player.volume = 40;
+    library.status = LIBRARY_SCANNING;
     assert(player_ui_init(font, font_bytes));
     {
         lv_draw_buf_t *image;
@@ -489,9 +507,23 @@ int main(int argc, char **argv)
     metadata.lyrics.lines[1].offset = 13;
     strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "Hello \xE4\xB8\xAD\xE6\x96\x87");
     strcpy_s(metadata.lyrics.text + 13, sizeof metadata.lyrics.text - 13, "Next line");
-    advance(4);
-    assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
-    advance(40);
+    {
+        uint32_t flushes_before;
+        advance(2);
+        flushes_before = flush_count;
+        advance(2);
+        assert(flush_count > flushes_before);
+        assert(label(lv_screen_active(), "SY-RTOS") != NULL);
+        assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") != NULL);
+        /* Boot splash holds past 1200 ms while library is still scanning. */
+        advance(24);
+        assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") != NULL);
+        library.status = LIBRARY_READY;
+        advance(4);
+        assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") == NULL);
+        assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
+    }
+    advance(16);
     {
         uint32_t previous_flushes = flush_count;
         advance(10);
@@ -502,6 +534,24 @@ int main(int argc, char **argv)
     advance(3);
     cover_render_check(argc < 4);
     if (argc == 4) write_bmp(argv[2]);
+    {
+        /* Switching from scaled real cover to a no-artwork track restores 1:1 104x104 vinyl placeholder. */
+        MetadataResult saved_result = metadata.picture_result;
+        lv_obj_t *image;
+        const lv_image_dsc_t *src;
+        metadata.picture_result = METADATA_NONE;
+        click("Next");
+        image = now_cover_image();
+        assert(image != NULL);
+        src = lv_image_get_src(image);
+        assert(src != NULL && src->header.w == BOOT_SPLASH_COVER_SIZE &&
+               src->header.h == BOOT_SPLASH_COVER_SIZE);
+        assert(lv_image_get_scale_x(image) == LV_SCALE_NONE);
+        assert_no_cover_status_labels();
+        metadata.picture_result = saved_result;
+        click("Previous");
+        advance(3);
+    }
     volume_release_check(false);
     volume_release_check(true);
     player.consumed_frames = 44100;
@@ -522,6 +572,14 @@ int main(int argc, char **argv)
         simulate_pending_switch = true;
         click("Next");
         assert(strcmp(selected_path, paths[1]) == 0 && label(lv_screen_active(), "another.mp3") != NULL);
+        {
+            /* While opening / awaiting cover decode, 104x104 vinyl placeholder is bound with no status text. */
+            lv_obj_t *image = now_cover_image();
+            const lv_image_dsc_t *src = image != NULL ? lv_image_get_src(image) : NULL;
+            assert(src != NULL && src->header.w == BOOT_SPLASH_COVER_SIZE &&
+                   lv_image_get_scale_x(image) == LV_SCALE_NONE);
+            assert_no_cover_status_labels();
+        }
         click("Next");
         assert(strcmp(selected_path, paths[2]) == 0 && label(lv_screen_active(), "z.mp3") != NULL);
         player_ui_get_diagnostics(&diagnostics);
