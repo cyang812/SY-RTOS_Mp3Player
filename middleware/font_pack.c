@@ -14,14 +14,18 @@ static uint32_t read32(const uint8_t *data)
 
 static uint32_t checksum(const uint8_t *data, uint32_t bytes)
 {
+    static const uint32_t crc_nibble[16] = {
+        UINT32_C(0x00000000), UINT32_C(0x1DB71064), UINT32_C(0x3B6E20C8), UINT32_C(0x26D930AC),
+        UINT32_C(0x76DC4190), UINT32_C(0x6B6B51F4), UINT32_C(0x4DB26158), UINT32_C(0x5005713C),
+        UINT32_C(0xEDB88320), UINT32_C(0xF00F9344), UINT32_C(0xD6D6A3E8), UINT32_C(0xCB61B38C),
+        UINT32_C(0x9B64C2B0), UINT32_C(0x86D3D2D4), UINT32_C(0xA00AE278), UINT32_C(0xBDBDF21C)
+    };
     uint32_t value = UINT32_MAX;
     uint32_t index;
     for (index = 0; index < bytes; ++index) {
-        unsigned int bit;
-        value ^= data[index];
-        for (bit = 0; bit < 8; ++bit) {
-            value = (value >> 1) ^ ((value & 1U) != 0 ? UINT32_C(0xEDB88320) : 0U);
-        }
+        uint8_t byte = data[index];
+        value = (value >> 4U) ^ crc_nibble[(value ^ byte) & 0x0FU];
+        value = (value >> 4U) ^ crc_nibble[(value ^ (byte >> 4U)) & 0x0FU];
     }
     return value ^ UINT32_MAX;
 }

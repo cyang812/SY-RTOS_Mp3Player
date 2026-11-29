@@ -1,6 +1,7 @@
 #include "display.h"
 #include <assert.h>
 #include <string.h>
+#include "boot_splash.h"
 #include "control_bus.h"
 #include "stm32f7xx_hal.h"
 #include "stm32746g_discovery_sdram.h"
@@ -226,7 +227,7 @@ bool display_init(void)
     if (result != HAL_OK) {
         return failed(2, result);
     }
-    memset((void *)0xC0000000U, 0, DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t));
+    boot_splash_render_screen((uint16_t *)0xC0000000U, DISPLAY_WIDTH, DISPLAY_HEIGHT);
     layer.WindowX1 = DISPLAY_WIDTH;
     layer.WindowY1 = DISPLAY_HEIGHT;
     layer.PixelFormat = LTDC_PIXEL_FORMAT_RGB565;

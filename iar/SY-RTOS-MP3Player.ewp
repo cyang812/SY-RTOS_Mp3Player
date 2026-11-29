@@ -227,7 +227,36 @@
     <file><name>$PROJ_DIR$\..\middleware\library.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\lyrics.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\track_metadata.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\font_pack.c</name></file>
+    <file>
+      <name>$PROJ_DIR$\..\middleware\boot_splash.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
+    <file>
+      <name>$PROJ_DIR$\..\middleware\font_pack.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
     <file><name>$PROJ_DIR$\..\bsp\control_bus.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\display.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\display_touch.c</name></file>

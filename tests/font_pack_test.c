@@ -25,6 +25,34 @@ int main(int argc, char **argv)
     memcpy(invalid, fixture, sizeof invalid);
     invalid[56] ^= 1;
     assert(font_pack_open(invalid, sizeof invalid, &font) == FONT_PACK_CHECKSUM);
+    {
+        static const size_t bit_flip_offsets[] = {32U, 45U, 57U};
+        size_t idx;
+        for (idx = 0U; idx < sizeof bit_flip_offsets / sizeof bit_flip_offsets[0]; ++idx) {
+            memcpy(invalid, fixture, sizeof invalid);
+            invalid[bit_flip_offsets[idx]] ^= 0x80U;
+            assert(font_pack_open(invalid, sizeof invalid, &font) == FONT_PACK_CHECKSUM);
+        }
+    }
+    {
+        /* Odd-length payload (width=1, height=1 -> 1 bitmap byte, total 57 bytes) verifies nibble CRC tail. */
+        uint8_t odd_fixture[57];
+        memcpy(odd_fixture, fixture, sizeof odd_fixture);
+        odd_fixture[8] = 57U;
+        odd_fixture[20] = 1U;
+        odd_fixture[22] = 1U;
+        odd_fixture[40] = 1U;
+        odd_fixture[46] = 1U;
+        odd_fixture[48] = 1U;
+        odd_fixture[56] = 0x80U;
+        odd_fixture[12] = 0x2AU;
+        odd_fixture[13] = 0x83U;
+        odd_fixture[14] = 0xE2U;
+        odd_fixture[15] = 0x6CU;
+        assert(font_pack_open(odd_fixture, sizeof odd_fixture, &font) == FONT_PACK_OK);
+        odd_fixture[56] ^= 0x01U;
+        assert(font_pack_open(odd_fixture, sizeof odd_fixture, &font) == FONT_PACK_CHECKSUM);
+    }
     memcpy(invalid, fixture, sizeof invalid);
     memset(invalid + 36, 0xFF, 4);
     invalid[12] = 0x55; invalid[13] = 0xB0; invalid[14] = 0xAC; invalid[15] = 0x33;

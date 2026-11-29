@@ -5,6 +5,7 @@
 #include <string.h>
 #include <windows.h>
 #include "control_bus.h"
+#include "boot_splash.h"
 #include "display.h"
 #include "stm32f7xx_hal.h"
 #include "stm32746g_discovery_qspi.h"
@@ -43,6 +44,7 @@ static uint32_t identity_reads;
 static uint32_t polling_writes;
 static uint8_t touch_identity = 0x51U;
 static bool first_identity_unstable;
+static bool splash_present_before_backlight;
 
 static const MPU_Region_InitTypeDef *region_at(uint32_t address)
 {
@@ -229,7 +231,12 @@ void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pins, GPIO_PinState state)
 {
     assert(pins != 0U && state == GPIO_PIN_SET);
     if (port == GPIOI && pins == GPIO_PIN_12) {
+        const uint16_t *fb = (const uint16_t *)0xC0000000U;
         touch_ready_at = ticks + touch_startup_ms;
+        splash_present_before_backlight =
+            fb[0] != 0U &&
+            fb[86U * DISPLAY_WIDTH + 248U] != fb[0] &&
+            fb[206U * DISPLAY_WIDTH + 240U] != fb[0];
     }
 }
 
@@ -308,6 +315,8 @@ static void reset_external_controller(void)
     polling_writes = 0;
     touch_identity = 0x51U;
     first_identity_unstable = false;
+    splash_present_before_backlight = false;
+    memset((void *)0xC0000000U, 0, DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t));
     test_fmc_bank1.BTCR[0] = 0x000030DBU;
     seed_early_board_mpu();
 }
@@ -403,7 +412,20 @@ int main(void)
     DisplayDiagnostics diagnostics;
     assert(framebuffer == (void *)0xC0000000U);
     reset_external_controller();
-    assert(display_init() && !external_bus_stalled);
+    assert(display_init() && !external_bus_stalled && splash_present_before_backlight);
+    {
+        uint16_t card[BOOT_SPLASH_COVER_SIZE * BOOT_SPLASH_COVER_SIZE];
+        uint16_t spin0[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
+        uint16_t spin90[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
+        boot_splash_render_vinyl(card, BOOT_SPLASH_COVER_SIZE, 45U, true);
+        /* Outer corner matches #101B27 (0x10C4), center label ring is cyan-teal, spindle hole is #101B27. */
+        assert(card[0] == 0x10C4U);
+        assert(card[52U * BOOT_SPLASH_COVER_SIZE + 52U] == 0x10C4U);
+        assert(card[52U * BOOT_SPLASH_COVER_SIZE + 60U] != 0x10C4U);
+        boot_splash_render_vinyl(spin0, BOOT_SPLASH_VINYL_SIZE, 0U, false);
+        boot_splash_render_vinyl(spin90, BOOT_SPLASH_VINYL_SIZE, 90U, false);
+        assert(memcmp(spin0, spin90, sizeof spin0) != 0);
+    }
     check_running_display();
     assert_sdram_and_framebuffer_regions();
     assert_qspi_region();
@@ -456,7 +478,9 @@ int main(void)
 
     reset_external_controller();
     sdram_result = HAL_TIMEOUT;
-    assert(!display_init());
+    memset((void *)0xC0000000U, 0x5AU, 64U);
+    assert(!display_init() && !splash_present_before_backlight);
+    assert(((const uint8_t *)0xC0000000U)[0] == 0x5AU);
     display_get_diagnostics(&diagnostics);
     assert(diagnostics.stage == 1U && diagnostics.hal_status == HAL_TIMEOUT);
     assert(!normal_read(0xC0000000U));
