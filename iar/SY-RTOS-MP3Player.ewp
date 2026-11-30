@@ -225,6 +225,7 @@
     <file><name>$PROJ_DIR$\..\middleware\text_encoding.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\filesystem_path.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\library.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\playlist.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\lyrics.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\track_metadata.c</name></file>
     <file>

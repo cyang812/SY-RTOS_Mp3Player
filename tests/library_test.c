@@ -108,6 +108,29 @@ FRESULT f_closedir(DIR *directory)
     return fail_close ? FR_DISK_ERR : FR_OK;
 }
 
+FRESULT f_open(FIL *file, const TCHAR *path, BYTE mode)
+{
+    (void)file;
+    (void)path;
+    (void)mode;
+    return FR_NO_FILE;
+}
+
+FRESULT f_read(FIL *file, void *destination, UINT requested, UINT *actual)
+{
+    (void)file;
+    (void)destination;
+    (void)requested;
+    *actual = 0;
+    return FR_OK;
+}
+
+FRESULT f_close(FIL *file)
+{
+    (void)file;
+    return FR_OK;
+}
+
 int main(void)
 {
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_READY);
