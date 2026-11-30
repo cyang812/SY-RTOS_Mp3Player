@@ -8,11 +8,27 @@
 #include "stm32746g_discovery_qspi.h"
 #include "rk043fn48h.h"
 
+#define DISPLAY_BKPSRAM_BYTES         4096U
+#define DISPLAY_QSPI_PAGE_BYTES       256U
+#define DISPLAY_QSPI_CMD_TIMEOUT_MS   100U
+#define DISPLAY_QSPI_PROG_TIMEOUT_MS  100U
+#define DISPLAY_QSPI_ERASE_TIMEOUT_MS 800U
+
+#define JEDEC_CMD_WRITE_ENABLE        0x06U
+#define JEDEC_CMD_PAGE_PROGRAM        0x02U
+#define JEDEC_CMD_READ_DATA           0x03U
+#define JEDEC_CMD_READ_STATUS_REG     0x05U
+#define JEDEC_CMD_SUBSECTOR_ERASE_4K  0x20U
+#define JEDEC_SR_WIP                  0x01U
+
+extern QSPI_HandleTypeDef QSPIHandle;
+
 static LTDC_HandleTypeDef lcd;
 static SDRAM_HandleTypeDef sdram;
 static volatile DisplayDiagnostics diagnostics;
 static bool ready;
 static bool font_mapped;
+static bool bkpsram_ready;
 
 static void lcd_pins(void)
 {
@@ -184,6 +200,7 @@ bool display_init(void)
     uint32_t attempt;
     ready = false;
     font_mapped = false;
+    bkpsram_ready = false;
     diagnostics.touch_identity = 0;
     memory_policy();
     if (!control_bus_init()) {
@@ -258,6 +275,10 @@ bool display_init(void)
         !control_bus_write(0x70U, 0xA4U, CONTROL_BUS_REG8, &polling, 1)) {
         return failed(3, HAL_ERROR);
     }
+    __HAL_RCC_PWR_CLK_ENABLE();
+    HAL_PWR_EnableBkUpAccess();
+    __HAL_RCC_BKPSRAM_CLK_ENABLE();
+    bkpsram_ready = true;
     diagnostics.qspi_error = BSP_QSPI_Init();
     if (diagnostics.qspi_error == QSPI_OK) {
         diagnostics.qspi_error = BSP_QSPI_EnableMemoryMappedMode();
@@ -331,6 +352,226 @@ const uint8_t *display_font_memory(size_t *capacity)
     assert(capacity != NULL);
     *capacity = font_mapped ? 0x1000000U : 0U;
     return font_mapped ? (const uint8_t *)0x90000000U : NULL;
+}
+
+static bool bkpsram_span_valid(uint32_t offset_bytes, const void *words, size_t word_count)
+{
+    return bkpsram_ready &&
+           words != NULL &&
+           word_count != 0U &&
+           ((uintptr_t)words & 3U) == 0U &&
+           (offset_bytes & 3U) == 0U &&
+           offset_bytes <= DISPLAY_BKPSRAM_BYTES &&
+           word_count <= (size_t)((DISPLAY_BKPSRAM_BYTES - offset_bytes) / sizeof(uint32_t));
+}
+
+bool display_bkpsram_read_words(uint32_t offset_bytes, uint32_t *words, size_t word_count)
+{
+    const volatile uint32_t *src;
+    size_t i;
+    if (!bkpsram_span_valid(offset_bytes, words, word_count)) {
+        return false;
+    }
+    src = (const volatile uint32_t *)BKPSRAM_BASE + (offset_bytes / sizeof(uint32_t));
+    for (i = 0U; i < word_count; ++i) {
+        words[i] = src[i];
+    }
+    return true;
+}
+
+bool display_bkpsram_write_words(uint32_t offset_bytes, const uint32_t *words, size_t word_count)
+{
+    volatile uint32_t *dst;
+    size_t i;
+    if (!bkpsram_span_valid(offset_bytes, words, word_count)) {
+        return false;
+    }
+    dst = (volatile uint32_t *)BKPSRAM_BASE + (offset_bytes / sizeof(uint32_t));
+    for (i = 0U; i < word_count; ++i) {
+        dst[i] = words[i];
+    }
+    __DSB();
+    return true;
+}
+
+static bool qspi_journal_span_valid(uint32_t offset, size_t bytes)
+{
+    uint32_t journal_end = DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES;
+    return bytes != 0U &&
+           offset >= DISPLAY_QSPI_JOURNAL_BASE &&
+           offset < journal_end &&
+           bytes <= (size_t)(journal_end - offset);
+}
+
+static void init_jedec_cmd(QSPI_CommandTypeDef *cmd, uint32_t instruction)
+{
+    memset(cmd, 0, sizeof *cmd);
+    cmd->InstructionMode = QSPI_INSTRUCTION_1_LINE;
+    cmd->Instruction = instruction;
+    cmd->AddressMode = QSPI_ADDRESS_NONE;
+    cmd->AlternateByteMode = QSPI_ALTERNATE_BYTES_NONE;
+    cmd->DataMode = QSPI_DATA_NONE;
+    cmd->DummyCycles = 0U;
+    cmd->DdrMode = QSPI_DDR_MODE_DISABLE;
+    cmd->DdrHoldHalfCycle = QSPI_DDR_HHC_ANALOG_DELAY;
+    cmd->SIOOMode = QSPI_SIOO_INST_EVERY_CMD;
+}
+
+static void leave_qspi_indirect(void)
+{
+    if (QSPIHandle.Instance != NULL && QSPIHandle.State != HAL_QSPI_STATE_READY) {
+        (void)HAL_QSPI_Abort(&QSPIHandle);
+        CLEAR_BIT(QSPIHandle.Instance->CCR, QUADSPI_CCR_FMODE);
+        QSPIHandle.State = HAL_QSPI_STATE_READY;
+        QSPIHandle.Lock = HAL_UNLOCKED;
+    }
+    if (BSP_QSPI_EnableMemoryMappedMode() == QSPI_OK) {
+        allow_memory(MPU_REGION_NUMBER6, 0x90000000U, MPU_REGION_SIZE_16MB,
+                     MPU_REGION_PRIV_RO_URO, MPU_TEX_LEVEL0,
+                     MPU_ACCESS_CACHEABLE, MPU_ACCESS_NOT_BUFFERABLE,
+                     MPU_ACCESS_NOT_SHAREABLE);
+        font_mapped = true;
+    } else {
+        font_mapped = false;
+    }
+}
+
+static bool enter_qspi_indirect(void)
+{
+    MPU_Region_InitTypeDef region = {0};
+    if (!ready || diagnostics.qspi_error != QSPI_OK || QSPIHandle.Instance == NULL) {
+        return false;
+    }
+    font_mapped = false;
+    region.Number = MPU_REGION_NUMBER6;
+    region.Size = MPU_REGION_SIZE_16MB;
+    region.Enable = MPU_REGION_DISABLE;
+    __DSB();
+    HAL_MPU_ConfigRegion(&region);
+    __DSB();
+    __ISB();
+    if (HAL_QSPI_Abort(&QSPIHandle) != HAL_OK) {
+        leave_qspi_indirect();
+        return false;
+    }
+    CLEAR_BIT(QSPIHandle.Instance->CCR, QUADSPI_CCR_FMODE);
+    QSPIHandle.State = HAL_QSPI_STATE_READY;
+    return true;
+}
+
+static bool qspi_write_enable(void)
+{
+    QSPI_CommandTypeDef cmd;
+    init_jedec_cmd(&cmd, JEDEC_CMD_WRITE_ENABLE);
+    return HAL_QSPI_Command(&QSPIHandle, &cmd, DISPLAY_QSPI_CMD_TIMEOUT_MS) == HAL_OK;
+}
+
+static bool qspi_wait_wip_clear(uint32_t timeout_ms)
+{
+    uint32_t start = HAL_GetTick();
+    for (;;) {
+        QSPI_CommandTypeDef cmd;
+        uint8_t status = JEDEC_SR_WIP;
+        bool expired = (uint32_t)(HAL_GetTick() - start) >= timeout_ms;
+        init_jedec_cmd(&cmd, JEDEC_CMD_READ_STATUS_REG);
+        cmd.DataMode = QSPI_DATA_1_LINE;
+        cmd.NbData = 1U;
+        if (HAL_QSPI_Command(&QSPIHandle, &cmd, DISPLAY_QSPI_CMD_TIMEOUT_MS) != HAL_OK ||
+            HAL_QSPI_Receive(&QSPIHandle, &status, DISPLAY_QSPI_CMD_TIMEOUT_MS) != HAL_OK) {
+            return false;
+        }
+        if ((status & JEDEC_SR_WIP) == 0U) {
+            return true;
+        }
+        if (expired) {
+            return false;
+        }
+    }
+}
+
+bool display_qspi_read(uint32_t offset, uint8_t *data, size_t bytes)
+{
+    QSPI_CommandTypeDef cmd;
+    bool ok;
+    if (data == NULL || !qspi_journal_span_valid(offset, bytes)) {
+        return false;
+    }
+    if (!enter_qspi_indirect()) {
+        return false;
+    }
+    init_jedec_cmd(&cmd, JEDEC_CMD_READ_DATA);
+    cmd.AddressMode = QSPI_ADDRESS_1_LINE;
+    cmd.AddressSize = QSPI_ADDRESS_24_BITS;
+    cmd.Address = offset;
+    cmd.DataMode = QSPI_DATA_1_LINE;
+    cmd.NbData = (uint32_t)bytes;
+    ok = HAL_QSPI_Command(&QSPIHandle, &cmd, DISPLAY_QSPI_CMD_TIMEOUT_MS) == HAL_OK &&
+         HAL_QSPI_Receive(&QSPIHandle, data, DISPLAY_QSPI_CMD_TIMEOUT_MS) == HAL_OK;
+    leave_qspi_indirect();
+    return ok;
+}
+
+bool display_qspi_erase_4k(uint32_t offset)
+{
+    QSPI_CommandTypeDef cmd;
+    bool ok = false;
+    if ((offset & 0xFFFU) != 0U || !qspi_journal_span_valid(offset, 4096U)) {
+        return false;
+    }
+    if (!enter_qspi_indirect()) {
+        return false;
+    }
+    if (qspi_write_enable()) {
+        init_jedec_cmd(&cmd, JEDEC_CMD_SUBSECTOR_ERASE_4K);
+        cmd.AddressMode = QSPI_ADDRESS_1_LINE;
+        cmd.AddressSize = QSPI_ADDRESS_24_BITS;
+        cmd.Address = offset;
+        if (HAL_QSPI_Command(&QSPIHandle, &cmd, DISPLAY_QSPI_CMD_TIMEOUT_MS) == HAL_OK) {
+            ok = qspi_wait_wip_clear(DISPLAY_QSPI_ERASE_TIMEOUT_MS);
+        }
+    }
+    leave_qspi_indirect();
+    return ok;
+}
+
+bool display_qspi_write(uint32_t offset, const uint8_t *data, size_t bytes)
+{
+    uint32_t addr = offset;
+    const uint8_t *cursor = data;
+    size_t remaining = bytes;
+    bool ok = true;
+    if (data == NULL || !qspi_journal_span_valid(offset, bytes)) {
+        return false;
+    }
+    if (!enter_qspi_indirect()) {
+        return false;
+    }
+    while (remaining > 0U) {
+        QSPI_CommandTypeDef cmd;
+        uint32_t page_rem = DISPLAY_QSPI_PAGE_BYTES - (addr & (DISPLAY_QSPI_PAGE_BYTES - 1U));
+        uint32_t chunk = remaining < (size_t)page_rem ? (uint32_t)remaining : page_rem;
+        if (!qspi_write_enable()) {
+            ok = false;
+            break;
+        }
+        init_jedec_cmd(&cmd, JEDEC_CMD_PAGE_PROGRAM);
+        cmd.AddressMode = QSPI_ADDRESS_1_LINE;
+        cmd.AddressSize = QSPI_ADDRESS_24_BITS;
+        cmd.Address = addr;
+        cmd.DataMode = QSPI_DATA_1_LINE;
+        cmd.NbData = chunk;
+        if (HAL_QSPI_Command(&QSPIHandle, &cmd, DISPLAY_QSPI_CMD_TIMEOUT_MS) != HAL_OK ||
+            HAL_QSPI_Transmit(&QSPIHandle, (uint8_t *)(uintptr_t)cursor, DISPLAY_QSPI_CMD_TIMEOUT_MS) != HAL_OK ||
+            !qspi_wait_wip_clear(DISPLAY_QSPI_PROG_TIMEOUT_MS)) {
+            ok = false;
+            break;
+        }
+        addr += chunk;
+        cursor += chunk;
+        remaining -= chunk;
+    }
+    leave_qspi_indirect();
+    return ok;
 }
 
 void display_get_diagnostics(DisplayDiagnostics *snapshot)
