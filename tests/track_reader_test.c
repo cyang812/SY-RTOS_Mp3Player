@@ -482,6 +482,264 @@ static void unseekable_and_closed_streams_fail_safely(void)
     assert(track_close() == TRACK_OK);
 }
 
+static void write_le16(uint8_t *dst, uint16_t value)
+{
+    dst[0] = (uint8_t)(value & 0xFFU);
+    dst[1] = (uint8_t)(value >> 8);
+}
+
+static void write_le32(uint8_t *dst, uint32_t value)
+{
+    dst[0] = (uint8_t)(value & 0xFFU);
+    dst[1] = (uint8_t)((value >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((value >> 16) & 0xFFU);
+    dst[3] = (uint8_t)((value >> 24) & 0xFFU);
+}
+
+static void riff_wave_pcm_extensible_padding_eof_clamp_and_seek(void)
+{
+    static uint8_t wav[40000];
+    static uint8_t chunk[2048];
+    static const uint8_t pcm_guid[16] = {
+        0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x10U, 0x00U,
+        0x80U, 0x00U, 0x00U, 0xAAU, 0x00U, 0x38U, 0x9BU, 0x71U
+    };
+    const uint8_t frame_marker[] = {0x34U, 0x12U, 0x78U, 0x56U};
+    uint8_t probe[4];
+    size_t pos;
+    size_t data_offset;
+    size_t total_read;
+    size_t count = 0U;
+    uint32_t landed = 0U;
+    TrackStreamInfo info;
+
+    /* 1. WAVE_FORMAT_PCM (22050 Hz stereo 16-bit -> 44100 Hz DAC), JUNK + odd LIST before data,
+     *    trailing LIST + ID3 after data (Review Focus #1 & #2). */
+    memset(wav, 0xEE, sizeof wav);
+    memcpy(wav, "RIFF", 4U);
+    memcpy(wav + 8U, "WAVE", 4U);
+    pos = 12U;
+
+    /* JUNK chunk (6 bytes) */
+    memcpy(wav + pos, "JUNK", 4U);
+    write_le32(wav + pos + 4U, 6U);
+    memset(wav + pos + 8U, 0, 6U);
+    pos += 8U + 6U;
+
+    /* fmt chunk (16 bytes: PCM, stereo, 22050 Hz, block_align=4, 16-bit) */
+    memcpy(wav + pos, "fmt ", 4U);
+    write_le32(wav + pos + 4U, 16U);
+    write_le16(wav + pos + 8U, 1U);
+    write_le16(wav + pos + 10U, 2U);
+    write_le32(wav + pos + 12U, 22050U);
+    write_le32(wav + pos + 16U, 22050U * 4U);
+    write_le16(wav + pos + 20U, 4U);
+    write_le16(wav + pos + 22U, 16U);
+    pos += 8U + 16U;
+
+    /* Odd-sized LIST chunk (13 bytes + 1 word-alignment pad byte) before data */
+    memcpy(wav + pos, "LIST", 4U);
+    write_le32(wav + pos + 4U, 13U);
+    memcpy(wav + pos + 8U, "INFOINAM\x01\x00\x00\x00X", 13U);
+    wav[pos + 8U + 13U] = 0U; /* pad byte */
+    pos += 8U + 13U + 1U;
+
+    /* data chunk: 8820 stereo frames = 35280 bytes = 400 ms */
+    memcpy(wav + pos, "data", 4U);
+    write_le32(wav + pos + 4U, 35280U);
+    data_offset = pos + 8U;
+    memset(wav + data_offset, 0x11, 35280U);
+    /* Frame for 133 ms: (133 * 22050) / 1000 = 2932 -> byte offset 2932 * 4 = 11728 */
+    memcpy(wav + data_offset + 2932U * 4U, frame_marker, sizeof frame_marker);
+    pos = data_offset + 35280U;
+
+    /* Trailing LIST + ID3 metadata chunks filled with 0xAA/0xBB (must NEVER be read as PCM!) */
+    memcpy(wav + pos, "LIST", 4U);
+    write_le32(wav + pos + 4U, 24U);
+    memset(wav + pos + 8U, 0xAA, 24U);
+    pos += 8U + 24U;
+    memcpy(wav + pos, "ID3 ", 4U);
+    write_le32(wav + pos + 4U, 40U);
+    memset(wav + pos + 8U, 0xBB, 40U);
+    pos += 8U + 40U;
+    write_le32(wav + 4U, (uint32_t)(pos - 8U));
+
+    fixture(wav, pos);
+    assert(track_open("clip.wav") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_WAV);
+    assert(info.sample_rate == 44100U && info.source_sample_rate == 22050U);
+    assert(info.channels == 2U && info.bits_per_sample == 16U && info.block_align == 4U);
+    assert(info.bitrate_bps == 22050U * 2U * 16U);
+    assert(info.duration_ms == 400U && info.seekable);
+
+    /* Review Focus #1: track_read clamps strictly to data chunk end */
+    total_read = 0U;
+    while (track_read(chunk, sizeof chunk, &count) == TRACK_OK) {
+        size_t k;
+        assert(count > 0U);
+        for (k = 0U; k < count; ++k) {
+            assert(chunk[k] != 0xAAU && chunk[k] != 0xBBU);
+        }
+        total_read += count;
+    }
+    assert(total_read == 35280U);
+    assert(track_read(chunk, sizeof chunk, &count) == TRACK_EOF && count == 0U);
+
+    /* Review Focus #2: track_seek_ms snaps to exact block_align boundary */
+    assert(track_seek_ms(133U, &landed) == TRACK_OK);
+    assert(landed == (uint32_t)((2932ULL * 1000ULL) / 22050ULL));
+    assert(track_read(probe, sizeof probe, &count) == TRACK_OK);
+    assert(count == 4U && memcmp(probe, frame_marker, 4U) == 0);
+
+    assert(track_seek_ms(9999U, &landed) == TRACK_OK);
+    assert(landed == 400U);
+    assert(track_read(probe, sizeof probe, &count) == TRACK_EOF && count == 0U);
+    assert(track_close() == TRACK_OK);
+
+    /* 2. WAVE_FORMAT_EXTENSIBLE (0xFFFE, 40-byte fmt, 16000 Hz mono -> 32000 Hz DAC) + unaligned tail byte */
+    memset(wav, 0, 8192U);
+    memcpy(wav, "RIFF", 4U);
+    memcpy(wav + 8U, "WAVE", 4U);
+    pos = 12U;
+    memcpy(wav + pos, "fmt ", 4U);
+    write_le32(wav + pos + 4U, 40U);
+    write_le16(wav + pos + 8U, 0xFFFEU);
+    write_le16(wav + pos + 10U, 1U);
+    write_le32(wav + pos + 12U, 16000U);
+    write_le32(wav + pos + 16U, 32000U);
+    write_le16(wav + pos + 20U, 2U);
+    write_le16(wav + pos + 22U, 16U);
+    write_le16(wav + pos + 24U, 22U);
+    write_le16(wav + pos + 26U, 16U);
+    write_le32(wav + pos + 28U, 4U);
+    memcpy(wav + pos + 32U, pcm_guid, 16U);
+    pos += 8U + 40U;
+    memcpy(wav + pos, "data", 4U);
+    write_le32(wav + pos + 4U, 3201U); /* odd unaligned byte must be rounded down to 3200 (block_align=2) */
+    pos += 8U + 3201U + 1U;
+    write_le32(wav + 4U, (uint32_t)(pos - 8U));
+
+    fixture(wav, pos);
+    assert(track_open("ext.wav") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_WAV);
+    assert(info.sample_rate == 32000U && info.source_sample_rate == 16000U);
+    assert(info.channels == 1U && info.bits_per_sample == 16U && info.block_align == 2U);
+    assert(info.duration_ms == 100U && info.seekable);
+    total_read = 0U;
+    while (track_read(chunk, sizeof chunk, &count) == TRACK_OK) {
+        total_read += count;
+    }
+    assert(total_read == 3200U);
+    assert(track_close() == TRACK_OK);
+
+    /* 3. Unsupported WAV profiles: 24-bit PCM, ADPCM (tag=2), 96 kHz, float extensible, missing data */
+    /* 24-bit PCM */
+    write_le16(wav + 12U + 8U, 1U);
+    write_le32(wav + 12U + 4U, 16U);
+    write_le16(wav + 12U + 10U, 2U);
+    write_le32(wav + 12U + 12U, 44100U);
+    write_le16(wav + 12U + 20U, 6U);
+    write_le16(wav + 12U + 22U, 24U);
+    memcpy(wav + 36U, "data", 4U);
+    write_le32(wav + 40U, 600U);
+    fixture(wav, 644U);
+    assert(track_open("pcm24.wav") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_UNSUPPORTED && !info.seekable);
+    assert(track_read(probe, sizeof probe, &count) == TRACK_EOF && count == 0U);
+    assert(track_close() == TRACK_OK);
+
+    /* ADPCM (wFormatTag = 2) */
+    write_le16(wav + 12U + 8U, 2U);
+    write_le16(wav + 12U + 20U, 4U);
+    write_le16(wav + 12U + 22U, 16U);
+    fixture(wav, 644U);
+    assert(track_open("adpcm.wav") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_UNSUPPORTED && !info.seekable);
+    assert(track_close() == TRACK_OK);
+
+    /* 96 kHz PCM */
+    write_le16(wav + 12U + 8U, 1U);
+    write_le32(wav + 12U + 12U, 96000U);
+    fixture(wav, 644U);
+    assert(track_open("96k.wav") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_UNSUPPORTED && !info.seekable);
+    assert(track_close() == TRACK_OK);
+}
+
+static void mpeg1_32khz_and_mpeg2_22khz_probe_and_seek(void)
+{
+    static uint8_t data[24000];
+    const uint8_t marker[] = {0x99U, 0x88U, 0x77U, 0x66U};
+    uint8_t probe[4];
+    size_t count = 0U;
+    uint32_t landed = 0U;
+    TrackStreamInfo info;
+    uint32_t i;
+
+    /* 1. MPEG-1 32000 Hz stereo 128 kbps CBR (0xFF 0xFB 0x98 0x00): 16000 bytes = 1000 ms */
+    memset(data, 0, sizeof data);
+    data[0] = 0xFFU;
+    data[1] = 0xFBU;
+    data[2] = 0x98U; /* br_idx=9 (128k), sr_idx=2 (32000 Hz) */
+    data[3] = 0x00U;
+    memcpy(data + 8000U, marker, sizeof marker);
+    fixture(data, 16000U);
+    assert(track_open("m1_32k.mp3") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_MP3);
+    assert(info.sample_rate == 32000U && info.source_sample_rate == 32000U);
+    assert(info.bitrate_bps == 128000U && info.duration_ms == 1000U && info.seekable);
+    assert(track_seek_ms(500U, &landed) == TRACK_OK && landed == 500U);
+    assert(track_read(probe, sizeof probe, &count) == TRACK_OK);
+    assert(count == 4U && memcmp(probe, marker, 4U) == 0);
+    assert(track_close() == TRACK_OK);
+
+    /* 2. MPEG-2 22050 Hz stereo 64 kbps Xing VBR (0xFF 0xF3 0x80 0x00):
+     *    side-info = 17 B -> "Xing" at 4 + 17 = 21; 1000 * 576 * 1000 / 22050 = 26122 ms */
+    memset(data, 0, sizeof data);
+    data[0] = 0xFFU;
+    data[1] = 0xF3U; /* MPEG-2 Layer III, no CRC */
+    data[2] = 0x80U; /* br_idx=8 (64k), sr_idx=0 (22050 Hz) */
+    data[3] = 0x00U;
+    memcpy(data + 21U, "Xing", 4U);
+    write_be32(data + 25U, 0x07U);
+    write_be32(data + 29U, 1000U);
+    write_be32(data + 33U, 20000U);
+    for (i = 0U; i < 100U; ++i) {
+        data[37U + i] = (uint8_t)((i * i * 256U) / 10000U);
+    }
+    memcpy(data + 5000U, marker, sizeof marker);
+    fixture(data, 20000U);
+    assert(track_open("m2_22k.mp3") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_MP3);
+    assert(info.sample_rate == 44100U && info.source_sample_rate == 22050U);
+    assert(info.duration_ms == 26122U && info.seekable);
+    assert(track_seek_ms(13061U, &landed) == TRACK_OK && landed == 13061U);
+    assert(track_read(probe, sizeof probe, &count) == TRACK_OK);
+    assert(count == 4U && memcmp(probe, marker, 4U) == 0);
+    assert(track_close() == TRACK_OK);
+
+    /* 3. MPEG-2.5 11025 Hz mono 32 kbps CBR (0xFF 0xE3 0x40 0xC0): 8000 bytes = 2000 ms */
+    memset(data, 0, sizeof data);
+    data[0] = 0xFFU;
+    data[1] = 0xE3U; /* MPEG-2.5 Layer III, no CRC */
+    data[2] = 0x40U; /* br_idx=4 (32k), sr_idx=0 (11025 Hz) */
+    data[3] = 0xC0U; /* mono */
+    fixture(data, 8000U);
+    assert(track_open("m25_11k.mp3") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_MP3);
+    assert(info.sample_rate == 44100U && info.source_sample_rate == 11025U);
+    assert(info.bitrate_bps == 32000U && info.duration_ms == 2000U && info.seekable);
+    assert(track_close() == TRACK_OK);
+}
+
 int main(void)
 {
     large_artwork_is_skipped_not_buffered();
@@ -492,6 +750,8 @@ int main(void)
     vbri_header_duration_and_linear_seek();
     cbr_duration_excludes_id3v1_tag_and_seeks_linearly();
     unseekable_and_closed_streams_fail_safely();
+    riff_wave_pcm_extensible_padding_eof_clamp_and_seek();
+    mpeg1_32khz_and_mpeg2_22khz_probe_and_seek();
     {
         const uint8_t data[] = {0xFF, 0xFB, 0x90, 0};
         fixture(data, sizeof data);

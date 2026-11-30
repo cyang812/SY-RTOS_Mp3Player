@@ -14,9 +14,21 @@ typedef enum {
     TRACK_IO_ERROR
 } TrackReadResult;
 
+typedef enum {
+    TRACK_CODEC_MP3 = 0,
+    TRACK_CODEC_WAV = 1,
+    TRACK_CODEC_UNSUPPORTED = 2
+} TrackCodec;
+
 typedef struct {
-    uint32_t sample_rate;
+    TrackCodec codec;
+    uint32_t sample_rate;        /* output DAC rate: 32000, 44100, or 48000 */
+    uint32_t source_sample_rate; /* native file rate: 8000..48000 */
     uint32_t duration_ms;
+    uint32_t bitrate_bps;
+    uint16_t channels;           /* 1 or 2 for WAV (0 if unknown before MP3 decode) */
+    uint16_t bits_per_sample;    /* 16 for WAV */
+    uint16_t block_align;
     bool seekable;
 } TrackStreamInfo;
 

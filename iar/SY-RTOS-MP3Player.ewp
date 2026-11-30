@@ -122,6 +122,7 @@
     <file><name>$PROJ_DIR$\..\middleware\id3_skip.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\track_reader.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\mp3_stream.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\wav_stream.c</name></file>
   </group>
   <group>
     <name>Board</name>

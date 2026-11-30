@@ -35,13 +35,23 @@ static int compare_paths(const char *left, const char *right)
     return (int)fold((unsigned char)*left) - (int)fold((unsigned char)*right);
 }
 
-static bool is_mp3(const char *filename)
+static bool is_supported_audio(const char *filename)
 {
     size_t length = strlen(filename);
-    return length >= 4 && filename[length - 4] == '.' &&
-           fold((unsigned char)filename[length - 3]) == 'm' &&
-           fold((unsigned char)filename[length - 2]) == 'p' &&
-           filename[length - 1] == '3';
+    if (length < 4U || filename[length - 4U] != '.') {
+        return false;
+    }
+    if (fold((unsigned char)filename[length - 3U]) == 'm' &&
+        fold((unsigned char)filename[length - 2U]) == 'p' &&
+        filename[length - 1U] == '3') {
+        return true;
+    }
+    if (fold((unsigned char)filename[length - 3U]) == 'w' &&
+        fold((unsigned char)filename[length - 2U]) == 'a' &&
+        fold((unsigned char)filename[length - 1U]) == 'v') {
+        return true;
+    }
+    return false;
 }
 
 LibraryStatus library_scan(LibraryIndex *index, const char *root,
@@ -140,7 +150,7 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
             depth++;
             opened++;
             prefixes[depth] = strlen(path);
-        } else if (is_mp3(name)) {
+        } else if (is_supported_audio(name)) {
             if (index->count == LIBRARY_MAX_TRACKS) {
                 index->error = FR_NOT_ENOUGH_CORE;
                 index->status = LIBRARY_LIMIT;

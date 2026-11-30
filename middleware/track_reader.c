@@ -19,10 +19,19 @@ static const uint16_t mpeg1_l3_kbps[16] = {
     0, 32, 40, 48, 56, 64, 80, 96,
     112, 128, 160, 192, 224, 256, 320, 0
 };
+static const uint16_t mpeg2_l3_kbps[16] = {
+    0, 8, 16, 24, 32, 40, 48, 56,
+    64, 80, 96, 112, 128, 144, 160, 0
+};
+static const uint8_t wav_pcm_guid[16] = {
+    0x01U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x10U, 0x00U,
+    0x80U, 0x00U, 0x00U, 0xAAU, 0x00U, 0x38U, 0x9BU, 0x71U
+};
 static FATFS filesystem;
 static FIL file;
 static bool mounted;
 static bool opened;
+static bool is_wav;
 static uint32_t last_error;
 static TCHAR native_path[PLAYER_PATH_CAPACITY];
 static uint32_t track_file_size;
@@ -40,6 +49,7 @@ static uint32_t cbr_sample_rate;
 static uint32_t cbr_bitrate_bps;
 static uint32_t cbr_frame_pos;
 static uint32_t cbr_frame_size;
+static uint16_t cbr_channels;
 
 #if _USE_LFN == 0 || _LFN_UNICODE == 0
 #error "The library requires Unicode long filenames."
@@ -53,8 +63,59 @@ static uint32_t read_be32(const uint8_t *p)
            (uint32_t)p[3];
 }
 
+static uint16_t read_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint32_t map_output_rate(uint32_t src_rate)
+{
+    switch (src_rate) {
+    case 32000U:
+    case 44100U:
+    case 48000U:
+        return src_rate;
+    case 16000U:
+    case 22050U:
+    case 24000U:
+        return src_rate * 2U;
+    case 8000U:
+    case 11025U:
+    case 12000U:
+        return src_rate * 4U;
+    default:
+        return 0U;
+    }
+}
+
+static uint32_t resolve_mpeg_source_rate(uint32_t ver_bits, uint32_t sr_idx)
+{
+    if (sr_idx >= 3U) {
+        return 0U;
+    }
+    if (ver_bits == 3U) {
+        return sr_idx == 0U ? 44100U : (sr_idx == 1U ? 48000U : 32000U);
+    }
+    if (ver_bits == 2U) {
+        return sr_idx == 0U ? 22050U : (sr_idx == 1U ? 24000U : 16000U);
+    }
+    if (ver_bits == 0U) {
+        return sr_idx == 0U ? 11025U : (sr_idx == 1U ? 12000U : 8000U);
+    }
+    return 0U;
+}
+
 static void reset_stream_state(void)
 {
+    is_wav = false;
     track_file_size = 0;
     audio_offset = 0;
     audio_bytes = 0;
@@ -69,6 +130,7 @@ static void reset_stream_state(void)
     cbr_bitrate_bps = 0;
     cbr_frame_pos = 0;
     cbr_frame_size = 0;
+    cbr_channels = 0;
 }
 
 static void finalize_cbr_duration(void)
@@ -79,7 +141,11 @@ static void finalize_cbr_duration(void)
         memset(&stream_info, 0, sizeof stream_info);
         return;
     }
-    stream_info.sample_rate = cbr_sample_rate;
+    stream_info.codec = TRACK_CODEC_MP3;
+    stream_info.sample_rate = map_output_rate(cbr_sample_rate);
+    stream_info.source_sample_rate = cbr_sample_rate;
+    stream_info.bitrate_bps = cbr_bitrate_bps;
+    stream_info.channels = cbr_channels;
     stream_info.duration_ms =
         (uint32_t)(((uint64_t)audio_bytes * 8000ULL) / cbr_bitrate_bps);
     stream_info.seekable =
@@ -98,13 +164,19 @@ static void parse_probe_buffer(void)
     cbr_bitrate_bps = 0;
     cbr_frame_pos = 0;
     cbr_frame_size = 0;
+    cbr_channels = 0;
 
     for (pos = 0; pos + 4U <= probe_used; pos++) {
         const uint8_t *hdr = probe_buf + pos;
+        uint32_t ver_bits;
+        bool is_mpeg1;
         uint32_t br_idx;
         uint32_t sr_idx;
         uint32_t bitrate_bps;
-        uint32_t sample_rate;
+        uint32_t src_rate;
+        uint32_t out_rate;
+        uint32_t samples_per_frame;
+        uint32_t channels;
         uint32_t padding;
         uint32_t frame_size;
         uint32_t hdr_len;
@@ -115,28 +187,39 @@ static void parse_probe_buffer(void)
         if (hdr[0] != 0xFFU || (hdr[1] & 0xE0U) != 0xE0U) {
             continue;
         }
-        if (((hdr[1] >> 3) & 3U) != 3U || ((hdr[1] >> 1) & 3U) != 1U) {
+        ver_bits = ((uint32_t)hdr[1] >> 3) & 3U;
+        if (ver_bits == 1U || (((uint32_t)hdr[1] >> 1) & 3U) != 1U) {
             continue;
         }
+        is_mpeg1 = (ver_bits == 3U);
         hdr_len = ((hdr[1] & 0x01U) == 0U) ? 6U : 4U;
         if (probe_used - pos < hdr_len) {
             continue;
         }
         br_idx = ((uint32_t)hdr[2] >> 4) & 0x0FU;
         sr_idx = ((uint32_t)hdr[2] >> 2) & 0x03U;
-        if (br_idx == 0U || br_idx == 15U || (sr_idx != 0U && sr_idx != 1U)) {
+        src_rate = resolve_mpeg_source_rate(ver_bits, sr_idx);
+        if (br_idx == 0U || br_idx == 15U || src_rate == 0U) {
             continue;
         }
-        bitrate_bps = (uint32_t)mpeg1_l3_kbps[br_idx] * 1000U;
-        sample_rate = (sr_idx == 0U) ? 44100U : 48000U;
+        out_rate = map_output_rate(src_rate);
+        bitrate_bps = (uint32_t)(is_mpeg1 ? mpeg1_l3_kbps[br_idx]
+                                          : mpeg2_l3_kbps[br_idx]) * 1000U;
+        samples_per_frame = is_mpeg1 ? 1152U : 576U;
         padding = ((uint32_t)hdr[2] >> 1) & 1U;
-        frame_size = (144U * bitrate_bps) / sample_rate + padding;
+        frame_size = ((is_mpeg1 ? 144U : 72U) * bitrate_bps) / src_rate + padding;
         if (audio_bytes <= pos || audio_bytes - pos < frame_size) {
             continue;
         }
 
-        stream_info.sample_rate = sample_rate;
-        side_info = (((hdr[3] >> 6) & 3U) == 3U) ? 17U : 32U;
+        channels = (((hdr[3] >> 6) & 3U) == 3U) ? 1U : 2U;
+        stream_info.codec = TRACK_CODEC_MP3;
+        stream_info.sample_rate = out_rate;
+        stream_info.source_sample_rate = src_rate;
+        stream_info.bitrate_bps = bitrate_bps;
+        stream_info.channels = (uint16_t)channels;
+        side_info = is_mpeg1 ? (channels == 1U ? 17U : 32U)
+                             : (channels == 1U ? 9U : 17U);
         xing_off = pos + hdr_len + side_info;
         vbri_off = pos + hdr_len + 32U;
 
@@ -169,7 +252,11 @@ static void parse_probe_buffer(void)
             }
             if (has_frames) {
                 stream_info.duration_ms = (uint32_t)(
-                    ((uint64_t)total_frames * 1152ULL * 1000ULL) / sample_rate);
+                    ((uint64_t)total_frames * (uint64_t)samples_per_frame * 1000ULL) / src_rate);
+                if (stream_info.duration_ms > 0U) {
+                    stream_info.bitrate_bps = (uint32_t)(
+                        ((uint64_t)audio_bytes * 8000ULL) / stream_info.duration_ms);
+                }
                 stream_info.seekable =
                     (stream_info.duration_ms > 0U && audio_bytes > 0U);
                 if (!stream_info.seekable) {
@@ -187,16 +274,21 @@ static void parse_probe_buffer(void)
                 audio_bytes = vbri_bytes;
             }
             stream_info.duration_ms = (uint32_t)(
-                ((uint64_t)total_frames * 1152ULL * 1000ULL) / sample_rate);
+                ((uint64_t)total_frames * (uint64_t)samples_per_frame * 1000ULL) / src_rate);
+            if (stream_info.duration_ms > 0U) {
+                stream_info.bitrate_bps = (uint32_t)(
+                    ((uint64_t)audio_bytes * 8000ULL) / stream_info.duration_ms);
+            }
             stream_info.seekable =
                 (stream_info.duration_ms > 0U && audio_bytes > 0U);
             return;
         }
 
-        cbr_sample_rate = sample_rate;
+        cbr_sample_rate = src_rate;
         cbr_bitrate_bps = bitrate_bps;
         cbr_frame_pos = pos;
         cbr_frame_size = frame_size;
+        cbr_channels = (uint16_t)channels;
         if (track_file_size >= audio_offset + 128U) {
             uint32_t raw_bytes = track_file_size - audio_offset;
             if (raw_bytes <= probe_used) {
@@ -359,9 +451,168 @@ TrackReadResult track_unmount(void)
     return result == FR_OK ? TRACK_OK : record_error(result);
 }
 
+static FRESULT read_exact_at(uint32_t offset, uint8_t *dst, uint32_t bytes)
+{
+    FRESULT result;
+    uint32_t used = 0U;
+
+    if (f_tell(&file) != (FSIZE_t)offset) {
+        result = f_lseek(&file, (FSIZE_t)offset);
+        if (result != FR_OK) {
+            return result;
+        }
+        if (f_tell(&file) != (FSIZE_t)offset) {
+            return FR_INT_ERR;
+        }
+    }
+    while (used < bytes) {
+        UINT got = 0U;
+        result = f_read(&file, dst + used, (UINT)(bytes - used), &got);
+        if (result != FR_OK) {
+            return result;
+        }
+        if (got == 0U) {
+            return FR_INT_ERR;
+        }
+        used += (uint32_t)got;
+    }
+    return FR_OK;
+}
+
+static TrackReadResult open_wav_container(uint32_t file_size)
+{
+    uint32_t cursor = 12U;
+    bool seen_fmt = false;
+    bool fmt_valid = false;
+    uint16_t fmt_channels = 0U;
+    uint32_t fmt_src_rate = 0U;
+    uint32_t fmt_out_rate = 0U;
+    uint16_t fmt_block_align = 0U;
+    FRESULT result;
+
+    is_wav = true;
+    stream_probed = true;
+    track_file_size = file_size;
+
+    if (file_size >= 44U) {
+        while (cursor <= file_size && file_size - cursor >= 8U) {
+            uint8_t chunk_hdr[8];
+            uint32_t chunk_size;
+            uint32_t payload_pos;
+            uint32_t avail;
+            uint32_t pad;
+
+            result = read_exact_at(cursor, chunk_hdr, sizeof chunk_hdr);
+            if (result != FR_OK) {
+                return record_error(result);
+            }
+            chunk_size = read_le32(chunk_hdr + 4U);
+            payload_pos = cursor + 8U;
+            avail = file_size - payload_pos;
+
+            if (memcmp(chunk_hdr, "fmt ", 4) == 0) {
+                uint8_t fmt_buf[40];
+                uint32_t fmt_len = chunk_size >= 40U ? 40U : 16U;
+                uint16_t format_tag;
+                uint16_t bits_per_sample;
+                bool tag_ok;
+
+                if (seen_fmt || chunk_size < 16U || chunk_size > avail) {
+                    fmt_valid = false;
+                    break;
+                }
+                seen_fmt = true;
+                result = read_exact_at(payload_pos, fmt_buf, fmt_len);
+                if (result != FR_OK) {
+                    return record_error(result);
+                }
+                format_tag = read_le16(fmt_buf + 0U);
+                fmt_channels = read_le16(fmt_buf + 2U);
+                fmt_src_rate = read_le32(fmt_buf + 4U);
+                fmt_block_align = read_le16(fmt_buf + 12U);
+                bits_per_sample = read_le16(fmt_buf + 14U);
+                fmt_out_rate = map_output_rate(fmt_src_rate);
+
+                tag_ok = (format_tag == 1U);
+                if (format_tag == 0xFFFEU && chunk_size >= 40U) {
+                    uint16_t cb_size = read_le16(fmt_buf + 16U);
+                    uint16_t valid_bits = read_le16(fmt_buf + 18U);
+                    tag_ok = cb_size >= 22U &&
+                             (valid_bits == 0U || valid_bits == 16U) &&
+                             memcmp(fmt_buf + 24U, wav_pcm_guid, 16U) == 0;
+                }
+                if (!tag_ok ||
+                    (fmt_channels != 1U && fmt_channels != 2U) ||
+                    bits_per_sample != 16U ||
+                    fmt_block_align != (uint16_t)(fmt_channels * 2U) ||
+                    fmt_out_rate == 0U) {
+                    fmt_valid = false;
+                    break;
+                }
+                fmt_valid = true;
+            } else if (memcmp(chunk_hdr, "data", 4) == 0) {
+                uint32_t usable;
+                uint32_t total_frames;
+
+                if (!fmt_valid) {
+                    break;
+                }
+                usable = chunk_size < avail ? chunk_size : avail;
+                usable -= usable % (uint32_t)fmt_block_align;
+
+                result = f_lseek(&file, (FSIZE_t)payload_pos);
+                if (result != FR_OK) {
+                    return record_error(result);
+                }
+                if (f_tell(&file) != (FSIZE_t)payload_pos) {
+                    return record_error(FR_INT_ERR);
+                }
+
+                audio_offset = payload_pos;
+                audio_bytes = usable;
+                total_frames = usable / (uint32_t)fmt_block_align;
+                stream_info.codec = TRACK_CODEC_WAV;
+                stream_info.sample_rate = fmt_out_rate;
+                stream_info.source_sample_rate = fmt_src_rate;
+                stream_info.channels = fmt_channels;
+                stream_info.bits_per_sample = 16U;
+                stream_info.block_align = fmt_block_align;
+                stream_info.bitrate_bps = fmt_src_rate * (uint32_t)fmt_channels * 16U;
+                stream_info.duration_ms = (uint32_t)(
+                    ((uint64_t)total_frames * 1000ULL) / (uint64_t)fmt_src_rate);
+                stream_info.seekable =
+                    (stream_info.duration_ms > 0U && usable > 0U);
+                return TRACK_OK;
+            }
+
+            if (chunk_size > avail) {
+                break;
+            }
+            pad = chunk_size & 1U;
+            if (pad > avail - chunk_size) {
+                break;
+            }
+            cursor = payload_pos + chunk_size + pad;
+        }
+    }
+
+    result = f_lseek(&file, (FSIZE_t)file_size);
+    if (result != FR_OK) {
+        return record_error(result);
+    }
+    if (f_tell(&file) != (FSIZE_t)file_size) {
+        return record_error(FR_INT_ERR);
+    }
+    audio_offset = file_size;
+    audio_bytes = 0U;
+    memset(&stream_info, 0, sizeof stream_info);
+    stream_info.codec = TRACK_CODEC_UNSUPPORTED;
+    return TRACK_OK;
+}
+
 TrackReadResult track_open(const char *path)
 {
-    uint8_t header[10];
+    uint8_t header[12];
     UINT used = 0;
     UINT needed;
     uint32_t offset;
@@ -389,7 +640,7 @@ TrackReadResult track_open(const char *path)
     }
     opened = true;
     file_size = (uint32_t)f_size(&file);
-    needed = file_size < sizeof header ? (UINT)file_size : (UINT)sizeof header;
+    needed = file_size < 10U ? (UINT)file_size : 10U;
     while (used < needed) {
         UINT got = 0;
         result = f_read(&file, header + used, needed - used, &got);
@@ -401,7 +652,23 @@ TrackReadResult track_open(const char *path)
         }
         used += got;
     }
-    tag = id3_audio_offset(header, used, file_size, &offset);
+    if (file_size >= 12U && used == 10U && memcmp(header, "RIFF", 4) == 0) {
+        while (used < 12U) {
+            UINT got = 0;
+            result = f_read(&file, header + used, 12U - used, &got);
+            if (result != FR_OK) {
+                return record_error(result);
+            }
+            if (got == 0) {
+                return record_error(FR_INT_ERR);
+            }
+            used += got;
+        }
+        if (memcmp(header + 8U, "WAVE", 4) == 0) {
+            return open_wav_container(file_size);
+        }
+    }
+    tag = id3_audio_offset(header, used <= 10U ? used : 10U, file_size, &offset);
     if (tag != ID3_SKIP_OK) {
         last_error = (uint32_t)tag;
         return TRACK_BAD_TAG;
@@ -425,6 +692,7 @@ TrackReadResult track_open(const char *path)
 TrackReadResult track_read(uint8_t *dst, size_t capacity, size_t *count)
 {
     FSIZE_t pos_before;
+    UINT request_len;
     UINT got = 0;
     FRESULT result;
     if (count != NULL) {
@@ -439,7 +707,19 @@ TrackReadResult track_read(uint8_t *dst, size_t capacity, size_t *count)
     }
 #endif
     pos_before = f_tell(&file);
-    result = f_read(&file, dst, (UINT)capacity, &got);
+    request_len = (UINT)capacity;
+    if (is_wav) {
+        uint32_t data_end = audio_offset + audio_bytes;
+        uint32_t remain_wav;
+        if (pos_before >= (FSIZE_t)data_end) {
+            return TRACK_EOF;
+        }
+        remain_wav = data_end - (uint32_t)pos_before;
+        if (request_len > (UINT)remain_wav) {
+            request_len = (UINT)remain_wav;
+        }
+    }
+    result = f_read(&file, dst, request_len, &got);
     if (result != FR_OK) {
         return record_error(result);
     }
@@ -516,6 +796,37 @@ TrackReadResult track_seek_ms(uint32_t target_ms, uint32_t *landed_ms)
 
     clamped_ms = target_ms > stream_info.duration_ms ? stream_info.duration_ms
                                                      : target_ms;
+    if (stream_info.codec == TRACK_CODEC_WAV) {
+        uint64_t total_frames;
+        uint64_t target_frame;
+        if (stream_info.block_align == 0U || stream_info.source_sample_rate == 0U) {
+            return record_error(FR_INVALID_PARAMETER);
+        }
+        total_frames = (uint64_t)(audio_bytes / (uint32_t)stream_info.block_align);
+        if (target_ms >= stream_info.duration_ms) {
+            target_frame = total_frames;
+        } else {
+            target_frame = ((uint64_t)clamped_ms *
+                            (uint64_t)stream_info.source_sample_rate) / 1000ULL;
+            if (target_frame > total_frames) {
+                target_frame = total_frames;
+            }
+        }
+        byte_offset = audio_offset +
+                      (uint32_t)(target_frame * (uint64_t)stream_info.block_align);
+        result = f_lseek(&file, (FSIZE_t)byte_offset);
+        if (result != FR_OK) {
+            return record_error(result);
+        }
+        if (f_tell(&file) != (FSIZE_t)byte_offset) {
+            return record_error(FR_INT_ERR);
+        }
+        if (landed_ms != NULL) {
+            *landed_ms = (uint32_t)(
+                (target_frame * 1000ULL) / (uint64_t)stream_info.source_sample_rate);
+        }
+        return TRACK_OK;
+    }
     if (has_toc) {
         uint32_t pct_q8 = (uint32_t)(
             ((uint64_t)clamped_ms * 25600ULL) / stream_info.duration_ms);

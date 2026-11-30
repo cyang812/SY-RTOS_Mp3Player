@@ -510,6 +510,125 @@ static void test_id3_text_and_uslt(void)
     }
 }
 
+static void put_le32_meta(uint8_t *dst, uint32_t value)
+{
+    dst[0] = (uint8_t)(value & 0xFFU);
+    dst[1] = (uint8_t)((value >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((value >> 16) & 0xFFU);
+    dst[3] = (uint8_t)((value >> 24) & 0xFFU);
+}
+
+static size_t append_riff_subchunk(uint8_t *buf, size_t pos, const char id[4],
+                                   const void *payload, size_t len)
+{
+    memcpy(buf + pos, id, 4U);
+    put_le32_meta(buf + pos + 4U, (uint32_t)len);
+    memcpy(buf + pos + 8U, payload, len);
+    pos += 8U + len;
+    if ((len & 1U) != 0U) {
+        buf[pos++] = 0U;
+    }
+    return pos;
+}
+
+static void test_wav_riff_list_info_and_id3_chunks(void)
+{
+    /* 1. RIFF LIST/INFO (INAM, IART UTF-8 with odd size + pad byte, IPRD) + .lrc sidecar */
+    {
+        static const char inam[] = "Ocean Waves"; /* 12 bytes incl NUL */
+        static const char iart[] = "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94"; /* 13 bytes incl NUL (odd!) */
+        static const char iprd[] = "Summer Sound";
+        size_t pos = 12U;
+        size_t list_start;
+        size_t list_payload_len;
+
+        memset(mp3, 0, sizeof mp3);
+        memcpy(mp3, "RIFF", 4U);
+        memcpy(mp3 + 8U, "WAVE", 4U);
+        pos = append_riff_subchunk(mp3, pos, "fmt ",
+                                   "\x01\x00\x02\x00\x44\xAC\x00\x00\x10\xB1\x02\x00\x04\x00\x10\x00", 16U);
+        pos = append_riff_subchunk(mp3, pos, "data", "\x00\x00\x00\x00\x01\x00\x01\x00", 8U);
+
+        list_start = pos;
+        memcpy(mp3 + pos, "LIST", 4U);
+        pos += 8U;
+        memcpy(mp3 + pos, "INFO", 4U);
+        pos += 4U;
+        pos = append_riff_subchunk(mp3, pos, "INAM", inam, sizeof inam);
+        pos = append_riff_subchunk(mp3, pos, "IART", iart, sizeof iart);
+        pos = append_riff_subchunk(mp3, pos, "IPRD", iprd, sizeof iprd);
+        list_payload_len = pos - (list_start + 8U);
+        put_le32_meta(mp3 + list_start + 4U, (uint32_t)list_payload_len);
+        if ((list_payload_len & 1U) != 0U) {
+            mp3[pos++] = 0U;
+        }
+        put_le32_meta(mp3 + 4U, (uint32_t)(pos - 8U));
+        mp3_bytes = pos;
+        read_bytes = 0U;
+        lrc_missing = false;
+
+        metadata_load("0:/Music/ocean.wav", &metadata);
+        assert(strcmp(metadata.title, "Ocean Waves") == 0);
+        assert(strcmp(metadata.artist, "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94") == 0);
+        assert(strcmp(metadata.album, "Summer Sound") == 0);
+        assert(metadata.picture_result == METADATA_NONE);
+        assert(metadata.lyrics_result == LYRICS_OK && metadata.lyrics.count == 1U);
+        assert(handles == 0);
+    }
+
+    /* 2. Embedded RIFF "ID3 " chunk (TIT2 + TPE1 + APIC + USLT) on .wav */
+    {
+        static const uint8_t tit2[] = {3U, 'W', 'A', 'V', ' ', 'A', 'r', 't', 0U};
+        static const uint8_t tpe1[] = {3U, 'R', 'I', 'F', 'F', ' ', 'B', 'a', 'n', 'd', 0U};
+        static const uint8_t apic_prefix[] = {3U, 'i','m','a','g','e','/','p','n','g', 0U, 3U, 0U};
+        static const uint8_t uslt[] = {
+            3U, 'e','n','g', 0U,
+            '[','0','0',':','0','2','.','0','0',']','W','A','V',' ','l','y','r','i','c','\n', 0U
+        };
+        uint8_t apic_payload[sizeof apic_prefix + sizeof test_cover_png];
+        uint8_t id3_blob[512];
+        size_t id3_pos = 10U;
+        size_t pos = 12U;
+
+        memcpy(apic_payload, apic_prefix, sizeof apic_prefix);
+        memcpy(apic_payload + sizeof apic_prefix, test_cover_png, sizeof test_cover_png);
+
+        /* Build standalone ID3v2.4 tag in mp3 first using existing helpers, then copy into id3_blob */
+        memset(mp3, 0, sizeof mp3);
+        id3_pos = append_id3_frame(id3_pos, 4U, "TIT2", 0U, tit2, sizeof tit2);
+        id3_pos = append_id3_frame(id3_pos, 4U, "TPE1", 0U, tpe1, sizeof tpe1);
+        id3_pos = append_id3_frame(id3_pos, 4U, "APIC", 0U, apic_payload, sizeof apic_payload);
+        id3_pos = append_id3_frame(id3_pos, 4U, "USLT", 0U, uslt, sizeof uslt);
+        memcpy(mp3, "ID3\x04\x00\x00", 6U);
+        syncsafe(mp3 + 6U, id3_pos - 10U);
+        assert(id3_pos <= sizeof id3_blob);
+        memcpy(id3_blob, mp3, id3_pos);
+
+        memset(mp3, 0, sizeof mp3);
+        memcpy(mp3, "RIFF", 4U);
+        memcpy(mp3 + 8U, "WAVE", 4U);
+        pos = append_riff_subchunk(mp3, pos, "fmt ",
+                                   "\x01\x00\x02\x00\x80\xBB\x00\x00\x00\xEE\x02\x00\x04\x00\x10\x00", 16U);
+        pos = append_riff_subchunk(mp3, pos, "data", "\x00\x00\x00\x00", 4U);
+        pos = append_riff_subchunk(mp3, pos, "ID3 ", id3_blob, id3_pos);
+        put_le32_meta(mp3 + 4U, (uint32_t)(pos - 8U));
+        mp3_bytes = pos;
+        read_bytes = 0U;
+        lrc_missing = true;
+
+        metadata_load("0:/Music/studio.wav", &metadata);
+        assert(strcmp(metadata.title, "WAV Art") == 0);
+        assert(strcmp(metadata.artist, "RIFF Band") == 0);
+        assert(metadata.picture_result == METADATA_READY && metadata.picture_format == METADATA_PNG);
+        assert(metadata.picture_width == 2U && metadata.picture_height == 2U);
+        assert(metadata.lyrics_result == LYRICS_OK && metadata.lyrics.count == 1U);
+        assert(metadata.lyrics.lines[0].milliseconds == 2000U);
+        assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[0].offset, "WAV lyric") == 0);
+        assert(handles == 0);
+        lrc_missing = false;
+    }
+}
+
 int main(int argc, char **argv)
 {
     fixture(sizeof test_cover_png);
@@ -648,6 +767,7 @@ int main(int argc, char **argv)
     assert(noted_fs_errors == 2U && last_noted_fs_error == FR_DISK_ERR);
     open_error = false;
     test_id3_text_and_uslt();
+    test_wav_riff_list_info_and_id3_chunks();
     assert(argc >= 1 && argc <= 3);
     if (argc >= 2) {
         FILE *file = NULL;

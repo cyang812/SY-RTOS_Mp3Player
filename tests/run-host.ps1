@@ -42,7 +42,8 @@ if ($Suite -eq 'Decoder') {
     $tests = @(
         @{ Name = 'helix-port'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\helix_port_test.c') },
         @{ Name = 'mp3-reference'; Architecture = 'x86'; Defines = '/DHELIX_REFERENCE=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','third_party\helix\real\buffers.c') + $core },
-        @{ Name = 'mp3-stream'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'mp3-stream'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core },
+        @{ Name = 'wav-stream'; Sources = @('tests\wav_stream_test.c','middleware\wav_stream.c') }
     )
 } elseif ($Suite -eq 'Dma') {
     $tests = @(
@@ -53,8 +54,8 @@ if ($Suite -eq 'Decoder') {
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\playlist.c','middleware\text_encoding.c') },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\playlist.c','middleware\text_encoding.c') },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
@@ -112,7 +113,7 @@ foreach ($test in $tests) {
     & $env:ComSpec /c $command 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE -ne 0) { throw "$Suite/$($test.Name) failed (exit $LASTEXITCODE)." }
 }
-if ($Suite -eq 'Decoder') {
+if ($Suite -eq 'Decoder' -and -not $Case) {
     $reference = @(Select-String -LiteralPath (Join-Path $build 'mp3-reference.log') -Pattern '^PCM ' | ForEach-Object Line)
     $ported = @(Select-String -LiteralPath (Join-Path $build 'mp3-stream.log') -Pattern '^PCM ' | ForEach-Object Line)
     if ($reference.Count -ne 3 -or @(Compare-Object $reference $ported).Count -ne 0) {

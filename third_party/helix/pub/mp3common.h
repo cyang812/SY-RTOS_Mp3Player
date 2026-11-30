@@ -51,15 +51,16 @@
 #define NGRANS_MPEG1	2
 #define NGRANS_MPEG2	1
 
+/* Modified 2026-12-01: enable 11-bit syncword for MPEG 2.5 Layer III support. */
 /* 11-bit syncword if MPEG 2.5 extensions are enabled */
-/*
 #define	SYNCWORDH		0xff
 #define	SYNCWORDL		0xe0
-*/
 
 /* 12-bit syncword if MPEG 1,2 only are supported */
+/*
 #define	SYNCWORDH		0xff
 #define	SYNCWORDL		0xf0
+*/
 
 typedef struct _MP3DecInfo {
 	/* pointers to platform-specific data structures */
