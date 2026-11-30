@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define BOOT_SPLASH_COVER_SIZE 104U
+#define BOOT_SPLASH_COVER_SIZE 96U
 #define BOOT_SPLASH_VINYL_SIZE 88U
 
 void boot_splash_render_vinyl(uint16_t *pixels, uint32_t size,

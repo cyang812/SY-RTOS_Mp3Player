@@ -20,15 +20,25 @@ the firmware update and separate QSPI font programming.
 - Library rows show the filename and parent path, distinguishing duplicate names.
   Eight tracks are loaded per page to bound GUI memory; scroll and use Back/More.
 - Tap a track to open Now Playing. Pause/Resume preserves the buffered decoder
-  session. Stop, Previous, Next, and volume 0-100 are touch controls.
+  session. Touch controls provide `Prev`, `Play`/`Pause`/`Resume`, `Next`,
+  `Stop`, playback mode (`Seq`, `All`, `One`, `Shuf`), interactive touch seeking
+  (`MM:SS / MM:SS` from `Xing`/`Info`/`VBRI`/CBR stream duration with live drag
+  preview and single in-place seek on release), volume `0-100`, and a `Lyrics`
+  header toggle (or tap on the lyric preview) switching between the `96x96`
+  cover card and a 3-line highlighted lyrics curtain (`previous`, `current`,
+  `next`).
 - Touch release preserves the last valid pointer position, so lifting a finger
-  after adjusting volume does not move the slider to zero.
+  after adjusting volume or seeking does not snap the slider to zero.
   The user confirmed this fix on the board on 2026-11-23.
-- EOF advances through the deterministic full-path order, without wrapping.
-  A playback error remains visible; bad tracks are not silently skipped.
-- Rescan requires stopped/error state. No card hot-swap recovery is claimed.
-- Unsupported MPEG profiles remain explicitly rejected. WAV, seeking, repeat,
-  shuffle, and changing the sample rate inside one MP3 remain unsupported.
+- EOF behavior follows the active mode: `Seq` advances through sorted library
+  order and stops after the last track, `All` wraps at both ends, `One` replays
+  the current track on natural EOF (while manual `Prev`/`Next` still steps to
+  neighboring tracks), and `Shuf` plays non-repeating Fisher-Yates cycles across
+  the library. A playback error remains visible; bad tracks are not silently skipped.
+- Rescan requires stopped/error state. No card hot-swap recovery during active
+  playback is claimed.
+- Unsupported MPEG profiles remain explicitly rejected. WAV and changing the
+  sample rate inside one MP3 remain unsupported.
 
 The library has explicit limits: 256 tracks, 16 open directory levels, and
 1,023 UTF-8 path bytes plus NUL. A limit or filesystem error is displayed as an
@@ -133,12 +143,23 @@ performs FatFs reads while rendering a glyph or artwork.
   PNG depth above 8 bits is unavailable. Unsynchronized/extended/grouped/
   compressed/encrypted tag-frame variants can make artwork unavailable while
   normal audio-tag skipping remains governed by the playback reader.
+- ID3v2.3/v2.4 `TIT2`, `TPE1`, and `TALB` text frames (`ISO-8859-1`, `UTF-16`
+  with BOM, `UTF-16BE`, and `UTF-8`, including ID3v2.4 Data Length Indicator
+  frames) are decoded during the single tag walk to display `Title` and
+  `Artist · Album` on Now Playing, falling back to the filename and parent
+  folder when tags are empty or absent.
 - A sidecar uses the same directory and basename: for example `track.mp3` and
-  `track.lrc`. LRC must be valid UTF-8 (optional BOM), at most 64 KiB, with at
-  most 256 timestamps, 16 timestamps per line, and 1,024 lyric-text bytes per line.
+  `track.lrc`. When no sidecar `.lrc` file exists, embedded ID3v2 `USLT`
+  synchronized `.lrc` text is parsed as a fallback (unsynchronized plain-prose
+  `USLT` leaves lyrics empty without error). LRC must be valid UTF-8 (optional
+  BOM), at most 64 KiB, with at most 256 timestamps, 16 timestamps per line,
+  and 1,024 lyric-text bytes per line.
 - Supports minutes/seconds, optional 1-3 fractional digits, and a signed
   `[offset:milliseconds]` line. Lyric selection uses the 64-bit consumed-audio
-  sample clock, so paused audio does not advance on a wall-clock timer.
+  sample clock (updated on touch seek), so paused audio does not advance on a
+  wall-clock timer. Tapping `Lyrics` in the header or tapping the 1-line lyric
+  preview expands a 3-line curtain showing `previous`, highlighted `current`,
+  and `next` lines; tapping `Lyrics` or the curtain collapses back to the cover card.
 - Missing/unsupported/damaged visuals display unavailable/limited/error states;
   they do not convert valid audio into a successful-looking silent failure.
   Structurally invalid audio/ID3 input still follows the typed playback error path.

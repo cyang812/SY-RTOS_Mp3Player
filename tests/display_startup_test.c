@@ -420,8 +420,8 @@ int main(void)
         boot_splash_render_vinyl(card, BOOT_SPLASH_COVER_SIZE, 45U, true);
         /* Outer corner matches #101B27 (0x10C4), center label ring is cyan-teal, spindle hole is #101B27. */
         assert(card[0] == 0x10C4U);
-        assert(card[52U * BOOT_SPLASH_COVER_SIZE + 52U] == 0x10C4U);
-        assert(card[52U * BOOT_SPLASH_COVER_SIZE + 60U] != 0x10C4U);
+        assert(card[48U * BOOT_SPLASH_COVER_SIZE + 48U] == 0x10C4U);
+        assert(card[48U * BOOT_SPLASH_COVER_SIZE + 56U] != 0x10C4U);
         boot_splash_render_vinyl(spin0, BOOT_SPLASH_VINYL_SIZE, 0U, false);
         boot_splash_render_vinyl(spin90, BOOT_SPLASH_VINYL_SIZE, 90U, false);
         assert(memcmp(spin0, spin90, sizeof spin0) != 0);
