@@ -6,6 +6,7 @@
 #include "audio_out.h"
 #include "sd_diskio.h"
 #include "library.h"
+#include "playlist.h"
 #include "track_metadata.h"
 
 typedef enum {
@@ -106,11 +107,21 @@ typedef struct {
 
 /* Startup-only: initialize once before os_start; the path is copied. */
 bool player_init(const char *path);
-/* Task-only; accepted commands are asynchronous; PLAY and SEEK supersede matching pending requests. */
+/* Task-only; accepted commands are asynchronous; PLAY and SEEK supersede matching pending requests.
+ * player_request(PLAYER_COMMAND_PLAY, path, start_ms): value is initial seek offset in ms (0 = start of file). */
 PlayerControlResult player_request(PlayerCommand command, const char *path, uint32_t value);
 PlayerControlResult player_scan_library(void);
 void player_get_library(PlayerLibrary *snapshot);
 bool player_library_path(uint32_t index, char *path, size_t capacity);
+int32_t player_find_track_by_hash(uint64_t path_hash);
+void player_list_folder(const char *folder,
+                        uint32_t *total_subfolders, uint32_t subfolder_offset,
+                        PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                        uint16_t *direct_tracks, uint32_t *direct_track_count,
+                        uint32_t direct_track_capacity);
+uint32_t player_playlist_count(void);
+bool player_playlist_info(uint32_t index, PlaylistInfo *info);
+uint32_t player_playlist_tracks(uint32_t index, uint16_t *tracks, uint32_t capacity);
 /* Borrowed metadata; the UI clears image references before accepting a new track. */
 const TrackMetadata *player_get_metadata(void);
 void player_reader_task(void *argument);
