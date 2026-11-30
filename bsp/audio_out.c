@@ -167,7 +167,7 @@ static bool apply_codec_route(void)
     uint16_t r03 = 0x0030U;
 
     if (codec_route == AUDIO_ROUTE_SPEAKER) {
-        r05 = 0x0C0CU;
+        r05 = 0x030CU;
         r601 = 0x0000U;
         r602 = 0x0000U;
         r604 = 0x0001U;
@@ -175,7 +175,7 @@ static bool apply_codec_route(void)
         r01 = 0x3003U;
         r03 = 0x0300U;
     } else if (codec_route == AUDIO_ROUTE_BOTH) {
-        r05 = 0x0F0FU;
+        r05 = 0x030FU;
         r601 = 0x0001U;
         r602 = 0x0001U;
         r604 = 0x0001U;
@@ -210,8 +210,6 @@ static bool apply_codec_eq(void)
 
     AUDIO_IO_Write(CODEC_ADDRESS, 0x480U, g1);
     AUDIO_IO_Write(CODEC_ADDRESS, 0x481U, g2);
-    AUDIO_IO_Write(CODEC_ADDRESS, 0x498U, g1);
-    AUDIO_IO_Write(CODEC_ADDRESS, 0x499U, g2);
     AUDIO_IO_Write(CODEC_ADDRESS, 0x610U, dac_vol);
     AUDIO_IO_Write(CODEC_ADDRESS, 0x611U, dac_vol);
     AUDIO_IO_Write(CODEC_ADDRESS, 0x612U, dac_vol);
@@ -245,14 +243,16 @@ static bool apply_codec_volume_and_mute(bool allow_unmute)
     return !io_failed;
 }
 
-static bool handle_live_codec_io_error(void)
+static void handle_live_codec_io_error(void)
 {
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
     codec_initialized = false;
     diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
     if (running || paused) {
         silence_on_fault(AUDIO_OUT_ERROR_IO);
     }
-    return false;
+    __set_PRIMASK(mask);
 }
 
 AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *context)
@@ -559,8 +559,8 @@ AudioOutResult audio_out_volume(uint32_t volume)
     codec_volume = volume;
     if (codec_ready && codec_initialized) {
         io_failed = false;
-        if (!apply_codec_volume_and_mute(running && !paused)) {
-            (void)handle_live_codec_io_error();
+        if (!apply_codec_volume_and_mute(running || paused)) {
+            handle_live_codec_io_error();
             return result(AUDIO_OUT_HW_ERROR);
         }
     }
@@ -576,7 +576,7 @@ AudioOutResult audio_out_set_eq(AudioEqPreset preset)
     if (codec_ready && codec_initialized) {
         io_failed = false;
         if (!apply_codec_eq()) {
-            (void)handle_live_codec_io_error();
+            handle_live_codec_io_error();
             return result(AUDIO_OUT_HW_ERROR);
         }
     }
@@ -592,7 +592,7 @@ AudioOutResult audio_out_set_route(AudioOutputRoute route)
     if (codec_ready && codec_initialized) {
         io_failed = false;
         if (!apply_codec_route()) {
-            (void)handle_live_codec_io_error();
+            handle_live_codec_io_error();
             return result(AUDIO_OUT_HW_ERROR);
         }
     }
@@ -604,8 +604,8 @@ AudioOutResult audio_out_set_mute(bool muted)
     user_muted = muted;
     if (codec_ready && codec_initialized) {
         io_failed = false;
-        if (!apply_codec_volume_and_mute(running && !paused)) {
-            (void)handle_live_codec_io_error();
+        if (!apply_codec_volume_and_mute(running || paused)) {
+            handle_live_codec_io_error();
             return result(AUDIO_OUT_HW_ERROR);
         }
     }
@@ -743,6 +743,7 @@ AudioOutResult audio_out_stop(void)
         __set_PRIMASK(mask);
     }
     if (codec_ready) {
+        io_failed = false;
         failed = wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed;
         if (failed) {
             codec_initialized = false;

@@ -75,10 +75,10 @@ Milestone 2B expands the audio engine, codec support, hardware codec controls, a
 - **WM8994 Register Programming (I2C3 `0x34`):**
   - **Output Routing (using 2-slot stereo `SAI_SLOTACTIVE_0 | SAI_SLOTACTIVE_2` = AIF1 Timeslot 0):**
     - Always runs `wm8994_Init(..., OUTPUT_DEVICE_HEADPHONE, ...)` on cold codec bring-up so the `HPOUT1` DC servo (`0x110 = 0x8100`) calibrates click-free, then applies the active route:
-      - `AUDIO_ROUTE_HEADPHONE`: `R0x05 = 0x0303` (`DAC1` on, `DAC2` off), `R0x601 = 0x0001`, `R0x602 = 0x0001` (Timeslot 0 -> `DAC1`), `R0x604 = 0x0000`, `R0x605 = 0x0000`, `R0x01 = 0x0303` (`SPKOUT` off, `HPOUT1` on), `R0x03 = 0x0030`.
-      - `AUDIO_ROUTE_SPEAKER`: `R0x05 = 0x0C0C` (`DAC2` on, `DAC1` off), `R0x601 = 0x0000`, `R0x602 = 0x0000`, `R0x604 = 0x0001`, `R0x605 = 0x0001` (**Timeslot 0 -> `DAC2`**, fixing ST BSP's Timeslot-1-only speaker bug!), `R0x01 = 0x3003` (`SPKOUT` on, `HPOUT1` off), `R0x03 = 0x0300`.
-      - `AUDIO_ROUTE_BOTH`: `R0x05 = 0x0F0F` (`DAC1` + `DAC2` on), `R0x601 = 0x0001`, `R0x602 = 0x0001`, `R0x604 = 0x0001`, `R0x605 = 0x0001`, `R0x01 = 0x3303`, `R0x03 = 0x0330`.
-  - **5-Band Hardware EQ (`AIF1 DAC1 EQ` `R0x480..0x481` & `AIF1 DAC2 EQ` `R0x498..0x499`):**
+      - `AUDIO_ROUTE_HEADPHONE`: `R0x05 = 0x0303` (`AIF1DAC1` + `DAC1` on, `DAC2` off), `R0x601 = 0x0001`, `R0x602 = 0x0001` (Timeslot 0 -> `DAC1`), `R0x604 = 0x0000`, `R0x605 = 0x0000`, `R0x01 = 0x0303` (`SPKOUT` off, `HPOUT1` on), `R0x03 = 0x0030`.
+      - `AUDIO_ROUTE_SPEAKER`: `R0x05 = 0x030C` (`AIF1DAC1` + `DAC2` on, `DAC1` off), `R0x601 = 0x0000`, `R0x602 = 0x0000`, `R0x604 = 0x0001`, `R0x605 = 0x0001` (**Timeslot 0 -> `DAC2`**, fixing ST BSP's Timeslot-1-only speaker bug!), `R0x01 = 0x3003` (`SPKOUT` on, `HPOUT1` off), `R0x03 = 0x0300`.
+      - `AUDIO_ROUTE_BOTH`: `R0x05 = 0x030F` (`AIF1DAC1` + `DAC1` + `DAC2` on), `R0x601 = 0x0001`, `R0x602 = 0x0001`, `R0x604 = 0x0001`, `R0x605 = 0x0001`, `R0x01 = 0x3303`, `R0x03 = 0x0330`.
+  - **5-Band Hardware EQ (`AIF1 DAC1 EQ` `R0x480..0x481`, upstream of both `DAC1` & `DAC2` Timeslot-0 mixers):**
     - Gain encoding: `code = 12 + dB` (`0..24` for `-12..+12 dB`), `R_gains1 = (b1 << 11) | (b2 << 6) | (b3 << 1) | ena`, `R_gains2 = (b4 << 11) | (b5 << 6)`:
       - `Flat`: `(0, 0, 0, 0, 0 dB)`, `ena = 0` (`0x6318`, `0x6300`), DAC digital volume `0x610..0x613 = 0x01C0` (`0 dB`).
       - `Bass`: `(+5, +3, 0, 0, +1 dB)`, `ena = 1` (`0x8BD9`, `0x6340`), DAC digital volume `0x610..0x613 = 0x01B4` (`-4.5 dB` headroom to prevent clipping).
