@@ -130,4 +130,20 @@ extern GPIO_TypeDef test_board_gpio;
 #define GPIOI (&test_board_gpio)
 #endif
 
+#ifdef TEST_USB_MSC_DEVICE
+struct __USB_OTG_GlobalTypeDef_Stub;
+extern USB_OTG_GlobalTypeDef test_usb_otg_fs;
+void test_usb_gpioa_clk_enable(void);
+void test_usb_otg_fs_clk_enable(void);
+void test_usb_otg_fs_clk_disable(void);
+#undef USB_OTG_FS
+#define USB_OTG_FS (&test_usb_otg_fs)
+#undef __HAL_RCC_GPIOA_CLK_ENABLE
+#define __HAL_RCC_GPIOA_CLK_ENABLE() test_usb_gpioa_clk_enable()
+#undef __HAL_RCC_USB_OTG_FS_CLK_ENABLE
+#define __HAL_RCC_USB_OTG_FS_CLK_ENABLE() test_usb_otg_fs_clk_enable()
+#undef __HAL_RCC_USB_OTG_FS_CLK_DISABLE
+#define __HAL_RCC_USB_OTG_FS_CLK_DISABLE() test_usb_otg_fs_clk_disable()
+#endif
+
 #endif

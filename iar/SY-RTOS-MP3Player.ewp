@@ -124,6 +124,7 @@
     <file><name>$PROJ_DIR$\..\middleware\mp3_stream.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\wav_stream.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\spectrum.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\usb_msc_bot.c</name></file>
   </group>
   <group>
     <name>Board</name>
@@ -135,6 +136,7 @@
     <file><name>$PROJ_DIR$\..\bsp\stm32f7xx_it.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\audio_dma_state.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\audio_out.c</name></file>
+    <file><name>$PROJ_DIR$\..\bsp\usb_msc_device.c</name></file>
   </group>
   <group>
     <name>Kernel</name>
@@ -205,6 +207,9 @@
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_tim.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_tim_ex.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_uart.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_pcd.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_pcd_ex.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_ll_usb.c</name></file>
   </group>
   <group>
     <name>Player UI and metadata</name>

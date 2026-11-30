@@ -31,7 +31,8 @@ $storageTests = @(
     @{ Name = 'stream-buffer'; Sources = @('tests\stream_buffer_test.c', 'app\stream_buffer.c') },
     @{ Name = 'id3-skip'; Sources = @('tests\id3_skip_test.c', 'middleware\id3_skip.c') },
     @{ Name = 'track-reader'; Sources = @('tests\track_reader_test.c', 'middleware\track_reader.c', 'middleware\id3_skip.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
-    @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') }
+    @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') },
+    @{ Name = 'usb-msc'; Sources = @('tests\usb_msc_test.c', 'middleware\usb_msc_bot.c') }
 )
 $defines = ''
 $core = @('mp3dec.c','mp3tabs.c','real\bitstream.c','real\dct32.c',
@@ -51,7 +52,8 @@ if ($Suite -eq 'Decoder') {
         @{ Name = 'board'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_BOARD=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\board_test.c','bsp\board.c') },
         @{ Name = 'audio-dma-state'; Sources = @('tests\audio_dma_state_test.c','bsp\audio_dma_state.c') },
         @{ Name = 'audio-out'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_AUDIO_OUTPUT=1 /wd4068 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\audio_out_test.c','bsp\audio_out.c','bsp\audio_dma_state.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') },
-        @{ Name = 'wm8994-io'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\wm8994_io_test.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') }
+        @{ Name = 'wm8994-io'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\wm8994_io_test.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') },
+        @{ Name = 'usb-msc-device'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_USB_MSC_DEVICE=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\usb_msc_device_test.c','bsp\usb_msc_device.c','middleware\usb_msc_bot.c') }
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(

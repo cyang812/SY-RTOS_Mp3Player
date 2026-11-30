@@ -9,5 +9,6 @@ void SAI2_IRQHandler(void);
 void I2C3_EV_IRQHandler(void);
 void I2C3_ER_IRQHandler(void);
 void USART1_IRQHandler(void);
+void OTG_FS_IRQHandler(void);
 
 #endif
