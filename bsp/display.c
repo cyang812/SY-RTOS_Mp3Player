@@ -8,11 +8,12 @@
 #include "stm32746g_discovery_qspi.h"
 #include "rk043fn48h.h"
 
-#define DISPLAY_BKPSRAM_BYTES         4096U
-#define DISPLAY_QSPI_PAGE_BYTES       256U
-#define DISPLAY_QSPI_CMD_TIMEOUT_MS   100U
-#define DISPLAY_QSPI_PROG_TIMEOUT_MS  100U
-#define DISPLAY_QSPI_ERASE_TIMEOUT_MS 800U
+#define DISPLAY_BKPSRAM_BYTES           4096U
+#define DISPLAY_QSPI_PAGE_BYTES         256U
+#define DISPLAY_QSPI_INDIRECT_PRESCALER 5U
+#define DISPLAY_QSPI_CMD_TIMEOUT_MS     100U
+#define DISPLAY_QSPI_PROG_TIMEOUT_MS    100U
+#define DISPLAY_QSPI_ERASE_TIMEOUT_MS   800U
 
 #define JEDEC_CMD_WRITE_ENABLE        0x06U
 #define JEDEC_CMD_PAGE_PROGRAM        0x02U
@@ -419,11 +420,19 @@ static void init_jedec_cmd(QSPI_CommandTypeDef *cmd, uint32_t instruction)
 
 static void leave_qspi_indirect(void)
 {
-    if (QSPIHandle.Instance != NULL && QSPIHandle.State != HAL_QSPI_STATE_READY) {
-        (void)HAL_QSPI_Abort(&QSPIHandle);
-        CLEAR_BIT(QSPIHandle.Instance->CCR, QUADSPI_CCR_FMODE);
+    if (QSPIHandle.Instance != NULL) {
+        if ((QSPIHandle.State != HAL_QSPI_STATE_READY) ||
+            (__HAL_QSPI_GET_FLAG(&QSPIHandle, QSPI_FLAG_BUSY) != RESET)) {
+            QSPIHandle.State = HAL_QSPI_STATE_BUSY;
+            (void)HAL_QSPI_Abort(&QSPIHandle);
+        }
+        CLEAR_BIT(QUADSPI->CCR, QUADSPI_CCR_FMODE);
         QSPIHandle.State = HAL_QSPI_STATE_READY;
         QSPIHandle.Lock = HAL_UNLOCKED;
+        if (__HAL_QSPI_GET_FLAG(&QSPIHandle, QSPI_FLAG_BUSY) == RESET) {
+            MODIFY_REG(QUADSPI->CR, QUADSPI_CR_PRESCALER,
+                       ((QSPIHandle.Init.ClockPrescaler & 0xFFU) << QUADSPI_CR_PRESCALER_Pos));
+        }
     }
     if (BSP_QSPI_EnableMemoryMappedMode() == QSPI_OK) {
         allow_memory(MPU_REGION_NUMBER6, 0x90000000U, MPU_REGION_SIZE_16MB,
@@ -450,12 +459,19 @@ static bool enter_qspi_indirect(void)
     HAL_MPU_ConfigRegion(&region);
     __DSB();
     __ISB();
-    if (HAL_QSPI_Abort(&QSPIHandle) != HAL_OK) {
+    if (((uint32_t)QSPIHandle.State & 0x2U) == 0U) {
+        QSPIHandle.State = HAL_QSPI_STATE_BUSY;
+    }
+    if (HAL_QSPI_Abort(&QSPIHandle) != HAL_OK ||
+        __HAL_QSPI_GET_FLAG(&QSPIHandle, QSPI_FLAG_BUSY) != RESET) {
         leave_qspi_indirect();
         return false;
     }
-    CLEAR_BIT(QSPIHandle.Instance->CCR, QUADSPI_CCR_FMODE);
+    CLEAR_BIT(QUADSPI->CCR, QUADSPI_CCR_FMODE);
+    MODIFY_REG(QUADSPI->CR, QUADSPI_CR_PRESCALER,
+               (DISPLAY_QSPI_INDIRECT_PRESCALER << QUADSPI_CR_PRESCALER_Pos));
     QSPIHandle.State = HAL_QSPI_STATE_READY;
+    QSPIHandle.Lock = HAL_UNLOCKED;
     return true;
 }
 

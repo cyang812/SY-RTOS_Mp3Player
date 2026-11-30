@@ -33,8 +33,22 @@ static uint32_t qspi_pending_addr;
 static uint32_t qspi_pending_len;
 static uint32_t qspi_pending_inst;
 static uint32_t fail_qspi_cmd_at;
+static bool fail_qspi_tx;
+static bool fail_qspi_rx;
 static uint32_t qspi_aborts;
 static uint32_t qspi_mmap_enables;
+static uint32_t qspi_last_indirect_sck_hz;
+static uint32_t qspi_max_indirect_sck_hz;
+
+_Static_assert(HAL_QSPI_STATE_READY == 0x01U && ((uint32_t)HAL_QSPI_STATE_READY & 0x2U) == 0U,
+               "HAL_QSPI_STATE_READY must not carry busy bit 0x2");
+_Static_assert(HAL_QSPI_STATE_ERROR == 0x04U && ((uint32_t)HAL_QSPI_STATE_ERROR & 0x2U) == 0U,
+               "HAL_QSPI_STATE_ERROR must not carry busy bit 0x2");
+_Static_assert(((uint32_t)HAL_QSPI_STATE_BUSY & 0x2U) != 0U &&
+               ((uint32_t)HAL_QSPI_STATE_BUSY_INDIRECT_TX & 0x2U) != 0U &&
+               ((uint32_t)HAL_QSPI_STATE_BUSY_INDIRECT_RX & 0x2U) != 0U &&
+               ((uint32_t)HAL_QSPI_STATE_BUSY_MEM_MAPPED & 0x2U) != 0U,
+               "Busy QSPI states must carry bit 0x2");
 
 void test_display_pwr_clk_enable(void)
 {
@@ -298,18 +312,47 @@ HAL_StatusTypeDef HAL_LTDC_ConfigLayer(LTDC_HandleTypeDef *handle,
     return external_bus_stalled ? HAL_TIMEOUT : HAL_OK;
 }
 
+static void record_indirect_clock(const QSPI_HandleTypeDef *hqspi)
+{
+    uint32_t prescaler = (hqspi->Instance->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos;
+    uint32_t sck_hz = HAL_RCC_GetHCLKFreq() / (prescaler + 1U);
+    assert(sck_hz <= 50000000U);
+    assert(prescaler == 5U);
+    qspi_last_indirect_sck_hz = sck_hz;
+    if (sck_hz > qspi_max_indirect_sck_hz) {
+        qspi_max_indirect_sck_hz = sck_hz;
+    }
+}
+
 uint8_t BSP_QSPI_Init(void)
 {
     QSPIHandle.Instance = QUADSPI;
+    QSPIHandle.Init.ClockPrescaler = 1U;
     QSPIHandle.State = HAL_QSPI_STATE_READY;
+    QSPIHandle.Lock = HAL_UNLOCKED;
+    QUADSPI->SR = 0U;
+    QUADSPI->CCR = 0U;
+    MODIFY_REG(QUADSPI->CR, QUADSPI_CR_PRESCALER,
+               ((QSPIHandle.Init.ClockPrescaler & 0xFFU) << QUADSPI_CR_PRESCALER_Pos));
     return qspi_result;
 }
 
 uint8_t BSP_QSPI_EnableMemoryMappedMode(void)
 {
     assert(qspi_result == QSPI_OK);
-    assert(QSPIHandle.Instance == QUADSPI && QSPIHandle.State == HAL_QSPI_STATE_READY);
-    SET_BIT(QSPIHandle.Instance->CCR, QUADSPI_CCR_FMODE);
+    assert(QSPIHandle.Instance == QUADSPI);
+    if (QSPIHandle.State != HAL_QSPI_STATE_READY) {
+        return QSPI_ERROR;
+    }
+    if (__HAL_QSPI_GET_FLAG(&QSPIHandle, QSPI_FLAG_BUSY) != RESET) {
+        QSPIHandle.State = HAL_QSPI_STATE_ERROR;
+        return QSPI_ERROR;
+    }
+    assert((QUADSPI->CCR & QUADSPI_CCR_FMODE) == 0U);
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
+    MODIFY_REG(QSPIHandle.Instance->CCR, QUADSPI_CCR_FMODE, QUADSPI_CCR_FMODE);
+    SET_BIT(QSPIHandle.Instance->SR, QUADSPI_SR_BUSY);
     QSPIHandle.State = HAL_QSPI_STATE_BUSY_MEM_MAPPED;
     qspi_ready = true;
     qspi_mmap_enables++;
@@ -321,10 +364,27 @@ HAL_StatusTypeDef HAL_QSPI_Abort(QSPI_HandleTypeDef *hqspi)
     assert(hqspi == &QSPIHandle && hqspi->Instance == QUADSPI);
     /* MPU_REGION_NUMBER6 MUST be disabled before exiting Memory-Mapped Mode. */
     assert(!normal_read(0x90000000U));
-    qspi_ready = false;
-    speculative_read(0x90000000U);
-    hqspi->State = HAL_QSPI_STATE_READY;
+    if ((hqspi->Instance->SR & QUADSPI_SR_BUSY) != 0U) {
+        uint32_t prescaler = (hqspi->Instance->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos;
+        /* RM0385: QUADSPI_CR.PRESCALER can only be modified while BUSY == 0. */
+        if (qspi_ready) {
+            assert(prescaler == (hqspi->Init.ClockPrescaler & 0xFFU));
+        } else {
+            assert(prescaler == 5U);
+        }
+    }
     qspi_aborts++;
+    /* Mirror stm32f7xx_hal_qspi.c:2264: only abort hardware when (State & 0x2U) != 0U. */
+    if (((uint32_t)hqspi->State & 0x2U) != 0U) {
+        hqspi->Lock = HAL_UNLOCKED;
+        qspi_ready = false;
+        speculative_read(0x90000000U);
+        if ((hqspi->Instance->SR & QUADSPI_SR_BUSY) != 0U) {
+            CLEAR_BIT(hqspi->Instance->SR, QUADSPI_SR_BUSY);
+            CLEAR_BIT(hqspi->Instance->CCR, QUADSPI_CCR_FMODE);
+        }
+        hqspi->State = HAL_QSPI_STATE_READY;
+    }
     return HAL_OK;
 }
 
@@ -332,27 +392,32 @@ HAL_StatusTypeDef HAL_QSPI_Command(QSPI_HandleTypeDef *hqspi, QSPI_CommandTypeDe
 {
     assert(hqspi == &QSPIHandle && cmd != NULL && timeout != 0U);
     assert(!normal_read(0x90000000U) && !qspi_ready);
-    assert((hqspi->Instance->CCR & QUADSPI_CCR_FMODE) == 0U);
+    assert((hqspi->Instance->CCR & QUADSPI_CCR_FMODE) != QUADSPI_CCR_FMODE);
+    assert((hqspi->Instance->SR & QUADSPI_SR_BUSY) == 0U);
     assert(hqspi->State == HAL_QSPI_STATE_READY);
+    record_indirect_clock(hqspi);
     assert(cmd->InstructionMode == QSPI_INSTRUCTION_1_LINE);
     assert(cmd->AlternateByteMode == QSPI_ALTERNATE_BYTES_NONE);
     assert(cmd->DummyCycles == 0U);
     assert(cmd->DdrMode == QSPI_DDR_MODE_DISABLE);
     assert(cmd->SIOOMode == QSPI_SIOO_INST_EVERY_CMD);
 
+    CLEAR_BIT(hqspi->Instance->CCR, QUADSPI_CCR_FMODE);
     if (qspi_cmd_count < sizeof qspi_cmd_log) {
         qspi_cmd_log[qspi_cmd_count] = (uint8_t)cmd->Instruction;
     }
     qspi_cmd_count++;
     if (fail_qspi_cmd_at != 0U && qspi_cmd_count == fail_qspi_cmd_at) {
+        SET_BIT(hqspi->Instance->SR, QUADSPI_SR_BUSY);
         hqspi->State = HAL_QSPI_STATE_ERROR;
-        return HAL_TIMEOUT;
+        return HAL_ERROR;
     }
 
     qspi_pending_inst = cmd->Instruction;
     if (cmd->Instruction == 0x06U) {
         assert(cmd->AddressMode == QSPI_ADDRESS_NONE && cmd->DataMode == QSPI_DATA_NONE);
         qspi_wel = true;
+        hqspi->State = HAL_QSPI_STATE_READY;
     } else if (cmd->Instruction == 0x20U) {
         uint32_t rel;
         assert(qspi_wel);
@@ -365,6 +430,7 @@ HAL_StatusTypeDef HAL_QSPI_Command(QSPI_HandleTypeDef *hqspi, QSPI_CommandTypeDe
         memset(test_qspi_journal + rel, 0xFF, 4096U);
         qspi_wel = false;
         qspi_wip_polls_remaining = qspi_sim_wip_polls;
+        hqspi->State = HAL_QSPI_STATE_READY;
     } else if (cmd->Instruction == 0x02U) {
         assert(qspi_wel);
         assert(cmd->AddressMode == QSPI_ADDRESS_1_LINE && cmd->AddressSize == QSPI_ADDRESS_24_BITS);
@@ -375,7 +441,7 @@ HAL_StatusTypeDef HAL_QSPI_Command(QSPI_HandleTypeDef *hqspi, QSPI_CommandTypeDe
                cmd->Address + cmd->NbData <= DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES);
         qspi_pending_addr = cmd->Address;
         qspi_pending_len = cmd->NbData;
-        hqspi->State = HAL_QSPI_STATE_BUSY_INDIRECT_TX;
+        hqspi->State = HAL_QSPI_STATE_READY;
     } else if (cmd->Instruction == 0x03U) {
         assert(cmd->AddressMode == QSPI_ADDRESS_1_LINE && cmd->AddressSize == QSPI_ADDRESS_24_BITS);
         assert(cmd->DataMode == QSPI_DATA_1_LINE && cmd->NbData >= 1U);
@@ -383,12 +449,12 @@ HAL_StatusTypeDef HAL_QSPI_Command(QSPI_HandleTypeDef *hqspi, QSPI_CommandTypeDe
                cmd->Address + cmd->NbData <= DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES);
         qspi_pending_addr = cmd->Address;
         qspi_pending_len = cmd->NbData;
-        hqspi->State = HAL_QSPI_STATE_BUSY_INDIRECT_RX;
+        hqspi->State = HAL_QSPI_STATE_READY;
     } else if (cmd->Instruction == 0x05U) {
         assert(cmd->AddressMode == QSPI_ADDRESS_NONE && cmd->DataMode == QSPI_DATA_1_LINE);
         assert(cmd->NbData == 1U);
         qspi_pending_len = 1U;
-        hqspi->State = HAL_QSPI_STATE_BUSY_INDIRECT_RX;
+        hqspi->State = HAL_QSPI_STATE_READY;
     } else {
         assert(false);
     }
@@ -400,13 +466,24 @@ HAL_StatusTypeDef HAL_QSPI_Transmit(QSPI_HandleTypeDef *hqspi, uint8_t *data, ui
     uint32_t rel;
     uint32_t i;
     assert(hqspi == &QSPIHandle && data != NULL && timeout != 0U);
-    assert(hqspi->State == HAL_QSPI_STATE_BUSY_INDIRECT_TX && qspi_pending_inst == 0x02U);
+    assert(hqspi->State == HAL_QSPI_STATE_READY && qspi_pending_inst == 0x02U);
+    assert((hqspi->Instance->SR & QUADSPI_SR_BUSY) == 0U);
+    record_indirect_clock(hqspi);
+    hqspi->State = HAL_QSPI_STATE_BUSY_INDIRECT_TX;
+    CLEAR_BIT(hqspi->Instance->CCR, QUADSPI_CCR_FMODE);
+    SET_BIT(hqspi->Instance->SR, QUADSPI_SR_BUSY);
+    if (fail_qspi_tx) {
+        /* Mirror stm32f7xx_hal_qspi.c:1018: resets State = READY while hardware BUSY stays 1. */
+        hqspi->State = HAL_QSPI_STATE_READY;
+        return HAL_ERROR;
+    }
     rel = qspi_pending_addr - DISPLAY_QSPI_JOURNAL_BASE;
     for (i = 0U; i < qspi_pending_len; ++i) {
         test_qspi_journal[rel + i] &= data[i];
     }
     qspi_wel = false;
     qspi_wip_polls_remaining = qspi_sim_wip_polls;
+    CLEAR_BIT(hqspi->Instance->SR, QUADSPI_SR_BUSY);
     hqspi->State = HAL_QSPI_STATE_READY;
     return HAL_OK;
 }
@@ -414,7 +491,18 @@ HAL_StatusTypeDef HAL_QSPI_Transmit(QSPI_HandleTypeDef *hqspi, uint8_t *data, ui
 HAL_StatusTypeDef HAL_QSPI_Receive(QSPI_HandleTypeDef *hqspi, uint8_t *data, uint32_t timeout)
 {
     assert(hqspi == &QSPIHandle && data != NULL && timeout != 0U);
-    assert(hqspi->State == HAL_QSPI_STATE_BUSY_INDIRECT_RX);
+    assert(hqspi->State == HAL_QSPI_STATE_READY);
+    assert(qspi_pending_inst == 0x03U || qspi_pending_inst == 0x05U);
+    assert((hqspi->Instance->SR & QUADSPI_SR_BUSY) == 0U);
+    record_indirect_clock(hqspi);
+    hqspi->State = HAL_QSPI_STATE_BUSY_INDIRECT_RX;
+    MODIFY_REG(hqspi->Instance->CCR, QUADSPI_CCR_FMODE, QUADSPI_CCR_FMODE_0);
+    SET_BIT(hqspi->Instance->SR, QUADSPI_SR_BUSY);
+    if (fail_qspi_rx) {
+        /* Mirror stm32f7xx_hal_qspi.c:1094: resets State = READY while hardware BUSY stays 1. */
+        hqspi->State = HAL_QSPI_STATE_READY;
+        return HAL_ERROR;
+    }
     if (qspi_pending_inst == 0x05U) {
         assert(qspi_pending_len == 1U);
         if (qspi_wip_polls_remaining > 0U) {
@@ -429,6 +517,7 @@ HAL_StatusTypeDef HAL_QSPI_Receive(QSPI_HandleTypeDef *hqspi, uint8_t *data, uin
         assert(qspi_pending_inst == 0x03U);
         memcpy(data, test_qspi_journal + rel, qspi_pending_len);
     }
+    CLEAR_BIT(hqspi->Instance->SR, QUADSPI_SR_BUSY);
     hqspi->State = HAL_QSPI_STATE_READY;
     return HAL_OK;
 }
@@ -497,8 +586,12 @@ static void reset_external_controller(void)
     qspi_sim_wip_polls = 2U;
     qspi_poll_tick_step = 5U;
     fail_qspi_cmd_at = 0U;
+    fail_qspi_tx = false;
+    fail_qspi_rx = false;
     qspi_aborts = 0U;
     qspi_mmap_enables = 0U;
+    qspi_last_indirect_sck_hz = 0U;
+    qspi_max_indirect_sck_hz = 0U;
     memset((void *)0xC0000000U, 0, DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t));
     test_fmc_bank1.BTCR[0] = 0x000030DBU;
     seed_early_board_mpu();
@@ -632,9 +725,15 @@ static void check_bkpsram_and_qspi_storage(void)
     assert(!display_qspi_read(0x00FFFF00U, rx_buf, 257U));
     assert(qspi_cmd_count == 0U && normal_read(0x90000000U));
 
-    /* Erase 4 KB subsector at 0x00FFE000: issues 0x06, 0x20, 0x05 polls, restores MMAP + MPU6. */
+    /* Erase 4 KB subsector at 0x00FFE000: slows prescaler <= 50 MHz, restores 108 MHz + MMAP + MPU6. */
     qspi_cmd_count = 0U;
+    qspi_last_indirect_sck_hz = 0U;
+    qspi_max_indirect_sck_hz = 0U;
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) == 1U);
     assert(display_qspi_erase_4k(0x00FFE000U));
+    assert(qspi_last_indirect_sck_hz == 36000000U && qspi_max_indirect_sck_hz <= 50000000U);
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
     assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
     assert(qspi_cmd_count >= 3U && qspi_cmd_log[0] == 0x06U && qspi_cmd_log[1] == 0x20U && qspi_cmd_log[2] == 0x05U);
@@ -645,32 +744,84 @@ static void check_bkpsram_and_qspi_storage(void)
     }
     qspi_cmd_count = 0U;
     assert(display_qspi_write(0x00FFE080U, tx_buf, sizeof tx_buf));
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
     assert(qspi_cmd_log[0] == 0x06U && qspi_cmd_log[1] == 0x02U && qspi_cmd_log[2] == 0x05U);
 
     memset(rx_buf, 0, sizeof rx_buf);
     qspi_cmd_count = 0U;
+    qspi_last_indirect_sck_hz = 0U;
     assert(display_qspi_read(0x00FFE080U, rx_buf, sizeof rx_buf));
     assert(qspi_cmd_count == 1U && qspi_cmd_log[0] == 0x03U);
+    assert(qspi_last_indirect_sck_hz == 36000000U && qspi_max_indirect_sck_hz <= 50000000U);
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(memcmp(tx_buf, rx_buf, sizeof tx_buf) == 0);
     assert(!external_bus_stalled && normal_read(0x90000000U));
 
-    /* Mid-operation HAL_QSPI_Command failure STILL restores Memory-Mapped Mode and MPU_REGION_NUMBER6! */
+    /* Idle MMAP (QUADSPI_SR_BUSY == 0): HAL_QSPI_Abort skips clearing CCR.FMODE; enter_qspi_indirect must clear it. */
+    CLEAR_BIT(QUADSPI->SR, QUADSPI_SR_BUSY);
+    memset(rx_buf, 0, sizeof rx_buf);
+    assert(display_qspi_read(0x00FFE080U, rx_buf, sizeof rx_buf));
+    assert(memcmp(tx_buf, rx_buf, sizeof tx_buf) == 0);
+    assert(!external_bus_stalled && normal_read(0x90000000U));
+
+    /* Failure 1: HAL_QSPI_Command timeout leaves State == HAL_QSPI_STATE_ERROR (0x04U) + QUADSPI_SR_BUSY == 1. */
     qspi_cmd_count = 0U;
     fail_qspi_cmd_at = 2U;
     assert(!display_qspi_write(0x00FFE800U, tx_buf, 64U));
     fail_qspi_cmd_at = 0U;
+    assert(QSPIHandle.State == HAL_QSPI_STATE_BUSY_MEM_MAPPED && qspi_ready);
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
     assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
 
-    /* WIP polling timeout (> 800 ms on erase) returns false and STILL restores MMAP + MPU6! */
+    /* Failure 2: HAL_QSPI_Transmit timeout resets State == HAL_QSPI_STATE_READY (0x01U) with QUADSPI_SR_BUSY == 1! */
+    fail_qspi_tx = true;
+    assert(!display_qspi_write(0x00FFE800U, tx_buf, 64U));
+    fail_qspi_tx = false;
+    assert(QSPIHandle.State == HAL_QSPI_STATE_BUSY_MEM_MAPPED && qspi_ready);
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
+    assert(!external_bus_stalled && normal_read(0x90000000U));
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+
+    /* Failure 3: HAL_QSPI_Receive timeout resets State == HAL_QSPI_STATE_READY (0x01U) with QUADSPI_SR_BUSY == 1! */
+    fail_qspi_rx = true;
+    assert(!display_qspi_read(0x00FFE080U, rx_buf, 64U));
+    fail_qspi_rx = false;
+    assert(QSPIHandle.State == HAL_QSPI_STATE_BUSY_MEM_MAPPED && qspi_ready);
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
+    assert(!external_bus_stalled && normal_read(0x90000000U));
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+
+    /* WIP polling timeout (> 800 ms on erase) returns false and STILL restores prescaler + MMAP + MPU6! */
     qspi_sim_wip_polls = 20U;
     qspi_poll_tick_step = 100U;
     assert(!display_qspi_erase_4k(0x00FFF000U));
     qspi_sim_wip_polls = 2U;
     qspi_poll_tick_step = 5U;
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
     assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+
+    /* Subsequent read after all failure recoveries still succeeds at <= 50 MHz and restores custom ClockPrescaler. */
+    QSPIHandle.Init.ClockPrescaler = 2U;
+    CLEAR_BIT(QUADSPI->SR, QUADSPI_SR_BUSY);
+    MODIFY_REG(QUADSPI->CR, QUADSPI_CR_PRESCALER, (2U << QUADSPI_CR_PRESCALER_Pos));
+    SET_BIT(QUADSPI->SR, QUADSPI_SR_BUSY);
+    memset(rx_buf, 0, sizeof rx_buf);
+    assert(display_qspi_read(0x00FFE080U, rx_buf, sizeof rx_buf));
+    assert(memcmp(tx_buf, rx_buf, sizeof tx_buf) == 0);
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) == 2U);
+    QSPIHandle.Init.ClockPrescaler = 1U;
+    CLEAR_BIT(QUADSPI->SR, QUADSPI_SR_BUSY);
+    MODIFY_REG(QUADSPI->CR, QUADSPI_CR_PRESCALER, (1U << QUADSPI_CR_PRESCALER_Pos));
+    SET_BIT(QUADSPI->SR, QUADSPI_SR_BUSY);
 }
 
 int main(void)
