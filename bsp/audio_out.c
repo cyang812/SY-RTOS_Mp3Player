@@ -28,6 +28,9 @@ static volatile bool paused;
 static uint32_t pause_cycles;
 static uint32_t pause_interrupts;
 static uint32_t codec_volume = 40U;
+static AudioEqPreset codec_eq = AUDIO_EQ_FLAT;
+static AudioOutputRoute codec_route = AUDIO_ROUTE_HEADPHONE;
+static bool user_muted;
 static bool sai_ready;
 static bool codec_ready;
 static bool codec_initialized;
@@ -153,11 +156,111 @@ AudioDmaSnapshot audio_out_progress(void)
     return value;
 }
 
+static bool apply_codec_route(void)
+{
+    uint16_t r05 = 0x0303U;
+    uint16_t r601 = 0x0001U;
+    uint16_t r602 = 0x0001U;
+    uint16_t r604 = 0x0000U;
+    uint16_t r605 = 0x0000U;
+    uint16_t r01 = 0x0303U;
+    uint16_t r03 = 0x0030U;
+
+    if (codec_route == AUDIO_ROUTE_SPEAKER) {
+        r05 = 0x0C0CU;
+        r601 = 0x0000U;
+        r602 = 0x0000U;
+        r604 = 0x0001U;
+        r605 = 0x0001U;
+        r01 = 0x3003U;
+        r03 = 0x0300U;
+    } else if (codec_route == AUDIO_ROUTE_BOTH) {
+        r05 = 0x0F0FU;
+        r601 = 0x0001U;
+        r602 = 0x0001U;
+        r604 = 0x0001U;
+        r605 = 0x0001U;
+        r01 = 0x3303U;
+        r03 = 0x0330U;
+    }
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x05U, r05);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x601U, r601);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x602U, r602);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x604U, r604);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x605U, r605);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x01U, r01);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x03U, r03);
+    if (codec_route != AUDIO_ROUTE_SPEAKER) {
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x60U, 0x00EEU);
+    }
+    return !io_failed;
+}
+
+static bool apply_codec_eq(void)
+{
+    static const uint16_t eq_words[4][2] = {
+        {0x6318U, 0x6300U}, /* Flat:  0,  0,  0,  0,  0 dB (bypass) */
+        {0x8BD9U, 0x6340U}, /* Bass: +5, +3,  0,  0, +1 dB */
+        {0x5361U, 0x7B00U}, /* Vocal:-2, +1, +4, +3,  0 dB */
+        {0x8355U, 0x7400U}  /* Rock: +4, +1, -2, +2, +4 dB */
+    };
+    uint16_t g1 = eq_words[(unsigned int)codec_eq][0];
+    uint16_t g2 = eq_words[(unsigned int)codec_eq][1];
+    uint16_t dac_vol = codec_eq == AUDIO_EQ_FLAT ? 0x01C0U : 0x01B4U;
+
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x480U, g1);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x481U, g2);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x498U, g1);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x499U, g2);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x610U, dac_vol);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x611U, dac_vol);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x612U, dac_vol);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x613U, dac_vol);
+    return !io_failed;
+}
+
+static bool apply_codec_volume_and_mute(bool allow_unmute)
+{
+    if (codec_volume > 0U) {
+        uint8_t converted = VOLUME_CONVERT(codec_volume);
+        uint16_t pga;
+        if (converted > 0x3EU) {
+            converted = 0x3FU;
+        }
+        pga = (uint16_t)converted | 0x0140U;
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x1CU, pga);
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x1DU, pga);
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x26U, pga);
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x27U, pga);
+    }
+    if (allow_unmute && !user_muted && codec_volume > 0U) {
+        if (wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_OFF) != 0U) {
+            return false;
+        }
+    } else {
+        if (wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0U) {
+            return false;
+        }
+    }
+    return !io_failed;
+}
+
+static bool handle_live_codec_io_error(void)
+{
+    codec_initialized = false;
+    diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
+    if (running || paused) {
+        silence_on_fault(AUDIO_OUT_ERROR_IO);
+    }
+    return false;
+}
+
 AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *context)
 {
     RCC_PeriphCLKInitTypeDef clocks;
     GPIO_InitTypeDef gpio = {0};
-    if ((rate != 44100U && rate != 48000U) || notify == NULL || running || paused) {
+    if ((rate != 32000U && rate != 44100U && rate != 48000U) ||
+        notify == NULL || running || paused) {
         return result(AUDIO_OUT_INVALID);
     }
     if (!board_dma_buffer_coherent(samples, sizeof samples)) {
@@ -250,15 +353,18 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify notify, void *contex
         if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
             wm8994_Reset(CODEC_ADDRESS) != 0 ||
             wm8994_Init(CODEC_ADDRESS, OUTPUT_DEVICE_HEADPHONE, (uint8_t)codec_volume, rate) != 0 ||
-            wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+            !apply_codec_route() ||
+            !apply_codec_eq() ||
+            !apply_codec_volume_and_mute(false) || io_failed) {
             diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
             return result(AUDIO_OUT_HW_ERROR);
         }
         codec_initialized = true;
     } else if (wm8994_ReadID(CODEC_ADDRESS) != WM8994_ID || io_failed ||
                wm8994_SetFrequency(CODEC_ADDRESS, rate) != 0 ||
-               wm8994_SetVolume(CODEC_ADDRESS, (uint8_t)codec_volume) != 0 ||
-               wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0 || io_failed) {
+               !apply_codec_route() ||
+               !apply_codec_eq() ||
+               !apply_codec_volume_and_mute(false) || io_failed) {
         codec_initialized = false;
         diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
         return result(AUDIO_OUT_HW_ERROR);
@@ -375,9 +481,8 @@ AudioOutResult audio_out_start(void)
     if (!primed || running || diagnostics.error_flags != 0) {
         return result(AUDIO_OUT_INVALID);
     }
-    /* Play unmutes even when the volume saved between tracks is zero. */
-    if (wm8994_Play(CODEC_ADDRESS, NULL, 0) != 0 ||
-        (codec_volume == 0U && wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0) ||
+    if ((!user_muted && codec_volume > 0U && wm8994_Play(CODEC_ADDRESS, NULL, 0) != 0) ||
+        ((user_muted || codec_volume == 0U) && wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_ON) != 0) ||
         io_failed) {
         codec_initialized = false;
         diagnostics.error_flags |= AUDIO_OUT_ERROR_IO;
@@ -451,12 +556,75 @@ AudioOutResult audio_out_volume(uint32_t volume)
     if (volume > 100U) {
         return result(AUDIO_OUT_INVALID);
     }
-    if (codec_ready && (wm8994_SetVolume(CODEC_ADDRESS, (uint8_t)volume) != 0 || io_failed)) {
-        codec_initialized = false;
-        return result(AUDIO_OUT_HW_ERROR);
-    }
     codec_volume = volume;
+    if (codec_ready && codec_initialized) {
+        io_failed = false;
+        if (!apply_codec_volume_and_mute(running && !paused)) {
+            (void)handle_live_codec_io_error();
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+    }
     return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_set_eq(AudioEqPreset preset)
+{
+    if ((unsigned int)preset > (unsigned int)AUDIO_EQ_ROCK) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    codec_eq = preset;
+    if (codec_ready && codec_initialized) {
+        io_failed = false;
+        if (!apply_codec_eq()) {
+            (void)handle_live_codec_io_error();
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+    }
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_set_route(AudioOutputRoute route)
+{
+    if ((unsigned int)route > (unsigned int)AUDIO_ROUTE_BOTH) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    codec_route = route;
+    if (codec_ready && codec_initialized) {
+        io_failed = false;
+        if (!apply_codec_route()) {
+            (void)handle_live_codec_io_error();
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+    }
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_set_mute(bool muted)
+{
+    user_muted = muted;
+    if (codec_ready && codec_initialized) {
+        io_failed = false;
+        if (!apply_codec_volume_and_mute(running && !paused)) {
+            (void)handle_live_codec_io_error();
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+    }
+    return result(AUDIO_OUT_OK);
+}
+
+AudioEqPreset audio_out_get_eq(void)
+{
+    return codec_eq;
+}
+
+AudioOutputRoute audio_out_get_route(void)
+{
+    return codec_route;
+}
+
+bool audio_out_is_muted(void)
+{
+    return user_muted;
 }
 
 AudioOutResult audio_out_refill(uint32_t expected, const int16_t *pcm, size_t frames)
