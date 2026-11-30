@@ -35,9 +35,12 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 
 ## Media and behavior
 
-- One read-only FAT32 partition. Scan `.mp3` files recursively, including
-  Unicode long filenames. The bounded library holds 256 tracks, 16 directory
-  levels, and paths shorter than 1,024 UTF-8 bytes; incomplete scans are visible.
+- One read-only FAT32 partition. Scan `.mp3` files and UTF-8 `.m3u`/`.m3u8`
+  playlists recursively, including Unicode long filenames. The bounded library
+  holds 256 tracks, 16 directory levels, paths shorter than 1,024 UTF-8 bytes,
+  and up to 32 playlists (1,024 total playlist track entries, supporting UTF-8
+  BOM, `#EXTM3U`/`#EXTINF` comments, and relative/`../`/root/drive paths);
+  incomplete scans are visible.
 - MPEG-1 Layer III, standard bitrate headers, 44.1/48 kHz, mono/stereo, CBR/VBR.
   Output is 16-bit stereo; mono is duplicated. No resampling or rate changes.
 - Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered;
@@ -45,12 +48,26 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
   `UTF-16` BOM, `UTF-16BE`, `UTF-8`) populate `Now playing` (`Title` and
   `Artist · Album`, falling back to filename and parent folder when absent).
   A trailing ID3v1 tag is accepted and excluded from CBR byte-seek bounds.
-- Boot opens the library; tap a track to start. Touch controls on `Now playing`
-  provide `Prev`, `Play`/`Pause`/`Resume`, `Next`, `Stop`, playback mode cycling
-  (`Seq` sequential, `All` repeat-all, `One` repeat-one, `Shuf` non-repeating
-  Fisher-Yates shuffle), volume `0-100`, an interactive touch seek bar
-  (`MM:SS` elapsed / `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR headers with
-  drag preview and in-place release seek), and a `Lyrics` button (or lyric tap)
+- `Music library` provides four top tabs — `All` (flat sorted tracks), `Folders`
+  (zero-I/O hierarchical directory tree with `Up` navigation), `Lists` (`.m3u` /
+  `.m3u8` playlists), and `Favs` (up to 208 favorited tracks keyed by 64-bit
+  FNV-1a case-folded path hash) — with one-tap `Fav`/`Fav*` buttons on track rows
+  and a `Fav`/`Fav *` header toggle on `Now playing`. Starting a track from any
+  tab snapshots that context (`All`, folder, playlist, or favorites) as the
+  active playback queue for `Prev`, `Next`, `Seq` sequential, `All` repeat-all,
+  `One` repeat-one, and `Shuf` non-repeating Fisher-Yates shuffle.
+- Non-volatile hybrid persistence (`4 KiB` word-aligned `BKPSRAM` at `0x40024000`
+  for `5 s` live playback checkpoints across MCU resets plus wear-leveled JEDEC
+  QSPI subsectors at `0x00FFE000` and `0x00FFF000` committed on Favorite toggle,
+  track change, `PlayMode` change, `Pause`, and `Stop`) restores volume, playback
+  mode, favorites, and active queue on boot. When the saved track is present on
+  the card, boot pre-loads it onto `Now playing` (`Stopped` at the saved
+  `MM:SS / MM:SS` timestamp, seeking before unmuting WM8994 when `Play` is
+  tapped; `Stop` resets the saved position to `00:00`, while fresh boot or a
+  changed card opens `Music library`). Touch controls on `Now playing` also
+  provide volume `0-100`, an interactive touch seek bar (`MM:SS` elapsed /
+  `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR headers with drag preview and
+  in-place release seek), and a `Lyrics` button (or lyric tap)
   that toggles between the `96x96` cover card and a 3-line highlighted `.lrc`
   lyrics curtain. Rescanning is allowed while stopped or in
   an error state: pressing **Rescan** unmounts FatFs and resets the SDMMC/DMA
@@ -225,7 +242,10 @@ display coherency before D-Cache activation:
   (`TEX=1, C=0, B=0, S=1`, XN), enabled before Region 4 to override
   `0xC0000000..0xC007FFFF` for the LTDC RGB565 framebuffer.
 - Region `6`: `0x90000000` (`16 MB` QSPI) Read-Only, Write-Through Cacheable
-  (`TEX=0, C=1, B=0, S=0`, XN) for the memory-mapped CJK font asset.
+  (`TEX=0, C=1, B=0, S=0`, XN) for the memory-mapped CJK font asset
+  (`0x00000000..0x007BD773`), with the top `8 KiB` (`0x00FFE000..0x00FFFFFF`)
+  reserved for the wear-leveled JEDEC persistence journal (`MPU_REGION_NUMBER6`
+  is temporarily disabled outside `lv_timer_handler()` during indirect journal I/O).
 
 Four application stacks (`audio`, `reader`, `status`, `ui`) plus `idle` total
 80 KiB (16 KiB each), painted with `0xA5A5A5A5` at task creation and inspected

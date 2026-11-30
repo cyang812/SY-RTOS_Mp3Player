@@ -5,6 +5,9 @@
 #include "lvgl.h"
 #include "os.h"
 #include "player.h"
+#include "playlist.h"
+#include "persist_store.h"
+#include "text_encoding.h"
 #include "console.h"
 #include "boot_splash.h"
 #include "display.h"
@@ -13,6 +16,7 @@
 
 #define PAGE_TRACKS 8U
 #define BOOT_DURATION_MS 1200U
+#define LIVE_CHECKPOINT_MS 5000U
 
 typedef enum {
     PLAY_MODE_SEQUENTIAL = 0,
@@ -21,7 +25,28 @@ typedef enum {
     PLAY_MODE_SHUFFLE
 } PlayMode;
 
+typedef enum {
+    BROWSER_TAB_ALL = 0,
+    BROWSER_TAB_FOLDERS,
+    BROWSER_TAB_PLAYLISTS,
+    BROWSER_TAB_FAVS
+} BrowserTab;
+
+typedef enum {
+    ROW_KIND_TRACK = 0,
+    ROW_KIND_FOLDER,
+    ROW_KIND_PLAYLIST
+} RowKind;
+
+typedef struct {
+    RowKind kind;
+    uint32_t item_index;
+    uint32_t queue_offset;
+    uint64_t track_hash;
+} RowItem;
+
 static lv_obj_t *library_view, *now_view, *boot_view, *navigation, *lyrics_toggle, *screen_title;
+static lv_obj_t *tab_all, *tab_folders, *tab_playlists, *tab_favs, *fav_button, *up_button;
 static lv_obj_t *boot_pulse, *boot_vinyl, *boot_bar;
 static lv_obj_t *library_status, *track_list, *page_text, *rescan, *previous_page, *next_page;
 static lv_obj_t *track_title, *track_artist, *lyric_preview, *cover;
@@ -41,7 +66,7 @@ static char last_library_warning[160];
 static char notice[80];
 static uint32_t notice_until;
 static uint32_t page;
-static uint32_t row_indices[PAGE_TRACKS];
+static RowItem row_items[PAGE_TRACKS];
 static uint32_t last_library_generation = UINT32_MAX;
 static LibraryStatus last_library_status = LIBRARY_IDLE;
 static uint32_t last_library_count = UINT32_MAX;
@@ -61,10 +86,39 @@ static bool cancel_cover_decode;
 static bool lyrics_expanded;
 static bool seek_in_flight;
 static PlayMode play_mode;
+static BrowserTab active_tab;
+static char current_folder[PLAYER_PATH_CAPACITY];
+static int32_t opened_playlist = -1;
+static char opened_playlist_name[PLAYLIST_NAME_CAPACITY];
+static uint64_t opened_playlist_hash;
+static uint16_t active_queue[LIBRARY_MAX_TRACKS];
+static uint32_t active_queue_count;
+static int32_t active_queue_pos = -1;
+static uint32_t removed_queue_slot;
+static PersistQueueKind active_queue_kind;
+static uint64_t active_queue_hash;
+static uint32_t active_queue_revision;
+static uint16_t view_tracks[LIBRARY_MAX_TRACKS];
+static PlaylistFolderEntry scratch_subfolder;
+static char scratch_path[PLAYER_PATH_CAPACITY];
+static char scratch_caption[PLAYER_PATH_CAPACITY + 16U];
+static char artist_album_scratch[METADATA_TEXT_CAPACITY * 2U + 8U];
+static char status_scratch[192];
+static PersistState persist_state;
+static bool has_persisted_state;
+static bool boot_restored;
+static bool volume_restore_pending;
+static bool preloaded_resume;
+static uint32_t resume_position_ms;
+static uint32_t resume_duration_ms;
+static bool persist_dirty_bkp;
+static bool persist_dirty_flash;
+static uint32_t last_checkpoint_tick;
+static uint64_t current_track_hash;
 static uint16_t shuffle_order[LIBRARY_MAX_TRACKS];
 static uint32_t shuffle_count;
 static uint32_t shuffle_pos;
-static uint32_t shuffle_library_generation = UINT32_MAX;
+static uint32_t shuffle_queue_revision = UINT32_MAX;
 static uint32_t shuffle_rng_state;
 static uint32_t advanced_generation = UINT32_MAX;
 static const TrackMetadata *visuals;
@@ -241,6 +295,8 @@ static lv_obj_t *button(lv_obj_t *parent, int32_t x, int32_t y, int32_t width, i
     lv_obj_t *caption;
     lv_obj_set_pos(object, x, y);
     lv_obj_set_size(object, width, height);
+    lv_obj_set_style_pad_hor(object, 4, 0);
+    lv_obj_set_style_pad_ver(object, 0, 0);
     lv_obj_set_style_bg_color(object, lv_color_hex(0x176B72), 0);
     lv_obj_set_style_radius(object, 4, 0);
     caption = lv_label_create(object);
@@ -249,6 +305,45 @@ static lv_obj_t *button(lv_obj_t *parent, int32_t x, int32_t y, int32_t width, i
     lv_obj_center(caption);
     lv_obj_add_event_cb(object, callback, LV_EVENT_CLICKED, context);
     return object;
+}
+
+static void copy_utf8_clean(char *dst, size_t capacity, const char *src)
+{
+    size_t src_len;
+    size_t pos = 0U;
+    size_t max_len;
+    if (dst == NULL || capacity == 0U) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    src_len = strlen(src);
+    max_len = capacity - 1U;
+    if (src_len <= max_len && text_utf8_valid(src, src_len)) {
+        if (src_len != 0U) {
+            memcpy(dst, src, src_len);
+        }
+        dst[src_len] = '\0';
+        return;
+    }
+    while (pos < src_len && pos < max_len) {
+        unsigned char lead = (unsigned char)src[pos];
+        size_t char_len = lead < 0x80U ? 1U :
+                          (lead >= 0xC2U && lead <= 0xDFU) ? 2U :
+                          (lead >= 0xE0U && lead <= 0xEFU) ? 3U :
+                          (lead >= 0xF0U && lead <= 0xF4U) ? 4U : 0U;
+        if (char_len == 0U || pos + char_len > src_len || pos + char_len > max_len ||
+            !text_utf8_valid(src + pos, char_len)) {
+            break;
+        }
+        pos += char_len;
+    }
+    if (pos != 0U) {
+        memcpy(dst, src, pos);
+    }
+    dst[pos] = '\0';
 }
 
 static void set_button_text(lv_obj_t *object, const char *text)
@@ -326,17 +421,17 @@ static void build_shuffle_cycle(uint32_t count, int32_t anchor_first, int32_t av
     shuffle_pos = 0U;
 }
 
-static void ensure_shuffle_ready(const PlayerLibrary *library)
+static void ensure_shuffle_ready(void)
 {
-    if (library->count == 0U) {
+    if (active_queue_count == 0U) {
         shuffle_count = 0U;
         shuffle_pos = 0U;
         return;
     }
-    if (shuffle_library_generation != library->generation ||
-        shuffle_count != library->count) {
-        build_shuffle_cycle(library->count, selected, -1);
-        shuffle_library_generation = library->generation;
+    if (shuffle_queue_revision != active_queue_revision ||
+        shuffle_count != active_queue_count) {
+        build_shuffle_cycle(active_queue_count, active_queue_pos, -1);
+        shuffle_queue_revision = active_queue_revision;
     }
 }
 
@@ -381,9 +476,10 @@ static void set_text(lv_obj_t *object, const char *text)
 
 static void enabled(lv_obj_t *object, bool value)
 {
-    if (value) {
+    bool is_disabled = lv_obj_has_state(object, LV_STATE_DISABLED);
+    if (value && is_disabled) {
         lv_obj_remove_state(object, LV_STATE_DISABLED);
-    } else {
+    } else if (!value && !is_disabled) {
         lv_obj_add_state(object, LV_STATE_DISABLED);
     }
 }
@@ -395,6 +491,110 @@ static void notify_result(PlayerControlResult result)
                        result == PLAYER_CONTROL_BUSY ? "Player busy; try again" : "Command unavailable");
         notice_until = lv_tick_get() + 2000U;
     }
+}
+
+static void update_tab_accents(void)
+{
+    set_button_accent(tab_all, active_tab == BROWSER_TAB_ALL);
+    set_button_accent(tab_folders, active_tab == BROWSER_TAB_FOLDERS);
+    set_button_accent(tab_playlists, active_tab == BROWSER_TAB_PLAYLISTS);
+    set_button_accent(tab_favs, active_tab == BROWSER_TAB_FAVS);
+}
+
+static void refresh_header_fav_button(void)
+{
+    bool is_fav = current_track_hash != 0ULL &&
+                  persist_is_favorite(&persist_state, current_track_hash);
+    set_button_text(fav_button, is_fav ? "Fav *" : "Fav");
+    set_button_accent(fav_button, is_fav);
+    enabled(fav_button, current_track_hash != 0ULL);
+}
+
+static uint32_t collect_favorite_tracks(uint16_t *out, uint32_t capacity)
+{
+    uint32_t count = 0U;
+    uint16_t i;
+    for (i = 0U; i < persist_state.fav_count && count < capacity; ++i) {
+        int32_t t = player_find_track_by_hash(persist_state.fav_hashes[i]);
+        if (t >= 0) {
+            out[count++] = (uint16_t)t;
+        }
+    }
+    return count;
+}
+
+static void populate_all_queue(const PlayerLibrary *library)
+{
+    uint32_t limit = library->count <= LIBRARY_MAX_TRACKS ? library->count : LIBRARY_MAX_TRACKS;
+    uint32_t i;
+    for (i = 0U; i < limit; ++i) {
+        active_queue[i] = (uint16_t)i;
+    }
+    active_queue_count = limit;
+    active_queue_kind = PERSIST_QUEUE_ALL;
+    active_queue_hash = 0ULL;
+    active_queue_pos = (selected >= 0 && (uint32_t)selected < limit) ? selected : -1;
+    removed_queue_slot = 0U;
+    active_queue_revision++;
+}
+
+static void sync_favorites_active_queue(void)
+{
+    uint32_t boundary = active_queue_pos >= 0 ? (uint32_t)active_queue_pos : removed_queue_slot;
+    uint32_t remaining_before = 0U;
+    uint32_t i;
+    int32_t new_pos = -1;
+
+    if (boundary > active_queue_count) {
+        boundary = active_queue_count;
+    }
+    for (i = 0U; i < boundary; ++i) {
+        if (player_library_path(active_queue[i], scratch_path, sizeof scratch_path) &&
+            persist_is_favorite(&persist_state, playlist_path_hash(scratch_path))) {
+            remaining_before++;
+        }
+    }
+    active_queue_count = collect_favorite_tracks(active_queue, LIBRARY_MAX_TRACKS);
+    if (selected >= 0) {
+        for (i = 0U; i < active_queue_count; ++i) {
+            if (active_queue[i] == (uint16_t)selected) {
+                new_pos = (int32_t)i;
+                break;
+            }
+        }
+    }
+    active_queue_pos = new_pos;
+    removed_queue_slot = remaining_before <= active_queue_count ?
+                         remaining_before : active_queue_count;
+    active_queue_revision++;
+    if (active_queue_count == 0U) {
+        shuffle_count = 0U;
+        shuffle_pos = 0U;
+    }
+}
+
+static bool can_step_prev(void)
+{
+    if (selected < 0 || active_queue_count == 0U) {
+        return false;
+    }
+    if (play_mode == PLAY_MODE_REPEAT_ALL || play_mode == PLAY_MODE_SHUFFLE) {
+        return true;
+    }
+    return active_queue_pos >= 0 ? (active_queue_pos > 0) : (removed_queue_slot > 0U);
+}
+
+static bool can_step_next(void)
+{
+    if (selected < 0 || active_queue_count == 0U) {
+        return false;
+    }
+    if (play_mode == PLAY_MODE_REPEAT_ALL || play_mode == PLAY_MODE_SHUFFLE) {
+        return true;
+    }
+    return active_queue_pos >= 0 ?
+           ((uint32_t)(active_queue_pos + 1) < active_queue_count) :
+           (removed_queue_slot < active_queue_count);
 }
 
 static void bind_default_cover(void)
@@ -431,15 +631,28 @@ static void show_now(bool value)
 {
     if (value) {
         lv_obj_add_flag(library_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(tab_all, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(tab_folders, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(tab_playlists, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(tab_favs, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(now_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(screen_title, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(fav_button, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(lyrics_toggle, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(screen_title, "Now playing");
+        refresh_header_fav_button();
         set_button_text(navigation, "Library");
     } else {
         lv_obj_add_flag(now_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(screen_title, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(fav_button, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lyrics_toggle, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(library_view, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(screen_title, "Music library");
+        lv_obj_remove_flag(tab_all, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(tab_folders, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(tab_playlists, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(tab_favs, LV_OBJ_FLAG_HIDDEN);
+        update_tab_accents();
         set_button_text(navigation, "Now");
     }
 }
@@ -450,103 +663,319 @@ static void navigation_event(lv_event_t *event)
     show_now(lv_obj_has_flag(now_view, LV_OBJ_FLAG_HIDDEN));
 }
 
-static void start_track(uint32_t index)
+static bool start_track_core(uint32_t index, uint32_t start_ms)
 {
-    char path[PLAYER_PATH_CAPACITY];
     PlayerDiagnostics before;
     PlayerControlResult result;
-    if (!player_library_path(index, path, sizeof path)) {
+    if (!player_library_path(index, scratch_path, sizeof scratch_path)) {
         notify_result(PLAYER_CONTROL_INVALID);
-        return;
+        return false;
     }
     player_get_diagnostics(&before);
-    result = player_request(PLAYER_COMMAND_PLAY, path, 0);
+    result = player_request(PLAYER_COMMAND_PLAY, scratch_path, start_ms);
     notify_result(result);
-    if (result == PLAYER_CONTROL_OK) {
+    if (result != PLAYER_CONTROL_OK) {
+        return false;
+    }
+    {
         PlayerDiagnostics after;
+        bool was_preloaded_same = preloaded_resume && selected == (int32_t)index;
+        const char *separator;
+        const char *filename;
+        size_t folder_bytes;
+
         clear_visuals();
         selected = (int32_t)index;
-        memcpy(current_path, path, strlen(path) + 1U);
+        preloaded_resume = false;
+        resume_position_ms = 0U;
+        resume_duration_ms = 0U;
+        memcpy(current_path, scratch_path, strlen(scratch_path) + 1U);
+        current_track_hash = playlist_path_hash(current_path);
+        refresh_header_fav_button();
+
+        separator = strrchr(current_path, '/');
+        filename = separator != NULL ? separator + 1 : current_path;
+        folder_bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
+        if (!was_preloaded_same) {
+            copy_utf8_clean(persist_state.last_title, sizeof persist_state.last_title, filename);
+            memcpy(scratch_path, current_path, folder_bytes);
+            scratch_path[folder_bytes] = '\0';
+            copy_utf8_clean(persist_state.last_artist, sizeof persist_state.last_artist, scratch_path);
+            persist_state.last_duration_ms = 0U;
+        }
+        persist_state.last_track_hash = current_track_hash;
+        persist_state.last_position_ms = start_ms;
+        persist_dirty_bkp = true;
+        persist_dirty_flash = true;
+        last_checkpoint_tick = lv_tick_get();
+
         player_get_diagnostics(&after);
         pending_switch = after.command_pending || after.generation == before.generation;
         pending_from_generation = before.generation;
         cover_ready_at = lv_tick_get() + 80U;
         show_now(true);
     }
+    return true;
+}
+
+static void start_queue_slot(uint32_t slot)
+{
+    if (slot >= active_queue_count) {
+        return;
+    }
+    if (start_track_core(active_queue[slot], 0U)) {
+        active_queue_pos = (int32_t)slot;
+        removed_queue_slot = slot;
+    }
+}
+
+static void rebuild_library(const PlayerLibrary *library);
+
+static void container_row_event(lv_event_t *event)
+{
+    const RowItem *item = lv_event_get_user_data(event);
+    PlayerLibrary library;
+    if (item == NULL) {
+        return;
+    }
+    player_get_library(&library);
+    if (item->kind == ROW_KIND_FOLDER) {
+        uint32_t total_subs = 0U;
+        player_list_folder(current_folder, &total_subs, item->item_index,
+                           &scratch_subfolder, 1U, NULL, NULL, 0U);
+        if (item->item_index < total_subs && scratch_subfolder.path[0] != '\0') {
+            copy_utf8_clean(current_folder, sizeof current_folder, scratch_subfolder.path);
+            page = 0U;
+            rebuild_library(&library);
+        }
+    } else if (item->kind == ROW_KIND_PLAYLIST) {
+        PlaylistInfo info;
+        if (player_playlist_info(item->item_index, &info)) {
+            opened_playlist = (int32_t)item->item_index;
+            copy_utf8_clean(opened_playlist_name, sizeof opened_playlist_name, info.name);
+            opened_playlist_hash = info.path_hash;
+            page = 0U;
+            rebuild_library(&library);
+        }
+    }
 }
 
 static void track_event(lv_event_t *event)
 {
-    const uint32_t *index = lv_event_get_user_data(event);
-    start_track(*index);
-    if (play_mode == PLAY_MODE_SHUFFLE && selected == (int32_t)*index) {
+    const RowItem *item = lv_event_get_user_data(event);
+    uint32_t track_index;
+    uint32_t queue_offset;
+    if (item == NULL || item->kind != ROW_KIND_TRACK) {
+        return;
+    }
+    track_index = item->item_index;
+    queue_offset = item->queue_offset;
+    if (!start_track_core(track_index, 0U)) {
+        return;
+    }
+    if (active_tab == BROWSER_TAB_FOLDERS) {
+        uint32_t count = 0U;
+        player_list_folder(current_folder, NULL, 0U, NULL, 0U,
+                           active_queue, &count, LIBRARY_MAX_TRACKS);
+        active_queue_count = count;
+        active_queue_kind = PERSIST_QUEUE_FOLDER;
+        active_queue_hash = playlist_path_hash(current_folder);
+    } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
+        active_queue_count = player_playlist_tracks((uint32_t)opened_playlist,
+                                                    active_queue, LIBRARY_MAX_TRACKS);
+        active_queue_kind = PERSIST_QUEUE_PLAYLIST;
+        active_queue_hash = opened_playlist_hash;
+    } else if (active_tab == BROWSER_TAB_FAVS) {
+        active_queue_count = collect_favorite_tracks(active_queue, LIBRARY_MAX_TRACKS);
+        active_queue_kind = PERSIST_QUEUE_FAVORITES;
+        active_queue_hash = 0ULL;
+    } else {
         PlayerLibrary library;
         player_get_library(&library);
-        if (library.count > 0U) {
-            build_shuffle_cycle(library.count, selected, -1);
-            shuffle_library_generation = library.generation;
+        populate_all_queue(&library);
+    }
+    if (queue_offset < active_queue_count && active_queue[queue_offset] == (uint16_t)track_index) {
+        active_queue_pos = (int32_t)queue_offset;
+    } else {
+        uint32_t i;
+        active_queue_pos = -1;
+        for (i = 0U; i < active_queue_count; ++i) {
+            if (active_queue[i] == (uint16_t)track_index) {
+                active_queue_pos = (int32_t)i;
+                break;
+            }
         }
+    }
+    removed_queue_slot = active_queue_pos >= 0 ? (uint32_t)active_queue_pos : 0U;
+    active_queue_revision++;
+    persist_state.queue_kind = (uint8_t)active_queue_kind;
+    persist_state.queue_hash = active_queue_hash;
+    if (play_mode == PLAY_MODE_SHUFFLE && active_queue_count > 0U) {
+        build_shuffle_cycle(active_queue_count, active_queue_pos, -1);
+        shuffle_queue_revision = active_queue_revision;
+    }
+}
+
+static void toggle_favorite_by_hash(uint64_t track_hash)
+{
+    PlayerDiagnostics player;
+    PlayerLibrary library;
+    if (track_hash == 0ULL) {
+        return;
+    }
+    if (!persist_toggle_favorite(&persist_state, track_hash, NULL)) {
+        return;
+    }
+    persist_dirty_bkp = true;
+    persist_dirty_flash = true;
+    refresh_header_fav_button();
+    if (active_queue_kind == PERSIST_QUEUE_FAVORITES) {
+        sync_favorites_active_queue();
+    }
+    player_get_library(&library);
+    rebuild_library(&library);
+    player_get_diagnostics(&player);
+    enabled(previous_button, can_step_prev());
+    enabled(next_button, can_step_next());
+    (void)player;
+}
+
+static void header_fav_event(lv_event_t *event)
+{
+    (void)event;
+    toggle_favorite_by_hash(current_track_hash);
+}
+
+static void row_fav_event(lv_event_t *event)
+{
+    const RowItem *item = lv_event_get_user_data(event);
+    if (item != NULL && item->kind == ROW_KIND_TRACK) {
+        toggle_favorite_by_hash(item->track_hash);
+    }
+}
+
+static void tab_event(lv_event_t *event)
+{
+    lv_obj_t *target = lv_event_get_target(event);
+    BrowserTab next_tab = BROWSER_TAB_ALL;
+    PlayerLibrary library;
+    if (target == tab_folders) {
+        next_tab = BROWSER_TAB_FOLDERS;
+    } else if (target == tab_playlists) {
+        next_tab = BROWSER_TAB_PLAYLISTS;
+    } else if (target == tab_favs) {
+        next_tab = BROWSER_TAB_FAVS;
+    }
+    if (next_tab == active_tab) {
+        if (active_tab == BROWSER_TAB_FOLDERS && strcmp(current_folder, "0:") != 0) {
+            copy_utf8_clean(current_folder, sizeof current_folder, "0:");
+            page = 0U;
+        } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
+            opened_playlist = -1;
+            opened_playlist_name[0] = '\0';
+            opened_playlist_hash = 0ULL;
+            page = 0U;
+        } else {
+            return;
+        }
+    } else {
+        active_tab = next_tab;
+        page = 0U;
+    }
+    update_tab_accents();
+    player_get_library(&library);
+    rebuild_library(&library);
+}
+
+static void up_event(lv_event_t *event)
+{
+    PlayerLibrary library;
+    (void)event;
+    player_get_library(&library);
+    if (active_tab == BROWSER_TAB_FOLDERS) {
+        if (playlist_parent_folder(current_folder, scratch_path, sizeof scratch_path)) {
+            copy_utf8_clean(current_folder, sizeof current_folder, scratch_path);
+            page = 0U;
+            rebuild_library(&library);
+        }
+    } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
+        opened_playlist = -1;
+        opened_playlist_name[0] = '\0';
+        opened_playlist_hash = 0ULL;
+        page = 0U;
+        rebuild_library(&library);
     }
 }
 
 static void mode_event(lv_event_t *event)
 {
-    PlayerLibrary library;
     (void)event;
     play_mode = (PlayMode)(((unsigned int)play_mode + 1U) % 4U);
-    if (play_mode == PLAY_MODE_SHUFFLE) {
-        player_get_library(&library);
-        if (library.count > 0U) {
-            build_shuffle_cycle(library.count, selected, -1);
-            shuffle_library_generation = library.generation;
-        }
+    if (play_mode == PLAY_MODE_SHUFFLE && active_queue_count > 0U) {
+        build_shuffle_cycle(active_queue_count, active_queue_pos, -1);
+        shuffle_queue_revision = active_queue_revision;
     }
     set_button_text(mode_button, mode_caption(play_mode));
     set_button_accent(mode_button, play_mode != PLAY_MODE_SEQUENTIAL);
+    persist_state.play_mode = (uint8_t)play_mode;
+    persist_dirty_bkp = true;
+    persist_dirty_flash = true;
 }
 
 static void control_event(lv_event_t *event)
 {
     lv_obj_t *target = lv_event_get_target(event);
     PlayerDiagnostics player;
-    PlayerLibrary library;
     PlayerCommand command;
+    PlayerControlResult result;
     player_get_diagnostics(&player);
-    player_get_library(&library);
     if (target == previous_button) {
-        if (selected < 0 || library.count == 0U) {
+        if (!can_step_prev()) {
             return;
         }
         if (play_mode == PLAY_MODE_SHUFFLE) {
-            ensure_shuffle_ready(&library);
+            ensure_shuffle_ready();
             if (shuffle_count > 0U) {
                 shuffle_pos = shuffle_pos > 0U ? shuffle_pos - 1U : shuffle_count - 1U;
-                start_track(shuffle_order[shuffle_pos]);
+                start_queue_slot(shuffle_order[shuffle_pos]);
             }
         } else if (play_mode == PLAY_MODE_REPEAT_ALL) {
-            start_track(((uint32_t)selected + library.count - 1U) % library.count);
-        } else if (selected > 0) {
-            start_track((uint32_t)(selected - 1));
+            uint32_t slot = active_queue_pos >= 0 ?
+                            ((uint32_t)active_queue_pos + active_queue_count - 1U) % active_queue_count :
+                            (removed_queue_slot + active_queue_count - 1U) % active_queue_count;
+            start_queue_slot(slot);
+        } else {
+            uint32_t slot = active_queue_pos >= 0 ?
+                            (uint32_t)(active_queue_pos - 1) :
+                            (removed_queue_slot - 1U);
+            start_queue_slot(slot);
         }
         return;
     }
     if (target == next_button) {
-        if (selected < 0 || library.count == 0U) {
+        if (!can_step_next()) {
             return;
         }
         if (play_mode == PLAY_MODE_SHUFFLE) {
-            ensure_shuffle_ready(&library);
+            ensure_shuffle_ready();
             if (shuffle_count > 0U) {
                 ++shuffle_pos;
                 if (shuffle_pos >= shuffle_count) {
-                    build_shuffle_cycle(library.count, -1, selected);
+                    build_shuffle_cycle(active_queue_count, -1, active_queue_pos);
+                    shuffle_queue_revision = active_queue_revision;
                 }
-                start_track(shuffle_order[shuffle_pos]);
+                start_queue_slot(shuffle_order[shuffle_pos]);
             }
         } else if (play_mode == PLAY_MODE_REPEAT_ALL) {
-            start_track(((uint32_t)selected + 1U) % library.count);
-        } else if ((uint32_t)(selected + 1) < library.count) {
-            start_track((uint32_t)(selected + 1));
+            uint32_t slot = active_queue_pos >= 0 ?
+                            ((uint32_t)active_queue_pos + 1U) % active_queue_count :
+                            (removed_queue_slot % active_queue_count);
+            start_queue_slot(slot);
+        } else {
+            uint32_t slot = active_queue_pos >= 0 ?
+                            (uint32_t)(active_queue_pos + 1) :
+                            removed_queue_slot;
+            start_queue_slot(slot);
         }
         return;
     }
@@ -558,10 +987,37 @@ static void control_event(lv_event_t *event)
     } else if (player.state == PLAYER_PLAYING || player.state == PLAYER_DRAINING) {
         command = PLAYER_COMMAND_PAUSE;
     } else {
-        if (selected >= 0) start_track((uint32_t)selected);
+        if (selected >= 0) {
+            uint32_t start_ms = preloaded_resume ? resume_position_ms : 0U;
+            (void)start_track_core((uint32_t)selected, start_ms);
+        }
         return;
     }
-    notify_result(player_request(command, NULL, 0));
+    result = player_request(command, NULL, 0);
+    notify_result(result);
+    if (result == PLAYER_CONTROL_OK) {
+        if (command == PLAYER_COMMAND_PAUSE) {
+            uint32_t elapsed_ms = player.sample_rate != 0U ?
+                                  (uint32_t)((player.consumed_frames * 1000ULL) / player.sample_rate) : 0U;
+            persist_state.last_position_ms = elapsed_ms;
+            if (player.duration_ms != 0U) {
+                persist_state.last_duration_ms = player.duration_ms;
+            }
+            persist_dirty_bkp = true;
+            persist_dirty_flash = true;
+        } else if (command == PLAYER_COMMAND_STOP) {
+            preloaded_resume = false;
+            resume_position_ms = 0U;
+            persist_state.last_position_ms = 0U;
+            if (player.duration_ms != 0U) {
+                persist_state.last_duration_ms = player.duration_ms;
+            }
+            persist_dirty_bkp = true;
+            persist_dirty_flash = true;
+        } else if (command == PLAYER_COMMAND_RESUME) {
+            last_checkpoint_tick = lv_tick_get();
+        }
+    }
 }
 
 static void seek_event(lv_event_t *event)
@@ -569,26 +1025,43 @@ static void seek_event(lv_event_t *event)
     lv_event_code_t code = lv_event_get_code(event);
     PlayerDiagnostics player;
     int32_t permille = lv_slider_get_value(seek_slider);
+    uint32_t duration_ms;
     uint32_t target_ms;
     if (permille < 0) permille = 0;
     if (permille > 1000) permille = 1000;
     player_get_diagnostics(&player);
-    if (player.duration_ms == 0U) {
+    duration_ms = preloaded_resume ? resume_duration_ms : player.duration_ms;
+    if (duration_ms == 0U) {
         return;
     }
-    target_ms = (uint32_t)(((uint64_t)(uint32_t)permille * player.duration_ms) / 1000ULL);
+    target_ms = (uint32_t)(((uint64_t)(uint32_t)permille * duration_ms) / 1000ULL);
     if (code == LV_EVENT_VALUE_CHANGED) {
         char text[16];
+        if (preloaded_resume) {
+            resume_position_ms = target_ms;
+        }
         format_mmss(text, sizeof text, target_ms / 1000U);
         set_text(time_elapsed, text);
     } else if (code == LV_EVENT_RELEASED) {
         bool active = player.state == PLAYER_PLAYING ||
                       player.state == PLAYER_PAUSED ||
                       player.state == PLAYER_DRAINING;
-        if (active && !pending_switch && player.seekable) {
+        if (preloaded_resume && !active) {
+            char text[16];
+            resume_position_ms = target_ms;
+            persist_state.last_position_ms = target_ms;
+            persist_dirty_bkp = true;
+            format_mmss(text, sizeof text, target_ms / 1000U);
+            set_text(time_elapsed, text);
+        } else if (active && !pending_switch && player.seekable) {
             PlayerControlResult result = player_request(PLAYER_COMMAND_SEEK, NULL, target_ms);
             if (result == PLAYER_CONTROL_OK) {
                 seek_in_flight = true;
+                persist_state.last_position_ms = target_ms;
+                persist_dirty_bkp = true;
+                if (player.state == PLAYER_PAUSED) {
+                    persist_dirty_flash = true;
+                }
             }
             notify_result(result);
         }
@@ -597,58 +1070,246 @@ static void seek_event(lv_event_t *event)
 
 static void volume_event(lv_event_t *event)
 {
+    lv_event_code_t code = lv_event_get_code(event);
     int32_t value = lv_slider_get_value(lv_event_get_target(event));
-    notify_result(player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)value));
+    if (value < 0) value = 0;
+    if (value > 100) value = 100;
+    if (code == LV_EVENT_VALUE_CHANGED) {
+        notify_result(player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)value));
+        persist_state.volume = (uint8_t)value;
+    } else if (code == LV_EVENT_RELEASED) {
+        persist_state.volume = (uint8_t)value;
+        persist_dirty_bkp = true;
+    }
+}
+
+static void add_container_row(uint32_t row, RowKind kind, uint32_t item_index,
+                              const char *prefix, const char *name, uint32_t count)
+{
+    lv_obj_t *entry;
+    lv_obj_t *entry_label;
+    row_items[row].kind = kind;
+    row_items[row].item_index = item_index;
+    row_items[row].queue_offset = 0U;
+    row_items[row].track_hash = 0ULL;
+    (void)snprintf(scratch_caption, sizeof scratch_caption, "[%s] %s  (%lu)",
+                   prefix, name, (unsigned long)count);
+    entry = button(track_list, 0, (int32_t)(row * 60U), 442, 56, "",
+                   container_row_event, &row_items[row]);
+    lv_obj_set_style_bg_color(entry, lv_color_hex(0x1C374C), 0);
+    entry_label = lv_obj_get_child(entry, 0);
+    lv_obj_set_pos(entry_label, 6, 0);
+    lv_obj_set_size(entry_label, 430, 52);
+    lv_obj_set_style_text_font(entry_label, text_font, 0);
+    lv_obj_set_style_text_color(entry_label, lv_color_hex(0xE8EEF4), 0);
+    lv_obj_set_style_anim_duration(entry_label, lv_anim_speed(62), 0);
+    lv_label_set_long_mode(entry_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_text(entry_label, scratch_caption);
+}
+
+static void add_track_row(uint32_t row, uint32_t track_index, uint32_t queue_offset)
+{
+    char *separator;
+    const char *filename;
+    uint64_t hash;
+    bool is_fav;
+    lv_obj_t *entry;
+    lv_obj_t *entry_label;
+    lv_obj_t *fav_btn;
+    if (!player_library_path(track_index, scratch_path, sizeof scratch_path)) {
+        return;
+    }
+    hash = playlist_path_hash(scratch_path);
+    is_fav = persist_is_favorite(&persist_state, hash);
+    separator = strrchr(scratch_path, '/');
+    filename = separator != NULL ? separator + 1 : scratch_path;
+    if (separator != NULL) {
+        *separator = '\0';
+    }
+    (void)snprintf(scratch_caption, sizeof scratch_caption, "%s  [%s]",
+                   filename, separator != NULL ? scratch_path : "SD");
+    row_items[row].kind = ROW_KIND_TRACK;
+    row_items[row].item_index = track_index;
+    row_items[row].queue_offset = queue_offset;
+    row_items[row].track_hash = hash;
+
+    entry = button(track_list, 0, (int32_t)(row * 60U), 386, 56, "",
+                   track_event, &row_items[row]);
+    entry_label = lv_obj_get_child(entry, 0);
+    lv_obj_set_pos(entry_label, 6, 0);
+    lv_obj_set_size(entry_label, 374, 52);
+    lv_obj_set_style_text_font(entry_label, text_font, 0);
+    lv_obj_set_style_anim_duration(entry_label, lv_anim_speed(62), 0);
+    lv_label_set_long_mode(entry_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_text(entry_label, scratch_caption);
+
+    fav_btn = button(track_list, 390, (int32_t)(row * 60U), 52, 56,
+                     is_fav ? "Fav*" : "Fav", row_fav_event, &row_items[row]);
+    lv_obj_set_style_pad_hor(fav_btn, 2, 0);
+    set_button_accent(fav_btn, is_fav);
+}
+
+static uint32_t current_view_total_items(const PlayerLibrary *library)
+{
+    if (library->status == LIBRARY_SCANNING) {
+        return 0U;
+    }
+    if (active_tab == BROWSER_TAB_FOLDERS) {
+        uint32_t subs = 0U;
+        uint32_t tracks = 0U;
+        player_list_folder(current_folder, &subs, 0U, NULL, 0U, NULL, &tracks, 0U);
+        return subs + tracks;
+    }
+    if (active_tab == BROWSER_TAB_PLAYLISTS) {
+        if (opened_playlist < 0) {
+            return player_playlist_count();
+        }
+        return player_playlist_tracks((uint32_t)opened_playlist, view_tracks, LIBRARY_MAX_TRACKS);
+    }
+    if (active_tab == BROWSER_TAB_FAVS) {
+        return collect_favorite_tracks(view_tracks, LIBRARY_MAX_TRACKS);
+    }
+    return library->count;
 }
 
 static void rebuild_library(const PlayerLibrary *library)
 {
     uint32_t row;
-    char text[48];
+    uint32_t total_items = 0U;
+    uint32_t sub_count = 0U;
+    uint32_t direct_count = 0U;
+    uint32_t playlist_count = 0U;
+    bool can_go_up = false;
+    const char *font_prefix = diagnostics.font_result != FONT_PACK_OK ? "CJK font missing | " : "";
+    const char *scan_suffix = library->status == LIBRARY_SCANNING ? " | scanning..." :
+                              library->status == LIBRARY_LIMIT ? " | library limit reached" :
+                              library->status == LIBRARY_ERROR ? " | SD scan error" :
+                              library->status == LIBRARY_EMPTY ? " | no MP3 files" : "";
+    char page_buf[48];
+
     lv_obj_clean(track_list);
-    if (page >= library->count) page = 0;
-    if (library->status != LIBRARY_SCANNING) {
-        for (row = 0; row < PAGE_TRACKS && page + row < library->count; ++row) {
-            char path[PLAYER_PATH_CAPACITY];
-            char caption[PLAYER_PATH_CAPACITY + 8U];
-            char *separator;
-            const char *filename;
-            lv_obj_t *entry;
-            lv_obj_t *entry_label;
-            if (!player_library_path(page + row, path, sizeof path)) {
-                continue;
+
+    if (active_tab == BROWSER_TAB_FOLDERS) {
+        if (library->status != LIBRARY_SCANNING) {
+            player_list_folder(current_folder, &sub_count, 0U, NULL, 0U,
+                               view_tracks, &direct_count, LIBRARY_MAX_TRACKS);
+            if (sub_count == 0U && direct_count == 0U && strcmp(current_folder, "0:") != 0) {
+                copy_utf8_clean(current_folder, sizeof current_folder, "0:");
+                player_list_folder(current_folder, &sub_count, 0U, NULL, 0U,
+                                   view_tracks, &direct_count, LIBRARY_MAX_TRACKS);
             }
-            separator = strrchr(path, '/');
-            filename = separator != NULL ? separator + 1 : path;
-            if (separator != NULL) *separator = '\0';
-            (void)snprintf(caption, sizeof caption, "%s  [%s]", filename, separator != NULL ? path : "SD");
-            row_indices[row] = page + row;
-            entry = button(track_list, 0, (int32_t)(row * 60U), 442, 56, "",
-                           track_event, &row_indices[row]);
-            entry_label = lv_obj_get_child(entry, 0);
-            lv_obj_set_pos(entry_label, 6, 0);
-            lv_obj_set_size(entry_label, 430, 52);
-            lv_obj_set_style_text_font(entry_label, text_font, 0);
-            lv_obj_set_style_anim_duration(entry_label, lv_anim_speed(62), 0);
-            lv_label_set_long_mode(entry_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-            lv_label_set_text(entry_label, caption);
+            if (direct_count > LIBRARY_MAX_TRACKS) {
+                direct_count = LIBRARY_MAX_TRACKS;
+            }
+            total_items = sub_count + direct_count;
+            can_go_up = playlist_parent_folder(current_folder, scratch_path, sizeof scratch_path);
+        }
+        (void)snprintf(status_scratch, sizeof status_scratch, "%s%s | %lu folders, %lu tracks%s",
+                       font_prefix, current_folder,
+                       (unsigned long)sub_count, (unsigned long)direct_count, scan_suffix);
+    } else if (active_tab == BROWSER_TAB_PLAYLISTS) {
+        if (library->status != LIBRARY_SCANNING) {
+            playlist_count = player_playlist_count();
+            if (opened_playlist >= 0) {
+                PlaylistInfo info;
+                if ((uint32_t)opened_playlist < playlist_count &&
+                    player_playlist_info((uint32_t)opened_playlist, &info)) {
+                    copy_utf8_clean(opened_playlist_name, sizeof opened_playlist_name, info.name);
+                    opened_playlist_hash = info.path_hash;
+                    total_items = player_playlist_tracks((uint32_t)opened_playlist,
+                                                         view_tracks, LIBRARY_MAX_TRACKS);
+                    can_go_up = true;
+                } else {
+                    opened_playlist = -1;
+                    opened_playlist_name[0] = '\0';
+                    opened_playlist_hash = 0ULL;
+                }
+            }
+            if (opened_playlist < 0) {
+                total_items = playlist_count;
+            }
+        }
+        if (opened_playlist >= 0) {
+            (void)snprintf(status_scratch, sizeof status_scratch, "%s%s | %lu tracks%s",
+                           font_prefix, opened_playlist_name,
+                           (unsigned long)total_items, scan_suffix);
+        } else {
+            (void)snprintf(status_scratch, sizeof status_scratch, "%sPlaylists | %lu lists%s",
+                           font_prefix, (unsigned long)playlist_count, scan_suffix);
+        }
+    } else if (active_tab == BROWSER_TAB_FAVS) {
+        if (library->status != LIBRARY_SCANNING) {
+            total_items = collect_favorite_tracks(view_tracks, LIBRARY_MAX_TRACKS);
+        }
+        (void)snprintf(status_scratch, sizeof status_scratch, "%sFavorites | %lu tracks%s",
+                       font_prefix, (unsigned long)total_items, scan_suffix);
+    } else {
+        if (library->status != LIBRARY_SCANNING) {
+            total_items = library->count;
+        }
+        (void)snprintf(status_scratch, sizeof status_scratch, "%s%lu tracks%s",
+                       font_prefix, (unsigned long)library->count, scan_suffix);
+    }
+
+    set_text(library_status, status_scratch);
+
+    if (total_items == 0U) {
+        page = 0U;
+    } else if (page >= total_items) {
+        page = ((total_items - 1U) / PAGE_TRACKS) * PAGE_TRACKS;
+    }
+
+    if (library->status != LIBRARY_SCANNING) {
+        for (row = 0U; row < PAGE_TRACKS && page + row < total_items; ++row) {
+            uint32_t idx = page + row;
+            if (active_tab == BROWSER_TAB_FOLDERS) {
+                if (idx < sub_count) {
+                    player_list_folder(current_folder, NULL, idx, &scratch_subfolder, 1U,
+                                       NULL, NULL, 0U);
+                    add_container_row(row, ROW_KIND_FOLDER, idx, "Folder",
+                                      scratch_subfolder.name, scratch_subfolder.track_count);
+                } else {
+                    uint32_t offset = idx - sub_count;
+                    add_track_row(row, view_tracks[offset], offset);
+                }
+            } else if (active_tab == BROWSER_TAB_PLAYLISTS) {
+                if (opened_playlist < 0) {
+                    PlaylistInfo info;
+                    if (player_playlist_info(idx, &info)) {
+                        add_container_row(row, ROW_KIND_PLAYLIST, idx, "List",
+                                          info.name, info.count);
+                    }
+                } else {
+                    add_track_row(row, view_tracks[idx], idx);
+                }
+            } else if (active_tab == BROWSER_TAB_FAVS) {
+                add_track_row(row, view_tracks[idx], idx);
+            } else {
+                add_track_row(row, idx, idx);
+            }
         }
     }
-    (void)snprintf(text, sizeof text, "%lu / %lu", (unsigned long)(page / PAGE_TRACKS + 1U),
-                   (unsigned long)(library->count == 0 ? 1U : (library->count + PAGE_TRACKS - 1U) / PAGE_TRACKS));
-    lv_label_set_text(page_text, text);
-    enabled(previous_page, page != 0 && library->status != LIBRARY_SCANNING);
-    enabled(next_page, page + PAGE_TRACKS < library->count && library->status != LIBRARY_SCANNING);
+
+    (void)snprintf(page_buf, sizeof page_buf, "%lu / %lu",
+                   (unsigned long)(page / PAGE_TRACKS + 1U),
+                   (unsigned long)(total_items == 0U ? 1U :
+                                   (total_items + PAGE_TRACKS - 1U) / PAGE_TRACKS));
+    set_text(page_text, page_buf);
+    enabled(up_button, can_go_up && library->status != LIBRARY_SCANNING);
+    enabled(previous_page, page != 0U && library->status != LIBRARY_SCANNING);
+    enabled(next_page, page + PAGE_TRACKS < total_items && library->status != LIBRARY_SCANNING);
     lv_obj_scroll_to_y(track_list, 0, LV_ANIM_OFF);
 }
 
 static void page_event(lv_event_t *event)
 {
     PlayerLibrary library;
+    uint32_t total;
     player_get_library(&library);
+    total = current_view_total_items(&library);
     if (lv_event_get_target(event) == previous_page) {
         if (page >= PAGE_TRACKS) page -= PAGE_TRACKS;
-    } else if (page + PAGE_TRACKS < library.count) {
+    } else if (page + PAGE_TRACKS < total) {
         page += PAGE_TRACKS;
     }
     rebuild_library(&library);
@@ -662,12 +1323,187 @@ static void rescan_event(lv_event_t *event)
     notify_result(result);
     if (result == PLAYER_CONTROL_OK) {
         selected = -1;
+        preloaded_resume = false;
+        resume_position_ms = 0U;
+        resume_duration_ms = 0U;
         page = 0;
         current_path[0] = '\0';
+        current_track_hash = 0ULL;
+        active_queue_count = 0U;
+        active_queue_pos = -1;
+        removed_queue_slot = 0U;
+        active_queue_kind = PERSIST_QUEUE_ALL;
+        active_queue_hash = 0ULL;
+        active_queue_revision++;
         clear_visuals();
+        refresh_header_fav_button();
         set_text(track_title, "Select a track");
         set_text(track_artist, "");
     }
+}
+
+static bool find_folder_by_hash(const PlayerLibrary *library, uint64_t folder_hash,
+                                char *out_folder, size_t capacity)
+{
+    uint32_t limit;
+    uint32_t i;
+    if (folder_hash == 0ULL) {
+        return false;
+    }
+    if (playlist_path_hash("0:") == folder_hash) {
+        copy_utf8_clean(out_folder, capacity, "0:");
+        return true;
+    }
+    limit = library->count <= LIBRARY_MAX_TRACKS ? library->count : LIBRARY_MAX_TRACKS;
+    for (i = 0U; i < limit; ++i) {
+        char *sep;
+        if (!player_library_path(i, scratch_path, sizeof scratch_path)) {
+            continue;
+        }
+        sep = strrchr(scratch_path, '/');
+        if (sep == NULL) {
+            continue;
+        }
+        *sep = '\0';
+        if (playlist_path_hash(scratch_path) == folder_hash) {
+            copy_utf8_clean(out_folder, capacity, scratch_path);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void restore_boot_state(const PlayerLibrary *library)
+{
+    bool queue_ready = false;
+    int32_t found_track = -1;
+
+    boot_restored = true;
+
+    if (has_persisted_state) {
+        PlayerDiagnostics snap;
+        player_get_diagnostics(&snap);
+        if (snap.volume != persist_state.volume) {
+            if (player_request(PLAYER_COMMAND_VOLUME, NULL, persist_state.volume) != PLAYER_CONTROL_OK) {
+                volume_restore_pending = true;
+            }
+        }
+        play_mode = (PlayMode)persist_state.play_mode;
+        set_button_text(mode_button, mode_caption(play_mode));
+        set_button_accent(mode_button, play_mode != PLAY_MODE_SEQUENTIAL);
+    }
+
+    if (has_persisted_state && persist_state.queue_kind == (uint8_t)PERSIST_QUEUE_FAVORITES) {
+        active_queue_count = collect_favorite_tracks(active_queue, LIBRARY_MAX_TRACKS);
+        if (active_queue_count > 0U) {
+            active_tab = BROWSER_TAB_FAVS;
+            active_queue_kind = PERSIST_QUEUE_FAVORITES;
+            active_queue_hash = 0ULL;
+            active_queue_revision++;
+            queue_ready = true;
+        }
+    } else if (has_persisted_state && persist_state.queue_kind == (uint8_t)PERSIST_QUEUE_PLAYLIST &&
+               persist_state.queue_hash != 0ULL) {
+        uint32_t pl_count = player_playlist_count();
+        uint32_t i;
+        for (i = 0U; i < pl_count; ++i) {
+            PlaylistInfo info;
+            if (player_playlist_info(i, &info) && info.path_hash == persist_state.queue_hash) {
+                uint32_t count = player_playlist_tracks(i, active_queue, LIBRARY_MAX_TRACKS);
+                if (count > 0U) {
+                    active_tab = BROWSER_TAB_PLAYLISTS;
+                    opened_playlist = (int32_t)i;
+                    copy_utf8_clean(opened_playlist_name, sizeof opened_playlist_name, info.name);
+                    opened_playlist_hash = info.path_hash;
+                    active_queue_count = count;
+                    active_queue_kind = PERSIST_QUEUE_PLAYLIST;
+                    active_queue_hash = info.path_hash;
+                    active_queue_revision++;
+                    queue_ready = true;
+                }
+                break;
+            }
+        }
+    } else if (has_persisted_state && persist_state.queue_kind == (uint8_t)PERSIST_QUEUE_FOLDER &&
+               find_folder_by_hash(library, persist_state.queue_hash,
+                                   current_folder, sizeof current_folder)) {
+        uint32_t count = 0U;
+        player_list_folder(current_folder, NULL, 0U, NULL, 0U,
+                           active_queue, &count, LIBRARY_MAX_TRACKS);
+        if (count > 0U) {
+            active_tab = BROWSER_TAB_FOLDERS;
+            active_queue_count = count;
+            active_queue_kind = PERSIST_QUEUE_FOLDER;
+            active_queue_hash = persist_state.queue_hash;
+            active_queue_revision++;
+            queue_ready = true;
+        } else {
+            copy_utf8_clean(current_folder, sizeof current_folder, "0:");
+        }
+    }
+
+    if (!queue_ready) {
+        active_tab = BROWSER_TAB_ALL;
+        copy_utf8_clean(current_folder, sizeof current_folder, "0:");
+        opened_playlist = -1;
+        opened_playlist_name[0] = '\0';
+        opened_playlist_hash = 0ULL;
+        populate_all_queue(library);
+    }
+
+    if (has_persisted_state && persist_state.last_track_hash != 0ULL) {
+        found_track = player_find_track_by_hash(persist_state.last_track_hash);
+    }
+
+    if (found_track >= 0 &&
+        player_library_path((uint32_t)found_track, current_path, sizeof current_path)) {
+        uint32_t i;
+        const char *separator;
+        const char *filename;
+        size_t folder_bytes;
+
+        selected = found_track;
+        current_track_hash = playlist_path_hash(current_path);
+        active_queue_pos = -1;
+        for (i = 0U; i < active_queue_count; ++i) {
+            if (active_queue[i] == (uint16_t)found_track) {
+                active_queue_pos = (int32_t)i;
+                break;
+            }
+        }
+        if (active_queue_pos < 0 && active_queue_kind != PERSIST_QUEUE_FAVORITES) {
+            populate_all_queue(library);
+        }
+        removed_queue_slot = active_queue_pos >= 0 ? (uint32_t)active_queue_pos : 0U;
+        if (play_mode == PLAY_MODE_SHUFFLE && active_queue_count > 0U) {
+            build_shuffle_cycle(active_queue_count, active_queue_pos, -1);
+            shuffle_queue_revision = active_queue_revision;
+        }
+
+        preloaded_resume = true;
+        resume_duration_ms = persist_state.last_duration_ms;
+        resume_position_ms = persist_state.last_position_ms;
+        if (resume_duration_ms > 0U && resume_position_ms > resume_duration_ms) {
+            resume_position_ms = resume_duration_ms;
+        }
+
+        separator = strrchr(current_path, '/');
+        filename = separator != NULL ? separator + 1 : current_path;
+        folder_bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
+        memcpy(scratch_path, current_path, folder_bytes);
+        scratch_path[folder_bytes] = '\0';
+
+        set_text(track_title, persist_state.last_title[0] != '\0' ?
+                              persist_state.last_title : filename);
+        set_text(track_artist, persist_state.last_artist[0] != '\0' ?
+                               persist_state.last_artist : scratch_path);
+        show_now(true);
+    } else {
+        show_now(false);
+    }
+
+    update_tab_accents();
+    refresh_header_fav_button();
 }
 
 static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLibrary *library)
@@ -676,7 +1512,6 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     char time_buf[16];
     bool active;
     bool seek_dragging;
-    bool wrap_nav;
     const char *state = pending_switch ? "Opening" :
                         player->state == PLAYER_PLAYING ? "Playing" :
                         player->state == PLAYER_PAUSED ? "Paused" :
@@ -698,43 +1533,71 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     enabled(play_button, selected >= 0 && !player->command_pending &&
                          player->state != PLAYER_STARTING);
     enabled(stop_button, active && !player->command_pending);
-    wrap_nav = play_mode == PLAY_MODE_REPEAT_ALL || play_mode == PLAY_MODE_SHUFFLE;
-    enabled(previous_button, wrap_nav ? (selected >= 0 && library->count > 0U) : (selected > 0));
-    enabled(next_button, wrap_nav ? (selected >= 0 && library->count > 0U) :
-                                    (selected >= 0 && (uint32_t)(selected + 1) < library->count));
-    enabled(seek_slider, active && !pending_switch && player->seekable && player->duration_ms != 0U);
+    enabled(previous_button, can_step_prev());
+    enabled(next_button, can_step_next());
+    enabled(seek_slider, (preloaded_resume && !active && resume_duration_ms != 0U) ||
+                         (active && !pending_switch && player->seekable && player->duration_ms != 0U));
     set_button_text(play_button, player->state == PLAYER_PAUSED ? "Resume" :
                                  active ? "Pause" : "Play");
 
-    seek_dragging = lv_obj_has_state(seek_slider, LV_STATE_PRESSED) ||
-                    (seek_in_flight && (player->command_pending || player->seeking));
-    if (seek_dragging && !pending_switch && player->duration_ms != 0U) {
-        int32_t permille = lv_slider_get_value(seek_slider);
-        uint32_t preview_ms;
-        if (permille < 0) permille = 0;
-        if (permille > 1000) permille = 1000;
-        preview_ms = (uint32_t)(((uint64_t)(uint32_t)permille * player->duration_ms) / 1000ULL);
-        format_mmss(time_buf, sizeof time_buf, preview_ms / 1000U);
-        set_text(time_elapsed, time_buf);
-    } else {
-        uint32_t seconds = (!pending_switch && player->sample_rate != 0U) ?
-                           (uint32_t)(player->consumed_frames / player->sample_rate) : 0U;
-        format_mmss(time_buf, sizeof time_buf, seconds);
-        set_text(time_elapsed, time_buf);
-        if (!pending_switch && player->duration_ms != 0U && player->sample_rate != 0U) {
-            uint64_t elapsed_ms = (player->consumed_frames * 1000ULL) / player->sample_rate;
-            uint64_t permille = (elapsed_ms * 1000ULL) / player->duration_ms;
-            if (permille > 1000ULL) permille = 1000ULL;
-            lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
+    if (preloaded_resume && !active) {
+        if (lv_obj_has_state(seek_slider, LV_STATE_PRESSED) && resume_duration_ms != 0U) {
+            int32_t permille = lv_slider_get_value(seek_slider);
+            uint32_t preview_ms;
+            if (permille < 0) permille = 0;
+            if (permille > 1000) permille = 1000;
+            preview_ms = (uint32_t)(((uint64_t)(uint32_t)permille * resume_duration_ms) / 1000ULL);
+            resume_position_ms = preview_ms;
+            format_mmss(time_buf, sizeof time_buf, preview_ms / 1000U);
+            set_text(time_elapsed, time_buf);
         } else {
-            lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+            format_mmss(time_buf, sizeof time_buf, resume_position_ms / 1000U);
+            set_text(time_elapsed, time_buf);
+            if (resume_duration_ms != 0U) {
+                uint64_t permille = ((uint64_t)resume_position_ms * 1000ULL) / resume_duration_ms;
+                if (permille > 1000ULL) permille = 1000ULL;
+                lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
+            } else {
+                lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+            }
         }
-    }
-    if (!pending_switch && player->duration_ms != 0U) {
-        format_mmss(time_buf, sizeof time_buf, player->duration_ms / 1000U);
-        set_text(time_total, time_buf);
+        if (resume_duration_ms != 0U) {
+            format_mmss(time_buf, sizeof time_buf, resume_duration_ms / 1000U);
+            set_text(time_total, time_buf);
+        } else {
+            set_text(time_total, "--:--");
+        }
     } else {
-        set_text(time_total, "--:--");
+        seek_dragging = lv_obj_has_state(seek_slider, LV_STATE_PRESSED) ||
+                        (seek_in_flight && (player->command_pending || player->seeking));
+        if (seek_dragging && !pending_switch && player->duration_ms != 0U) {
+            int32_t permille = lv_slider_get_value(seek_slider);
+            uint32_t preview_ms;
+            if (permille < 0) permille = 0;
+            if (permille > 1000) permille = 1000;
+            preview_ms = (uint32_t)(((uint64_t)(uint32_t)permille * player->duration_ms) / 1000ULL);
+            format_mmss(time_buf, sizeof time_buf, preview_ms / 1000U);
+            set_text(time_elapsed, time_buf);
+        } else {
+            uint32_t seconds = (!pending_switch && player->sample_rate != 0U) ?
+                               (uint32_t)(player->consumed_frames / player->sample_rate) : 0U;
+            format_mmss(time_buf, sizeof time_buf, seconds);
+            set_text(time_elapsed, time_buf);
+            if (!pending_switch && player->duration_ms != 0U && player->sample_rate != 0U) {
+                uint64_t elapsed_ms = (player->consumed_frames * 1000ULL) / player->sample_rate;
+                uint64_t permille = (elapsed_ms * 1000ULL) / player->duration_ms;
+                if (permille > 1000ULL) permille = 1000ULL;
+                lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
+            } else {
+                lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+            }
+        }
+        if (!pending_switch && player->duration_ms != 0U) {
+            format_mmss(time_buf, sizeof time_buf, player->duration_ms / 1000U);
+            set_text(time_total, time_buf);
+        } else {
+            set_text(time_total, "--:--");
+        }
     }
 
     (void)snprintf(status, sizeof status, "Vol %lu", (unsigned long)player->volume);
@@ -742,7 +1605,7 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     if (!lv_obj_has_state(volume_slider, LV_STATE_PRESSED)) {
         lv_slider_set_value(volume_slider, (int32_t)player->volume, LV_ANIM_OFF);
     }
-    if (visuals != NULL) {
+    if (visuals != NULL && !preloaded_resume) {
         if (visuals->lyrics_result == LYRICS_OK) {
             int32_t line = lyrics_current(&visuals->lyrics, player->consumed_frames,
                                           player->sample_rate);
@@ -877,112 +1740,174 @@ static void update_boot_overlay(const PlayerLibrary *library)
     lv_bar_set_value(boot_bar, progress, LV_ANIM_OFF);
 }
 
+static void flush_pending_persistence(void)
+{
+    if (persist_dirty_bkp || persist_dirty_flash) {
+        bool flush_flash = persist_dirty_flash;
+        persist_dirty_bkp = false;
+        persist_dirty_flash = false;
+        (void)persist_save(&persist_state, flush_flash);
+    }
+}
+
 static void update(void)
 {
     PlayerDiagnostics player;
     PlayerLibrary library;
-    const TrackMetadata *metadata;
-    char status[180];
+    const TrackMetadata *metadata = NULL;
     bool should_decode_cover = false;
+
     player_get_diagnostics(&player);
     player_get_library(&library);
+
     if (pending_switch && !player.command_pending &&
         player.generation != pending_from_generation) {
         pending_switch = false;
     }
+
+    if (!boot_restored && library.status != LIBRARY_SCANNING) {
+        restore_boot_state(&library);
+        player_get_diagnostics(&player);
+    } else if (volume_restore_pending && !player.command_pending &&
+               library.status != LIBRARY_SCANNING) {
+        if (player_request(PLAYER_COMMAND_VOLUME, NULL, persist_state.volume) == PLAYER_CONTROL_OK) {
+            volume_restore_pending = false;
+            player_get_diagnostics(&player);
+        }
+    }
+
     if (library.generation != last_library_generation || library.status != last_library_status ||
         (library.status != LIBRARY_SCANNING && library.count != last_library_count)) {
+        if (boot_restored && library.status != LIBRARY_SCANNING &&
+            active_queue_count == 0U && selected < 0 &&
+            active_queue_kind == PERSIST_QUEUE_ALL) {
+            populate_all_queue(&library);
+        }
         rebuild_library(&library);
         last_library_generation = library.generation;
         last_library_status = library.status;
         last_library_count = library.count;
     }
-    (void)snprintf(status, sizeof status, "%s%lu tracks%s",
-                   diagnostics.font_result != FONT_PACK_OK ? "CJK font missing | " : "",
-                   (unsigned long)library.count,
-                   library.status == LIBRARY_SCANNING ? " | scanning..." :
-                   library.status == LIBRARY_LIMIT ? " | library limit reached" :
-                   library.status == LIBRARY_ERROR ? " | SD scan error" :
-                   library.status == LIBRARY_EMPTY ? " | no MP3 files" : "");
-    set_text(library_status, status);
+
     if (player.completed && player.state == PLAYER_STOPPED && !player.command_pending &&
         !pending_switch && selected >= 0 && player.generation != advanced_generation) {
         advanced_generation = player.generation;
         if (play_mode == PLAY_MODE_REPEAT_ONE) {
-            start_track((uint32_t)selected);
+            (void)start_track_core((uint32_t)selected, 0U);
             return;
         }
-        if (play_mode == PLAY_MODE_REPEAT_ALL) {
-            if (library.count > 0U) {
-                start_track(((uint32_t)selected + 1U) % library.count);
+        if (active_queue_count > 0U) {
+            if (play_mode == PLAY_MODE_REPEAT_ALL) {
+                uint32_t slot = active_queue_pos >= 0 ?
+                                ((uint32_t)active_queue_pos + 1U) % active_queue_count :
+                                (removed_queue_slot % active_queue_count);
+                start_queue_slot(slot);
                 return;
             }
-        } else if (play_mode == PLAY_MODE_SHUFFLE) {
-            if (library.count > 0U) {
-                ensure_shuffle_ready(&library);
-                ++shuffle_pos;
-                if (shuffle_pos >= shuffle_count) {
-                    build_shuffle_cycle(library.count, -1, selected);
+            if (play_mode == PLAY_MODE_SHUFFLE) {
+                ensure_shuffle_ready();
+                if (shuffle_count > 0U) {
+                    ++shuffle_pos;
+                    if (shuffle_pos >= shuffle_count) {
+                        build_shuffle_cycle(active_queue_count, -1, active_queue_pos);
+                        shuffle_queue_revision = active_queue_revision;
+                    }
+                    start_queue_slot(shuffle_order[shuffle_pos]);
+                    return;
                 }
-                start_track(shuffle_order[shuffle_pos]);
+            } else if (active_queue_pos >= 0 &&
+                       (uint32_t)(active_queue_pos + 1) < active_queue_count) {
+                start_queue_slot((uint32_t)(active_queue_pos + 1));
+                return;
+            } else if (active_queue_pos < 0 && removed_queue_slot < active_queue_count) {
+                start_queue_slot(removed_queue_slot);
                 return;
             }
-        } else if ((uint32_t)(selected + 1) < library.count) {
-            start_track((uint32_t)(selected + 1));
-            return;
         }
+        persist_state.last_position_ms = 0U;
+        persist_dirty_bkp = true;
+        persist_dirty_flash = true;
     }
-    metadata = (!pending_switch && !player.command_pending) ? player_get_metadata() : NULL;
-    if (current_path[0] != '\0') {
-        const TrackMetadata *active_meta = metadata != NULL ? metadata :
-            (!pending_switch && player.generation == lyrics_generation ? visuals : NULL);
-        const char *separator = strrchr(current_path, '/');
-        const char *filename = separator != NULL ? separator + 1 : current_path;
-        char folder[PLAYER_PATH_CAPACITY];
-        size_t bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
-        memcpy(folder, current_path, bytes);
-        folder[bytes] = '\0';
-        if (selected >= 0 && active_meta != NULL && active_meta->title[0] != '\0') {
-            set_text(track_title, active_meta->title);
-        } else {
-            set_text(track_title, filename);
-        }
-        if (selected >= 0 && active_meta != NULL &&
-            (active_meta->artist[0] != '\0' || active_meta->album[0] != '\0')) {
-            if (active_meta->artist[0] != '\0' && active_meta->album[0] != '\0') {
-                char artist_album[METADATA_TEXT_CAPACITY * 2U + 8U];
-                (void)snprintf(artist_album, sizeof artist_album, "%s \xC2\xB7 %s",
-                               active_meta->artist, active_meta->album);
-                set_text(track_artist, artist_album);
-            } else if (active_meta->artist[0] != '\0') {
-                set_text(track_artist, active_meta->artist);
+
+    if (!preloaded_resume) {
+        metadata = (!pending_switch && !player.command_pending) ? player_get_metadata() : NULL;
+        if (current_path[0] != '\0') {
+            const TrackMetadata *active_meta = metadata != NULL ? metadata :
+                (!pending_switch && player.generation == lyrics_generation ? visuals : NULL);
+            const char *separator = strrchr(current_path, '/');
+            const char *filename = separator != NULL ? separator + 1 : current_path;
+            const char *chosen_title;
+            const char *chosen_artist;
+            size_t bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
+            memcpy(scratch_path, current_path, bytes);
+            scratch_path[bytes] = '\0';
+
+            if (selected >= 0 && active_meta != NULL && active_meta->title[0] != '\0') {
+                chosen_title = active_meta->title;
             } else {
-                set_text(track_artist, active_meta->album);
+                chosen_title = filename;
             }
-        } else {
-            set_text(track_artist, folder);
+            set_text(track_title, chosen_title);
+
+            if (selected >= 0 && active_meta != NULL &&
+                (active_meta->artist[0] != '\0' || active_meta->album[0] != '\0')) {
+                if (active_meta->artist[0] != '\0' && active_meta->album[0] != '\0') {
+                    (void)snprintf(artist_album_scratch, sizeof artist_album_scratch,
+                                   "%s \xC2\xB7 %s", active_meta->artist, active_meta->album);
+                    chosen_artist = artist_album_scratch;
+                } else if (active_meta->artist[0] != '\0') {
+                    chosen_artist = active_meta->artist;
+                } else {
+                    chosen_artist = active_meta->album;
+                }
+            } else {
+                chosen_artist = scratch_path;
+            }
+            set_text(track_artist, chosen_artist);
+
+            if (selected >= 0) {
+                copy_utf8_clean(persist_state.last_title, sizeof persist_state.last_title,
+                                chosen_title);
+                copy_utf8_clean(persist_state.last_artist, sizeof persist_state.last_artist,
+                                chosen_artist);
+            }
+        }
+        if (selected >= 0 && !pending_switch && player.duration_ms != 0U) {
+            persist_state.last_duration_ms = player.duration_ms;
+        }
+        if (player.state == PLAYER_PLAYING && !pending_switch &&
+            player.sample_rate != 0U && selected >= 0 &&
+            (uint32_t)(lv_tick_get() - last_checkpoint_tick) >= LIVE_CHECKPOINT_MS) {
+            persist_state.last_position_ms =
+                (uint32_t)((player.consumed_frames * 1000ULL) / player.sample_rate);
+            if (player.duration_ms != 0U) {
+                persist_state.last_duration_ms = player.duration_ms;
+            }
+            persist_dirty_bkp = true;
+            last_checkpoint_tick = lv_tick_get();
+        }
+        if (selected >= 0 && metadata != NULL) {
+            if (player.generation != lyrics_generation) {
+                visuals = metadata;
+                lyrics_generation = player.generation;
+                diagnostics.image_error = 0;
+                if (metadata->picture_result != METADATA_READY) {
+                    cover_generation = player.generation;
+                }
+            }
+            if (player.generation != cover_generation &&
+                metadata->picture_result == METADATA_READY &&
+                title_drawn_generation == player.generation &&
+                player.state != PLAYER_STARTING &&
+                (int32_t)(lv_tick_get() - cover_ready_at) >= 0) {
+                should_decode_cover = true;
+            }
         }
     }
-    if (selected >= 0 && metadata != NULL) {
-        if (player.generation != lyrics_generation) {
-            visuals = metadata;
-            lyrics_generation = player.generation;
-            diagnostics.image_error = 0;
-            if (metadata->picture_result != METADATA_READY) {
-                cover_generation = player.generation;
-            }
-        }
-        if (player.generation != cover_generation &&
-            metadata->picture_result == METADATA_READY &&
-            title_drawn_generation == player.generation &&
-            player.state != PLAYER_STARTING &&
-            (int32_t)(lv_tick_get() - cover_ready_at) >= 0) {
-            should_decode_cover = true;
-        }
-    }
+
     refresh_live_status(&player, &library);
     update_boot_overlay(&library);
-    if (!pending_switch && !player.command_pending && selected >= 0) {
+    if (!preloaded_resume && !pending_switch && !player.command_pending && selected >= 0) {
         title_drawn_generation = player.generation;
     }
     if (should_decode_cover) {
@@ -995,6 +1920,58 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_display_t *display;
     lv_indev_t *input;
     lv_obj_t *root;
+
+    memset(&diagnostics, 0, sizeof diagnostics);
+    memset(&cjk_font, 0, sizeof cjk_font);
+    memset(&cover_descriptor, 0, sizeof cover_descriptor);
+    cover_pixels = NULL;
+    notice[0] = '\0';
+    notice_until = 0U;
+    page = 0U;
+    last_library_generation = UINT32_MAX;
+    last_library_status = LIBRARY_IDLE;
+    last_library_count = UINT32_MAX;
+    selected = -1;
+    lyrics_generation = UINT32_MAX;
+    cover_generation = UINT32_MAX;
+    title_drawn_generation = UINT32_MAX;
+    pending_from_generation = 0U;
+    cover_ready_at = 0U;
+    pending_switch = false;
+    decoding_cover = false;
+    cancel_cover_decode = false;
+    lyrics_expanded = false;
+    seek_in_flight = false;
+    active_tab = BROWSER_TAB_ALL;
+    copy_utf8_clean(current_folder, sizeof current_folder, "0:");
+    opened_playlist = -1;
+    opened_playlist_name[0] = '\0';
+    opened_playlist_hash = 0ULL;
+    active_queue_count = 0U;
+    active_queue_pos = -1;
+    removed_queue_slot = 0U;
+    active_queue_kind = PERSIST_QUEUE_ALL;
+    active_queue_hash = 0ULL;
+    active_queue_revision = 0U;
+    boot_restored = false;
+    volume_restore_pending = false;
+    preloaded_resume = false;
+    resume_position_ms = 0U;
+    resume_duration_ms = 0U;
+    persist_dirty_bkp = false;
+    persist_dirty_flash = false;
+    last_checkpoint_tick = 0U;
+    current_track_hash = 0ULL;
+    shuffle_count = 0U;
+    shuffle_pos = 0U;
+    shuffle_queue_revision = UINT32_MAX;
+    advanced_generation = UINT32_MAX;
+    visuals = NULL;
+    current_path[0] = '\0';
+
+    has_persisted_state = persist_load(&persist_state);
+    play_mode = (PlayMode)persist_state.play_mode;
+
     lv_init();
     lv_log_register_print_cb(library_log);
     display = lv_display_create(DISPLAY_WIDTH, DISPLAY_HEIGHT);
@@ -1018,7 +1995,12 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     root = lv_screen_active();
     lv_obj_set_style_bg_color(root, lv_color_hex(0x101B27), 0);
     lv_obj_set_style_text_font(root, &lv_font_montserrat_16, 0);
-    screen_title = label(root, 12, 4, 240, 28, "Music library", &lv_font_montserrat_20);
+    tab_all = button(root, 8, 2, 62, 30, "All", tab_event, NULL);
+    tab_folders = button(root, 74, 2, 84, 30, "Folders", tab_event, NULL);
+    tab_playlists = button(root, 162, 2, 72, 30, "Lists", tab_event, NULL);
+    tab_favs = button(root, 238, 2, 72, 30, "Favs", tab_event, NULL);
+    screen_title = label(root, 12, 4, 186, 28, "Now playing", &lv_font_montserrat_20);
+    fav_button = button(root, 204, 2, 72, 30, "Fav", header_fav_event, NULL);
     lyrics_toggle = button(root, 282, 2, 84, 30, "Lyrics", lyrics_toggle_event, NULL);
     navigation = button(root, 374, 2, 98, 30, "Now", navigation_event, NULL);
     library_view = lv_obj_create(root);
@@ -1042,10 +2024,13 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_pad_all(track_list, 4, 0);
     lv_obj_set_style_bg_color(track_list, lv_color_hex(0x152636), 0);
     lv_obj_set_scroll_dir(track_list, LV_DIR_VER);
-    rescan = button(library_view, 8, 200, 88, 30, "Rescan", rescan_event, NULL);
-    previous_page = button(library_view, 108, 200, 78, 30, "Back", page_event, NULL);
-    page_text = label(library_view, 200, 204, 94, 24, "", &lv_font_montserrat_16);
-    next_page = button(library_view, 304, 200, 78, 30, "More", page_event, NULL);
+    up_button = button(library_view, 8, 200, 62, 30, "Up", up_event, NULL);
+    rescan = button(library_view, 76, 200, 84, 30, "Rescan", rescan_event, NULL);
+    previous_page = button(library_view, 170, 200, 72, 30, "Back", page_event, NULL);
+    page_text = label(library_view, 248, 204, 88, 24, "", &lv_font_montserrat_16);
+    lv_obj_set_style_text_align(page_text, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(page_text, LV_LABEL_LONG_CLIP);
+    next_page = button(library_view, 342, 200, 72, 30, "More", page_event, NULL);
     boot_splash_render_vinyl(default_cover_pixels, BOOT_SPLASH_COVER_SIZE, 45U, true);
     memset(&default_cover_descriptor, 0, sizeof default_cover_descriptor);
     default_cover_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -1123,7 +2108,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     play_button = button(now_view, 78, 150, 92, 34, "Play", control_event, NULL);
     next_button = button(now_view, 176, 150, 62, 34, "Next", control_event, NULL);
     stop_button = button(now_view, 244, 150, 62, 34, "Stop", control_event, NULL);
-    mode_button = button(now_view, 312, 150, 64, 34, "Seq", mode_event, NULL);
+    mode_button = button(now_view, 312, 150, 64, 34, mode_caption(play_mode), mode_event, NULL);
     volume_text = label(now_view, 382, 157, 88, 22, "Vol 40", &lv_font_montserrat_16);
     playback_status = label(now_view, 10, 192, 110, 22, "Stopped", &lv_font_montserrat_16);
     volume_slider = lv_slider_create(now_view);
@@ -1135,16 +2120,12 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_bg_color(volume_slider, lv_color_hex(0x58DBCA), LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(volume_slider, lv_color_hex(0x58DBCA), LV_PART_KNOB);
     lv_obj_add_event_cb(volume_slider, volume_event, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(volume_slider, volume_event, LV_EVENT_RELEASED, NULL);
 
-    lyrics_expanded = false;
-    seek_in_flight = false;
-    play_mode = PLAY_MODE_SEQUENTIAL;
-    shuffle_count = 0U;
-    shuffle_pos = 0U;
-    shuffle_library_generation = UINT32_MAX;
-    advanced_generation = UINT32_MAX;
     apply_lyrics_curtain();
-    set_button_accent(mode_button, false);
+    set_button_accent(mode_button, play_mode != PLAY_MODE_SEQUENTIAL);
+    refresh_header_fav_button();
+    update_tab_accents();
 
     boot_view = lv_obj_create(root);
     lv_obj_set_pos(boot_view, 0, 0);
@@ -1197,6 +2178,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     show_now(false);
     initialized = true;
     update();
+    flush_pending_persistence();
     return true;
 }
 
@@ -1207,6 +2189,7 @@ void player_ui_step(uint32_t elapsed_ms)
     lv_tick_inc(elapsed_ms);
     (void)lv_timer_handler();
     update();
+    flush_pending_persistence();
     diagnostics.frames++;
 }
 

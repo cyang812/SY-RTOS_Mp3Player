@@ -9,6 +9,8 @@
 #include "console.h"
 #include "player.h"
 #include "player_ui.h"
+#include "playlist.h"
+#include "persist_store.h"
 #include "boot_splash.h"
 #include "display.h"
 #include "ui_artwork.h"
@@ -31,6 +33,12 @@ static uint32_t test_yield_calls;
 static uint32_t test_cancel_at;
 static uint32_t seek_calls;
 static uint32_t last_seek_ms;
+static uint32_t last_play_start_ms;
+static uint32_t mock_bkpsram[1024];
+static uint8_t mock_qspi[DISPLAY_QSPI_JOURNAL_BYTES];
+static uint32_t bkpsram_write_calls;
+static uint32_t qspi_write_calls;
+static uint32_t qspi_erase_calls;
 
 static bool count_artwork_yield(void *context)
 {
@@ -63,6 +71,22 @@ static uint32_t selected_track_index(void)
     return 0U;
 }
 
+static bool library_ready_for_queries(void)
+{
+    return library.status == LIBRARY_READY || library.status == LIBRARY_LIMIT;
+}
+
+static void build_stub_library_index(LibraryIndex *idx)
+{
+    uint32_t i;
+    memset(idx, 0, sizeof *idx);
+    idx->status = library.status;
+    idx->count = library.count <= 3U ? library.count : 3U;
+    for (i = 0U; i < idx->count; ++i) {
+        strcpy_s(idx->paths[i], sizeof idx->paths[i], paths[i]);
+    }
+}
+
 void player_get_diagnostics(PlayerDiagnostics *snapshot) { *snapshot = player; }
 void player_get_library(PlayerLibrary *snapshot) { *snapshot = library; }
 const TrackMetadata *player_get_metadata(void) { return &metadata; }
@@ -70,9 +94,78 @@ PlayerControlResult player_scan_library(void) { return PLAYER_CONTROL_OK; }
 
 bool player_library_path(uint32_t index, char *path, size_t capacity)
 {
-    if (index >= 3 || strlen(paths[index]) >= capacity) return false;
+    if (library.status == LIBRARY_SCANNING || index >= library.count || index >= 3U ||
+        strlen(paths[index]) >= capacity) {
+        return false;
+    }
     memcpy(path, paths[index], strlen(paths[index]) + 1);
     return true;
+}
+
+int32_t player_find_track_by_hash(uint64_t path_hash)
+{
+    LibraryIndex idx;
+    if (!library_ready_for_queries() || path_hash == 0ULL) {
+        return -1;
+    }
+    build_stub_library_index(&idx);
+    return playlist_find_track_by_hash(&idx, path_hash);
+}
+
+void player_list_folder(const char *folder,
+                        uint32_t *total_subfolders, uint32_t subfolder_offset,
+                        PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                        uint16_t *direct_tracks, uint32_t *direct_track_count,
+                        uint32_t direct_track_capacity)
+{
+    LibraryIndex idx;
+    if (total_subfolders != NULL) {
+        *total_subfolders = 0U;
+    }
+    if (direct_track_count != NULL) {
+        *direct_track_count = 0U;
+    }
+    if (!library_ready_for_queries() || folder == NULL) {
+        return;
+    }
+    build_stub_library_index(&idx);
+    playlist_list_folder(&idx, folder,
+                         total_subfolders, subfolder_offset,
+                         subfolders, subfolder_capacity,
+                         direct_tracks, direct_track_count,
+                         direct_track_capacity);
+}
+
+uint32_t player_playlist_count(void)
+{
+    return library_ready_for_queries() ? 1U : 0U;
+}
+
+bool player_playlist_info(uint32_t index, PlaylistInfo *info)
+{
+    if (info != NULL) {
+        memset(info, 0, sizeof *info);
+    }
+    if (!library_ready_for_queries() || info == NULL || index != 0U) {
+        return false;
+    }
+    strcpy_s(info->name, sizeof info->name, "Chill Mix");
+    info->path_hash = playlist_path_hash("0:/Lists/Chill Mix.m3u8");
+    info->start = 0U;
+    info->count = 2U;
+    return true;
+}
+
+uint32_t player_playlist_tracks(uint32_t index, uint16_t *tracks, uint32_t capacity)
+{
+    static const uint16_t chill_tracks[2] = {2U, 0U};
+    uint32_t count;
+    if (!library_ready_for_queries() || tracks == NULL || capacity == 0U || index != 0U) {
+        return 0U;
+    }
+    count = capacity < 2U ? capacity : 2U;
+    memcpy(tracks, chill_tracks, count * sizeof tracks[0]);
+    return count;
 }
 
 PlayerControlResult player_request(PlayerCommand command, const char *path, uint32_t value)
@@ -80,6 +173,7 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     if (command == PLAYER_COMMAND_PLAY) {
         assert(path != NULL);
         strcpy_s(selected_path, sizeof selected_path, path);
+        last_play_start_ms = value;
         if (simulate_pending_switch) {
             player.command_pending = true;
         } else {
@@ -90,7 +184,7 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
             player.duration_ms = 180000U;
             player.seekable = true;
             player.completed = false;
-            player.consumed_frames = 0;
+            player.consumed_frames = ((uint64_t)value * 44100ULL) / 1000ULL;
         }
     } else if (command == PLAYER_COMMAND_PAUSE) {
         player.state = PLAYER_PAUSED;
@@ -148,6 +242,86 @@ bool display_touch(DisplayTouch *touch)
 }
 void display_get_diagnostics(DisplayDiagnostics *snapshot) { memset(snapshot, 0, sizeof *snapshot); }
 const uint8_t *display_font_memory(size_t *capacity) { *capacity = 0; return NULL; }
+
+bool display_bkpsram_read_words(uint32_t offset_bytes, uint32_t *words, size_t word_count)
+{
+    size_t i;
+    uint32_t word_offset;
+    if (words == NULL || (offset_bytes & 3U) != 0U ||
+        offset_bytes > sizeof mock_bkpsram ||
+        word_count > (sizeof mock_bkpsram - offset_bytes) / sizeof(uint32_t)) {
+        return false;
+    }
+    word_offset = offset_bytes / 4U;
+    for (i = 0U; i < word_count; ++i) {
+        words[i] = mock_bkpsram[word_offset + i];
+    }
+    return true;
+}
+
+bool display_bkpsram_write_words(uint32_t offset_bytes, const uint32_t *words, size_t word_count)
+{
+    size_t i;
+    uint32_t word_offset;
+    if (words == NULL || (offset_bytes & 3U) != 0U ||
+        offset_bytes > sizeof mock_bkpsram ||
+        word_count > (sizeof mock_bkpsram - offset_bytes) / sizeof(uint32_t)) {
+        return false;
+    }
+    bkpsram_write_calls++;
+    word_offset = offset_bytes / 4U;
+    for (i = 0U; i < word_count; ++i) {
+        mock_bkpsram[word_offset + i] = words[i];
+    }
+    return true;
+}
+
+bool display_qspi_read(uint32_t offset, uint8_t *data, size_t bytes)
+{
+    uint32_t rel;
+    if (data == NULL || bytes == 0U || offset < DISPLAY_QSPI_JOURNAL_BASE) {
+        return false;
+    }
+    rel = offset - DISPLAY_QSPI_JOURNAL_BASE;
+    if (rel >= DISPLAY_QSPI_JOURNAL_BYTES || bytes > DISPLAY_QSPI_JOURNAL_BYTES - rel) {
+        return false;
+    }
+    memcpy(data, &mock_qspi[rel], bytes);
+    return true;
+}
+
+bool display_qspi_erase_4k(uint32_t offset)
+{
+    uint32_t rel;
+    if (offset < DISPLAY_QSPI_JOURNAL_BASE || (offset & 0xFFFU) != 0U) {
+        return false;
+    }
+    rel = offset - DISPLAY_QSPI_JOURNAL_BASE;
+    if (rel + 4096U > DISPLAY_QSPI_JOURNAL_BYTES) {
+        return false;
+    }
+    qspi_erase_calls++;
+    memset(&mock_qspi[rel], 0xFF, 4096U);
+    return true;
+}
+
+bool display_qspi_write(uint32_t offset, const uint8_t *data, size_t bytes)
+{
+    uint32_t rel;
+    size_t i;
+    if (data == NULL || bytes == 0U || offset < DISPLAY_QSPI_JOURNAL_BASE) {
+        return false;
+    }
+    rel = offset - DISPLAY_QSPI_JOURNAL_BASE;
+    if (rel >= DISPLAY_QSPI_JOURNAL_BYTES || bytes > DISPLAY_QSPI_JOURNAL_BYTES - rel) {
+        return false;
+    }
+    qspi_write_calls++;
+    for (i = 0U; i < bytes; ++i) {
+        mock_qspi[rel + i] &= data[i];
+    }
+    return true;
+}
 uint32_t os_time_ms(void)
 {
     uint32_t current = simulated_os_ms;
@@ -255,6 +429,412 @@ static lv_obj_t *label(lv_obj_t *object, const char *text)
 static void advance(unsigned int iterations)
 {
     while (iterations-- != 0) player_ui_step(50);
+}
+
+static void click_button_obj(lv_obj_t *btn)
+{
+    lv_area_t area;
+    assert(btn != NULL && lv_obj_is_visible(btn));
+    assert(!lv_obj_has_state(btn, LV_STATE_DISABLED));
+    lv_obj_get_coords(btn, &area);
+    assert(area.x1 >= 0 && area.y1 >= 0 &&
+           area.x2 < (int32_t)DISPLAY_WIDTH && area.y2 < (int32_t)DISPLAY_HEIGHT);
+    input.x = (uint16_t)((area.x1 + area.x2) / 2);
+    input.y = (uint16_t)((area.y1 + area.y2) / 2);
+    input.pressed = true;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+}
+
+static lv_obj_t *find_header_button(const char *exact_text)
+{
+    lv_obj_t *root = lv_screen_active();
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(root); ++i) {
+        lv_obj_t *child = lv_obj_get_child(root, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_button_class) &&
+            lv_obj_get_child_count(child) > 0U) {
+            lv_obj_t *cap = lv_obj_get_child(child, 0);
+            if (lv_obj_check_type(cap, &lv_label_class) &&
+                strcmp(lv_label_get_text(cap), exact_text) == 0) {
+                return child;
+            }
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_row_fav_button(const char *track_substr)
+{
+    lv_obj_t *track_lbl = find_label(lv_screen_active(), track_substr, true);
+    lv_obj_t *track_btn;
+    lv_obj_t *list_obj;
+    lv_area_t track_area;
+    uint32_t i;
+    assert(track_lbl != NULL);
+    track_btn = lv_obj_get_parent(track_lbl);
+    list_obj = lv_obj_get_parent(track_btn);
+    lv_obj_get_coords(track_btn, &track_area);
+    for (i = 0U; i < lv_obj_get_child_count(list_obj); ++i) {
+        lv_obj_t *child = lv_obj_get_child(list_obj, (int32_t)i);
+        if (child != track_btn && lv_obj_is_visible(child) &&
+            lv_obj_check_type(child, &lv_button_class)) {
+            lv_area_t area;
+            lv_obj_get_coords(child, &area);
+            if (area.y1 == track_area.y1 && area.x1 > track_area.x2) {
+                return child;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void click(const char *text);
+
+static void browser_and_queue_check(void)
+{
+    lv_obj_t *up_lbl;
+    lv_obj_t *up_btn;
+    lv_obj_t *row_fav_btn;
+    lv_obj_t *prev_lbl;
+    lv_obj_t *next_lbl;
+    MetadataResult saved_pic = metadata.picture_result;
+
+    metadata.picture_result = METADATA_NONE;
+
+    /* Verify root header on Library view: 4 mode tabs + Now visible; Fav / Lyrics / Now playing hidden. */
+    assert(find_header_button("All") != NULL);
+    assert(find_header_button("Folders") != NULL);
+    assert(find_header_button("Lists") != NULL);
+    assert(find_header_button("Favs") != NULL);
+    assert(find_header_button("Now") != NULL);
+    assert(find_header_button("Fav") == NULL);
+    assert(find_header_button("Fav *") == NULL);
+    assert(find_header_button("Lyrics") == NULL);
+    assert(label(lv_screen_active(), "Now playing") == NULL);
+
+    up_lbl = find_label(lv_screen_active(), "Up", true);
+    assert(up_lbl != NULL);
+    up_btn = lv_obj_get_parent(up_lbl);
+    assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+
+    /* Folders tab: root "0:" shows subfolders Album & Music + direct file z.mp3. */
+    click_button_obj(find_header_button("Folders"));
+    assert(label(lv_screen_active(), "0: | 2 folders, 1 tracks") != NULL);
+    assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    assert(find_label(lv_screen_active(), "[Folder] Album  (1)", true) != NULL);
+    assert(find_label(lv_screen_active(), "[Folder] Music  (1)", true) != NULL);
+    assert(find_label(lv_screen_active(), "z.mp3", true) != NULL);
+
+    /* Drill into Album -> Up becomes enabled, another.mp3 appears (1-track folder queue). */
+    click("[Folder] Album");
+    assert(label(lv_screen_active(), "0:/Album | 0 folders, 1 tracks") != NULL);
+    assert(!lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    assert(find_label(lv_screen_active(), "another.mp3", true) != NULL);
+    assert(find_label(lv_screen_active(), "z.mp3", true) == NULL);
+
+    click("another.mp3");
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
+    assert(last_play_start_ms == 0U);
+    assert(find_header_button("All") == NULL && find_header_button("Folders") == NULL);
+    assert(find_header_button("Fav") != NULL && find_header_button("Lyrics") != NULL);
+
+    /* In Repeat All mode, 1-track folder queue wraps another.mp3 to itself on EOF rather than z.mp3! */
+    click("Seq");
+    assert(find_label(lv_screen_active(), "All", true) != NULL);
+    player.state = PLAYER_STOPPED;
+    player.completed = true;
+    advance(4);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
+
+    /* Return to Seq mode -> Return to Library -> click Up back to "0:". */
+    click("All");
+    click("One");
+    click("Shuf");
+    assert(find_label(lv_screen_active(), "Seq", true) != NULL);
+    click("Library");
+    assert(label(lv_screen_active(), "0:/Album | 0 folders, 1 tracks") != NULL);
+    click("Up");
+    assert(label(lv_screen_active(), "0: | 2 folders, 1 tracks") != NULL);
+    assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+
+    /* Lists tab -> Chill Mix ([2, 0] = z.mp3 then 中文.mp3). */
+    click_button_obj(find_header_button("Lists"));
+    assert(label(lv_screen_active(), "Playlists | 1 lists") != NULL);
+    assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    assert(find_label(lv_screen_active(), "[List] Chill Mix  (2)", true) != NULL);
+
+    click("[List] Chill Mix");
+    assert(label(lv_screen_active(), "Chill Mix | 2 tracks") != NULL);
+    assert(!lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    assert(find_label(lv_screen_active(), "z.mp3", true) != NULL);
+    assert(find_label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3", true) != NULL);
+
+    click("z.mp3");
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
+    click("Next");
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
+    click("Prev");
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
+
+    /* Toggle Fav on Now playing header (z.mp3 -> Fav *). */
+    {
+        uint32_t qspi_before = qspi_write_calls;
+        assert(find_header_button("Fav") != NULL);
+        click_button_obj(find_header_button("Fav"));
+        assert(find_header_button("Fav *") != NULL);
+        assert(qspi_write_calls > qspi_before);
+    }
+
+    /* Switch to Library -> Up from Chill Mix -> All tab -> toggle row Fav on another.mp3 without starting playback. */
+    click("Library");
+    click("Up");
+    assert(label(lv_screen_active(), "Playlists | 1 lists") != NULL);
+    assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+
+    click_button_obj(find_header_button("All"));
+    assert(label(lv_screen_active(), "3 tracks") != NULL);
+    row_fav_btn = find_row_fav_button("another.mp3");
+    assert(row_fav_btn != NULL);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(row_fav_btn, 0)), "Fav") == 0);
+    click_button_obj(row_fav_btn);
+    assert(strcmp(selected_path, paths[2]) == 0); /* Toggling row Fav does not switch tracks! */
+    row_fav_btn = find_row_fav_button("another.mp3");
+    assert(row_fav_btn != NULL);
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(row_fav_btn, 0)), "Fav*") == 0);
+
+    /* Switch to Favs tab -> start playback from Favs -> unfavorite all tracks while playing (Review Focus #5). */
+    click_button_obj(find_header_button("Favs"));
+    assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    assert(label(lv_screen_active(), "Favorites | 2 tracks") != NULL);
+    assert(find_label(lv_screen_active(), "z.mp3", true) != NULL);
+    assert(find_label(lv_screen_active(), "another.mp3", true) != NULL);
+    assert(find_label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3", true) == NULL);
+
+    click("z.mp3");
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
+    assert(find_header_button("Fav *") != NULL);
+    click("Next");
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
+    assert(find_header_button("Fav *") != NULL);
+
+    /* Unfavorite currently playing track (another.mp3) via header Fav * button. */
+    click_button_obj(find_header_button("Fav *"));
+    assert(find_header_button("Fav") != NULL);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
+
+    /* Unfavorite the remaining favorite (z.mp3) from Favs tab row button while audio continues playing. */
+    click("Library");
+    assert(label(lv_screen_active(), "Favorites | 1 tracks") != NULL);
+    row_fav_btn = find_row_fav_button("z.mp3");
+    assert(row_fav_btn != NULL);
+    click_button_obj(row_fav_btn);
+    assert(label(lv_screen_active(), "Favorites | 0 tracks") != NULL);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
+
+    /* Return to Now playing: playback continues cleanly and Prev/Next are safely disabled! */
+    click("Now");
+    assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
+    prev_lbl = find_label(lv_screen_active(), "Prev", true);
+    next_lbl = find_label(lv_screen_active(), "Next", true);
+    assert(prev_lbl != NULL && lv_obj_has_state(lv_obj_get_parent(prev_lbl), LV_STATE_DISABLED));
+    assert(next_lbl != NULL && lv_obj_has_state(lv_obj_get_parent(next_lbl), LV_STATE_DISABLED));
+
+    /* Even in Repeat All / Shuffle, Prev/Next stay disabled and EOF stops cleanly when queue is empty. */
+    click("Seq");
+    assert(find_label(lv_screen_active(), "All", true) != NULL);
+    assert(lv_obj_has_state(lv_obj_get_parent(prev_lbl), LV_STATE_DISABLED));
+    assert(lv_obj_has_state(lv_obj_get_parent(next_lbl), LV_STATE_DISABLED));
+    player.state = PLAYER_STOPPED;
+    player.completed = true;
+    advance(4);
+    assert(player.state == PLAYER_STOPPED && label(lv_screen_active(), "Stopped") != NULL);
+    click("All");
+    click("One");
+    click("Shuf");
+    assert(find_label(lv_screen_active(), "Seq", true) != NULL);
+
+    /* Return to All tab on Library view for subsequent checks. */
+    click("Library");
+    click_button_obj(find_header_button("All"));
+    assert(label(lv_screen_active(), "3 tracks") != NULL);
+    assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
+
+    metadata.picture_result = saved_pic;
+}
+
+static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_bytes, bool check_glyphs)
+{
+    PersistState seed;
+    PersistState loaded;
+    PlayerUiDiagnostics diag;
+    lv_obj_t *status_lbl;
+    lv_obj_t *view;
+    lv_obj_t *slider = NULL;
+    lv_area_t area;
+    uint32_t i;
+    uint32_t bkp_before;
+    uint32_t qspi_before;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    bkpsram_write_calls = 0U;
+    qspi_write_calls = 0U;
+    qspi_erase_calls = 0U;
+    (void)qspi_erase_calls;
+
+    /* Pre-seed valid PersistState in QSPI (and wipe BKPSRAM to simulate cold USB power-on). */
+    persist_defaults(&seed);
+    seed.volume = 65U;
+    seed.play_mode = 1U; /* PLAY_MODE_REPEAT_ALL ("All") */
+    seed.queue_kind = (uint8_t)PERSIST_QUEUE_ALL;
+    seed.last_track_hash = playlist_path_hash(paths[1]);
+    seed.last_position_ms = 90000U;
+    seed.last_duration_ms = 180000U;
+    strcpy_s(seed.last_title, sizeof seed.last_title, "Saved Song");
+    strcpy_s(seed.last_artist, sizeof seed.last_artist, "Saved Artist");
+    assert(persist_toggle_favorite(&seed, playlist_path_hash(paths[2]), NULL));
+    assert(persist_save(&seed, true));
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    library.status = LIBRARY_SCANNING;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation = 1U;
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    selected_path[0] = '\0';
+    seek_calls = 0U;
+    last_seek_ms = 0U;
+    last_play_start_ms = UINT32_MAX;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(28);
+    assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") != NULL);
+    library.status = LIBRARY_READY;
+    advance(4);
+    assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") == NULL);
+
+    /* Opens directly onto Now playing (Stopped) with saved Song/Artist, 01:30 / 03:00, Vol 65, All. */
+    assert(player.state == PLAYER_STOPPED);
+    assert(last_play_start_ms == UINT32_MAX);
+    assert(label(lv_screen_active(), "Now playing") != NULL);
+    assert(find_header_button("Library") != NULL);
+    assert(label(lv_screen_active(), "Stopped") != NULL);
+    assert(label(lv_screen_active(), "Saved Song") != NULL);
+    assert(label(lv_screen_active(), "Saved Artist") != NULL);
+    assert(label(lv_screen_active(), "01:30") != NULL);
+    assert(label(lv_screen_active(), "03:00") != NULL);
+    assert(player.volume == 65U && label(lv_screen_active(), "Vol 65") != NULL);
+    assert(find_label(lv_screen_active(), "All", true) != NULL);
+
+    /* Scrub seek_slider while still in pre-loaded Stopped state to ~00:45: no SEEK sent! */
+    status_lbl = label(lv_screen_active(), "Stopped");
+    assert(status_lbl != NULL);
+    view = lv_obj_get_parent(status_lbl);
+    for (i = 0U; i < lv_obj_get_child_count(view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_slider_class) &&
+            lv_slider_get_max_value(child) == 1000) {
+            slider = child;
+            break;
+        }
+    }
+    assert(slider != NULL && !lv_obj_has_state(slider, LV_STATE_DISABLED));
+    lv_obj_get_coords(slider, &area);
+    input.x = (uint16_t)(area.x1 + (area.x2 - area.x1) / 4);
+    input.y = (uint16_t)((area.y1 + area.y2) / 2);
+    input.pressed = true;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+    assert(seek_calls == 0U && player.state == PLAYER_STOPPED);
+    assert(label(lv_screen_active(), "01:30") == NULL);
+    assert(label(lv_screen_active(), "00:4") != NULL);
+
+    /* Click Play -> sends PLAYER_COMMAND_PLAY for paths[1] with last_play_start_ms ~45000U! */
+    click("Play");
+    assert(player.state == PLAYER_PLAYING);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    assert(last_play_start_ms >= 40000U && last_play_start_ms <= 50000U);
+
+    /* 5000 ms live playback tick writes BKPSRAM only (zero QSPI writes). */
+    player.consumed_frames = 60ULL * 44100ULL;
+    bkp_before = bkpsram_write_calls;
+    qspi_before = qspi_write_calls;
+    advance(105);
+    assert(bkpsram_write_calls > bkp_before);
+    assert(qspi_write_calls == qspi_before);
+    assert(persist_load(&loaded) && loaded.last_position_ms == 60000U);
+
+    /* Pause commits non-zero elapsed_ms to QSPI; Stop resets last_position_ms to 0U in QSPI. */
+    player.consumed_frames = 75ULL * 44100ULL;
+    advance(1);
+    qspi_before = qspi_write_calls;
+    click("Pause");
+    assert(player.state == PLAYER_PAUSED && qspi_write_calls > qspi_before);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded) && loaded.last_position_ms == 75000U);
+    assert(loaded.fav_count == 1U && loaded.fav_hashes[0] == playlist_path_hash(paths[2]));
+
+    click("Resume");
+    assert(player.state == PLAYER_PLAYING);
+    qspi_before = qspi_write_calls;
+    click("Stop");
+    assert(player.state == PLAYER_STOPPED && qspi_write_calls > qspi_before);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded) && loaded.last_position_ms == 0U);
+    assert(loaded.last_track_hash == playlist_path_hash(paths[1]));
+
+    player_ui_get_diagnostics(&diag);
+    assert(diag.fault == 0U && diag.frames != 0U);
+    if (font != NULL && check_glyphs) {
+        assert(diag.missing_glyphs == 0U);
+    }
+
+    /* Playlist queue persistence + missing-track fallback to Library view on card swap. */
+    lv_deinit();
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    persist_defaults(&seed);
+    seed.volume = 55U;
+    seed.play_mode = 0U;
+    seed.queue_kind = (uint8_t)PERSIST_QUEUE_PLAYLIST;
+    seed.queue_hash = playlist_path_hash("0:/Lists/Chill Mix.m3u8");
+    seed.last_track_hash = playlist_path_hash(paths[2]);
+    seed.last_position_ms = 12000U;
+    seed.last_duration_ms = 180000U;
+    assert(persist_save(&seed, true));
+    library.status = LIBRARY_READY;
+    selected_path[0] = '\0';
+    last_play_start_ms = UINT32_MAX;
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    assert(label(lv_screen_active(), "Now playing") != NULL);
+    click("Play");
+    assert(strcmp(selected_path, paths[2]) == 0 && last_play_start_ms == 12000U);
+    click("Next");
+    assert(strcmp(selected_path, paths[0]) == 0);
+
+    lv_deinit();
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    persist_defaults(&seed);
+    seed.volume = 70U;
+    seed.last_track_hash = playlist_path_hash("0:/Missing/deleted.mp3");
+    assert(persist_save(&seed, true));
+    library.status = LIBRARY_READY;
+    player.state = PLAYER_STOPPED;
+    selected_path[0] = '\0';
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    assert(find_header_button("All") != NULL && find_header_button("Now") != NULL);
+    assert(player.volume == 70U);
 }
 
 static void click(const char *text)
@@ -455,6 +1035,8 @@ int main(int argc, char **argv)
         font = malloc(font_bytes);
         assert(font != NULL && fread(font, 1, font_bytes, file) == font_bytes && fclose(file) == 0);
     }
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
     player.volume = 40;
     library.status = LIBRARY_SCANNING;
     assert(player_ui_init(font, font_bytes));
@@ -515,6 +1097,31 @@ int main(int argc, char **argv)
             image = ui_artwork_decode(&metadata, &error, count_artwork_yield, &test_yield_calls);
             assert(image == NULL && error == 0U && test_yield_calls == 3U);
             test_cancel_at = 0U;
+
+            /* 640x640 ~740 KiB PNG re-decode succeeds when a transient UI block splits the upper TLSF pool. */
+            {
+                void *transient_pin;
+                metadata.picture_format = METADATA_PNG;
+                metadata.picture_width = 640;
+                metadata.picture_height = 640;
+                metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+                    metadata.picture, sizeof metadata.picture, 640, 640);
+                if (metadata.picture_bytes < 740000U) {
+                    memset(metadata.picture + metadata.picture_bytes, 0,
+                           740000U - metadata.picture_bytes);
+                    metadata.picture_bytes = 740000U;
+                }
+                image = ui_artwork_decode(&metadata, &error, NULL, NULL);
+                assert(image != NULL && error == 0U);
+                transient_pin = lv_malloc(1400U);
+                assert(transient_pin != NULL);
+                lv_draw_buf_destroy(image);
+                image = ui_artwork_decode(&metadata, &error, NULL, NULL);
+                assert(image != NULL && error == 0U &&
+                       image->header.w == 320 && image->header.h == 320);
+                lv_draw_buf_destroy(image);
+                lv_free(transient_pin);
+            }
         }
 
         metadata.picture_format = METADATA_JPEG;
@@ -954,6 +1561,7 @@ int main(int argc, char **argv)
     click("Library");
     assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
     assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
+    browser_and_queue_check();
     player_ui_get_diagnostics(&diagnostics);
     assert(diagnostics.fault == 0 && diagnostics.frames != 0);
     if (argc == 3) write_bmp(argv[2]);
@@ -963,6 +1571,8 @@ int main(int argc, char **argv)
             assert(diagnostics.missing_glyphs == 0U);
         }
     }
+    lv_deinit();
+    boot_resume_and_persistence_check(font, font_bytes, argc < 4);
     fatal_report_check();
     lv_deinit();
     free(font);

@@ -16,25 +16,46 @@ the firmware update and separate QSPI font programming.
 
 ## Experience
 
-- Boot scans a read-only FAT32 card. `.mp3` matching is case-insensitive.
-- Library rows show the filename and parent path, distinguishing duplicate names.
-  Eight tracks are loaded per page to bound GUI memory; scroll and use Back/More.
+- Boot scans a read-only FAT32 card for `.mp3` tracks and UTF-8 `.m3u`/`.m3u8`
+  playlists (case-insensitive extensions; up to 32 playlists and 1,024 playlist
+  track entries, supporting UTF-8 BOM, `#EXTM3U`/`#EXTINF` comments, and
+  relative/`./`/`../`/root/`0:/` paths).
+- `Music library` provides four top tabs (`All`, `Folders`, `Lists`, `Favs`) plus
+  a bottom `Up` button for stepping out of subfolders or opened playlists.
+  Track rows show the filename and parent path alongside a `Fav`/`Fav*` button;
+  up to eight items are rendered per page (`Back`/`More` paging) to bound GUI memory.
+- Starting a track from `All`, a folder, a playlist, or `Favs` snapshots that
+  context as the active playback queue (`uint16_t` library indices). `Prev`,
+  `Next`, and EOF transitions (`Seq`, `All`, `One`, `Shuf`) iterate within that
+  active queue, and unfavoriting tracks while playing from `Favs` keeps current
+  audio playing cleanly while clamping or disabling `Prev`/`Next` if the queue empties.
 - Tap a track to open Now Playing. Pause/Resume preserves the buffered decoder
   session. Touch controls provide `Prev`, `Play`/`Pause`/`Resume`, `Next`,
   `Stop`, playback mode (`Seq`, `All`, `One`, `Shuf`), interactive touch seeking
   (`MM:SS / MM:SS` from `Xing`/`Info`/`VBRI`/CBR stream duration with live drag
-  preview and single in-place seek on release), volume `0-100`, and a `Lyrics`
-  header toggle (or tap on the lyric preview) switching between the `96x96`
-  cover card and a 3-line highlighted lyrics curtain (`previous`, `current`,
-  `next`).
+  preview and single in-place seek on release), volume `0-100`, a `Fav`/`Fav *`
+  header toggle, and a `Lyrics` header toggle (or tap on the lyric preview)
+  switching between the `96x96` cover card and a 3-line highlighted lyrics
+  curtain (`previous`, `current`, `next`).
+- Favorites (up to 208 tracks by 64-bit FNV-1a case-folded path hash), volume,
+  playback mode, active queue identity, and last-played track/position persist
+  across MCU resets (`4 KiB` word-aligned `BKPSRAM` at `0x40024000`, updated
+  every `5 s` of playback) and full USB power-off (ping-pong `4 KiB` JEDEC QSPI
+  subsectors at `0x00FFE000` and `0x00FFF000`, committed outside
+  `lv_timer_handler()` on Favorite toggle, track switch, `PlayMode` change,
+  `Pause`, or `Stop`). On boot, if the last-played track resolves in the library,
+  `Now playing` opens pre-loaded (`Stopped` at the saved `MM:SS / MM:SS`
+  timestamp, scrubbable before playback) so tapping `Play` seeks before unmuting
+  WM8994; `Stop` resets the saved position to `00:00`.
 - Touch release preserves the last valid pointer position, so lifting a finger
   after adjusting volume or seeking does not snap the slider to zero.
   The user confirmed this fix on the board on 2026-11-23.
-- EOF behavior follows the active mode: `Seq` advances through sorted library
-  order and stops after the last track, `All` wraps at both ends, `One` replays
-  the current track on natural EOF (while manual `Prev`/`Next` still steps to
-  neighboring tracks), and `Shuf` plays non-repeating Fisher-Yates cycles across
-  the library. A playback error remains visible; bad tracks are not silently skipped.
+- EOF behavior follows the active mode within the active queue: `Seq` advances
+  in queue order and stops after the last entry, `All` wraps at both ends, `One`
+  replays the current track on natural EOF (while manual `Prev`/`Next` still
+  steps to neighboring queue entries), and `Shuf` plays non-repeating
+  Fisher-Yates cycles across `0..active_queue_count - 1`. A playback error
+  remains visible; bad tracks are not silently skipped.
 - Rescan requires stopped/error state. No card hot-swap recovery during active
   playback is claimed.
 - Unsupported MPEG profiles remain explicitly rejected. WAV and changing the
@@ -224,11 +245,13 @@ application/HAL/kernel remain warnings-as-errors.
 ```
 
 Host application/tests use MSVC `/W4 /WX`; unmodified LVGL uses its separate
-`/W3` build profile. The complete host suite has 24 executables plus eight
-Python evidence checks. The real LVGL headless test covers touch selection,
-pause/resume, EOF advance, next/previous, stop, volume drag/release for both
-no-touch and explicit lift packets, sample-driven lyrics,
-unchanged-state redraw behavior, PNG/JPEG color decoding and corruption,
+`/W3` build profile. The complete host suite has 26 executables plus eight
+Python evidence checks. The real LVGL headless test covers 4-tab library
+browsing (`All`, `Folders`, `Lists`, `Favs`), `Up` navigation, row and header
+`Fav` toggles, context-scoped queues, pre-loaded boot resume, `BKPSRAM`/QSPI
+persistence, touch selection, pause/resume, EOF advance, next/previous, stop,
+volume drag/release for both no-touch and explicit lift packets, sample-driven
+lyrics, unchanged-state redraw behavior, PNG/JPEG color decoding and corruption,
 font rendering, and UART context from a fatal UI assertion after emergency
 audio stop. The display-startup test executes the real initializer with a
 reset-state peripheral/speculative-access model, including unavailable QSPI
