@@ -19,6 +19,7 @@ _Static_assert(DISPLAY_QSPI_JOURNAL_BYTES == PERSIST_QSPI_SLOTS * PERSIST_RECORD
 _Alignas(uint64_t) static PersistRecord scratch;
 
 #ifdef _MSC_VER
+/* External linkage is required by MSVC /alternatename weak-symbol fallback resolution. */
 bool persist_default_bkpsram_read_words(uint32_t offset_bytes, uint32_t *words, size_t word_count);
 bool persist_default_bkpsram_write_words(uint32_t offset_bytes, const uint32_t *words, size_t word_count);
 bool persist_default_qspi_read(uint32_t offset, uint8_t *data, size_t bytes);

@@ -284,9 +284,11 @@ void playlist_scan(PlaylistCatalog *catalog, const LibraryIndex *library,
             }
         } else if (playlist_is_playlist_file(name)) {
             size_t path_bytes = strlen(path) + 1U;
-            if (discovered == PLAYLIST_MAX_COUNT ||
-                path_bytes > PLAYLIST_PATH_POOL_BYTES - pool_used) {
+            if (discovered == PLAYLIST_MAX_COUNT) {
                 break;
+            }
+            if (path_bytes > PLAYLIST_PATH_POOL_BYTES - pool_used) {
+                continue;
             }
             playlist_path_offsets[discovered++] = (uint16_t)pool_used;
             memcpy(playlist_path_pool + pool_used, path, path_bytes);
@@ -354,6 +356,8 @@ void playlist_scan(PlaylistCatalog *catalog, const LibraryIndex *library,
             result = f_read(&playlist_file, playlist_chunk, sizeof playlist_chunk, &got);
             if (result != FR_OK) {
                 track_note_fs_error((uint32_t)result);
+                catalog->entry_count = info->start;
+                info->count = 0U;
                 break;
             }
             if (got == 0U) {

@@ -26,6 +26,7 @@ static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
 static uint32_t max_flush_rows;
 static bool simulate_pending_switch;
+static bool metadata_available = true;
 static uint32_t simulated_os_ms;
 static uint32_t os_tick_step_on_read;
 static uint32_t auto_release_reads;
@@ -89,7 +90,7 @@ static void build_stub_library_index(LibraryIndex *idx)
 
 void player_get_diagnostics(PlayerDiagnostics *snapshot) { *snapshot = player; }
 void player_get_library(PlayerLibrary *snapshot) { *snapshot = library; }
-const TrackMetadata *player_get_metadata(void) { return &metadata; }
+const TrackMetadata *player_get_metadata(void) { return metadata_available ? &metadata : NULL; }
 PlayerControlResult player_scan_library(void) { return PLAYER_CONTROL_OK; }
 
 bool player_library_path(uint32_t index, char *path, size_t capacity)
@@ -757,11 +758,50 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     assert(label(lv_screen_active(), "01:30") == NULL);
     assert(label(lv_screen_active(), "00:4") != NULL);
 
-    /* Click Play -> sends PLAYER_COMMAND_PLAY for paths[1] with last_play_start_ms ~45000U! */
+    /* Click Play under async MCU Opening window -> preserves "Saved Song"/"Saved Artist" without raw filename flash,
+     * then commits real ID3 title/artist/duration_ms to QSPI as soon as metadata arrives (before Pause/Stop). */
+    simulate_pending_switch = true;
+    metadata_available = false;
     click("Play");
-    assert(player.state == PLAYER_PLAYING);
     assert(strcmp(selected_path, paths[1]) == 0);
     assert(last_play_start_ms >= 40000U && last_play_start_ms <= 50000U);
+    assert(label(lv_screen_active(), "Opening") != NULL);
+    assert(label(lv_screen_active(), "Saved Song") != NULL);
+    assert(label(lv_screen_active(), "Saved Artist") != NULL);
+    assert(label(lv_screen_active(), "another.mp3") == NULL);
+    assert(label(lv_screen_active(), "0:/Album") == NULL);
+
+    player.command_pending = false;
+    player.generation++;
+    player.state = PLAYER_STARTING;
+    player_ui_step(16);
+    assert(label(lv_screen_active(), "Opening") != NULL);
+    assert(label(lv_screen_active(), "Saved Song") != NULL);
+    assert(label(lv_screen_active(), "Saved Artist") != NULL);
+    assert(label(lv_screen_active(), "another.mp3") == NULL);
+
+    simulate_pending_switch = false;
+    player.state = PLAYER_PLAYING;
+    player.sample_rate = 44100U;
+    player.duration_ms = 210000U;
+    player.seekable = true;
+    player.completed = false;
+    player.consumed_frames = ((uint64_t)last_play_start_ms * 44100ULL) / 1000ULL;
+    strcpy_s(metadata.title, sizeof metadata.title, "Resumed ID3 Title");
+    strcpy_s(metadata.artist, sizeof metadata.artist, "Resumed ID3 Artist");
+    strcpy_s(metadata.album, sizeof metadata.album, "Resumed Album");
+    metadata_available = true;
+    qspi_before = qspi_write_calls;
+    advance(2);
+    assert(qspi_write_calls > qspi_before);
+    assert(label(lv_screen_active(), "Playing") != NULL);
+    assert(label(lv_screen_active(), "Resumed ID3 Title") != NULL);
+    assert(label(lv_screen_active(), "Resumed ID3 Artist \xC2\xB7 Resumed Album") != NULL);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(strcmp(loaded.last_title, "Resumed ID3 Title") == 0);
+    assert(strcmp(loaded.last_artist, "Resumed ID3 Artist \xC2\xB7 Resumed Album") == 0);
+    assert(loaded.last_duration_ms == 210000U);
 
     /* 5000 ms live playback tick writes BKPSRAM only (zero QSPI writes). */
     player.consumed_frames = 60ULL * 44100ULL;
@@ -818,8 +858,90 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     assert(label(lv_screen_active(), "Now playing") != NULL);
     click("Play");
     assert(strcmp(selected_path, paths[2]) == 0 && last_play_start_ms == 12000U);
+
+    /* Async rapid Next -> Prev -> Next coalesces QSPI writes to zero while pending,
+     * then commits arriving ID3 title/artist/duration_ms to QSPI once (before Pause/Stop). */
+    simulate_pending_switch = true;
+    metadata_available = false;
+    qspi_before = qspi_write_calls;
     click("Next");
     assert(strcmp(selected_path, paths[0]) == 0);
+    assert(qspi_write_calls == qspi_before);
+    click("Prev");
+    assert(strcmp(selected_path, paths[2]) == 0);
+    assert(qspi_write_calls == qspi_before);
+    click("Next");
+    assert(strcmp(selected_path, paths[0]) == 0);
+    assert(label(lv_screen_active(), "Opening") != NULL);
+    assert(qspi_write_calls == qspi_before);
+    simulate_pending_switch = false;
+    player.command_pending = false;
+    player.generation++;
+    player.state = PLAYER_PLAYING;
+    player.sample_rate = 44100U;
+    player.duration_ms = 245000U;
+    player.seekable = true;
+    player.completed = false;
+    player.consumed_frames = 0ULL;
+    strcpy_s(metadata.title, sizeof metadata.title, "Async Next Song");
+    strcpy_s(metadata.artist, sizeof metadata.artist, "Async Next Artist");
+    metadata.album[0] = '\0';
+    metadata_available = true;
+    advance(2);
+    assert(qspi_write_calls == qspi_before + 1U);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(strcmp(loaded.last_title, "Async Next Song") == 0);
+    assert(strcmp(loaded.last_artist, "Async Next Artist") == 0);
+    assert(loaded.last_duration_ms == 245000U);
+
+    /* 120 ms deadline flushes track change if metadata is delayed, and late metadata still updates QSPI. */
+    simulate_pending_switch = true;
+    metadata_available = false;
+    qspi_before = qspi_write_calls;
+    click("Prev");
+    assert(strcmp(selected_path, paths[2]) == 0);
+    assert(qspi_write_calls == qspi_before);
+    simulate_pending_switch = false;
+    player.command_pending = false;
+    player.generation++;
+    player.state = PLAYER_PLAYING;
+    player.duration_ms = 195000U;
+    advance(3);
+    assert(qspi_write_calls == qspi_before + 1U);
+    strcpy_s(metadata.title, sizeof metadata.title, "Late ID3 Song");
+    strcpy_s(metadata.artist, sizeof metadata.artist, "Late ID3 Artist");
+    metadata_available = true;
+    advance(1);
+    assert(qspi_write_calls == qspi_before + 2U);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(strcmp(loaded.last_title, "Late ID3 Song") == 0);
+    assert(strcmp(loaded.last_artist, "Late ID3 Artist") == 0);
+    assert(loaded.last_duration_ms == 195000U);
+
+    /* Partial queue fallback (track present on SD but absent from persisted playlist) syncs browser tab to All. */
+    lv_deinit();
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    persist_defaults(&seed);
+    seed.volume = 50U;
+    seed.play_mode = 0U;
+    seed.queue_kind = (uint8_t)PERSIST_QUEUE_PLAYLIST;
+    seed.queue_hash = playlist_path_hash("0:/Lists/Chill Mix.m3u8");
+    seed.last_track_hash = playlist_path_hash(paths[1]);
+    seed.last_position_ms = 5000U;
+    seed.last_duration_ms = 180000U;
+    assert(persist_save(&seed, true));
+    library.status = LIBRARY_READY;
+    player.state = PLAYER_STOPPED;
+    selected_path[0] = '\0';
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    assert(label(lv_screen_active(), "Now playing") != NULL);
+    click("Library");
+    assert(label(lv_screen_active(), "3 tracks") != NULL);
+    assert(label(lv_screen_active(), "Chill Mix | 2 tracks") == NULL);
 
     lv_deinit();
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);

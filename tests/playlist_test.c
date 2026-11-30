@@ -32,7 +32,9 @@ static uint32_t last_noted_fs_error;
 static size_t max_read_chunk;
 static bool fail_playlist_open;
 static bool fail_playlist_read;
+static size_t fail_chill_after_offset;
 static bool many_playlists;
+static bool pool_overflow_playlists;
 static bool many_entries;
 
 /* 1 ASCII 'A' + 21 x 3-byte UTF-8 '汉' (\xE6\xB1\x89) = 64 bytes (> 63 max content bytes) */
@@ -156,7 +158,7 @@ FRESULT f_opendir(DIR *directory, const TCHAR *path)
 {
     size_t i;
     memset(directory, 0, sizeof *directory);
-    if (many_playlists || many_entries) {
+    if (many_playlists || pool_overflow_playlists || many_entries) {
         assert(wcscmp(path, L"0:") == 0);
         directory->obj.sclust = 0;
         open_dir_handles++;
@@ -182,6 +184,22 @@ FRESULT f_readdir(DIR *directory, FILINFO *info)
         } else if (row <= PLAYLIST_MAX_COUNT + 5U) {
             assert(swprintf_s(info->fname, _countof(info->fname), L"list_%02u.m3u",
                               (unsigned int)(PLAYLIST_MAX_COUNT + 5U - row)) > 0);
+        }
+        return FR_OK;
+    }
+    if (pool_overflow_playlists) {
+        unsigned int row = (unsigned int)directory->dptr++;
+        if (row == 0U) {
+            assert(wcscpy_s(info->fname, _countof(info->fname), L"song.mp3") == 0);
+        } else if (row <= 12U) {
+            size_t k;
+            assert(swprintf_s(info->fname, _countof(info->fname), L"p%02u_", row - 1U) == 4);
+            for (k = 0U; k < 240U; ++k) {
+                info->fname[4U + k] = L'\x6C49';
+            }
+            assert(wcscpy_s(info->fname + 244U, _countof(info->fname) - 244U, L".m3u") == 0);
+        } else if (row == 13U) {
+            assert(wcscpy_s(info->fname, _countof(info->fname), L"z_short.m3u") == 0);
         }
         return FR_OK;
     }
@@ -230,7 +248,7 @@ FRESULT f_open(FIL *file, const TCHAR *path, BYTE mode)
     }
     memset(file, 0, sizeof *file);
     file->obj.fs = &filesystem;
-    if (many_playlists) {
+    if (many_playlists || pool_overflow_playlists) {
         file->obj.sclust = 100U;
         file->obj.objsize = 9U;
         open_file_handles++;
@@ -267,6 +285,10 @@ FRESULT f_read(FIL *file, void *destination, UINT requested, UINT *actual)
     size_t remaining;
     *actual = 0U;
     if (fail_playlist_read) {
+        return FR_DISK_ERR;
+    }
+    if (fail_chill_after_offset != 0U && file->obj.sclust == 1U &&
+        file->fptr >= (FSIZE_t)fail_chill_after_offset) {
         return FR_DISK_ERR;
     }
     switch (file->obj.sclust) {
@@ -465,6 +487,38 @@ static void test_playlist_scan(void)
     assert(open_dir_handles == 0U && open_file_handles == 0U && noted_fs_errors == 4U);
     fail_playlist_read = false;
     noted_fs_errors = 0U;
+
+    /* Mid-file f_read error rolls back partial entries from the unreadable playlist */
+    fail_chill_after_offset = 1024U;
+    noted_fs_errors = 0U;
+    playlist_scan(&catalog, &library, "0:", NULL, NULL);
+    fail_chill_after_offset = 0U;
+    assert(open_dir_handles == 0U && open_file_handles == 0U && noted_fs_errors == 1U);
+    assert(catalog.count == 4U);
+    assert(catalog.items[0].count == 3U);
+    assert(catalog.items[1].count == 1U);
+    assert(strcmp(catalog.items[2].name, "chill") == 0);
+    assert(catalog.items[2].count == 0U);
+    assert(strcmp(catalog.items[3].name, "z_root") == 0);
+    assert(catalog.items[3].start == catalog.items[2].start);
+    assert(catalog.items[3].count == 2U);
+    assert(catalog.entry_count == 6U);
+    noted_fs_errors = 0U;
+
+    /* Overlong playlist path overflowing pool skips with continue so shorter subsequent playlists fit */
+    pool_overflow_playlists = true;
+    {
+        LibraryIndex small_lib;
+        assert(library_scan(&small_lib, "0:", NULL, NULL) == LIBRARY_READY);
+        assert(small_lib.count == 1U);
+        playlist_scan(&catalog, &small_lib, "0:", NULL, NULL);
+        assert(catalog.count == 12U);
+        assert(strcmp(catalog.items[11].name, "z_short") == 0);
+        assert(catalog.items[11].count == 1U);
+        assert(catalog.entry_count == 12U);
+        assert(open_dir_handles == 0U && open_file_handles == 0U);
+    }
+    pool_overflow_playlists = false;
 
     /* PLAYLIST_MAX_COUNT cap */
     many_playlists = true;
