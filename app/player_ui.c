@@ -720,13 +720,8 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
 
         player_get_diagnostics(&after);
         pending_switch = after.command_pending || after.generation == before.generation;
-        if (pending_switch) {
-            pending_track_qspi_flush = true;
-            track_qspi_deadline = lv_tick_get() + 120U;
-        } else {
-            persist_dirty_flash = true;
-            pending_track_qspi_flush = false;
-        }
+        pending_track_qspi_flush = true;
+        track_qspi_deadline = lv_tick_get() + 120U;
         pending_from_generation = before.generation;
         cover_ready_at = lv_tick_get() + 80U;
         show_now(true);

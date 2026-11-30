@@ -26,6 +26,7 @@ static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
 static uint32_t max_flush_rows;
 static bool simulate_pending_switch;
+static bool simulate_prio0_preemption;
 static bool metadata_available = true;
 static uint32_t simulated_os_ms;
 static uint32_t os_tick_step_on_read;
@@ -177,6 +178,15 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         last_play_start_ms = value;
         if (simulate_pending_switch) {
             player.command_pending = true;
+        } else if (simulate_prio0_preemption) {
+            player.command_pending = false;
+            player.generation++;
+            player.state = PLAYER_STARTING;
+            player.sample_rate = 0U;
+            player.duration_ms = 0U;
+            player.seekable = false;
+            player.completed = false;
+            player.consumed_frames = 0ULL;
         } else {
             player.command_pending = false;
             player.state = PLAYER_PLAYING;
@@ -919,6 +929,82 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     assert(strcmp(loaded.last_title, "Late ID3 Song") == 0);
     assert(strcmp(loaded.last_artist, "Late ID3 Artist") == 0);
     assert(loaded.last_duration_ms == 195000U);
+
+    /* SY-RTOS prio-0 preemption: player_audio_task preempts os_event_set inside player_request(PLAY),
+     * clearing command_pending, incrementing generation, and entering PLAYER_STARTING with metadata == NULL
+     * until prefill finishes -> 0 QSPI writes while PLAYER_STARTING, 1 QSPI write once metadata arrives. */
+    {
+        uint32_t gen_before = player.generation;
+        simulate_prio0_preemption = true;
+        metadata_available = false;
+        qspi_before = qspi_write_calls;
+        click("Next");
+        assert(strcmp(selected_path, paths[0]) == 0);
+        assert(!player.command_pending && player.generation == gen_before + 1U);
+        assert(player.state == PLAYER_STARTING && player_get_metadata() == NULL);
+        assert(label(lv_screen_active(), "Opening") != NULL);
+        assert(qspi_write_calls == qspi_before);
+        player_ui_step(16);
+        assert(player.state == PLAYER_STARTING && player_get_metadata() == NULL);
+        assert(qspi_write_calls == qspi_before);
+
+        simulate_prio0_preemption = false;
+        player.state = PLAYER_PLAYING;
+        player.sample_rate = 44100U;
+        player.duration_ms = 205000U;
+        player.seekable = true;
+        player.completed = false;
+        player.consumed_frames = 0ULL;
+        strcpy_s(metadata.title, sizeof metadata.title, "Prio0 Preempt Song");
+        strcpy_s(metadata.artist, sizeof metadata.artist, "Prio0 Preempt Artist");
+        metadata.album[0] = '\0';
+        metadata_available = true;
+        advance(4);
+        assert(qspi_write_calls == qspi_before + 1U);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.last_track_hash == playlist_path_hash(paths[0]));
+        assert(strcmp(loaded.last_title, "Prio0 Preempt Song") == 0);
+        assert(strcmp(loaded.last_artist, "Prio0 Preempt Artist") == 0);
+        assert(loaded.last_duration_ms == 205000U);
+
+        /* Same prio-0 preemption on EOF auto-advance: 0 QSPI writes in PLAYER_STARTING, 1 once playing. */
+        click("Seq");
+        assert(find_label(lv_screen_active(), "All", true) != NULL);
+        gen_before = player.generation;
+        simulate_prio0_preemption = true;
+        metadata_available = false;
+        qspi_before = qspi_write_calls;
+        player.state = PLAYER_STOPPED;
+        player.completed = true;
+        player_ui_step(16);
+        assert(strcmp(selected_path, paths[2]) == 0);
+        assert(!player.command_pending && player.generation == gen_before + 1U);
+        assert(player.state == PLAYER_STARTING && player_get_metadata() == NULL);
+        assert(qspi_write_calls == qspi_before);
+        player_ui_step(16);
+        assert(qspi_write_calls == qspi_before);
+
+        simulate_prio0_preemption = false;
+        player.state = PLAYER_PLAYING;
+        player.sample_rate = 44100U;
+        player.duration_ms = 172000U;
+        player.seekable = true;
+        player.completed = false;
+        player.consumed_frames = 0ULL;
+        strcpy_s(metadata.title, sizeof metadata.title, "Prio0 EOF Song");
+        strcpy_s(metadata.artist, sizeof metadata.artist, "Prio0 EOF Artist");
+        metadata.album[0] = '\0';
+        metadata_available = true;
+        advance(4);
+        assert(qspi_write_calls == qspi_before + 1U);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.last_track_hash == playlist_path_hash(paths[2]));
+        assert(strcmp(loaded.last_title, "Prio0 EOF Song") == 0);
+        assert(strcmp(loaded.last_artist, "Prio0 EOF Artist") == 0);
+        assert(loaded.last_duration_ms == 172000U);
+    }
 
     /* Partial queue fallback (track present on SD but absent from persisted playlist) syncs browser tab to All. */
     lv_deinit();
