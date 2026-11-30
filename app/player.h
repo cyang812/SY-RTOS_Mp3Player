@@ -7,7 +7,9 @@
 #include "sd_diskio.h"
 #include "library.h"
 #include "playlist.h"
+#include "spectrum.h"
 #include "track_metadata.h"
+#include "track_reader.h"
 
 typedef enum {
     PLAYER_STARTING,
@@ -24,7 +26,10 @@ typedef enum {
     PLAYER_COMMAND_RESUME,
     PLAYER_COMMAND_STOP,
     PLAYER_COMMAND_VOLUME,
-    PLAYER_COMMAND_SEEK
+    PLAYER_COMMAND_SEEK,
+    PLAYER_COMMAND_EQ,
+    PLAYER_COMMAND_ROUTE,
+    PLAYER_COMMAND_MUTE
 } PlayerCommand;
 
 typedef enum {
@@ -96,6 +101,11 @@ typedef struct {
     uint32_t duration_ms;
     bool seekable;
     bool seeking;
+    TrackCodec codec;
+    uint32_t source_sample_rate;
+    AudioEqPreset eq_preset;
+    AudioOutputRoute output_route;
+    bool muted;
 } PlayerDiagnostics;
 
 typedef struct {
@@ -128,5 +138,6 @@ void player_reader_task(void *argument);
 void player_audio_task(void *argument);
 /* Task-only snapshot; inspect the retained state directly when the CPU is halted. */
 void player_get_diagnostics(PlayerDiagnostics *snapshot);
+void player_get_spectrum(SpectrumSnapshot *snapshot);
 
 #endif

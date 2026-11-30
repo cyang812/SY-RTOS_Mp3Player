@@ -43,7 +43,8 @@ if ($Suite -eq 'Decoder') {
         @{ Name = 'helix-port'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\helix_port_test.c') },
         @{ Name = 'mp3-reference'; Architecture = 'x86'; Defines = '/DHELIX_REFERENCE=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','third_party\helix\real\buffers.c') + $core },
         @{ Name = 'mp3-stream'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core },
-        @{ Name = 'wav-stream'; Sources = @('tests\wav_stream_test.c','middleware\wav_stream.c') }
+        @{ Name = 'wav-stream'; Sources = @('tests\wav_stream_test.c','middleware\wav_stream.c') },
+        @{ Name = 'spectrum'; Sources = @('tests\spectrum_test.c','middleware\spectrum.c') }
     )
 } elseif ($Suite -eq 'Dma') {
     $tests = @(
@@ -54,8 +55,8 @@ if ($Suite -eq 'Decoder') {
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\playlist.c','middleware\text_encoding.c') },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c') },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
@@ -71,7 +72,7 @@ if ($Suite -eq 'Decoder') {
         @{ Name = 'display-startup'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_DISPLAY=1 /wd4312 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include" /I"{0}\third_party\stm32cubef7\Drivers\BSP\STM32746G-Discovery" /I"{0}\third_party\stm32cubef7\Drivers\BSP\Components\rk043fn48h"' -f $root); Sources = @('tests\display_startup_test.c','bsp\display.c','bsp\display_touch.c','middleware\boot_splash.c') },
         @{ Name = 'font-pack'; Sources = @('tests\font_pack_test.c','middleware\font_pack.c') },
         @{ Name = 'display-touch'; Sources = @('tests\display_touch_test.c','bsp\display_touch.c') },
-        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\font_pack.c','middleware\lyrics.c','middleware\playlist.c','middleware\persist_store.c','middleware\text_encoding.c'); VendorSources = $lvgl }
+        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\font_pack.c','middleware\lyrics.c','middleware\playlist.c','middleware\persist_store.c','middleware\spectrum.c','middleware\text_encoding.c'); VendorSources = $lvgl }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(
