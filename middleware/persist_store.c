@@ -10,9 +10,13 @@
 #define PERSIST_DEFAULT_VOLUME   40U
 #define PERSIST_MAX_VOLUME       100U
 #define PERSIST_MAX_PLAY_MODE    3U
+#define PERSIST_MAX_EQ_PRESET    3U
+#define PERSIST_MAX_OUTPUT_ROUTE 2U
 
 _Static_assert(sizeof(PersistRecord) == PERSIST_RECORD_BYTES, "PersistRecord must be 2048 bytes");
 _Static_assert((PERSIST_RECORD_BYTES % sizeof(uint32_t)) == 0U, "PersistRecord must be word multiple");
+_Static_assert(offsetof(PersistRecord, eq_preset) == 13U, "PersistRecord eq_preset offset mismatch");
+_Static_assert(offsetof(PersistRecord, output_route) == 1960U, "PersistRecord output_route offset mismatch");
 _Static_assert(DISPLAY_QSPI_JOURNAL_BYTES == PERSIST_QSPI_SLOTS * PERSIST_RECORD_BYTES,
                "QSPI journal must hold 4 PersistRecord slots");
 
@@ -122,6 +126,8 @@ static bool state_valid(const PersistState *state)
         state->volume > PERSIST_MAX_VOLUME ||
         state->play_mode > PERSIST_MAX_PLAY_MODE ||
         state->queue_kind > (uint8_t)PERSIST_QUEUE_FAVORITES ||
+        state->eq_preset > PERSIST_MAX_EQ_PRESET ||
+        state->output_route > PERSIST_MAX_OUTPUT_ROUTE ||
         state->fav_count > PERSIST_MAX_FAVORITES ||
         !valid_utf8_field(state->last_title, sizeof state->last_title) ||
         !valid_utf8_field(state->last_artist, sizeof state->last_artist)) {
@@ -143,6 +149,8 @@ static bool record_valid(const PersistRecord *rec)
         rec->volume > PERSIST_MAX_VOLUME ||
         rec->play_mode > PERSIST_MAX_PLAY_MODE ||
         rec->queue_kind > (uint8_t)PERSIST_QUEUE_FAVORITES ||
+        rec->eq_preset > PERSIST_MAX_EQ_PRESET ||
+        rec->output_route > PERSIST_MAX_OUTPUT_ROUTE ||
         rec->fav_count > PERSIST_MAX_FAVORITES ||
         !valid_utf8_field(rec->last_title, sizeof rec->last_title) ||
         !valid_utf8_field(rec->last_artist, sizeof rec->last_artist)) {
@@ -178,6 +186,8 @@ static void unpack_record(const PersistRecord *rec, PersistState *state)
     state->volume = rec->volume;
     state->play_mode = rec->play_mode;
     state->queue_kind = rec->queue_kind;
+    state->eq_preset = rec->eq_preset;
+    state->output_route = rec->output_route;
     state->fav_count = rec->fav_count;
     state->sequence = rec->sequence;
     state->last_track_hash = rec->last_track_hash;
@@ -204,6 +214,7 @@ static void pack_record(const PersistState *state, uint32_t sequence, PersistRec
     rec->play_mode = state->play_mode;
     rec->sequence = sequence;
     rec->queue_kind = state->queue_kind;
+    rec->eq_preset = state->eq_preset;
     rec->fav_count = state->fav_count;
     rec->last_track_hash = state->last_track_hash;
     rec->queue_hash = state->queue_hash;
@@ -214,6 +225,7 @@ static void pack_record(const PersistState *state, uint32_t sequence, PersistRec
     for (i = 0U; i < state->fav_count; ++i) {
         rec->fav_hashes[i] = state->fav_hashes[i];
     }
+    rec->output_route = state->output_route;
     rec->crc32 = persist_crc32((const uint8_t *)rec, offsetof(PersistRecord, crc32));
 }
 
@@ -226,6 +238,8 @@ void persist_defaults(PersistState *state)
     state->volume = PERSIST_DEFAULT_VOLUME;
     state->play_mode = 0U;
     state->queue_kind = (uint8_t)PERSIST_QUEUE_ALL;
+    state->eq_preset = 0U;
+    state->output_route = 0U;
 }
 
 bool persist_load(PersistState *state)

@@ -9,6 +9,10 @@
 
 _Static_assert(sizeof(PersistRecord) == 2048U, "PersistRecord must be exactly 2048 bytes");
 _Static_assert(sizeof(PersistRecord) == PERSIST_RECORD_BYTES, "PersistRecord size constant mismatch");
+_Static_assert(offsetof(PersistRecord, eq_preset) == 13U, "PersistRecord eq_preset must sit at byte 13");
+_Static_assert(offsetof(PersistRecord, fav_count) == 14U, "PersistRecord fav_count must sit at byte 14");
+_Static_assert(offsetof(PersistRecord, output_route) == 1960U, "PersistRecord output_route must sit at byte 1960");
+_Static_assert(offsetof(PersistRecord, reserved1) == 1961U, "PersistRecord reserved1 must sit at byte 1961");
 _Static_assert(offsetof(PersistRecord, crc32) == 2044U, "PersistRecord crc32 must sit at byte 2044");
 
 #define BKPSRAM_WORDS 1024U
@@ -135,6 +139,8 @@ static void test_defaults_and_blank_media(void)
     assert(state.volume == 40U);
     assert(state.play_mode == 0U);
     assert(state.queue_kind == PERSIST_QUEUE_ALL);
+    assert(state.eq_preset == 0U);
+    assert(state.output_route == 0U);
     assert(state.fav_count == 0U);
     assert(state.sequence == 0U);
     assert(state.last_track_hash == 0ULL);
@@ -376,6 +382,86 @@ static void test_validation_and_sequence_wrap(void)
     state.queue_kind = 0U;
     state.fav_count = PERSIST_MAX_FAVORITES + 1U;
     assert(!persist_save(&state, false));
+    state.fav_count = 0U;
+    state.eq_preset = 4U;
+    assert(!persist_save(&state, false));
+    state.eq_preset = 0U;
+    state.output_route = 3U;
+    assert(!persist_save(&state, false));
+}
+
+static uint32_t test_crc32_bytes(const uint8_t *data, size_t bytes)
+{
+    uint32_t crc = UINT32_MAX;
+    size_t i;
+    for (i = 0U; i < bytes; ++i) {
+        uint32_t b;
+        crc ^= data[i];
+        for (b = 0U; b < 8U; ++b) {
+            crc = (crc >> 1U) ^ ((crc & 1U) != 0U ? UINT32_C(0xEDB88320) : 0U);
+        }
+    }
+    return crc ^ UINT32_MAX;
+}
+
+static void test_eq_and_route_persistence_and_legacy_v1(void)
+{
+    PersistState saved;
+    PersistState loaded;
+    PersistRecord raw;
+    uint8_t eq;
+    uint8_t route;
+
+    /* Round-trip every valid eq_preset (0..3) and output_route (0..2) across BKPSRAM and cold QSPI. */
+    for (eq = 0U; eq <= 3U; ++eq) {
+        for (route = 0U; route <= 2U; ++route) {
+            reset_storage_media();
+            persist_defaults(&saved);
+            saved.volume = 62U;
+            saved.eq_preset = eq;
+            saved.output_route = route;
+            assert(persist_save(&saved, true));
+            assert(persist_load(&loaded));
+            assert(loaded.eq_preset == eq && loaded.output_route == route);
+
+            memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+            assert(persist_load(&loaded));
+            assert(loaded.eq_preset == eq && loaded.output_route == route);
+        }
+    }
+
+    /* Legacy v1 record with 0 in former reserved0 (byte 13) and reserved1[0] (byte 1960) loads as Flat + HP. */
+    reset_storage_media();
+    memset(&raw, 0, sizeof raw);
+    raw.magic = PERSIST_MAGIC;
+    raw.version = PERSIST_VERSION;
+    raw.volume = 48U;
+    raw.play_mode = 1U;
+    raw.sequence = 7U;
+    raw.queue_kind = (uint8_t)PERSIST_QUEUE_ALL;
+    assert(((const uint8_t *)&raw)[13] == 0U && ((const uint8_t *)&raw)[1960] == 0U);
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(persist_load(&loaded));
+    assert(loaded.sequence == 7U && loaded.volume == 48U && loaded.play_mode == 1U);
+    assert(loaded.eq_preset == 0U && loaded.output_route == 0U);
+
+    /* Out-of-range eq_preset (> 3) or output_route (> 2) in raw record is rejected even with valid CRC-32. */
+    reset_storage_media();
+    raw.eq_preset = 4U;
+    raw.output_route = 0U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    reset_storage_media();
+    raw.eq_preset = 2U;
+    raw.output_route = 3U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
 }
 
 int main(void)
@@ -385,6 +471,7 @@ int main(void)
     test_qspi_four_slot_ping_pong_and_power_loss();
     test_favorites_operations();
     test_validation_and_sequence_wrap();
+    test_eq_and_route_persistence_and_legacy_v1();
     puts("PASS: persist_store hybrid BKPSRAM/QSPI journal and favorites verified");
     return 0;
 }

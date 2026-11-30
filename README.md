@@ -35,14 +35,19 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 
 ## Media and behavior
 
-- One read-only FAT32 partition. Scan `.mp3` files and UTF-8 `.m3u`/`.m3u8`
+- One read-only FAT32 partition. Scan `.mp3` and `.wav` files plus UTF-8 `.m3u`/`.m3u8`
   playlists recursively, including Unicode long filenames. The bounded library
   holds 256 tracks, 16 directory levels, paths shorter than 1,024 UTF-8 bytes,
   and up to 32 playlists (1,024 total playlist track entries, supporting UTF-8
   BOM, `#EXTM3U`/`#EXTINF` comments, and relative/`../`/root/drive paths);
   incomplete scans are visible.
-- MPEG-1 Layer III, standard bitrate headers, 44.1/48 kHz, mono/stereo, CBR/VBR.
-  Output is 16-bit stereo; mono is duplicated. No resampling or rate changes.
+- MPEG-1 (`32`/`44.1`/`48 kHz`), MPEG-2 (`16`/`22.05`/`24 kHz`), and MPEG-2.5
+  (`8`/`11.025`/`12 kHz`) Layer III MP3 (mono/stereo, CBR/VBR) plus uncompressed
+  16-bit PCM `.wav` (`WAVE_FORMAT_PCM` and `WAVE_FORMAT_EXTENSIBLE`, mono/stereo,
+  `8–48 kHz`, clamping reads strictly to the `data` chunk and aligning seeks to
+  `block_align`). Output is 16-bit stereo at `32`/`44.1`/`48 kHz` (`2x`/`4x`
+  integer linear interpolation for sub-`32 kHz` rates; mid-stream rate changes
+  remain rejected).
 - Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered;
   `TIT2` (Title), `TPE1` (Artist), and `TALB` (Album) text frames (`ISO-8859-1`,
   `UTF-16` BOM, `UTF-16BE`, `UTF-8`) populate `Now playing` (`Title` and
@@ -65,28 +70,32 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
   `MM:SS / MM:SS` timestamp, seeking before unmuting WM8994 when `Play` is
   tapped; `Stop` resets the saved position to `00:00`, while fresh boot or a
   changed card opens `Music library`). Touch controls on `Now playing` also
-  provide volume `0-100`, an interactive touch seek bar (`MM:SS` elapsed /
-  `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR headers with drag preview and
-  in-place release seek), and a `Lyrics` button (or lyric tap)
-  that toggles between the `96x96` cover card and a 3-line highlighted `.lrc`
-  lyrics curtain. Rescanning is allowed while stopped or in
+  provide volume `0-100`, a one-tap `Mute`/`Muted` toggle, an interactive touch
+  seek bar (`MM:SS` elapsed / `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR or RIFF
+  headers with drag preview and in-place release seek), and three mutually
+  exclusive upper-deck curtains (`Vis` 12-band fixed-point spectrum + stereo VU
+  visualizer, `Audio` WM8994 5-band hardware EQ `Flat`/`Bass`/`Vocal`/`Rock` +
+  `HP`/`Spk`/`Both` output routing, and `Lyrics` 3-line highlighted `.lrc`
+  view). EQ preset and output route persist in `PersistRecord` alongside volume
+  and favorites. Rescanning is allowed while stopped or in
   an error state: pressing **Rescan** unmounts FatFs and resets the SDMMC/DMA
   driver (`sd_diskio_reset()`), recovering cleanly from an absent card, microSD
   hot-swap while stopped, or prior SD read faults into `LIBRARY_READY`.
   Valid short tracks are padded; EOF drains
   queued PCM plus one silent half to flush the SAI FIFO, then stops or advances
   according to the active playback mode.
-- Output uses the green CN10 headphone jack; initial codec volume is 40.
+- Output defaults to the green CN10 headphone jack (`HP`, switchable live to
+  `Spk` CN11 or `Both`); initial codec volume is 40.
   A solid error LED indicates failure; completion leaves it off.
 - JPEG/PNG embedded artwork and synchronized UTF-8 `.lrc` lyrics (from a matching
-  sidecar `.lrc` file or embedded ID3v2 `USLT` fallback) are optional.
+  sidecar `.lrc` file or embedded ID3v2 `USLT` / RIFF `ID3 ` fallback) are optional.
   JPEG sources up to 2048x2048 and PNG sources up to 672x672 retain thumbnails
   no larger than 512x512; image format is detected from payload magic bytes
   across common `image/jpeg`, `image/jpg`, and `image/png` APIC tags.
   Encoded pictures are capped at 1,280 KiB (`1.25 MiB`).
   Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
   Removing the card during active playback still fails fast to `ERROR` until
-  a stopped **Rescan**; WAV remains outside this phase.
+  a stopped **Rescan**.
 
 ## Dependencies
 

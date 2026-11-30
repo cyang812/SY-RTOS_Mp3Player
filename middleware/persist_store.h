@@ -24,7 +24,7 @@ typedef struct {
     uint8_t play_mode;
     uint32_t sequence;
     uint8_t queue_kind;
-    uint8_t reserved0;
+    uint8_t eq_preset;
     uint16_t fav_count;
     uint64_t last_track_hash;
     uint64_t queue_hash;
@@ -33,7 +33,8 @@ typedef struct {
     char last_title[128];
     char last_artist[128];
     uint64_t fav_hashes[PERSIST_MAX_FAVORITES];
-    uint8_t reserved1[84];
+    uint8_t output_route;
+    uint8_t reserved1[83];
     uint32_t crc32;
 } PersistRecord;
 
@@ -41,6 +42,8 @@ typedef struct {
     uint8_t volume;
     uint8_t play_mode;
     uint8_t queue_kind;
+    uint8_t eq_preset;
+    uint8_t output_route;
     uint16_t fav_count;
     uint32_t sequence;
     uint64_t last_track_hash;

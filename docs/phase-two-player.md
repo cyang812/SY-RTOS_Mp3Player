@@ -16,10 +16,14 @@ the firmware update and separate QSPI font programming.
 
 ## Experience
 
-- Boot scans a read-only FAT32 card for `.mp3` tracks and UTF-8 `.m3u`/`.m3u8`
-  playlists (case-insensitive extensions; up to 32 playlists and 1,024 playlist
-  track entries, supporting UTF-8 BOM, `#EXTM3U`/`#EXTINF` comments, and
-  relative/`./`/`../`/root/`0:/` paths).
+- Boot scans a read-only FAT32 card for `.mp3` and `.wav` tracks plus UTF-8
+  `.m3u`/`.m3u8` playlists (case-insensitive extensions; up to 32 playlists and
+  1,024 playlist track entries, supporting UTF-8 BOM, `#EXTM3U`/`#EXTINF`
+  comments, and relative/`./`/`../`/root/`0:/` paths).
+- Supported audio streams include MPEG-1 (`32`/`44.1`/`48 kHz`), MPEG-2
+  (`16`/`22.05`/`24 kHz`), and MPEG-2.5 (`8`/`11.025`/`12 kHz`) Layer III MP3
+  plus uncompressed 16-bit PCM `.wav` (`8–48 kHz` mono/stereo, RIFF `LIST/INFO`
+  and embedded `ID3 ` metadata), rendered as 16-bit stereo at `32`/`44.1`/`48 kHz`.
 - `Music library` provides four top tabs (`All`, `Folders`, `Lists`, `Favs`) plus
   a bottom `Up` button for stepping out of subfolders or opened playlists.
   Track rows show the filename and parent path alongside a `Fav`/`Fav*` button;
@@ -32,11 +36,14 @@ the firmware update and separate QSPI font programming.
 - Tap a track to open Now Playing. Pause/Resume preserves the buffered decoder
   session. Touch controls provide `Prev`, `Play`/`Pause`/`Resume`, `Next`,
   `Stop`, playback mode (`Seq`, `All`, `One`, `Shuf`), interactive touch seeking
-  (`MM:SS / MM:SS` from `Xing`/`Info`/`VBRI`/CBR stream duration with live drag
-  preview and single in-place seek on release), volume `0-100`, a `Fav`/`Fav *`
-  header toggle, and a `Lyrics` header toggle (or tap on the lyric preview)
-  switching between the `96x96` cover card and a 3-line highlighted lyrics
-  curtain (`previous`, `current`, `next`).
+  (`MM:SS / MM:SS` from `Xing`/`Info`/`VBRI`/CBR or RIFF duration with live drag
+  preview and single in-place seek on release), volume `0-100`, a `Mute`/`Muted`
+  toggle, a `Fav`/`Fav *` header toggle, and three mutually exclusive upper-deck
+  curtains (`Vis` 12-band fixed-point Q14 Goertzel spectrum + L/R VU meters,
+  `Audio` WM8994 5-band hardware EQ `Flat`/`Bass`/`Vocal`/`Rock` + `HP`/`Spk`/`Both`
+  output routing, and `Lyrics` 3-line highlighted `.lrc` curtain). EQ preset and
+  output route persist in `PersistRecord` alongside volume, playback mode, and
+  favorites.
 - Favorites (up to 208 tracks by 64-bit FNV-1a case-folded path hash), volume,
   playback mode, active queue identity, and last-played track/position persist
   across MCU resets (`4 KiB` word-aligned `BKPSRAM` at `0x40024000`, updated
@@ -58,8 +65,8 @@ the firmware update and separate QSPI font programming.
   remains visible; bad tracks are not silently skipped.
 - Rescan requires stopped/error state. No card hot-swap recovery during active
   playback is claimed.
-- Unsupported MPEG profiles remain explicitly rejected. WAV and changing the
-  sample rate inside one MP3 remain unsupported.
+- Unsupported audio profiles (such as Layer I/II MP3, ADPCM/float WAV, or
+  changing the sample rate inside one stream) remain explicitly rejected.
 
 The library has explicit limits: 256 tracks, 16 open directory levels, and
 1,023 UTF-8 path bytes plus NUL. A limit or filesystem error is displayed as an

@@ -36,6 +36,14 @@ static uint32_t test_cancel_at;
 static uint32_t seek_calls;
 static uint32_t last_seek_ms;
 static uint32_t last_play_start_ms;
+static SpectrumSnapshot mock_spectrum;
+static uint32_t eq_calls;
+static AudioEqPreset last_eq_preset;
+static uint32_t route_calls;
+static AudioOutputRoute last_output_route;
+static uint32_t mute_calls;
+static bool last_mute_val;
+static uint32_t stub_track_count = 3U;
 static uint32_t mock_bkpsram[1024];
 static uint8_t mock_qspi[DISPLAY_QSPI_JOURNAL_BYTES];
 static uint32_t bkpsram_write_calls;
@@ -58,13 +66,13 @@ static bool fail_console_write;
 static char fatal_output[256];
 static size_t fatal_output_len;
 static const char *const paths[] = {
-    "0:/Music/\xE4\xB8\xAD\xE6\x96\x87.mp3", "0:/Album/another.mp3", "0:/z.mp3"
+    "0:/Music/\xE4\xB8\xAD\xE6\x96\x87.mp3", "0:/Album/another.mp3", "0:/z.mp3", "0:/SFX/chime.wav"
 };
 
 static uint32_t selected_track_index(void)
 {
     uint32_t i;
-    for (i = 0U; i < 3U; ++i) {
+    for (i = 0U; i < stub_track_count; ++i) {
         if (strcmp(selected_path, paths[i]) == 0) {
             return i;
         }
@@ -83,20 +91,25 @@ static void build_stub_library_index(LibraryIndex *idx)
     uint32_t i;
     memset(idx, 0, sizeof *idx);
     idx->status = library.status;
-    idx->count = library.count <= 3U ? library.count : 3U;
+    idx->count = library.count <= stub_track_count ? library.count : stub_track_count;
     for (i = 0U; i < idx->count; ++i) {
         strcpy_s(idx->paths[i], sizeof idx->paths[i], paths[i]);
     }
 }
 
 void player_get_diagnostics(PlayerDiagnostics *snapshot) { *snapshot = player; }
+void player_get_spectrum(SpectrumSnapshot *snapshot)
+{
+    assert(snapshot != NULL);
+    *snapshot = mock_spectrum;
+}
 void player_get_library(PlayerLibrary *snapshot) { *snapshot = library; }
 const TrackMetadata *player_get_metadata(void) { return metadata_available ? &metadata : NULL; }
 PlayerControlResult player_scan_library(void) { return PLAYER_CONTROL_OK; }
 
 bool player_library_path(uint32_t index, char *path, size_t capacity)
 {
-    if (library.status == LIBRARY_SCANNING || index >= library.count || index >= 3U ||
+    if (library.status == LIBRARY_SCANNING || index >= library.count || index >= stub_track_count ||
         strlen(paths[index]) >= capacity) {
         return false;
     }
@@ -173,7 +186,11 @@ uint32_t player_playlist_tracks(uint32_t index, uint16_t *tracks, uint32_t capac
 PlayerControlResult player_request(PlayerCommand command, const char *path, uint32_t value)
 {
     if (command == PLAYER_COMMAND_PLAY) {
+        size_t path_len;
+        bool is_wav;
         assert(path != NULL);
+        path_len = strlen(path);
+        is_wav = path_len >= 4U && _stricmp(path + path_len - 4U, ".wav") == 0;
         strcpy_s(selected_path, sizeof selected_path, path);
         last_play_start_ms = value;
         if (simulate_pending_switch) {
@@ -183,6 +200,7 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
             player.generation++;
             player.state = PLAYER_STARTING;
             player.sample_rate = 0U;
+            player.source_sample_rate = 0U;
             player.duration_ms = 0U;
             player.seekable = false;
             player.completed = false;
@@ -191,11 +209,13 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
             player.command_pending = false;
             player.state = PLAYER_PLAYING;
             player.generation++;
-            player.sample_rate = 44100;
-            player.duration_ms = 180000U;
+            player.codec = is_wav ? TRACK_CODEC_WAV : TRACK_CODEC_MP3;
+            player.sample_rate = is_wav ? 48000U : 44100U;
+            player.source_sample_rate = player.sample_rate;
+            player.duration_ms = is_wav ? 30000U : 180000U;
             player.seekable = true;
             player.completed = false;
-            player.consumed_frames = ((uint64_t)value * 44100ULL) / 1000ULL;
+            player.consumed_frames = ((uint64_t)value * player.sample_rate) / 1000ULL;
         }
     } else if (command == PLAYER_COMMAND_PAUSE) {
         player.state = PLAYER_PAUSED;
@@ -207,6 +227,21 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     } else if (command == PLAYER_COMMAND_VOLUME) {
         assert(value <= 100);
         player.volume = value;
+    } else if (command == PLAYER_COMMAND_EQ) {
+        assert(path == NULL && value <= (uint32_t)AUDIO_EQ_ROCK);
+        eq_calls++;
+        last_eq_preset = (AudioEqPreset)value;
+        player.eq_preset = (AudioEqPreset)value;
+    } else if (command == PLAYER_COMMAND_ROUTE) {
+        assert(path == NULL && value <= (uint32_t)AUDIO_ROUTE_BOTH);
+        route_calls++;
+        last_output_route = (AudioOutputRoute)value;
+        player.output_route = (AudioOutputRoute)value;
+    } else if (command == PLAYER_COMMAND_MUTE) {
+        assert(path == NULL && value <= 1U);
+        mute_calls++;
+        last_mute_val = (value != 0U);
+        player.muted = (value != 0U);
     } else if (command == PLAYER_COMMAND_SEEK) {
         assert(path == NULL && player.seekable);
         seek_calls++;
@@ -1200,6 +1235,309 @@ static void cover_render_check(bool red_fixture)
     }
 }
 
+static void assert_areas_inside_and_disjoint(lv_obj_t *const *objs, size_t count)
+{
+    size_t i;
+    size_t j;
+    for (i = 0U; i < count; ++i) {
+        lv_area_t a;
+        assert(objs[i] != NULL && lv_obj_is_visible(objs[i]));
+        lv_obj_get_coords(objs[i], &a);
+        assert(a.x1 >= 0 && a.y1 >= 0 &&
+               a.x2 < (int32_t)DISPLAY_WIDTH && a.y2 < (int32_t)DISPLAY_HEIGHT);
+        for (j = i + 1U; j < count; ++j) {
+            lv_area_t b;
+            lv_obj_get_coords(objs[j], &b);
+            assert(a.x2 < b.x1 || b.x2 < a.x1 || a.y2 < b.y1 || b.y2 < a.y1);
+        }
+    }
+}
+
+static lv_obj_t *find_exact_label(lv_obj_t *object, const char *exact_text)
+{
+    uint32_t index;
+    if (!lv_obj_is_visible(object)) return NULL;
+    if (lv_obj_check_type(object, &lv_label_class) &&
+        strcmp(lv_label_get_text(object), exact_text) == 0) {
+        return object;
+    }
+    for (index = 0; index < lv_obj_get_child_count(object); ++index) {
+        lv_obj_t *found = find_exact_label(lv_obj_get_child(object, (int32_t)index), exact_text);
+        if (found != NULL) return found;
+    }
+    return NULL;
+}
+
+static void inspect_vis_curtain_widgets(lv_obj_t *vis_curtain,
+                                        uint32_t *spec_bar_count,
+                                        uint32_t *active_spec_bars,
+                                        uint32_t *visible_peak_caps,
+                                        uint32_t *vu_bar_count,
+                                        int32_t *vu_min_val,
+                                        int32_t *vu_max_val)
+{
+    uint32_t i;
+    *spec_bar_count = 0U;
+    *active_spec_bars = 0U;
+    *visible_peak_caps = 0U;
+    *vu_bar_count = 0U;
+    *vu_min_val = 101;
+    *vu_max_val = -1;
+    assert(vis_curtain != NULL && lv_obj_is_visible(vis_curtain));
+    for (i = 0U; i < lv_obj_get_child_count(vis_curtain); ++i) {
+        lv_obj_t *child = lv_obj_get_child(vis_curtain, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_bar_class)) {
+            int32_t val = lv_bar_get_value(child);
+            (*vu_bar_count)++;
+            if (val < *vu_min_val) *vu_min_val = val;
+            if (val > *vu_max_val) *vu_max_val = val;
+        } else if (lv_obj_check_type(child, &lv_obj_class)) {
+            int32_t h = lv_obj_get_height(child);
+            int32_t w = lv_obj_get_width(child);
+            if (w >= 16 && w <= 36) {
+                if (h == 2) {
+                    if (lv_obj_is_visible(child)) {
+                        (*visible_peak_caps)++;
+                    }
+                } else {
+                    (*spec_bar_count)++;
+                    if (h > 0 && lv_obj_is_visible(child)) {
+                        (*active_spec_bars)++;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font, size_t font_bytes)
+{
+    PersistState loaded;
+    lv_obj_t *hdr_objs[6];
+    lv_obj_t *vol_objs[3];
+    lv_obj_t *status_lbl;
+    lv_obj_t *vol_slider = NULL;
+    lv_obj_t *vis_lbl_l;
+    lv_obj_t *vis_curtain;
+    uint32_t spec_total = 0U;
+    uint32_t spec_active = 0U;
+    uint32_t peak_visible = 0U;
+    uint32_t vu_count = 0U;
+    int32_t vu_min = 0;
+    int32_t vu_max = 0;
+    uint32_t qspi_before;
+    uint32_t i;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    bkpsram_write_calls = 0U;
+    qspi_write_calls = 0U;
+    qspi_erase_calls = 0U;
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    player.eq_preset = AUDIO_EQ_FLAT;
+    player.output_route = AUDIO_ROUTE_HEADPHONE;
+    player.muted = false;
+    eq_calls = 0U;
+    route_calls = 0U;
+    mute_calls = 0U;
+    stub_track_count = 4U;
+    library.status = LIBRARY_READY;
+    library.count = 4U;
+    library.error = 0U;
+    library.generation++;
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_OK;
+    metadata.lyrics.count = 2U;
+    metadata.lyrics.lines[0].milliseconds = 0U;
+    metadata.lyrics.lines[0].offset = 0U;
+    metadata.lyrics.lines[1].milliseconds = 5000U;
+    metadata.lyrics.lines[1].offset = 10U;
+    strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "First lrc");
+    strcpy_s(metadata.lyrics.text + 10, sizeof metadata.lyrics.text - 10, "Second lrc");
+    metadata_available = true;
+    memset(&mock_spectrum, 0, sizeof mock_spectrum);
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+
+    /* On Library view, Vis and Audio header buttons are hidden; 4 tracks (including .wav) are listed. */
+    assert(find_header_button("Vis") == NULL);
+    assert(find_header_button("Audio") == NULL);
+    assert(label(lv_screen_active(), "4 tracks") != NULL);
+
+    /* Select first MP3 track -> verify Now playing header layout and zero overlap inside 480x272. */
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    assert(player.state == PLAYER_PLAYING);
+    hdr_objs[0] = label(lv_screen_active(), "Now playing");
+    hdr_objs[1] = find_header_button("Fav");
+    hdr_objs[2] = find_header_button("Vis");
+    hdr_objs[3] = find_header_button("Audio");
+    hdr_objs[4] = find_header_button("Lyrics");
+    hdr_objs[5] = find_header_button("Library");
+    assert_areas_inside_and_disjoint(hdr_objs, 6U);
+
+    status_lbl = label(lv_screen_active(), "Playing");
+    assert(status_lbl != NULL);
+    for (i = 0U; i < lv_obj_get_child_count(lv_obj_get_parent(status_lbl)); ++i) {
+        lv_obj_t *child = lv_obj_get_child(lv_obj_get_parent(status_lbl), (int32_t)i);
+        if (lv_obj_check_type(child, &lv_slider_class) &&
+            lv_slider_get_max_value(child) == 100) {
+            vol_slider = child;
+            break;
+        }
+    }
+    vol_objs[0] = status_lbl;
+    vol_objs[1] = vol_slider;
+    vol_objs[2] = lv_obj_get_parent(find_label(lv_screen_active(), "Mute", true));
+    assert_areas_inside_and_disjoint(vol_objs, 3U);
+
+    /* Verify mutual exclusion between Lyrics, Vis, and Audio curtains on (10, 4, 460x100). */
+    assert(lv_obj_is_visible(now_cover_image()));
+    assert(find_label(lv_screen_active(), "Flat", true) == NULL);
+
+    click_button_obj(find_header_button("Lyrics"));
+    assert(!lv_obj_is_visible(now_cover_image()));
+    assert(label(lv_screen_active(), "Second lrc") != NULL);
+
+    /* Opening Vis closes Lyrics. */
+    for (i = 0U; i < SPECTRUM_BANDS; ++i) {
+        mock_spectrum.bands[i] = (uint8_t)(40U + i * 5U);
+    }
+    mock_spectrum.vu_left = 82U;
+    mock_spectrum.vu_right = 68U;
+    mock_spectrum.sequence = 1U;
+
+    click_button_obj(find_header_button("Vis"));
+    assert(label(lv_screen_active(), "Second lrc") == NULL);
+    assert(!lv_obj_is_visible(now_cover_image()));
+    vis_lbl_l = find_exact_label(lv_screen_active(), "L");
+    assert(vis_lbl_l != NULL && find_exact_label(lv_screen_active(), "R") != NULL);
+    vis_curtain = lv_obj_get_parent(vis_lbl_l);
+    inspect_vis_curtain_widgets(vis_curtain, &spec_total, &spec_active, &peak_visible,
+                                &vu_count, &vu_min, &vu_max);
+    assert(spec_total == SPECTRUM_BANDS && spec_active == SPECTRUM_BANDS);
+    assert(peak_visible == SPECTRUM_BANDS);
+    assert(vu_count == 2U && vu_min == 68 && vu_max == 82);
+
+    /* Pausing decays all 12 spectrum bars, peak-hold caps, and L/R VU meters cleanly to 0. */
+    click("Pause");
+    assert(player.state == PLAYER_PAUSED);
+    advance(60);
+    inspect_vis_curtain_widgets(vis_curtain, &spec_total, &spec_active, &peak_visible,
+                                &vu_count, &vu_min, &vu_max);
+    assert(spec_total == SPECTRUM_BANDS && spec_active == 0U && peak_visible == 0U);
+    assert(vu_count == 2U && vu_min == 0 && vu_max == 0);
+
+    /* Resuming re-animates spectrum & VU; clicking Mute toggles to Muted and decays to 0. */
+    click("Resume");
+    advance(2);
+    inspect_vis_curtain_widgets(vis_curtain, &spec_total, &spec_active, &peak_visible,
+                                &vu_count, &vu_min, &vu_max);
+    assert(spec_active == SPECTRUM_BANDS && vu_min == 68 && vu_max == 82);
+
+    click("Mute");
+    assert(mute_calls == 1U && last_mute_val && player.muted);
+    assert(find_label(lv_screen_active(), "Muted", true) != NULL);
+    advance(60);
+    inspect_vis_curtain_widgets(vis_curtain, &spec_total, &spec_active, &peak_visible,
+                                &vu_count, &vu_min, &vu_max);
+    assert(spec_active == 0U && peak_visible == 0U && vu_min == 0 && vu_max == 0);
+
+    /* Tapping Muted restores Mute (0) and re-animates bars. */
+    click("Muted");
+    assert(mute_calls == 2U && !last_mute_val && !player.muted);
+    assert(find_label(lv_screen_active(), "Mute", true) != NULL);
+    assert(find_label(lv_screen_active(), "Muted", true) == NULL);
+    advance(2);
+    inspect_vis_curtain_widgets(vis_curtain, &spec_total, &spec_active, &peak_visible,
+                                &vu_count, &vu_min, &vu_max);
+    assert(spec_active == SPECTRUM_BANDS && vu_min == 68 && vu_max == 82);
+
+    /* Opening Audio closes Vis; Opening Lyrics closes Audio; toggling Lyrics returns to cover card. */
+    click_button_obj(find_header_button("Audio"));
+    assert(!lv_obj_is_visible(vis_curtain));
+    assert(find_label(lv_screen_active(), "Flat", true) != NULL);
+    assert(find_label(lv_screen_active(), "Bass", true) != NULL);
+    assert(find_label(lv_screen_active(), "Vocal", true) != NULL);
+    assert(find_label(lv_screen_active(), "Rock", true) != NULL);
+    assert(find_label(lv_screen_active(), "HP", true) != NULL);
+    assert(find_label(lv_screen_active(), "Spk", true) != NULL);
+    assert(find_label(lv_screen_active(), "Both", true) != NULL);
+    assert(label(lv_screen_active(), "MP3 44.1 kHz") != NULL);
+
+    /* Upsampled MPEG-2 rate formatting check (22050 -> 44100 Hz = "MP3 22.1->44.1 kHz"). */
+    player.source_sample_rate = 22050U;
+    advance(1);
+    assert(label(lv_screen_active(), "MP3 22.1->44.1 kHz") != NULL);
+    player.source_sample_rate = 44100U;
+
+    /* Select Bass EQ + Spk output route -> verify commands sent and persisted to QSPI. */
+    qspi_before = qspi_write_calls;
+    click("Bass");
+    assert(eq_calls == 1U && last_eq_preset == AUDIO_EQ_BASS && player.eq_preset == AUDIO_EQ_BASS);
+    assert(qspi_write_calls > qspi_before);
+
+    qspi_before = qspi_write_calls;
+    click("Spk");
+    assert(route_calls == 1U && last_output_route == AUDIO_ROUTE_SPEAKER &&
+           player.output_route == AUDIO_ROUTE_SPEAKER);
+    assert(qspi_write_calls > qspi_before);
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(loaded.eq_preset == (uint8_t)AUDIO_EQ_BASS);
+    assert(loaded.output_route == (uint8_t)AUDIO_ROUTE_SPEAKER);
+
+    /* Opening Lyrics closes Audio; second Lyrics tap restores cover card. */
+    click_button_obj(find_header_button("Lyrics"));
+    assert(find_label(lv_screen_active(), "Flat", true) == NULL);
+    assert(label(lv_screen_active(), "Second lrc") != NULL);
+    click_button_obj(find_header_button("Lyrics"));
+    assert(lv_obj_is_visible(now_cover_image()));
+
+    /* Verify .wav track in Library (All & Folders) displays and plays cleanly with WAV badge. */
+    click_button_obj(find_header_button("Library"));
+    click_button_obj(find_header_button("All"));
+    {
+        lv_obj_t *row_lbl = find_label(lv_screen_active(), "z.mp3", true);
+        assert(row_lbl != NULL);
+        lv_obj_scroll_to_y(lv_obj_get_parent(lv_obj_get_parent(row_lbl)), 80, LV_ANIM_OFF);
+        advance(1);
+    }
+    assert(find_label(lv_screen_active(), "chime.wav", true) != NULL);
+    click_button_obj(find_header_button("Folders"));
+    assert(find_label(lv_screen_active(), "[Folder] SFX  (1)", true) != NULL);
+    click("[Folder] SFX");
+    assert(label(lv_screen_active(), "0:/SFX | 0 folders, 1 tracks") != NULL);
+    click("chime.wav");
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[3]) == 0);
+    assert(player.codec == TRACK_CODEC_WAV && player.sample_rate == 48000U);
+    click_button_obj(find_header_button("Audio"));
+    assert(label(lv_screen_active(), "WAV 48.0 kHz") != NULL);
+
+    /* Cold boot (BKPSRAM wiped, QSPI retained) restores Bass EQ & Spk route; Mute starts false. */
+    lv_deinit();
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    player.state = PLAYER_STOPPED;
+    player.eq_preset = AUDIO_EQ_FLAT;
+    player.output_route = AUDIO_ROUTE_HEADPHONE;
+    player.muted = false;
+    eq_calls = 0U;
+    route_calls = 0U;
+    mute_calls = 0U;
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    assert(eq_calls == 1U && player.eq_preset == AUDIO_EQ_BASS);
+    assert(route_calls == 1U && player.output_route == AUDIO_ROUTE_SPEAKER);
+    assert(!player.muted && find_label(lv_screen_active(), "Mute", true) != NULL);
+    assert(find_label(lv_screen_active(), "Muted", true) == NULL);
+
+    stub_track_count = 3U;
+}
+
 static void write_bmp(const char *path)
 {
     FILE *file = NULL;
@@ -1781,6 +2119,8 @@ int main(int argc, char **argv)
     }
     lv_deinit();
     boot_resume_and_persistence_check(font, font_bytes, argc < 4);
+    lv_deinit();
+    milestone_2b_visualizer_audio_mute_and_wav_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);
