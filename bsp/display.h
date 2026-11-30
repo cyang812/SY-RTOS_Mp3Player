@@ -25,6 +25,8 @@ typedef struct {
 } DisplayDiagnostics;
 
 bool display_init(void);
+void display_set_backlight(bool on);
+bool display_backlight_enabled(void);
 bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels);
 bool display_touch(DisplayTouch *touch);
 bool display_decode_touch(const uint8_t packet[5], DisplayTouch *touch);

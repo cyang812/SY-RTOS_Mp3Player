@@ -9,6 +9,11 @@ void DMA2_Stream3_IRQHandler(void)
     sd_diskio_dma_irq();
 }
 
+void DMA2_Stream6_IRQHandler(void)
+{
+    sd_diskio_tx_dma_irq();
+}
+
 void SDMMC1_IRQHandler(void)
 {
     sd_diskio_sd_irq();

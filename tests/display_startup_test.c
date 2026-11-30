@@ -95,6 +95,8 @@ static uint32_t polling_writes;
 static uint8_t touch_identity = 0x51U;
 static bool first_identity_unstable;
 static bool splash_present_before_backlight;
+static GPIO_PinState backlight_pin_state;
+static uint32_t backlight_pin_writes;
 
 static const MPU_Region_InitTypeDef *region_at(uint32_t address)
 {
@@ -287,14 +289,21 @@ void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *pins)
 
 void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pins, GPIO_PinState state)
 {
-    assert(pins != 0U && state == GPIO_PIN_SET);
+    assert(pins != 0U);
     if (port == GPIOI && pins == GPIO_PIN_12) {
         const uint16_t *fb = (const uint16_t *)0xC0000000U;
+        assert(state == GPIO_PIN_SET);
         touch_ready_at = ticks + touch_startup_ms;
         splash_present_before_backlight =
             fb[0] != 0U &&
             fb[86U * DISPLAY_WIDTH + 248U] != fb[0] &&
             fb[206U * DISPLAY_WIDTH + 240U] != fb[0];
+    } else if (port == GPIOK && pins == GPIO_PIN_3) {
+        assert(state == GPIO_PIN_SET || state == GPIO_PIN_RESET);
+        backlight_pin_state = state;
+        backlight_pin_writes++;
+    } else {
+        assert(!"unexpected HAL_GPIO_WritePin pin");
     }
 }
 
@@ -572,6 +581,8 @@ static void reset_external_controller(void)
     touch_identity = 0x51U;
     first_identity_unstable = false;
     splash_present_before_backlight = false;
+    backlight_pin_state = GPIO_PIN_RESET;
+    backlight_pin_writes = 0U;
     pwr_clk_enabled = false;
     backup_access_enabled = false;
     bkpsram_clk_enabled = false;
@@ -832,7 +843,15 @@ int main(void)
     DisplayDiagnostics diagnostics;
     assert(framebuffer == (void *)0xC0000000U);
     reset_external_controller();
+    assert(!display_backlight_enabled());
+    display_set_backlight(true);
+    assert(!display_backlight_enabled() && backlight_pin_writes == 0U);
     assert(display_init() && !external_bus_stalled && splash_present_before_backlight);
+    assert(display_backlight_enabled() && backlight_pin_state == GPIO_PIN_SET);
+    display_set_backlight(false);
+    assert(!display_backlight_enabled() && backlight_pin_state == GPIO_PIN_RESET);
+    display_set_backlight(true);
+    assert(display_backlight_enabled() && backlight_pin_state == GPIO_PIN_SET);
     {
         uint16_t card[BOOT_SPLASH_COVER_SIZE * BOOT_SPLASH_COVER_SIZE];
         uint16_t spin0[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
@@ -885,6 +904,10 @@ int main(void)
     reset_external_controller();
     touch_identity = 0x11U;
     assert(!display_init());
+    assert(!display_backlight_enabled());
+    backlight_pin_writes = 0U;
+    display_set_backlight(false);
+    assert(!display_backlight_enabled() && backlight_pin_writes == 0U);
     display_get_diagnostics(&diagnostics);
     assert(diagnostics.stage == 3U && diagnostics.touch_identity == 0x11U);
     assert(polling_writes == 0U && identity_reads == 3U);

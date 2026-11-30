@@ -16,6 +16,7 @@ void board_test_configure_msp(uint32_t *words, size_t word_count, size_t active_
 #endif
 void board_led_toggle(void);
 void board_led_set(bool on);
+bool board_user_button_pressed(void);
 #if defined(__ICCARM__)
 #define BOARD_NORETURN __noreturn
 #elif defined(_MSC_VER)

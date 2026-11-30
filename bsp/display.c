@@ -28,6 +28,7 @@ static LTDC_HandleTypeDef lcd;
 static SDRAM_HandleTypeDef sdram;
 static volatile DisplayDiagnostics diagnostics;
 static bool ready;
+static bool backlight_on;
 static bool font_mapped;
 static bool bkpsram_ready;
 
@@ -200,6 +201,7 @@ bool display_init(void)
     uint8_t polling = 0;
     uint32_t attempt;
     ready = false;
+    backlight_on = false;
     font_mapped = false;
     bkpsram_ready = false;
     diagnostics.touch_identity = 0;
@@ -261,6 +263,7 @@ bool display_init(void)
     }
     HAL_GPIO_WritePin(GPIOI, GPIO_PIN_12, GPIO_PIN_SET);
     HAL_GPIO_WritePin(GPIOK, GPIO_PIN_3, GPIO_PIN_SET);
+    backlight_on = true;
     /* FT5336 Trsi requires 200 ms after reset/power-up before register access. */
     HAL_Delay(200U);
     for (attempt = 0; attempt < 3U; ++attempt) {
@@ -294,6 +297,20 @@ bool display_init(void)
     diagnostics.stage = 0;
     ready = true;
     return true;
+}
+
+void display_set_backlight(bool on)
+{
+    if (!ready) {
+        return;
+    }
+    backlight_on = on;
+    HAL_GPIO_WritePin(GPIOK, GPIO_PIN_3, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+bool display_backlight_enabled(void)
+{
+    return ready && backlight_on;
 }
 
 #ifdef TEST_DISPLAY
