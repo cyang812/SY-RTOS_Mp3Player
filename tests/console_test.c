@@ -34,6 +34,10 @@ static uint32_t event_inits;
 static uint32_t lock_calls;
 static uint32_t unlock_calls;
 static uint32_t wait_calls;
+static OsEventFlags *tx_event_handle;
+static OsEventFlags *rx_event_handle;
+static bool rx_wait_inject;
+static uint8_t rx_wait_byte;
 static OsResult lock_result = OS_SUCCESS;
 static HAL_StatusTypeDef tx_result = HAL_OK;
 static HAL_StatusTypeDef it_start_result = HAL_OK;
@@ -96,13 +100,21 @@ OsResult os_event_init(OsEventFlags *events, uint32_t initial)
 {
     assert(events != NULL && initial == 0U);
     memset(events, 0, sizeof *events);
+    if (event_inits == 0U) {
+        tx_event_handle = events;
+    } else if (event_inits == 1U) {
+        rx_event_handle = events;
+    }
     event_inits++;
     return OS_SUCCESS;
 }
 
 OsResult os_event_clear(OsEventFlags *events, uint32_t bits)
 {
-    assert(events != NULL && locked && test_ipsr == 0U && bits != 0U);
+    assert(events != NULL && test_ipsr == 0U && bits != 0U);
+    if (events == tx_event_handle) {
+        assert(locked);
+    }
     events->bits &= ~bits;
     return OS_SUCCESS;
 }
@@ -118,8 +130,26 @@ OsResult os_event_wait(OsEventFlags *events, uint32_t bits, OsEventMode mode,
                        bool clear, uint32_t timeout, uint32_t *matched)
 {
     assert(events != NULL && matched != NULL);
-    assert(locked && test_ipsr == 0U && test_primask == 0U);
-    assert(mode == OS_EVENT_ANY && clear && timeout == 100U);
+    assert(test_ipsr == 0U && test_primask == 0U);
+    assert(mode == OS_EVENT_ANY && clear);
+    if (events == rx_event_handle) {
+        if ((events->bits & bits) == 0U && rx_wait_inject) {
+            rx_wait_inject = false;
+            test_usart.RDR = rx_wait_byte;
+            test_usart.ISR = USART_ISR_RXNE;
+            test_ipsr = (uint32_t)USART1_IRQn + 16U;
+            console_uart_irq();
+            test_ipsr = 0U;
+            test_usart.ISR = 0U;
+        }
+        *matched = events->bits & bits;
+        if (*matched == 0U) {
+            return OS_TIMEOUT;
+        }
+        events->bits &= ~*matched;
+        return OS_SUCCESS;
+    }
+    assert(locked && timeout == 100U);
     wait_calls++;
     ticks += transmit_ms;
     if ((events->bits & bits) == 0U && pending_tx) {
@@ -206,7 +236,7 @@ HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *handle)
     assert(handle->Init.WordLength == UART_WORDLENGTH_8B);
     assert(handle->Init.StopBits == UART_STOPBITS_1);
     assert(handle->Init.Parity == UART_PARITY_NONE);
-    assert(handle->Init.Mode == UART_MODE_TX);
+    assert(handle->Init.Mode == UART_MODE_TX_RX);
     assert(handle->Init.HwFlowCtl == UART_HWCONTROL_NONE);
     assert(handle->Init.OverSampling == UART_OVERSAMPLING_16);
     handle->ErrorCode = HAL_UART_ERROR_NONE;
@@ -467,10 +497,11 @@ static void scenario(const char *name)
             assert(console_enable_task_tx());
             assert(test_primask == 1U);
             assert(irq_priority_set && irq_priority == 7U && uart_irq_enabled);
-            assert(mutex_inits == 1U && event_inits == 1U);
+            assert((test_usart.CR1 & USART_CR1_RXNEIE) != 0U);
+            assert(mutex_inits == 1U && event_inits == 2U);
             assert(console_enable_task_tx());
             assert(test_primask == 1U);
-            assert(mutex_inits == 1U && event_inits == 1U);
+            assert(mutex_inits == 1U && event_inits == 2U);
             console_get_diagnostics(&diagnostics);
             assert(diagnostics.failures == 3U);
             test_primask = 0U;
@@ -553,6 +584,72 @@ static void scenario(const char *name)
             transmit_ms = 3U;
             assert(__write(1, data, 3) == 3);
             assert(!locked && sent_count == 3U && memcmp(sent, data, 3) == 0);
+        } else if (strcmp(name, "task-rx") == 0) {
+            uint8_t byte = 0U;
+            uint32_t i;
+            assert(!console_wait_rx(10U));
+            assert(!console_read_byte(&byte));
+            assert(console_enable_task_tx());
+            assert((test_usart.CR1 & USART_CR1_RXNEIE) != 0U);
+
+            /* Inject a line via ISR and read it back in FIFO order. */
+            {
+                static const char input[] = "ping\r\n";
+                for (i = 0U; i < sizeof input - 1U; ++i) {
+                    test_usart.RDR = (uint8_t)input[i];
+                    test_usart.ISR = USART_ISR_RXNE;
+                    test_ipsr = (uint32_t)USART1_IRQn + 16U;
+                    console_uart_irq();
+                    test_ipsr = 0U;
+                }
+                test_usart.ISR = 0U;
+                assert(console_wait_rx(50U));
+                for (i = 0U; i < sizeof input - 1U; ++i) {
+                    assert(console_read_byte(&byte));
+                    assert(byte == (uint8_t)input[i]);
+                }
+                assert(!console_read_byte(&byte));
+            }
+
+            /* console_wait_rx blocks until ISR delivers a byte. */
+            rx_wait_inject = true;
+            rx_wait_byte = 'Q';
+            assert(console_wait_rx(50U));
+            assert(console_read_byte(&byte) && byte == 'Q');
+            assert(!console_wait_rx(10U));
+
+            /* RX error flags are cleared in ICR and counted without faulting TX. */
+            test_usart.ICR = 0U;
+            test_usart.ISR = USART_ISR_ORE | USART_ISR_FE;
+            test_ipsr = (uint32_t)USART1_IRQn + 16U;
+            console_uart_irq();
+            test_ipsr = 0U;
+            test_usart.ISR = 0U;
+            assert((test_usart.ICR & (USART_ICR_ORECF | USART_ICR_FECF)) ==
+                   (USART_ICR_ORECF | USART_ICR_FECF));
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.rx_errors == 1U && diagnostics.failures == 0U);
+
+            /* Ring buffer holds 255 bytes; extra bytes increment rx_overflows. */
+            for (i = 0U; i < 260U; ++i) {
+                test_usart.RDR = (uint8_t)(i & 0xFFU);
+                test_usart.ISR = USART_ISR_RXNE;
+                test_ipsr = (uint32_t)USART1_IRQn + 16U;
+                console_uart_irq();
+                test_ipsr = 0U;
+            }
+            test_usart.ISR = 0U;
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.rx_overflows == 5U);
+            for (i = 0U; i < 255U; ++i) {
+                assert(console_read_byte(&byte) && byte == (uint8_t)(i & 0xFFU));
+            }
+            assert(!console_read_byte(&byte));
+
+            /* Emergency mode disables RXNEIE cleanly. */
+            console_enter_emergency();
+            assert((test_usart.CR1 & USART_CR1_RXNEIE) == 0U);
+            assert(!console_wait_rx(10U));
         } else if (strcmp(name, "emergency-mid-tx") == 0) {
             static const unsigned char fatal_msg[] = "fatal";
             assert(console_enable_task_tx());
@@ -647,7 +744,7 @@ int main(int argc, char **argv)
     static const char *cases[] = {
         "not-ready", "init-error", "init-context", "stdio", "arguments", "context",
         "timeout", "tick-wrap", "tx-error", "library-exit",
-        "task-tx", "task-timeout-abort", "task-stuck-reinit", "emergency-mid-tx"
+        "task-tx", "task-rx", "task-timeout-abort", "task-stuck-reinit", "emergency-mid-tx"
     };
     size_t index;
     bool failed = false;

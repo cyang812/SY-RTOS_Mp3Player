@@ -1,10 +1,12 @@
 import pathlib
+import queue
 import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
 import phase1_check as check
 import phase2_check
+import uart_test
 
 
 FRAME128 = b"\xff\xfb\x90\x00" + bytes(413)
@@ -256,9 +258,128 @@ class Phase2EvidenceTests(unittest.TestCase):
             start + phase2_snapshot(uart="OS/1/0/0x0"),
             start + phase2_snapshot().split("[stack]")[0],
             start + log_pair(),
+            start + log_pair().replace("[fault]", "[cmd] ok ping\n[fault]"),
         ):
             with self.subTest(bad=bad[-90:]), self.assertRaises(ValueError):
                 phase2_check.check_run(bad, 44100, 600)
+
+    def test_phase2_run_allows_cmd_lines_between_snapshots(self):
+        boot = "[boot] SY-RTOS MP3 player uart=115200 8N1 no-FPU fw=UI-VISUALS-TRACE7\n"
+        start = boot + phase2_snapshot(played=0, refill=0, decoded=2, dma=0, ui_frames=10)
+        final = phase2_snapshot(ui_frames=610)
+        report = phase2_check.check_run(start + "[cmd] ok ping\n[cmd] ok vol value=35\n" + final, 44100, 600)
+        self.assertGreaterEqual(report["sample_frames"], 26460000)
+
+
+class _MockBoardSerial:
+    def __init__(self, *, inject_fault: bool = False) -> None:
+        self._rx_out: queue.Queue[bytes] = queue.Queue()
+        self._closed = False
+        self._state = "STOPPED"
+        self._played = 1152
+        self._screen = 1
+        self._inject_fault = inject_fault
+
+    def _emit(self, line: str) -> None:
+        self._rx_out.put((line + "\r\n").encode("utf-8"))
+
+    def readline(self) -> bytes:
+        if self._closed:
+            return b""
+        try:
+            return self._rx_out.get(timeout=0.05)
+        except queue.Empty:
+            if self._state == "PLAYING":
+                self._played += 2304
+                return (
+                    f"[mp3] state=PLAYING fs=48000 ch=2 br=128000/128000 decoded=12 "
+                    f"played={self._played} dma=12 underrun={'1' if self._inject_fault else '0'} "
+                    "sd_err=0 dec_err=0 ring_min=2048 refill_us=1000 copy_us=10 "
+                    "clk=216000000 refill_cycles=216000 copy_cycles=2160\r\n"
+                ).encode("utf-8")
+            return b""
+
+    def write(self, data: bytes) -> int:
+        cmd = data.decode("utf-8").strip()
+        parts = cmd.split()
+        verb = parts[0].lower() if parts else ""
+        if verb == "ping":
+            self._emit("[cmd] ok ping")
+        elif verb == "status":
+            self._emit(
+                f"[cmd] ok status state={self._state} gen=1 pending=0 completed=0 "
+                f"vol=35 mute=0 eq=flat route=hp pos_ms=1000 dur_ms=60000 seekable=1 "
+                f"codec=mp3 fs=48000 lib=1/1 screen={self._screen} usb=0 rx=64/0/0"
+            )
+        elif verb == "tracks":
+            self._emit("[cmd] item index=0 path=demo.mp3")
+            self._emit("[cmd] ok tracks status=1 total=1 shown=1 offset=0")
+        elif verb == "play":
+            self._state = "PLAYING"
+            self._emit("[cmd] ok play path=demo.mp3 start_ms=0")
+            self._emit(
+                f"[mp3] state=PLAYING fs=48000 ch=2 br=128000/128000 decoded=10 "
+                f"played={self._played} dma=10 underrun=0 sd_err=0 dec_err=0 "
+                "ring_min=2048 refill_us=1000 copy_us=10 clk=216000000 "
+                "refill_cycles=216000 copy_cycles=2160"
+            )
+            self._played += 2304
+            self._emit(
+                f"[mp3] state=PLAYING fs=48000 ch=2 br=128000/128000 decoded=12 "
+                f"played={self._played} dma=12 underrun={'1' if self._inject_fault else '0'} "
+                "sd_err=0 dec_err=0 ring_min=2048 refill_us=1000 copy_us=10 "
+                "clk=216000000 refill_cycles=216000 copy_cycles=2160"
+            )
+            self._emit(
+                "[fault] first=NONE/NONE:0 last=NONE/NONE:0 sd=0/0x0/0/0 "
+                "audio=0x0/0x0 i2c=0/0x0 uart=NONE/0/0/0x0 uart_tx=0/0/0/0x0 uart_max_ms=2"
+            )
+        elif verb == "pause":
+            self._state = "PAUSED"
+            self._emit("[cmd] ok pause")
+        elif verb == "resume":
+            self._state = "PLAYING"
+            self._emit("[cmd] ok resume")
+        elif verb == "stop":
+            self._state = "STOPPED"
+            self._emit("[cmd] ok stop")
+        elif verb == "vol":
+            self._emit(f"[cmd] ok vol value={parts[1]}")
+        elif verb == "mute":
+            self._emit(f"[cmd] ok mute value={1 if parts[1] == 'on' else 0}")
+        elif verb == "eq":
+            self._emit(f"[cmd] ok eq preset={parts[1]}")
+        elif verb == "route":
+            self._emit(f"[cmd] ok route value={parts[1]}")
+        elif verb == "screen":
+            self._screen = 0 if parts[1] == "off" else 1
+            self._emit(f"[cmd] ok screen on={self._screen}")
+        else:
+            self._emit(f"[cmd] err {verb} reason=unknown_cmd")
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self._closed = True
+
+
+class UartControlTests(unittest.TestCase):
+    def test_smoke_controls_board_and_monitors_telemetry(self):
+        mock = _MockBoardSerial()
+        with uart_test.BoardSession(mock, echo=False) as session:
+            summary = uart_test.run_smoke_test(session, play_seconds=0.1, track_index=0)
+        self.assertEqual(summary["total_tracks"], 1)
+        self.assertEqual(summary["played_track"], "demo.mp3")
+        self.assertGreater(summary["played_delta_frames"], 0)
+        self.assertEqual(summary["faults"], [])
+
+    def test_smoke_detects_concurrent_telemetry_fault(self):
+        mock = _MockBoardSerial(inject_fault=True)
+        with uart_test.BoardSession(mock, echo=False) as session:
+            with self.assertRaises(RuntimeError):
+                uart_test.run_smoke_test(session, play_seconds=0.1, track_index=0)
 
 
 if __name__ == "__main__":

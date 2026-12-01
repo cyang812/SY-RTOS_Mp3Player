@@ -247,9 +247,18 @@ Metadata, storage, decode, hardware, and deadline failures remain distinct.
 USART1 uses PA9/PB7 and reports approximately once per second from priority 2.
 Audio/reader tasks and IRQs never print. Pre-scheduler boot banners use bounded
 polling; after `os_init()`, `console_enable_task_tx()` switches `USART1` to
-non-blocking interrupt TX (`USART1_IRQn` priority 7) serialized by an OS mutex
-and event flag so UART output yields CPU time to the LVGL UI task. Fatal UI
-assertions invoke `console_enter_emergency()` to disable `USART1_IRQn`, abort
+full-duplex interrupt TX/RX (`USART1_IRQn` priority 7) serialized by an OS mutex
+and event flags so UART output yields CPU time to the LVGL UI task while
+incoming RX bytes are captured in a 256-byte ISR ring buffer. Between periodic
+1 s status snapshots, `status_report_task` wakes immediately on RX activity to
+execute line-based control commands (`ping`, `help`, `status`, `tracks`,
+`playlists`, `play`, `pause`, `resume`, `stop`, `seek`, `vol`, `mute`, `eq`,
+`route`, `rescan`, `screen`, `usb`), replying with `[cmd] ok ...` / `[cmd] err ...`
+lines without adding an extra RTOS task. Use `tools\uart_test.py` (`monitor`,
+`send`, or `smoke`) on the PC to drive the board over UART RX while monitoring
+UART TX telemetry simultaneously. Fatal UI
+assertions invoke `console_enter_emergency()` to disable `USART1_IRQn` and
+`RXNEIE`, abort
 any in-flight transfer without deadlocking on the mutex, and transmit
 `[ui-fatal]` via polling. UART errors remain sticky (`NONE`, `INIT`, `NOT_READY`,
 `ARGUMENT`, `CONTEXT`, `TRANSMIT`, `OS`) and do not stop healthy playback.

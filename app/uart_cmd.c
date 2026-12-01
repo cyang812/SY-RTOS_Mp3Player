@@ -200,8 +200,16 @@ static const char *route_name(AudioOutputRoute route)
 
 static const char *codec_name(TrackCodec codec)
 {
-    static const char *const names[] = {"none", "mp3", "wav"};
-    return (unsigned int)codec < (sizeof names / sizeof names[0]) ? names[codec] : "unknown";
+    switch (codec) {
+    case TRACK_CODEC_MP3:
+        return "mp3";
+    case TRACK_CODEC_WAV:
+        return "wav";
+    case TRACK_CODEC_UNSUPPORTED:
+        return "unsupported";
+    default:
+        return "unknown";
+    }
 }
 
 static void handle_status(void)
@@ -283,8 +291,8 @@ static void handle_playlists(const char *cursor)
     for (index = 0U; index < count; ++index) {
         PlaylistInfo info;
         if (player_playlist_info(index, &info)) {
-            send_reply("[cmd] item index=%" PRIu32 " tracks=%" PRIu32 " name=%s\r\n",
-                       index, info.track_count, info.name);
+            send_reply(                       "[cmd] item index=%lu tracks=%u name=%s\r\n",
+                       (unsigned long)index, (unsigned)info.count, info.name);
         }
     }
     send_reply("[cmd] ok playlists count=%" PRIu32 "\r\n", count);
