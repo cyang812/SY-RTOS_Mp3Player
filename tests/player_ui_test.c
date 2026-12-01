@@ -2265,7 +2265,8 @@ int main(int argc, char **argv)
         advance(3);
         assert(label(lv_screen_active(), "Line one") != NULL &&
                label(lv_screen_active(), "Next line") != NULL);
-        lv_obj_get_coords(label(lv_screen_active(), "Line one"), &area);
+        /* Tapping the current lyric line (non-seekable) falls through to the curtain and closes it. */
+        lv_obj_get_coords(label(lv_screen_active(), "Hello \xE4\xB8\xAD\xE6\x96\x87"), &area);
         input.x = (uint16_t)((area.x1 + area.x2) / 2);
         input.y = (uint16_t)((area.y1 + area.y2) / 2);
         input.pressed = true;

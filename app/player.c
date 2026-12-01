@@ -244,9 +244,11 @@ static bool service_audio_controls(void)
         } else if (do_custom_eq) {
             result = audio_out_set_custom_eq(custom_eq_val);
             if (result == AUDIO_OUT_OK) {
+                size_t band;
                 lock_shared();
-                memcpy(diagnostics.custom_eq_bands, custom_eq_val,
-                       sizeof diagnostics.custom_eq_bands);
+                for (band = 0U; band < AUDIO_EQ_BANDS; ++band) {
+                    diagnostics.custom_eq_bands[band] = custom_eq_val[band];
+                }
                 unlock_shared();
             }
         } else if (do_balance) {
@@ -485,8 +487,10 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
             uint32_t band = (value >> 8U);
             int8_t gain = (int8_t)((int32_t)(value & 0xFFU) - 12);
             if (!custom_eq_pending) {
-                memcpy(requested_custom_eq, diagnostics.custom_eq_bands,
-                       sizeof requested_custom_eq);
+                size_t i;
+                for (i = 0U; i < AUDIO_EQ_BANDS; ++i) {
+                    requested_custom_eq[i] = diagnostics.custom_eq_bands[i];
+                }
             }
             requested_custom_eq[band] = gain;
             custom_eq_pending = true;
@@ -1960,14 +1964,20 @@ void player_audio_task(void *argument)
             uint32_t generation = diagnostics.generation + 1U;
             uint32_t volume = diagnostics.volume;
             AudioEqPreset eq_preset = diagnostics.eq_preset;
+            int8_t stereo_balance = diagnostics.stereo_balance;
             AudioOutputRoute output_route = diagnostics.output_route;
             bool muted = diagnostics.muted;
+            size_t band;
             PlayerFault previous = diagnostics.first_error.code != PLAYER_ERROR_NONE ?
                                    diagnostics.last_error : diagnostics.previous_error;
             PlayerDiagnostics initial = {PLAYER_STARTING};
             initial.generation = generation;
             initial.volume = volume;
             initial.eq_preset = eq_preset;
+            for (band = 0U; band < AUDIO_EQ_BANDS; ++band) {
+                initial.custom_eq_bands[band] = diagnostics.custom_eq_bands[band];
+            }
+            initial.stereo_balance = stereo_balance;
             initial.output_route = output_route;
             initial.muted = muted;
             initial.previous_error = previous;

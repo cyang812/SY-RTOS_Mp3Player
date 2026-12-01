@@ -188,7 +188,7 @@ static const char *state_name(PlayerState state)
 
 static const char *eq_name(AudioEqPreset preset)
 {
-    static const char *const names[] = {"flat", "bass", "vocal", "rock"};
+    static const char *const names[] = {"flat", "bass", "vocal", "rock", "custom"};
     return (unsigned int)preset < (sizeof names / sizeof names[0]) ? names[preset] : "unknown";
 }
 
@@ -423,6 +423,8 @@ static void handle_eq(const char *cursor)
         preset = AUDIO_EQ_VOCAL;
     } else if (equals_ci(token, "rock") || equals_ci(token, "3")) {
         preset = AUDIO_EQ_ROCK;
+    } else if (equals_ci(token, "custom") || equals_ci(token, "4")) {
+        preset = AUDIO_EQ_CUSTOM;
     } else {
         send_error("eq", "bad_args");
         return;

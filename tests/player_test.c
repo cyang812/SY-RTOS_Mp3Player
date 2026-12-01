@@ -1624,7 +1624,7 @@ static void scenario(const char *name)
     } else if (control_scenario == 23) {
         assert(player_init(NULL));
         assert(player_request((PlayerCommand)99, NULL, 0U) == PLAYER_CONTROL_INVALID);
-        assert(player_request(PLAYER_COMMAND_EQ, NULL, 4U) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_EQ, NULL, 5U) == PLAYER_CONTROL_INVALID);
         assert(player_request(PLAYER_COMMAND_ROUTE, NULL, 3U) == PLAYER_CONTROL_INVALID);
         assert(player_request(PLAYER_COMMAND_MUTE, NULL, 2U) == PLAYER_CONTROL_INVALID);
         assert(player_request(PLAYER_COMMAND_EQ, NULL, AUDIO_EQ_BASS) == PLAYER_CONTROL_OK);
