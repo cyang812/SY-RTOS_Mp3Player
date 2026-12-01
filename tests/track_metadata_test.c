@@ -106,6 +106,70 @@ static void jpeg_fixture(uint16_t width, uint16_t height)
     read_bytes = 0;
 }
 
+static void flac_picture_fixture(void)
+{
+    size_t p = 0;
+    size_t pic_len = sizeof test_cover_png;
+    size_t blk_len = 4U + 4U + 9U + 4U + 16U + 4U + pic_len;
+    memset(mp3, 0, sizeof mp3);
+    memcpy(mp3 + p, "fLaC", 4); p += 4;
+    /* STREAMINFO (34 bytes, not last) */
+    mp3[p++] = 0x00U;
+    mp3[p++] = 0x00U; mp3[p++] = 0x00U; mp3[p++] = 34U;
+    p += 34U;
+    /* PICTURE block (type 6, last) */
+    mp3[p++] = 0x86U;
+    mp3[p++] = (uint8_t)((blk_len >> 16) & 0xFFU);
+    mp3[p++] = (uint8_t)((blk_len >> 8) & 0xFFU);
+    mp3[p++] = (uint8_t)(blk_len & 0xFFU);
+    /* picture type = 3 (front cover) */
+    mp3[p++] = 0; mp3[p++] = 0; mp3[p++] = 0; mp3[p++] = 3;
+    /* MIME = "image/png" (len 9) */
+    mp3[p++] = 0; mp3[p++] = 0; mp3[p++] = 0; mp3[p++] = 9;
+    memcpy(mp3 + p, "image/png", 9); p += 9;
+    /* description len = 0 */
+    mp3[p++] = 0; mp3[p++] = 0; mp3[p++] = 0; mp3[p++] = 0;
+    /* width/height/depth/colors = 0 */
+    p += 16U;
+    /* data length */
+    mp3[p++] = (uint8_t)(pic_len >> 24);
+    mp3[p++] = (uint8_t)((pic_len >> 16) & 0xFFU);
+    mp3[p++] = (uint8_t)((pic_len >> 8) & 0xFFU);
+    mp3[p++] = (uint8_t)(pic_len & 0xFFU);
+    memcpy(mp3 + p, test_cover_png, pic_len); p += pic_len;
+    mp3_bytes = p;
+    read_bytes = 0;
+}
+
+static void wav_id3_fixture(void)
+{
+    static const uint8_t prefix[] = {3,'i','m','a','g','e','/','p','n','g',0,3,0};
+    size_t id3_len = 20U + sizeof prefix + sizeof test_cover_png;
+    size_t p = 0;
+    memset(mp3, 0, sizeof mp3);
+    memcpy(mp3 + p, "RIFF", 4); p += 4;
+    p += 4; /* RIFF size filled below */
+    memcpy(mp3 + p, "WAVE", 4); p += 4;
+    memcpy(mp3 + p, "id3 ", 4); p += 4;
+    mp3[p++] = (uint8_t)(id3_len & 0xFFU);
+    mp3[p++] = (uint8_t)((id3_len >> 8) & 0xFFU);
+    mp3[p++] = (uint8_t)((id3_len >> 16) & 0xFFU);
+    mp3[p++] = (uint8_t)(id3_len >> 24);
+    memcpy(mp3 + p, "ID3\x04\0\0", 6);
+    syncsafe(mp3 + p + 6, 10U + sizeof prefix + sizeof test_cover_png);
+    memcpy(mp3 + p + 10, "APIC", 4);
+    syncsafe(mp3 + p + 14, sizeof prefix + sizeof test_cover_png);
+    memcpy(mp3 + p + 20, prefix, sizeof prefix);
+    memcpy(mp3 + p + 20 + sizeof prefix, test_cover_png, sizeof test_cover_png);
+    p += id3_len;
+    mp3[4] = (uint8_t)((p - 8U) & 0xFFU);
+    mp3[5] = (uint8_t)(((p - 8U) >> 8) & 0xFFU);
+    mp3[6] = (uint8_t)(((p - 8U) >> 16) & 0xFFU);
+    mp3[7] = (uint8_t)((p - 8U) >> 24);
+    mp3_bytes = p;
+    read_bytes = 0;
+}
+
 int main(int argc, char **argv)
 {
     fixture(sizeof test_cover_png);
@@ -134,6 +198,17 @@ int main(int argc, char **argv)
     metadata_load("0:/Music/demo.mp3", &metadata);
     assert(metadata.picture_result == METADATA_IO && metadata.lyrics_result == LYRICS_IO);
     assert(metadata.fs_error == FR_DISK_ERR && handles == 0);
+    read_error = false;
+    flac_picture_fixture();
+    metadata_load("0:/Music/demo.flac", &metadata);
+    assert(metadata.picture_result == METADATA_READY && metadata.picture_format == METADATA_PNG);
+    assert(metadata.picture_bytes == sizeof test_cover_png &&
+           memcmp(metadata.picture, test_cover_png, sizeof test_cover_png) == 0 && handles == 0);
+    wav_id3_fixture();
+    metadata_load("0:/Music/demo.wav", &metadata);
+    assert(metadata.picture_result == METADATA_READY && metadata.picture_format == METADATA_PNG);
+    assert(metadata.picture_bytes == sizeof test_cover_png &&
+           memcmp(metadata.picture, test_cover_png, sizeof test_cover_png) == 0 && handles == 0);
     assert(argc >= 1 && argc <= 3);
     if (argc >= 2) {
         FILE *file = NULL;

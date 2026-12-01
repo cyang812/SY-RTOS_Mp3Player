@@ -24,7 +24,7 @@ $optimization = if ($Configuration -eq 'Debug') { '/Od' } else { '/O2' }
 $storageTests = @(
     @{ Name = 'track-metadata'; Sources = @('tests\track_metadata_test.c', 'middleware\track_metadata.c', 'middleware\lyrics.c', 'middleware\id3_skip.c', 'middleware\filesystem_path.c', 'middleware\text_encoding.c') },
     @{ Name = 'lyrics'; Sources = @('tests\lyrics_test.c', 'middleware\lyrics.c', 'middleware\text_encoding.c') },
-    @{ Name = 'library'; Sources = @('tests\library_test.c', 'middleware\library.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
+    @{ Name = 'library'; Sources = @('tests\library_test.c', 'middleware\library.c', 'middleware\audio_format.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
     @{ Name = 'text-encoding'; Sources = @('tests\text_encoding_test.c', 'middleware\text_encoding.c') },
     @{ Name = 'stream-buffer'; Sources = @('tests\stream_buffer_test.c', 'app\stream_buffer.c') },
     @{ Name = 'id3-skip'; Sources = @('tests\id3_skip_test.c', 'middleware\id3_skip.c') },
@@ -38,6 +38,11 @@ $core = @('mp3dec.c','mp3tabs.c','real\bitstream.c','real\dct32.c',
           'real\subband.c','real\trigtabs.c') | ForEach-Object { 'third_party\helix\' + $_ }
 if ($Suite -eq 'Decoder') {
     $tests = @(
+        @{ Name = 'audio-format'; Sources = @('tests\audio_format_test.c','middleware\audio_format.c') },
+        @{ Name = 'wav-stream'; Sources = @('tests\wav_stream_test.c','middleware\wav_stream.c') },
+        @{ Name = 'aiff-stream'; Sources = @('tests\aiff_stream_test.c','middleware\aiff_stream.c') },
+        @{ Name = 'flac-stream'; Sources = @('tests\flac_stream_test.c','middleware\flac_stream.c') },
+        @{ Name = 'audio-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\audio_decoder_test.c','middleware\audio_decoder.c','middleware\audio_format.c','middleware\wav_stream.c','middleware\aiff_stream.c','middleware\flac_stream.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core },
         @{ Name = 'helix-port'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\helix_port_test.c') },
         @{ Name = 'mp3-reference'; Architecture = 'x86'; Defines = '/DHELIX_REFERENCE=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','third_party\helix\real\buffers.c') + $core },
         @{ Name = 'mp3-stream'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
@@ -50,8 +55,8 @@ if ($Suite -eq 'Decoder') {
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\text_encoding.c') },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\audio_format.c','middleware\audio_decoder.c','middleware\wav_stream.c','middleware\aiff_stream.c','middleware\flac_stream.c','middleware\text_encoding.c') },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\audio_format.c','middleware\audio_decoder.c','middleware\wav_stream.c','middleware\aiff_stream.c','middleware\flac_stream.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(

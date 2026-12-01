@@ -41,7 +41,10 @@ FRESULT f_opendir(DIR *directory, const TCHAR *path)
 
 FRESULT f_readdir(DIR *directory, FILINFO *info)
 {
-    static const TCHAR * const root[] = {L"z.MP3", L"ignore.wav", L"Album", L"same.mp3"};
+    static const TCHAR * const root[] = {
+        L"z.MP3", L"ignore.txt", L"Album", L"same.mp3",
+        L"wave.wav", L"lossless.FLAC", L"studio.aiff"
+    };
     static const TCHAR * const album[] = {L"nested", L"same.mp3", L"\x97F3\x4E50.mp3"};
     unsigned int row = (unsigned int)directory->dptr++;
     memset(info, 0, sizeof *info);
@@ -55,7 +58,7 @@ FRESULT f_readdir(DIR *directory, FILINFO *info)
         if (row < LIBRARY_MAX_TRACKS + 1) {
             assert(swprintf_s(info->fname, _countof(info->fname), L"track%u.mp3", row) > 0);
         }
-    } else if (directory->obj.sclust == 0 && row < 4) {
+    } else if (directory->obj.sclust == 0 && row < 7) {
         assert(wcscpy_s(info->fname, _countof(info->fname), root[row]) == 0);
         info->fattrib = row == 2 ? AM_DIR : 0;
     } else if (directory->obj.sclust == 1 && row < 3) {
@@ -78,12 +81,15 @@ FRESULT f_closedir(DIR *directory)
 int main(void)
 {
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_READY);
-    assert(library.count == 5 && handles == 0);
+    assert(library.count == 8 && handles == 0);
     assert(strcmp(library.paths[0], "0:/Album/nested/a.mp3") == 0);
     assert(strcmp(library.paths[1], "0:/Album/same.mp3") == 0);
     assert(strcmp(library.paths[2], "0:/Album/\xE9\x9F\xB3\xE4\xB9\x90.mp3") == 0);
-    assert(strcmp(library.paths[3], "0:/same.mp3") == 0);
-    assert(strcmp(library.paths[4], "0:/z.MP3") == 0);
+    assert(strcmp(library.paths[3], "0:/lossless.FLAC") == 0);
+    assert(strcmp(library.paths[4], "0:/same.mp3") == 0);
+    assert(strcmp(library.paths[5], "0:/studio.aiff") == 0);
+    assert(strcmp(library.paths[6], "0:/wave.wav") == 0);
+    assert(strcmp(library.paths[7], "0:/z.MP3") == 0);
 
     fail_read = true;
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_ERROR);

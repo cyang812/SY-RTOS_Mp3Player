@@ -35,13 +35,24 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 
 ## Media and behavior
 
-- One read-only FAT32 partition. Scan `.mp3` files recursively, including
-  Unicode long filenames. The bounded library holds 256 tracks, 16 directory
-  levels, and paths shorter than 1,024 UTF-8 bytes; incomplete scans are visible.
-- MPEG-1 Layer III, standard bitrate headers, 44.1/48 kHz, mono/stereo, CBR/VBR.
-  Output is 16-bit stereo; mono is duplicated. No resampling or rate changes.
-- Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered.
-  A trailing ID3v1 tag is accepted.
+- One read-only FAT32 partition. Scan `.mp3`, `.wav`, `.aif`, `.aiff`, and
+  `.flac` files recursively, including Unicode long filenames. The bounded
+  library holds 256 tracks, 16 directory levels, and paths shorter than 1,024
+  UTF-8 bytes; incomplete scans are visible.
+- Supported audio formats (all fixed-point/integer-only, zero heap, 44.1/48 kHz,
+  mono or stereo; output is 16-bit stereo with mono duplicated, no resampling):
+  - **MP3** (`.mp3`): MPEG-1 Layer III, standard bitrate headers, CBR/VBR (Helix).
+  - **WAV** (`.wav`): RIFF/WAVE PCM 8/16/24/32-bit, `WAVE_FORMAT_EXTENSIBLE`,
+    G.711 A-law/μ-law, and Microsoft IMA ADPCM.
+  - **AIFF / AIFC** (`.aif`, `.aiff`): FORM/AIFF & FORM/AIFC PCM 8/16/24/32-bit
+    (big-endian `NONE` and little-endian `sowt`) and G.711 A-law/μ-law.
+  - **FLAC** (`.flac`): RFC 9639 integer-only subset (8/16/24-bit, block size
+    up to 4,608 samples, CONSTANT/VERBATIM/FIXED/LPC subframes, Rice/Rice2,
+    independent/left-side/right-side/mid-side stereo, CRC-8/CRC-16 verified).
+- Leading ID3v2.3/v2.4 tags are skipped by seeking, not buffered, and trailing
+  ID3v1 tags are accepted. Embedded artwork is loaded from ID3v2 `APIC`
+  (MP3, plus `id3 `/`ID3 ` chunks in WAV/AIFF) and FLAC `PICTURE` metadata
+  blocks.
 - Boot opens the library; tap a track to start. Touch controls provide
   pause/resume, stop, previous/next, and volume. Normal EOF advances to the next
   sorted track and stops at the end. Rescanning is allowed only while stopped.
@@ -53,7 +64,7 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
   JPEG sources up to 2048x2048 use thumbnails no larger than 512x512;
   PNG sources remain limited to 512x512. Encoded pictures are capped at 256 KiB.
   Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
-  Seeking, shuffle, repeat, WAV, and SD hot-swap recovery are outside this phase.
+  Seeking, shuffle, repeat, and SD hot-swap recovery are outside this phase.
 
 ## Dependencies
 
