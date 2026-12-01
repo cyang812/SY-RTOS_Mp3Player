@@ -225,10 +225,13 @@ static void test_enumeration_and_class_requests(UsbBotDevice *dev)
     uint32_t hex_chars = 0U;
 
     usb_bot_init(dev, RAM_DISK_SECTORS, true);
+    assert(sizeof(dev->csw_buf) == 16U);
+    assert(dev->reset_epoch == 1U);
     assert(!dev->configured && dev->media_present && !dev->ejected);
     assert(dev->block_count == RAM_DISK_SECTORS);
 
     usb_bot_on_bus_reset(dev, &act);
+    assert(dev->reset_epoch == 2U);
     assert(act.close_bulk_eps);
     assert(!dev->configured);
 
@@ -291,6 +294,7 @@ static void test_enumeration_and_class_requests(UsbBotDevice *dev)
     assert(!stalled && len == 1U && desc[0] == 0U);
 
     control_nodata(dev, 0x00U, 0x09U, 1U, 0U, &act);
+    assert(dev->reset_epoch == 3U);
     assert(!act.ep0_stall && dev->configured && act.open_bulk_eps && act.bulk_out_rx);
 
     len = control_in(dev, 0x80U, 0x08U, 0U, 0U, 1U, desc, sizeof(desc), &stalled);
@@ -585,7 +589,11 @@ static void test_lba_overflow_phase_error_wedge_and_eject(UsbBotDevice *dev)
     assert(dev->wedged && !act.clear_stall_bulk_out && act.stall_bulk_out && !act.bulk_out_rx);
 
     /* BOT_MASS_STORAGE_RESET (0x21 / 0xFF) clears wedge, clears stalls, and re-arms EP1 OUT */
-    control_nodata(dev, 0x21U, 0xFFU, 0U, 0U, &act);
+    {
+        uint32_t epoch_before = dev->reset_epoch;
+        control_nodata(dev, 0x21U, 0xFFU, 0U, 0U, &act);
+        assert(dev->reset_epoch == epoch_before + 1U);
+    }
     assert(!dev->wedged && act.clear_stall_bulk_in && act.clear_stall_bulk_out && act.bulk_out_rx);
 
     /* Follow-up CLEAR_FEATURE(HALT) in BOT §5.3.4 Reset Recovery also succeeds cleanly */

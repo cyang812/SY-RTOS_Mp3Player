@@ -168,6 +168,7 @@ static bool media_ready(const UsbBotDevice *dev)
 
 static void reset_bot_transfer(UsbBotDevice *dev)
 {
+    dev->reset_epoch++;
     dev->wedged = false;
     dev->ep_in_stalled = false;
     dev->ep_out_stalled = false;
@@ -729,6 +730,7 @@ void usb_bot_init(UsbBotDevice *dev, uint32_t block_count, bool media_present)
         return;
     }
     memset(dev, 0, sizeof(*dev));
+    dev->reset_epoch++;
     usb_bot_set_media(dev, block_count, media_present);
 }
 
@@ -966,6 +968,7 @@ void usb_bot_on_setup(UsbBotDevice *dev, const uint8_t setup[8], UsbBotAction *a
                         act->stall_bulk_in = true;
                     } else {
                         dev->ep_out_stalled = true;
+                        dev->bulk_out_armed = false;
                         act->stall_bulk_out = true;
                     }
                     start_ep0_status_in(dev, act);

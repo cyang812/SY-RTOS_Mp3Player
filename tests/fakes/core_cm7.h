@@ -149,4 +149,13 @@ extern TestCoreTrace test_dwt;
 #define __DSB() ((void)0)
 #endif
 
+#ifdef TEST_USB_MSC_DEVICE
+#ifndef __DSB
+#define __DSB() ((void)0)
+#endif
+#ifndef __ISB
+#define __ISB() ((void)0)
+#endif
+#endif
+
 #endif

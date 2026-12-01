@@ -76,6 +76,7 @@ typedef struct {
     uint32_t read_sectors;
     uint32_t write_sectors;
     uint32_t io_errors;
+    uint32_t reset_epoch;
 
     /* Internal USB Chapter-9, BOT, SCSI sense, and 4 KiB sector staging state */
     uint8_t address;
@@ -101,7 +102,7 @@ typedef struct {
     uint8_t sense_ascq;
 
     uint8_t csw_status;
-    uint8_t csw_buf[USB_BOT_CSW_LEN];
+    uint8_t csw_buf[16];
 
     uint32_t xfer_lba;
     uint16_t xfer_blocks_rem;

@@ -13,6 +13,9 @@ static uint8_t bulk_rx_pkt[USB_MSC_BULK_MPS];
 static UsbMscNotify notify_cb;
 static void *notify_ctx;
 static volatile bool device_active;
+static bool io_in_flight;
+static uint32_t io_claimed_epoch;
+static bool deferred_ep1_rx;
 static bool bulk_eps_open;
 static bool msp_init_ok;
 
@@ -20,19 +23,25 @@ static void notify_pending_io(void)
 {
     UsbBotDiskOp op;
 
-    if (usb_bot_pending_disk_op(&bot, &op, NULL, NULL, NULL) && notify_cb != NULL) {
+    if (!io_in_flight &&
+        usb_bot_pending_disk_op(&bot, &op, NULL, NULL, NULL) &&
+        notify_cb != NULL) {
         notify_cb(notify_ctx);
     }
 }
 
 static void apply_bot_action(PCD_HandleTypeDef *pcd, const UsbBotAction *act)
 {
-    if (act->close_bulk_eps && bulk_eps_open) {
-        (void)HAL_PCD_EP_Close(pcd, 0x81U);
-        (void)HAL_PCD_EP_Close(pcd, 0x01U);
-        bulk_eps_open = false;
+    if (act->close_bulk_eps) {
+        deferred_ep1_rx = false;
+        if (bulk_eps_open) {
+            (void)HAL_PCD_EP_Close(pcd, 0x81U);
+            (void)HAL_PCD_EP_Close(pcd, 0x01U);
+            bulk_eps_open = false;
+        }
     }
     if (act->open_bulk_eps) {
+        deferred_ep1_rx = false;
         if (bulk_eps_open) {
             (void)HAL_PCD_EP_Close(pcd, 0x81U);
             (void)HAL_PCD_EP_Close(pcd, 0x01U);
@@ -70,6 +79,7 @@ static void apply_bot_action(PCD_HandleTypeDef *pcd, const UsbBotAction *act)
         (void)HAL_PCD_EP_SetStall(pcd, 0x81U);
     }
     if (act->stall_bulk_out && bulk_eps_open) {
+        deferred_ep1_rx = false;
         (void)HAL_PCD_EP_SetStall(pcd, 0x01U);
     }
     if (act->bulk_in_tx && bulk_eps_open) {
@@ -78,7 +88,12 @@ static void apply_bot_action(PCD_HandleTypeDef *pcd, const UsbBotAction *act)
                                   act->bulk_in_len);
     }
     if (act->bulk_out_rx && bulk_eps_open) {
-        (void)HAL_PCD_EP_Receive(pcd, 0x01U, bulk_rx_pkt, USB_MSC_BULK_MPS);
+        if (io_in_flight && bot.reset_epoch != io_claimed_epoch) {
+            deferred_ep1_rx = true;
+        } else {
+            deferred_ep1_rx = false;
+            (void)HAL_PCD_EP_Receive(pcd, 0x01U, bulk_rx_pkt, USB_MSC_BULK_MPS);
+        }
     }
 }
 
@@ -181,6 +196,9 @@ void HAL_PCD_DisconnectCallback(PCD_HandleTypeDef *pcd)
 {
     if (device_active && pcd == &hpcd) {
         bot.configured = false;
+        bot.reset_epoch++;
+        bot.disk_op = USB_BOT_DISK_NONE;
+        deferred_ep1_rx = false;
     }
 }
 
@@ -198,6 +216,9 @@ bool usb_msc_device_start(uint32_t block_count, bool media_present,
     usb_bot_init(&bot, block_count, media_present);
     notify_cb = notify;
     notify_ctx = context;
+    io_in_flight = false;
+    io_claimed_epoch = 0U;
+    deferred_ep1_rx = false;
     bulk_eps_open = false;
     msp_init_ok = false;
     __set_PRIMASK(mask);
@@ -229,8 +250,14 @@ bool usb_msc_device_start(uint32_t block_count, bool media_present,
     HAL_NVIC_EnableIRQ(OTG_FS_IRQn);
 
     if (HAL_PCD_Start(&hpcd) != HAL_OK) {
+        mask = __get_PRIMASK();
+        __disable_irq();
         device_active = false;
         HAL_NVIC_DisableIRQ(OTG_FS_IRQn);
+        HAL_NVIC_ClearPendingIRQ(OTG_FS_IRQn);
+        __DSB();
+        __ISB();
+        __set_PRIMASK(mask);
         (void)HAL_PCD_DeInit(&hpcd);
         return false;
     }
@@ -248,15 +275,21 @@ void usb_msc_device_stop(void)
     mask = __get_PRIMASK();
     __disable_irq();
     device_active = false;
+    io_in_flight = false;
+    io_claimed_epoch = 0U;
+    deferred_ep1_rx = false;
     bulk_eps_open = false;
     bot.configured = false;
     bot.disk_op = USB_BOT_DISK_NONE;
     notify_cb = NULL;
     notify_ctx = NULL;
+    HAL_NVIC_DisableIRQ(OTG_FS_IRQn);
+    HAL_NVIC_ClearPendingIRQ(OTG_FS_IRQn);
+    __DSB();
+    __ISB();
     __set_PRIMASK(mask);
 
     (void)HAL_PCD_Stop(&hpcd);
-    HAL_NVIC_DisableIRQ(OTG_FS_IRQn);
     HAL_NVIC_ClearPendingIRQ(OTG_FS_IRQn);
     (void)HAL_PCD_DeInit(&hpcd);
     __HAL_RCC_USB_OTG_FS_CLK_DISABLE();
@@ -266,11 +299,15 @@ bool usb_msc_device_pending_io(UsbBotDiskOp *op, uint32_t *lba,
                                uint32_t *sectors, uint8_t **buffer)
 {
     uint32_t mask = __get_PRIMASK();
-    bool pending;
+    bool pending = false;
 
     __disable_irq();
-    pending = device_active &&
-              usb_bot_pending_disk_op(&bot, op, lba, sectors, buffer);
+    if (device_active && !io_in_flight &&
+        usb_bot_pending_disk_op(&bot, op, lba, sectors, buffer)) {
+        io_in_flight = true;
+        io_claimed_epoch = bot.reset_epoch;
+        pending = true;
+    }
     __set_PRIMASK(mask);
     return pending;
 }
@@ -280,10 +317,23 @@ void usb_msc_device_complete_io(bool ok)
     uint32_t mask = __get_PRIMASK();
 
     __disable_irq();
-    if (device_active) {
+    if (!device_active || !io_in_flight) {
+        io_in_flight = false;
+        __set_PRIMASK(mask);
+        return;
+    }
+    io_in_flight = false;
+    if (io_claimed_epoch == bot.reset_epoch) {
         UsbBotAction act;
         usb_bot_complete_disk_op(&bot, ok, &act);
         apply_bot_action(&hpcd, &act);
+    } else if (deferred_ep1_rx && bot.configured && bulk_eps_open &&
+               !bot.ep_out_stalled && !bot.wedged) {
+        deferred_ep1_rx = false;
+        (void)HAL_PCD_EP_Receive(&hpcd, 0x01U, bulk_rx_pkt, USB_MSC_BULK_MPS);
+    } else {
+        deferred_ep1_rx = false;
+        bot.bulk_out_armed = false;
     }
     __set_PRIMASK(mask);
 }
@@ -312,5 +362,7 @@ void usb_msc_device_irq(void)
 {
     if (device_active) {
         HAL_PCD_IRQHandler(&hpcd);
+    } else {
+        HAL_NVIC_DisableIRQ(OTG_FS_IRQn);
     }
 }

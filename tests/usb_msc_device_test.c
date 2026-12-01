@@ -27,8 +27,12 @@ static uint16_t tx_fifo_words[4];
 static uint32_t pcd_starts;
 static uint32_t pcd_stops;
 static uint32_t pcd_deinits;
+static uint32_t pcd_irq_calls;
 static bool nvic_otg_enabled;
 static uint32_t nvic_otg_priority;
+static uint32_t nvic_disable_calls;
+static uint32_t last_nvic_disable_primask;
+static bool pcd_stop_saw_nvic_disabled;
 static uint8_t latched_address;
 static bool address_set_before_status_in;
 static uint32_t seq_counter;
@@ -131,6 +135,8 @@ void HAL_NVIC_DisableIRQ(IRQn_Type irqn)
 {
     assert(irqn == OTG_FS_IRQn);
     nvic_otg_enabled = false;
+    nvic_disable_calls++;
+    last_nvic_disable_primask = test_primask;
 }
 
 HAL_StatusTypeDef HAL_PCD_Init(PCD_HandleTypeDef *hpcd)
@@ -175,6 +181,7 @@ HAL_StatusTypeDef HAL_PCD_Start(PCD_HandleTypeDef *hpcd)
 HAL_StatusTypeDef HAL_PCD_Stop(PCD_HandleTypeDef *hpcd)
 {
     assert(hpcd == active_pcd);
+    pcd_stop_saw_nvic_disabled = !nvic_otg_enabled && (test_primask == 0U);
     pcd_stops++;
     return HAL_OK;
 }
@@ -217,8 +224,12 @@ HAL_StatusTypeDef HAL_PCD_EP_Close(PCD_HandleTypeDef *hpcd, uint8_t ep_addr)
     assert(hpcd == active_pcd && idx < 4U);
     if ((ep_addr & 0x80U) != 0U) {
         ep_opened_in[idx] = false;
+        ep_tx_armed[idx] = false;
+        ep_stalled_in[idx] = false;
     } else {
         ep_opened_out[idx] = false;
+        ep_rx_armed[idx] = false;
+        ep_stalled_out[idx] = false;
     }
     return HAL_OK;
 }
@@ -301,6 +312,7 @@ HAL_StatusTypeDef HAL_PCD_EP_ClrStall(PCD_HandleTypeDef *hpcd, uint8_t ep_addr)
 void HAL_PCD_IRQHandler(PCD_HandleTypeDef *hpcd)
 {
     assert(hpcd == active_pcd);
+    pcd_irq_calls++;
     switch (sim_irq_event) {
     case SIM_IRQ_RESET:
         HAL_PCD_ResetCallback(hpcd);
@@ -527,11 +539,166 @@ int main(void)
         assert(!ep_stalled_in[1] && !ep_stalled_out[1] && ep_rx_armed[1]);
     }
 
-    /* 9. Stop USB MSC Device: stops PCD, disables OTG_FS_IRQn, deinits PCD, gates clock */
-    usb_msc_device_stop();
-    assert(pcd_stops == 1U && !nvic_otg_enabled && pcd_deinits == 1U && otg_clk_disables >= 1U);
-    usb_msc_device_get_status(&status);
-    assert(!status.active && !status.configured);
+    /* 9. Mid-transfer USB Bus Reset + SET_CONFIGURATION(1) & BOT_MASS_STORAGE_RESET
+     *    while SDMMC I/O is in flight: holds off EP 0x01 RX, keeps EP0 off data_buf,
+     *    ignores stale usb_msc_device_complete_io(), then arms EP 0x01 RX cleanly. */
+    {
+        uint8_t read_cbw[31] = {
+            'U', 'S', 'B', 'C',
+            0x11U, 0x22U, 0x33U, 0x44U,
+            0x00U, 0x04U, 0x00U, 0x00U, /* 1024 bytes */
+            0x80U, 0x00U, 10U,
+            0x28U, 0x00U, 0x00U, 0x00U, 0x00U, 40U, 0x00U, 0x00U, 2U, 0x00U
+        };
+        uint8_t write_cbw[31] = {
+            'U', 'S', 'B', 'C',
+            0x55U, 0x66U, 0x77U, 0x88U,
+            0x00U, 0x02U, 0x00U, 0x00U, /* 512 bytes */
+            0x00U, 0x00U, 10U,
+            0x2AU, 0x00U, 0x00U, 0x00U, 0x00U, 50U, 0x00U, 0x00U, 1U, 0x00U
+        };
+        uint8_t tur_cbw[31] = {
+            'U', 'S', 'B', 'C',
+            0x99U, 0xAAU, 0xBBU, 0xCCU,
+            0x00U, 0x00U, 0x00U, 0x00U,
+            0x00U, 0x00U, 6U,
+            0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+        };
+        const uint8_t set_addr4[8]  = {0x00U, 0x05U, 4U, 0U, 0U, 0U, 0U, 0U};
+        const uint8_t get_dev[8]    = {0x80U, 0x06U, 0x00U, 0x01U, 0U, 0U, 64U, 0U};
+        const uint8_t get_cfg[8]    = {0x80U, 0x06U, 0x00U, 0x02U, 0U, 0U, 64U, 0U};
+        const uint8_t get_str3[8]   = {0x80U, 0x06U, 0x03U, 0x03U, 0x09U, 0x04U, 64U, 0U};
+        const uint8_t set_cfg1[8]   = {0x00U, 0x09U, 1U, 0U, 0U, 0U, 0U, 0U};
+        const uint8_t get_maxlun[8] = {0xA1U, 0xFEU, 0U, 0U, 0U, 0U, 1U, 0U};
+        const uint8_t bot_rst[8]    = {0x21U, 0xFFU, 0U, 0U, 0x00U, 0U, 0U, 0U};
+        uint8_t pkt[64];
+        uintptr_t buf_start;
+        uintptr_t buf_end;
+        uint32_t prev_notify = notify_calls;
+
+        /* Claim in-flight READ_10 */
+        fire_ep_out(1U, read_cbw, sizeof(read_cbw));
+        assert(notify_calls == prev_notify + 1U);
+        assert(usb_msc_device_pending_io(&op, &lba, &sectors, &io_buf));
+        assert(op == USB_BOT_DISK_READ && lba == 40U && sectors == 2U && io_buf != NULL);
+        assert(!usb_msc_device_pending_io(&op, &lba, &sectors, &io_buf));
+
+        buf_start = (uintptr_t)io_buf;
+        buf_end = buf_start + USB_MSC_BUF_BYTES;
+        for (i = 0U; i < USB_MSC_BUF_BYTES; ++i) {
+            io_buf[i] = (uint8_t)((i * 13U + 0x5AU) & 0xFFU);
+        }
+
+        /* Mid-transfer USB Bus Reset + re-enumeration while io_in_flight is true */
+        sim_irq_event = SIM_IRQ_RESET;
+        usb_msc_device_irq();
+        sim_irq_event = SIM_IRQ_NONE;
+        assert(!ep_opened_in[1] && !ep_opened_out[1] && !ep_rx_armed[1]);
+
+        fire_setup(set_addr4);
+        fire_ep_in(0U);
+
+        /* EP0 descriptors MUST use ep0_buf, NEVER bot.data_buf */
+        fire_setup(get_dev);
+        assert(ep_tx_armed[0] && ep_tx_buf[0] != NULL);
+        assert((uintptr_t)ep_tx_buf[0] < buf_start || (uintptr_t)ep_tx_buf[0] >= buf_end);
+        fire_ep_in(0U);
+        fire_ep_out(0U, NULL, 0U);
+
+        fire_setup(get_cfg);
+        assert(ep_tx_armed[0] && ep_tx_buf[0] != NULL);
+        assert((uintptr_t)ep_tx_buf[0] < buf_start || (uintptr_t)ep_tx_buf[0] >= buf_end);
+        fire_ep_in(0U);
+        fire_ep_out(0U, NULL, 0U);
+
+        fire_setup(get_str3);
+        assert(ep_tx_armed[0] && ep_tx_buf[0] != NULL);
+        assert((uintptr_t)ep_tx_buf[0] < buf_start || (uintptr_t)ep_tx_buf[0] >= buf_end);
+        fire_ep_in(0U);
+        fire_ep_out(0U, NULL, 0U);
+
+        /* SET_CONFIGURATION(1) opens Bulk EPs, MUST hold off EP 0x01 Receive while io_in_flight! */
+        fire_setup(set_cfg1);
+        fire_ep_in(0U);
+        assert(ep_opened_in[1] && ep_opened_out[1]);
+        assert(!ep_rx_armed[1]);
+
+        /* GET_MAX_LUN also uses ep0_buf and leaves EP 0x01 held off and data_buf intact */
+        fire_setup(get_maxlun);
+        assert(ep_tx_armed[0] && ep_tx_buf[0] != NULL && ep_tx_len[0] == 1U);
+        assert((uintptr_t)ep_tx_buf[0] < buf_start || (uintptr_t)ep_tx_buf[0] >= buf_end);
+        fire_ep_in(0U);
+        fire_ep_out(0U, NULL, 0U);
+        assert(!ep_rx_armed[1]);
+
+        for (i = 0U; i < USB_MSC_BUF_BYTES; ++i) {
+            assert(io_buf[i] == (uint8_t)((i * 13U + 0x5AU) & 0xFFU));
+        }
+
+        /* Stale SDMMC READ_10 completion arrives: ignored cleanly, and NOW arms EP 0x01 RX! */
+        usb_msc_device_complete_io(true);
+        assert(!ep_tx_armed[1]);
+        assert(ep_rx_armed[1] && ep_rx_len[1] == USB_MSC_BULK_MPS);
+        usb_msc_device_get_status(&status);
+        assert(status.read_sectors == 2U && status.write_sectors == 1U && status.io_errors == 0U);
+
+        /* Also verify BOT_MASS_STORAGE_RESET mid-transfer during WRITE_10 */
+        fire_ep_out(1U, write_cbw, sizeof(write_cbw));
+        for (i = 0U; i < 8U; ++i) {
+            memset(pkt, (int)(0x60U + i), sizeof(pkt));
+            fire_ep_out(1U, pkt, sizeof(pkt));
+        }
+        assert(usb_msc_device_pending_io(&op, &lba, &sectors, &io_buf));
+        assert(op == USB_BOT_DISK_WRITE && lba == 50U && sectors == 1U);
+
+        fire_setup(bot_rst);
+        fire_ep_in(0U);
+        assert(!ep_rx_armed[1]);
+
+        usb_msc_device_complete_io(true);
+        assert(!ep_tx_armed[1]);
+        assert(ep_rx_armed[1] && ep_rx_len[1] == USB_MSC_BULK_MPS);
+        /* Spurious complete_io when !io_in_flight is a safe no-op */
+        usb_msc_device_complete_io(false);
+        assert(!ep_tx_armed[1] && ep_rx_armed[1]);
+        usb_msc_device_get_status(&status);
+        assert(status.read_sectors == 2U && status.write_sectors == 1U && status.io_errors == 0U);
+
+        /* Post-reset CBW on EP 0x01 executes cleanly */
+        fire_ep_out(1U, tur_cbw, sizeof(tur_cbw));
+        assert(ep_tx_armed[1] && ep_tx_len[1] == 13U);
+        assert(memcmp(ep_tx_buf[1], "USBS", 4U) == 0 && ep_tx_buf[1][12] == 0U);
+        fire_ep_in(1U);
+        assert(ep_rx_armed[1]);
+    }
+
+    /* 10. Stop USB MSC Device: OTG_FS_IRQn disabled BEFORE PRIMASK restored;
+     *     stray usb_msc_device_irq() when !device_active disables OTG_FS_IRQn cleanly. */
+    {
+        uint32_t irq_calls_before;
+
+        test_primask = 0U;
+        nvic_disable_calls = 0U;
+        last_nvic_disable_primask = 0U;
+        pcd_stop_saw_nvic_disabled = false;
+
+        usb_msc_device_stop();
+        assert(test_primask == 0U);
+        assert(nvic_disable_calls >= 1U && last_nvic_disable_primask == 1U);
+        assert(pcd_stop_saw_nvic_disabled);
+        assert(pcd_stops == 1U && !nvic_otg_enabled && pcd_deinits == 1U && otg_clk_disables >= 1U);
+        usb_msc_device_get_status(&status);
+        assert(!status.active && !status.configured);
+
+        /* Simulate stray OTG_FS_IRQn while !device_active */
+        nvic_otg_enabled = true;
+        irq_calls_before = pcd_irq_calls;
+        sim_irq_event = SIM_IRQ_RESET;
+        usb_msc_device_irq();
+        sim_irq_event = SIM_IRQ_NONE;
+        assert(!nvic_otg_enabled);
+        assert(pcd_irq_calls == irq_calls_before);
+    }
 
     puts("PASS: usb_msc_device configures PA11/PA12-only OTG_FS PCD and bridges BOT/task I/O");
     return 0;
