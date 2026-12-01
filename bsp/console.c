@@ -17,7 +17,9 @@ void __exit(int status);
 
 #define CONSOLE_LOCK_TIMEOUT_MS 150U
 #define CONSOLE_TX_TIMEOUT_MS 100U
+#define CONSOLE_RX_CAPACITY 256U
 #define EVENT_COMPLETE 1U
+#define EVENT_RX 1U
 
 typedef enum {
     TRANSFER_IDLE,
@@ -27,6 +29,10 @@ typedef enum {
 static UART_HandleTypeDef uart;
 static OsMutex mutex;
 static OsEventFlags completion;
+static OsEventFlags rx_events;
+static uint8_t rx_ring[CONSOLE_RX_CAPACITY];
+static volatile uint32_t rx_head;
+static volatile uint32_t rx_tail;
 static volatile bool task_tx;
 static volatile bool polling_busy;
 static volatile TransferPhase phase;
@@ -62,6 +68,17 @@ static bool fail(ConsoleFault fault, uint32_t status, uint32_t error)
     return false;
 }
 
+static void enable_rx_interrupt_locked(void)
+{
+    if (uart.Instance != NULL) {
+        uart.Instance->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF;
+        if ((uart.Instance->ISR & USART_ISR_RXNE) != 0U) {
+            (void)uart.Instance->RDR;
+        }
+        uart.Instance->CR1 |= USART_CR1_RXNEIE;
+    }
+}
+
 static void quiesce_uart(void)
 {
     if (uart.gState != HAL_UART_STATE_READY) {
@@ -81,6 +98,9 @@ static void quiesce_uart(void)
             mask = __get_PRIMASK();
             __disable_irq();
             diagnostics.ready = ready_after;
+            if (ready_after && task_tx) {
+                enable_rx_interrupt_locked();
+            }
             __set_PRIMASK(mask);
         }
     }
@@ -122,7 +142,7 @@ bool console_init(void)
     uart.Init.WordLength = UART_WORDLENGTH_8B;
     uart.Init.StopBits = UART_STOPBITS_1;
     uart.Init.Parity = UART_PARITY_NONE;
-    uart.Init.Mode = UART_MODE_TX;
+    uart.Init.Mode = UART_MODE_TX_RX;
     uart.Init.HwFlowCtl = UART_HWCONTROL_NONE;
     uart.Init.OverSampling = UART_OVERSAMPLING_16;
     uart.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
@@ -135,6 +155,7 @@ bool console_init(void)
     __disable_irq();
     diagnostics.ready = true;
     if (task_tx) {
+        enable_rx_interrupt_locked();
         HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
         HAL_NVIC_EnableIRQ(USART1_IRQn);
     }
@@ -159,13 +180,19 @@ bool console_enable_task_tx(void)
     if (result == OS_SUCCESS) {
         result = os_event_init(&completion, 0U);
     }
+    if (result == OS_SUCCESS) {
+        result = os_event_init(&rx_events, 0U);
+    }
     if (result != OS_SUCCESS) {
         return fail(CONSOLE_FAULT_OS, (uint32_t)result, 0);
     }
     mask = __get_PRIMASK();
     __disable_irq();
     phase = TRANSFER_IDLE;
+    rx_head = 0U;
+    rx_tail = 0U;
     task_tx = true;
+    enable_rx_interrupt_locked();
     HAL_NVIC_SetPriority(USART1_IRQn, 7U, 0U);
     HAL_NVIC_ClearPendingIRQ(USART1_IRQn);
     HAL_NVIC_EnableIRQ(USART1_IRQn);
@@ -180,6 +207,9 @@ void console_enter_emergency(void)
     __disable_irq();
     task_tx = false;
     phase = TRANSFER_IDLE;
+    if (uart.Instance != NULL) {
+        uart.Instance->CR1 &= ~USART_CR1_RXNEIE;
+    }
     HAL_NVIC_DisableIRQ(USART1_IRQn);
     if (diagnostics.ready && !polling_busy) {
         polling_busy = true;
@@ -224,9 +254,89 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *handle)
 
 void console_uart_irq(void)
 {
-    if (diagnostics.ready && task_tx) {
+    if (!diagnostics.ready || !task_tx) {
+        return;
+    }
+    if (uart.Instance != NULL) {
+        uint32_t isr = uart.Instance->ISR;
+        uint32_t rx_err = isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE);
+        if (rx_err != 0U) {
+            uart.Instance->ICR =
+                ((rx_err & USART_ISR_ORE) != 0U ? USART_ICR_ORECF : 0U) |
+                ((rx_err & USART_ISR_FE) != 0U ? USART_ICR_FECF : 0U) |
+                ((rx_err & USART_ISR_NE) != 0U ? USART_ICR_NCF : 0U) |
+                ((rx_err & USART_ISR_PE) != 0U ? USART_ICR_PECF : 0U);
+            diagnostics.rx_errors++;
+        }
+        if ((isr & USART_ISR_RXNE) != 0U) {
+            uint8_t byte = (uint8_t)(uart.Instance->RDR & 0xFFU);
+            uint32_t head = rx_head;
+            uint32_t next = (head + 1U) & (CONSOLE_RX_CAPACITY - 1U);
+            if (next != rx_tail) {
+                rx_ring[head] = byte;
+                rx_head = next;
+                diagnostics.rx_bytes++;
+                (void)os_event_set_from_isr(&rx_events, EVENT_RX);
+            } else {
+                diagnostics.rx_overflows++;
+            }
+        }
+    }
+    if (phase == TRANSFER_IO) {
         HAL_UART_IRQHandler(&uart);
     }
+}
+
+bool console_read_byte(uint8_t *byte)
+{
+    uint32_t mask;
+    uint32_t tail;
+    if (byte == NULL) {
+        return false;
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    tail = rx_tail;
+    if (tail == rx_head) {
+        __set_PRIMASK(mask);
+        return false;
+    }
+    *byte = rx_ring[tail];
+    rx_tail = (tail + 1U) & (CONSOLE_RX_CAPACITY - 1U);
+    __set_PRIMASK(mask);
+    return true;
+}
+
+bool console_wait_rx(uint32_t timeout_ms)
+{
+    uint32_t matched = 0U;
+    uint32_t mask;
+    bool has_data;
+    if (invalid_context() || !diagnostics.ready || !task_tx) {
+        return false;
+    }
+    if (os_event_clear(&rx_events, EVENT_RX) != OS_SUCCESS) {
+        return false;
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    has_data = rx_tail != rx_head;
+    __set_PRIMASK(mask);
+    if (has_data) {
+        return true;
+    }
+    if (timeout_ms == 0U) {
+        return false;
+    }
+    if (os_event_wait(&rx_events, EVENT_RX, OS_EVENT_ANY, true,
+                      timeout_ms, &matched) != OS_SUCCESS) {
+        return false;
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    has_data = rx_tail != rx_head;
+    __set_PRIMASK(mask);
+    return has_data;
 }
 
 static bool polling_write(const unsigned char *bytes, uint16_t count)

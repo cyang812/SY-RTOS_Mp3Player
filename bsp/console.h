@@ -27,6 +27,9 @@ typedef struct {
     uint32_t status_flags;
     uint32_t max_write_ms;
     uint32_t os_error;
+    uint32_t rx_bytes;
+    uint32_t rx_overflows;
+    uint32_t rx_errors;
 } ConsoleDiagnostics;
 
 bool console_init(void);
@@ -34,6 +37,8 @@ bool console_enable_task_tx(void);
 void console_enter_emergency(void);
 /* Nonempty writes require thread mode with every interrupt mask clear. */
 bool console_write(const unsigned char *bytes, size_t count);
+bool console_read_byte(uint8_t *byte);
+bool console_wait_rx(uint32_t timeout_ms);
 void console_get_diagnostics(ConsoleDiagnostics *snapshot);
 void console_uart_irq(void);
 
