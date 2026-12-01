@@ -35,41 +35,86 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 
 ## Media and behavior
 
-- One read-only FAT32 partition. Scan `.mp3` files recursively, including
-  Unicode long filenames. The bounded library holds 256 tracks, 16 directory
-  levels, and paths shorter than 1,024 UTF-8 bytes; incomplete scans are visible.
-- MPEG-1 Layer III, standard bitrate headers, 44.1/48 kHz, mono/stereo, CBR/VBR.
-  Output is 16-bit stereo; mono is duplicated. No resampling or rate changes.
+- One read-only FAT32 partition. Scan `.mp3` and `.wav` files plus UTF-8 `.m3u`/`.m3u8`
+  playlists recursively, including Unicode long filenames. The bounded library
+  holds 256 tracks, 16 directory levels, paths shorter than 1,024 UTF-8 bytes,
+  and up to 32 playlists (1,024 total playlist track entries, supporting UTF-8
+  BOM, `#EXTM3U`/`#EXTINF` comments, and relative/`../`/root/drive paths);
+  incomplete scans are visible.
+- MPEG-1 (`32`/`44.1`/`48 kHz`), MPEG-2 (`16`/`22.05`/`24 kHz`), and MPEG-2.5
+  (`8`/`11.025`/`12 kHz`) Layer III MP3 (mono/stereo, CBR/VBR) plus uncompressed
+  16-bit PCM `.wav` (`WAVE_FORMAT_PCM` and `WAVE_FORMAT_EXTENSIBLE`, mono/stereo,
+  `8–48 kHz`, clamping reads strictly to the `data` chunk and aligning seeks to
+  `block_align`). Output is 16-bit stereo at `32`/`44.1`/`48 kHz` (`2x`/`4x`
+  integer linear interpolation for sub-`32 kHz` rates; mid-stream rate changes
+  remain rejected).
 - Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered;
   `TIT2` (Title), `TPE1` (Artist), and `TALB` (Album) text frames (`ISO-8859-1`,
   `UTF-16` BOM, `UTF-16BE`, `UTF-8`) populate `Now playing` (`Title` and
   `Artist · Album`, falling back to filename and parent folder when absent).
   A trailing ID3v1 tag is accepted and excluded from CBR byte-seek bounds.
-- Boot opens the library; tap a track to start. Touch controls on `Now playing`
-  provide `Prev`, `Play`/`Pause`/`Resume`, `Next`, `Stop`, playback mode cycling
-  (`Seq` sequential, `All` repeat-all, `One` repeat-one, `Shuf` non-repeating
-  Fisher-Yates shuffle), volume `0-100`, an interactive touch seek bar
-  (`MM:SS` elapsed / `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR headers with
-  drag preview and in-place release seek), and a `Lyrics` button (or lyric tap)
-  that toggles between the `96x96` cover card and a 3-line highlighted `.lrc`
-  lyrics curtain. Rescanning is allowed while stopped or in
+- `Music library` provides four top tabs — `All` (flat sorted tracks), `Folders`
+  (zero-I/O hierarchical directory tree with `Up` navigation), `Lists` (`.m3u` /
+  `.m3u8` playlists), and `Favs` (up to 208 favorited tracks keyed by 64-bit
+  FNV-1a case-folded path hash) — with one-tap `Fav`/`Fav*` buttons on track rows
+  and a `Fav`/`Fav *` header toggle on `Now playing`. Starting a track from any
+  tab snapshots that context (`All`, folder, playlist, or favorites) as the
+  active playback queue for `Prev`, `Next`, `Seq` sequential, `All` repeat-all,
+  `One` repeat-one, and `Shuf` non-repeating Fisher-Yates shuffle.
+- Non-volatile hybrid persistence (`4 KiB` word-aligned `BKPSRAM` at `0x40024000`
+  for `5 s` live playback checkpoints across MCU resets plus wear-leveled JEDEC
+  QSPI subsectors at `0x00FFE000` and `0x00FFF000` committed on Favorite toggle,
+  track change, `PlayMode` change, `Pause`, and `Stop`) restores volume, playback
+  mode, favorites, and active queue on boot. When the saved track is present on
+  the card, boot pre-loads it onto `Now playing` (`Stopped` at the saved
+  `MM:SS / MM:SS` timestamp, seeking before unmuting WM8994 when `Play` is
+  tapped; `Stop` resets the saved position to `00:00`, while fresh boot or a
+  changed card opens `Music library`). Touch controls on `Now playing` also
+  provide volume `0-100`, a one-tap `Mute`/`Muted` toggle, an interactive touch
+  seek bar (`MM:SS` elapsed / `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR or RIFF
+  headers with drag preview and in-place release seek), and three mutually
+  exclusive upper-deck curtains (`Vis` 12-band fixed-point spectrum + stereo VU
+  visualizer, `Audio` WM8994 5-band hardware EQ `Flat`/`Bass`/`Vocal`/`Rock` +
+  `HP`/`Spk`/`Both` output routing, and `Lyrics` 3-line highlighted `.lrc`
+  view). EQ preset, output route, and LCD auto-sleep timeout (`60s` default,
+  `30s`, or `Off`) persist in `PersistRecord` alongside volume and favorites.
+- The onboard blue User push-button (`PI11`) provides eyes-free playback and
+  screen control: a short press toggles `Play`/`Pause`/`Resume` (including pocket
+  control while the screen backlight is off), a double press advances to `Next`,
+  and a long press (`>= 600 ms`) toggles the `PK3` LCD backlight on/off. When
+  the backlight sleeps (via idle timeout, long press, or `Off`), the first touch
+  wakes the panel and swallows that press through finger release so waking never
+  triggers an unintended UI click or slider jump.
+- Two additional `Music library` header actions open `Stats` and `USB`:
+  `Stats` displays live `4 Hz` codec/sample-rate, `refill` latency (`µs`),
+  `ring` low-water bytes, underruns, `SD`/`QSPI`/`I2C`/`UART`/fault counters,
+  and all six stack high-water marks (`audio`, `reader`, `status`, `ui`, `idle`,
+  `msp`) on screen alongside `"Sleep: 60s/30s/Off"` and instant `"Off"` controls.
+  `USB` (available while stopped or in error state) exposes the microSD card on
+  `CN13` (`USB_OTG_FS` `PA11`/`PA12`, `vbus_sensing_enable = DISABLE` so `PA9`
+  `USART1_TX` ST-LINK VCP stays live) as a standard USB 2.0 Mass Storage Device
+  (`BOT` + Transparent SCSI) serviced by `player_reader_task`, while keeping
+  FatFs strictly read-only (`_FS_READONLY = 1`); tapping `Exit USB` stops `OTG_FS`
+  and automatically rescans the library and playlists.
+  Rescanning is allowed while stopped or in
   an error state: pressing **Rescan** unmounts FatFs and resets the SDMMC/DMA
   driver (`sd_diskio_reset()`), recovering cleanly from an absent card, microSD
   hot-swap while stopped, or prior SD read faults into `LIBRARY_READY`.
   Valid short tracks are padded; EOF drains
   queued PCM plus one silent half to flush the SAI FIFO, then stops or advances
   according to the active playback mode.
-- Output uses the green CN10 headphone jack; initial codec volume is 40.
+- Output defaults to the green CN10 headphone jack (`HP`, switchable live to
+  `Spk` CN11 or `Both`); initial codec volume is 40.
   A solid error LED indicates failure; completion leaves it off.
 - JPEG/PNG embedded artwork and synchronized UTF-8 `.lrc` lyrics (from a matching
-  sidecar `.lrc` file or embedded ID3v2 `USLT` fallback) are optional.
+  sidecar `.lrc` file or embedded ID3v2 `USLT` / RIFF `ID3 ` fallback) are optional.
   JPEG sources up to 2048x2048 and PNG sources up to 672x672 retain thumbnails
   no larger than 512x512; image format is detected from payload magic bytes
   across common `image/jpeg`, `image/jpg`, and `image/png` APIC tags.
   Encoded pictures are capped at 1,280 KiB (`1.25 MiB`).
   Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
   Removing the card during active playback still fails fast to `ERROR` until
-  a stopped **Rescan**; WAV remains outside this phase.
+  a stopped **Rescan**.
 
 ## Dependencies
 
@@ -225,7 +270,10 @@ display coherency before D-Cache activation:
   (`TEX=1, C=0, B=0, S=1`, XN), enabled before Region 4 to override
   `0xC0000000..0xC007FFFF` for the LTDC RGB565 framebuffer.
 - Region `6`: `0x90000000` (`16 MB` QSPI) Read-Only, Write-Through Cacheable
-  (`TEX=0, C=1, B=0, S=0`, XN) for the memory-mapped CJK font asset.
+  (`TEX=0, C=1, B=0, S=0`, XN) for the memory-mapped CJK font asset
+  (`0x00000000..0x007BD773`), with the top `8 KiB` (`0x00FFE000..0x00FFFFFF`)
+  reserved for the wear-leveled JEDEC persistence journal (`MPU_REGION_NUMBER6`
+  is temporarily disabled outside `lv_timer_handler()` during indirect journal I/O).
 
 Four application stacks (`audio`, `reader`, `status`, `ui`) plus `idle` total
 80 KiB (16 KiB each), painted with `0xA5A5A5A5` at task creation and inspected

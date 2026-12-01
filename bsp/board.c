@@ -194,6 +194,7 @@ bool board_init(void)
     RCC_OscInitTypeDef oscillator = {0};
     RCC_ClkInitTypeDef clocks = {0};
     GPIO_InitTypeDef led = {0};
+    GPIO_InitTypeDef button = {0};
 
 #ifdef __ICCARM__
     paint_msp_window((uint32_t *)__section_begin("CSTACK"),
@@ -250,6 +251,11 @@ bool board_init(void)
     led.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOI, &led);
     HAL_GPIO_WritePin(GPIOI, GPIO_PIN_1, GPIO_PIN_RESET);
+    button.Pin = GPIO_PIN_11;
+    button.Mode = GPIO_MODE_INPUT;
+    button.Pull = GPIO_NOPULL;
+    button.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOI, &button);
 
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     /* Cortex-M7 protects DWT writes until its lock-access key is supplied. */
@@ -278,6 +284,11 @@ void board_led_toggle(void)
 void board_led_set(bool on)
 {
     HAL_GPIO_WritePin(GPIOI, GPIO_PIN_1, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+bool board_user_button_pressed(void)
+{
+    return HAL_GPIO_ReadPin(GPIOI, GPIO_PIN_11) == GPIO_PIN_SET;
 }
 
 void board_fail_stop(uint32_t error_code)

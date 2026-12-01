@@ -37,7 +37,8 @@ int main(void)
     assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_NEED_INPUT);
     save_fixture("accept-truncated.mp3", data, length - 1);
 
-    length = mp3_fixture(data, sizeof data, 32000, 2, 128, false, 0);
+    length = mp3_fixture(data, sizeof data, 44100, 2, 128, false, 0);
+    data[1] = 0xFDU; /* MPEG-1 Layer II: unsupported profile */
     left = length;
     input = data;
     assert(mp3_reset() == MP3_OK);

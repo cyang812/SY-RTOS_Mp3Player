@@ -16,6 +16,19 @@ typedef enum {
     AUDIO_OUT_LATE
 } AudioOutResult;
 
+typedef enum {
+    AUDIO_EQ_FLAT = 0,
+    AUDIO_EQ_BASS = 1,
+    AUDIO_EQ_VOCAL = 2,
+    AUDIO_EQ_ROCK = 3
+} AudioEqPreset;
+
+typedef enum {
+    AUDIO_ROUTE_HEADPHONE = 0,
+    AUDIO_ROUTE_SPEAKER = 1,
+    AUDIO_ROUTE_BOTH = 2
+} AudioOutputRoute;
+
 typedef struct {
     AudioOutResult last_result;
     uint32_t error_flags;
@@ -41,6 +54,12 @@ AudioOutResult audio_out_start(void);
 AudioOutResult audio_out_pause(void);
 AudioOutResult audio_out_resume(void);
 AudioOutResult audio_out_volume(uint32_t volume);
+AudioOutResult audio_out_set_eq(AudioEqPreset preset);
+AudioOutResult audio_out_set_route(AudioOutputRoute route);
+AudioOutResult audio_out_set_mute(bool muted);
+AudioEqPreset audio_out_get_eq(void);
+AudioOutputRoute audio_out_get_route(void);
+bool audio_out_is_muted(void);
 void audio_out_emergency_stop(void);
 AudioDmaSnapshot audio_out_progress(void);
 AudioOutResult audio_out_refill(uint32_t sequence, const int16_t *pcm, size_t frames);

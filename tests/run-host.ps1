@@ -24,12 +24,15 @@ $optimization = if ($Configuration -eq 'Debug') { '/Od' } else { '/O2' }
 $storageTests = @(
     @{ Name = 'track-metadata'; Sources = @('tests\track_metadata_test.c', 'middleware\track_metadata.c', 'middleware\lyrics.c', 'middleware\id3_skip.c', 'middleware\filesystem_path.c', 'middleware\text_encoding.c') },
     @{ Name = 'lyrics'; Sources = @('tests\lyrics_test.c', 'middleware\lyrics.c', 'middleware\text_encoding.c') },
-    @{ Name = 'library'; Sources = @('tests\library_test.c', 'middleware\library.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
+    @{ Name = 'library'; Sources = @('tests\library_test.c', 'middleware\playlist.c', 'middleware\library.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
+    @{ Name = 'playlist'; Sources = @('tests\playlist_test.c', 'middleware\playlist.c', 'middleware\library.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
+    @{ Name = 'persist-store'; Sources = @('tests\persist_store_test.c', 'middleware\persist_store.c', 'middleware\text_encoding.c') },
     @{ Name = 'text-encoding'; Sources = @('tests\text_encoding_test.c', 'middleware\text_encoding.c') },
     @{ Name = 'stream-buffer'; Sources = @('tests\stream_buffer_test.c', 'app\stream_buffer.c') },
     @{ Name = 'id3-skip'; Sources = @('tests\id3_skip_test.c', 'middleware\id3_skip.c') },
     @{ Name = 'track-reader'; Sources = @('tests\track_reader_test.c', 'middleware\track_reader.c', 'middleware\id3_skip.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
-    @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') }
+    @{ Name = 'sd-diskio'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\sd_diskio_test.c', 'bsp\sd_diskio.c') },
+    @{ Name = 'usb-msc'; Sources = @('tests\usb_msc_test.c', 'middleware\usb_msc_bot.c') }
 )
 $defines = ''
 $core = @('mp3dec.c','mp3tabs.c','real\bitstream.c','real\dct32.c',
@@ -40,19 +43,22 @@ if ($Suite -eq 'Decoder') {
     $tests = @(
         @{ Name = 'helix-port'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\helix_port_test.c') },
         @{ Name = 'mp3-reference'; Architecture = 'x86'; Defines = '/DHELIX_REFERENCE=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','third_party\helix\real\buffers.c') + $core },
-        @{ Name = 'mp3-stream'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'mp3-stream'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core },
+        @{ Name = 'wav-stream'; Sources = @('tests\wav_stream_test.c','middleware\wav_stream.c') },
+        @{ Name = 'spectrum'; Sources = @('tests\spectrum_test.c','middleware\spectrum.c') }
     )
 } elseif ($Suite -eq 'Dma') {
     $tests = @(
         @{ Name = 'board'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_BOARD=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\board_test.c','bsp\board.c') },
         @{ Name = 'audio-dma-state'; Sources = @('tests\audio_dma_state_test.c','bsp\audio_dma_state.c') },
         @{ Name = 'audio-out'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_AUDIO_OUTPUT=1 /wd4068 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\audio_out_test.c','bsp\audio_out.c','bsp\audio_dma_state.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') },
-        @{ Name = 'wm8994-io'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\wm8994_io_test.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') }
+        @{ Name = 'wm8994-io'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\wm8994_io_test.c','third_party\wm8994-port\wm8994.c','bsp\codec_delay.c') },
+        @{ Name = 'usb-msc-device'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_USB_MSC_DEVICE=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\usb_msc_device_test.c','bsp\usb_msc_device.c','middleware\usb_msc_bot.c') }
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\text_encoding.c') },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c') },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
@@ -68,7 +74,7 @@ if ($Suite -eq 'Decoder') {
         @{ Name = 'display-startup'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_DISPLAY=1 /wd4312 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include" /I"{0}\third_party\stm32cubef7\Drivers\BSP\STM32746G-Discovery" /I"{0}\third_party\stm32cubef7\Drivers\BSP\Components\rk043fn48h"' -f $root); Sources = @('tests\display_startup_test.c','bsp\display.c','bsp\display_touch.c','middleware\boot_splash.c') },
         @{ Name = 'font-pack'; Sources = @('tests\font_pack_test.c','middleware\font_pack.c') },
         @{ Name = 'display-touch'; Sources = @('tests\display_touch_test.c','bsp\display_touch.c') },
-        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\font_pack.c','middleware\lyrics.c','middleware\text_encoding.c'); VendorSources = $lvgl }
+        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\font_pack.c','middleware\lyrics.c','middleware\playlist.c','middleware\persist_store.c','middleware\spectrum.c','middleware\text_encoding.c'); VendorSources = $lvgl }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(
@@ -110,7 +116,7 @@ foreach ($test in $tests) {
     & $env:ComSpec /c $command 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE -ne 0) { throw "$Suite/$($test.Name) failed (exit $LASTEXITCODE)." }
 }
-if ($Suite -eq 'Decoder') {
+if ($Suite -eq 'Decoder' -and -not $Case) {
     $reference = @(Select-String -LiteralPath (Join-Path $build 'mp3-reference.log') -Pattern '^PCM ' | ForEach-Object Line)
     $ported = @(Select-String -LiteralPath (Join-Path $build 'mp3-stream.log') -Pattern '^PCM ' | ForEach-Object Line)
     if ($reference.Count -ne 3 -or @(Compare-Object $reference $ported).Count -ne 0) {

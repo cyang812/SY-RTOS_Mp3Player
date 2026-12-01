@@ -22,6 +22,12 @@ static uint32_t big32(const uint8_t *data)
            ((uint32_t)data[2] << 8) | data[3];
 }
 
+static uint32_t little32(const uint8_t *data)
+{
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
 static bool syncsafe(const uint8_t *data, uint32_t *value)
 {
     if (((data[0] | data[1] | data[2] | data[3]) & 0x80U) != 0) {
@@ -632,30 +638,50 @@ static bool unwrap_frame_payload(FIL *file, uint8_t version, const uint8_t frame
     return true;
 }
 
-static void id3_frames(FIL *file, TrackMetadata *metadata)
+static void id3_frames_at(FIL *file, uint32_t base_offset, uint32_t limit_bytes,
+                          TrackMetadata *metadata)
 {
     uint8_t header[10];
-    uint32_t bytes = f_size(file) < sizeof header ? (uint32_t)f_size(file) : (uint32_t)sizeof header;
-    uint32_t audio_offset;
-    uint32_t position = 10;
+    uint32_t file_bytes = (uint32_t)f_size(file);
+    uint32_t max_avail;
+    uint32_t region_bytes;
+    uint32_t bytes;
+    uint32_t tag_bytes;
+    uint32_t position;
     uint32_t end;
-    MetadataResult result = read_at(file, 0, header, bytes, metadata);
+    MetadataResult result;
+
+    if (base_offset > file_bytes) {
+        return;
+    }
+    max_avail = file_bytes - base_offset;
+    region_bytes = limit_bytes < max_avail ? limit_bytes : max_avail;
+    bytes = region_bytes < sizeof header ? region_bytes : (uint32_t)sizeof header;
+    if (bytes == 0U) {
+        return;
+    }
+    result = read_at(file, base_offset, header, bytes, metadata);
     if (result != METADATA_READY) {
         metadata->picture_result = result;
         return;
     }
-    if (bytes < 3 || memcmp(header, "ID3", 3) != 0) {
+    if (bytes < 3U || memcmp(header, "ID3", 3) != 0) {
         return;
     }
-    if (id3_audio_offset(header, bytes, (uint32_t)f_size(file), &audio_offset) != ID3_SKIP_OK) {
-        metadata->picture_result = METADATA_INVALID;
+    if (id3_audio_offset(header, bytes, region_bytes, &tag_bytes) != ID3_SKIP_OK) {
+        if (metadata->picture_result != METADATA_READY) {
+            metadata->picture_result = METADATA_INVALID;
+        }
         return;
     }
     if ((header[5] & 0xC0U) != 0) {
-        metadata->picture_result = METADATA_UNSUPPORTED;
+        if (metadata->picture_result != METADATA_READY) {
+            metadata->picture_result = METADATA_UNSUPPORTED;
+        }
         return;
     }
-    end = audio_offset - ((header[5] & 0x10U) != 0 ? 10U : 0U);
+    position = base_offset + 10U;
+    end = base_offset + tag_bytes - ((header[5] & 0x10U) != 0 ? 10U : 0U);
     while (position <= end && end - position >= 10U) {
         uint8_t frame[10];
         uint32_t length;
@@ -748,6 +774,167 @@ static void id3_frames(FIL *file, TrackMetadata *metadata)
     }
 }
 
+static MetadataResult riff_info_text(FIL *file, uint32_t offset, uint32_t bytes,
+                                     char *target, size_t capacity,
+                                     TrackMetadata *metadata)
+{
+    uint8_t raw[513];
+    uint32_t read_len;
+    uint32_t start = 0U;
+    uint32_t str_len = 0U;
+    MetadataResult result;
+
+    if (target[0] != '\0' || bytes == 0U) {
+        return METADATA_READY;
+    }
+    read_len = bytes < (sizeof raw - 1U) ? bytes : (uint32_t)(sizeof raw - 1U);
+    result = read_at(file, offset, raw + 1U, read_len, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    if (read_len >= 3U &&
+        raw[1] == 0xEFU && raw[2] == 0xBBU && raw[3] == 0xBFU) {
+        start = 3U;
+    }
+    while (start + str_len < read_len && raw[1U + start + str_len] != 0U) {
+        str_len++;
+    }
+    if (str_len == 0U) {
+        return METADATA_READY;
+    }
+    if (start != 0U) {
+        memmove(raw + 1U, raw + 1U + start, str_len);
+    }
+    raw[0] = text_utf8_valid((const char *)(raw + 1U), str_len) ? 3U : 0U;
+    decode_id3_text(raw, 1U + str_len, target, capacity);
+    return METADATA_READY;
+}
+
+static void wav_list_info(FIL *file, uint32_t sub_pos, uint32_t list_end,
+                          TrackMetadata *metadata)
+{
+    while (sub_pos <= list_end && list_end - sub_pos >= 8U) {
+        uint8_t sub_hdr[8];
+        uint32_t sub_size;
+        uint32_t sub_payload;
+        uint32_t avail;
+        uint32_t pad;
+        MetadataResult result = read_at(file, sub_pos, sub_hdr, sizeof sub_hdr, metadata);
+        if (result != METADATA_READY) {
+            if (result == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+            }
+            return;
+        }
+        sub_size = little32(sub_hdr + 4U);
+        sub_payload = sub_pos + 8U;
+        avail = list_end - sub_payload;
+        if (sub_size > avail) {
+            return;
+        }
+        if (memcmp(sub_hdr, "INAM", 4) == 0 ||
+            memcmp(sub_hdr, "IART", 4) == 0 ||
+            memcmp(sub_hdr, "IPRD", 4) == 0) {
+            char *target = memcmp(sub_hdr, "INAM", 4) == 0 ? metadata->title :
+                           memcmp(sub_hdr, "IART", 4) == 0 ? metadata->artist :
+                           metadata->album;
+            result = riff_info_text(file, sub_payload, sub_size,
+                                    target, METADATA_TEXT_CAPACITY, metadata);
+            if (result == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+                return;
+            }
+        }
+        pad = sub_size & 1U;
+        if (pad > avail - sub_size) {
+            return;
+        }
+        sub_pos = sub_payload + sub_size + pad;
+    }
+}
+
+static void wav_metadata(FIL *file, TrackMetadata *metadata)
+{
+    uint32_t file_bytes = (uint32_t)f_size(file);
+    uint32_t cursor = 12U;
+
+    while (cursor <= file_bytes && file_bytes - cursor >= 8U) {
+        uint8_t chunk_hdr[8];
+        uint32_t chunk_size;
+        uint32_t payload_pos;
+        uint32_t avail;
+        uint32_t bounded;
+        uint32_t pad;
+        MetadataResult result = read_at(file, cursor, chunk_hdr, sizeof chunk_hdr, metadata);
+        if (result != METADATA_READY) {
+            if (result == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+            }
+            break;
+        }
+        chunk_size = little32(chunk_hdr + 4U);
+        payload_pos = cursor + 8U;
+        avail = file_bytes - payload_pos;
+        bounded = chunk_size < avail ? chunk_size : avail;
+
+        if (memcmp(chunk_hdr, "LIST", 4) == 0 && bounded >= 4U) {
+            uint8_t form_type[4];
+            result = read_at(file, payload_pos, form_type, sizeof form_type, metadata);
+            if (result == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+                break;
+            }
+            if (result == METADATA_READY && memcmp(form_type, "INFO", 4) == 0) {
+                wav_list_info(file, payload_pos + 4U, payload_pos + bounded, metadata);
+                if (metadata->fs_error != 0U) {
+                    metadata->picture_result = METADATA_IO;
+                    break;
+                }
+            }
+        } else if (memcmp(chunk_hdr, "ID3 ", 4) == 0 ||
+                   memcmp(chunk_hdr, "id3 ", 4) == 0) {
+            id3_frames_at(file, payload_pos, bounded, metadata);
+            if (metadata->fs_error != 0U) {
+                metadata->picture_result = METADATA_IO;
+                break;
+            }
+        }
+
+        if (chunk_size > avail) {
+            break;
+        }
+        pad = chunk_size & 1U;
+        if (pad > avail - chunk_size) {
+            break;
+        }
+        cursor = payload_pos + chunk_size + pad;
+    }
+}
+
+static void inspect_track_container(FIL *file, TrackMetadata *metadata)
+{
+    uint8_t probe[12];
+    uint32_t file_bytes = (uint32_t)f_size(file);
+    uint32_t probe_bytes = file_bytes < sizeof probe ? file_bytes : (uint32_t)sizeof probe;
+    MetadataResult result;
+
+    if (probe_bytes == 0U) {
+        return;
+    }
+    result = read_at(file, 0U, probe, probe_bytes, metadata);
+    if (result != METADATA_READY) {
+        metadata->picture_result = result;
+        return;
+    }
+    if (probe_bytes >= 12U &&
+        memcmp(probe, "RIFF", 4) == 0 &&
+        memcmp(probe + 8U, "WAVE", 4) == 0) {
+        wav_metadata(file, metadata);
+    } else if (probe_bytes >= 3U && memcmp(probe, "ID3", 3) == 0) {
+        id3_frames_at(file, 0U, file_bytes, metadata);
+    }
+}
+
 static void load_sidecar_lyrics(const char *path, FIL *file, TrackMetadata *metadata)
 {
     FRESULT result;
@@ -821,7 +1008,7 @@ void metadata_load(const char *path, TrackMetadata *metadata)
     (void)filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY);
     result = f_open(&file, native_path, FA_READ);
     if (result == FR_OK) {
-        id3_frames(&file, metadata);
+        inspect_track_container(&file, metadata);
         result = f_close(&file);
     }
     if (result != FR_OK) {

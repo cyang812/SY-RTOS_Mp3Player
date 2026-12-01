@@ -164,10 +164,22 @@ lv_draw_buf_t *ui_artwork_decode(const TrackMetadata *metadata, uint32_t *error,
             size_t idat_need = (size_t)metadata->picture_bytes + 131072U;
             size_t target = LV_MEM_SIZE > idat_need + 262144U ?
                             LV_MEM_SIZE - idat_need - 262144U : 0U;
+            size_t min_runway;
             png_scan_reserve = raw_bytes + (raw_bytes >> 1U) + 65536U;
+            min_runway = png_scan_reserve > 1048576U ? png_scan_reserve : 1048576U;
             png_front_runway = NULL;
-            while (target >= 1048576U && png_front_runway == NULL) {
+            while (target >= min_runway) {
+                void *idat_probe;
                 png_front_runway = lv_malloc(target);
+                if (png_front_runway != NULL) {
+                    idat_probe = lv_malloc(idat_need);
+                    if (idat_probe != NULL) {
+                        lv_free(idat_probe);
+                        break;
+                    }
+                    lv_free(png_front_runway);
+                    png_front_runway = NULL;
+                }
                 target -= 65536U;
             }
         }

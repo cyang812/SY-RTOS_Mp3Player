@@ -29,6 +29,8 @@ static uint32_t dcache_disables;
 static uint32_t dcache_clean_invalidates;
 static uint32_t icache_enables;
 static bool mpu_disabled_while_dcache_active;
+static bool led_gpio_configured;
+static bool button_gpio_configured;
 
 static const void *dma_ptr(uintptr_t address)
 {
@@ -172,7 +174,26 @@ HAL_StatusTypeDef HAL_RCC_ClockConfig(const RCC_ClkInitTypeDef *clocks, uint32_t
 
 void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *gpio)
 {
-    assert(port == GPIOI && gpio != NULL && gpio->Pin == GPIO_PIN_1);
+    assert(port == GPIOI && gpio != NULL);
+    if (gpio->Pin == GPIO_PIN_1) {
+        assert(gpio->Mode == GPIO_MODE_OUTPUT_PP);
+        assert(gpio->Pull == GPIO_NOPULL);
+        assert(gpio->Speed == GPIO_SPEED_FREQ_LOW);
+        led_gpio_configured = true;
+    } else if (gpio->Pin == GPIO_PIN_11) {
+        assert(gpio->Mode == GPIO_MODE_INPUT);
+        assert(gpio->Pull == GPIO_NOPULL);
+        assert(gpio->Speed == GPIO_SPEED_FREQ_LOW);
+        button_gpio_configured = true;
+    } else {
+        assert(!"unexpected GPIOI pin");
+    }
+}
+
+GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *port, uint16_t pin)
+{
+    assert(port == GPIOI && pin == GPIO_PIN_11);
+    return (port->IDR & pin) != 0U ? GPIO_PIN_SET : GPIO_PIN_RESET;
 }
 
 void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
@@ -207,6 +228,8 @@ static void reset_state(void)
     dcache_clean_invalidates = 0U;
     icache_enables = 0U;
     mpu_disabled_while_dcache_active = false;
+    led_gpio_configured = false;
+    button_gpio_configured = false;
     board_test_configure_msp(NULL, 0U, 0U);
 }
 
@@ -287,6 +310,15 @@ int main(void)
     test_core.CPACR = 0xFUL << 20;
     test_fpu.FPCCR = FPU_FPCCR_ASPEN_Msk | FPU_FPCCR_LSPEN_Msk;
     assert(board_init());
+    assert(led_gpio_configured && button_gpio_configured);
+    test_board_gpio.IDR = 0U;
+    assert(!board_user_button_pressed());
+    test_board_gpio.IDR = (uint32_t)~(uint32_t)GPIO_PIN_11;
+    assert(!board_user_button_pressed());
+    test_board_gpio.IDR = GPIO_PIN_11;
+    assert(board_user_button_pressed());
+    test_board_gpio.IDR = 0U;
+    assert(!board_user_button_pressed());
     assert_early_mpu_ready();
     assert(dcache_enables == 1U && dcache_clean_invalidates == 0U && dcache_disables == 0U);
     assert(icache_enables == 1U);

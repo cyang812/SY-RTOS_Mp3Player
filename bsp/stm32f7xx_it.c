@@ -3,10 +3,16 @@
 #include "audio_out.h"
 #include "control_bus.h"
 #include "console.h"
+#include "usb_msc_device.h"
 
 void DMA2_Stream3_IRQHandler(void)
 {
     sd_diskio_dma_irq();
+}
+
+void DMA2_Stream6_IRQHandler(void)
+{
+    sd_diskio_tx_dma_irq();
 }
 
 void SDMMC1_IRQHandler(void)
@@ -37,4 +43,9 @@ void I2C3_ER_IRQHandler(void)
 void USART1_IRQHandler(void)
 {
     console_uart_irq();
+}
+
+void OTG_FS_IRQHandler(void)
+{
+    usb_msc_device_irq();
 }

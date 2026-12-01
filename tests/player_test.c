@@ -11,8 +11,10 @@
 #include "board.h"
 #include "mp3_stream.h"
 #include "player.h"
+#include "playlist.h"
 #include "player_config.h"
 #include "track_reader.h"
+#include "usb_msc_device.h"
 #ifdef PLAYER_USE_HELIX
 #include "mp3_fixture.h"
 #endif
@@ -39,7 +41,7 @@ static void *scheduler;
 static int current_task = -1;
 static bool in_isr;
 static bool mutex_locked;
-static ScanStep scan_sequence[8];
+static ScanStep scan_sequence[16];
 static size_t scan_sequence_count;
 static unsigned int scans_requested;
 static bool card_missing;
@@ -84,6 +86,12 @@ static bool metadata_saw_audio_running;
 static uint32_t starts;
 static uint32_t reprimes;
 static uint32_t seek_calls;
+static uint32_t prestart_seek_calls;
+static uint32_t prestart_seek_this_play;
+static uint32_t last_seek_target_ms;
+static uint32_t playlist_scans;
+static bool track_started_this_play;
+static bool force_unseekable;
 static uint32_t stops;
 static uint32_t refills;
 static uint32_t refills_at_failure;
@@ -91,13 +99,106 @@ static uint32_t stop_sequence;
 static uint32_t committed;
 static uint32_t ticks;
 static uint32_t delay_1ms_calls;
-static uint32_t played[32];
+static uint32_t played[64];
 static size_t played_count;
 static int16_t halves[2];
 static bool led;
 static AudioDmaSnapshot dma_progress;
 static AudioOutNotify notify;
 static void *notify_context;
+static char opened_path[PLAYER_PATH_CAPACITY];
+static TrackStreamInfo mock_stream_info;
+static uint32_t last_init_rate;
+static AudioEqPreset current_eq = AUDIO_EQ_FLAT;
+static AudioOutputRoute current_route = AUDIO_ROUTE_HEADPHONE;
+static bool current_muted;
+static uint32_t eq_calls;
+static uint32_t route_calls;
+static uint32_t mute_calls;
+static unsigned int multi_stage;
+static uint8_t mock_sd_sectors[16 * USB_MSC_SECTOR_BYTES];
+static uint8_t mock_usb_io_buf[USB_MSC_BUF_BYTES];
+static UsbMscStatus mock_usb_status;
+static UsbMscNotify usb_notify;
+static void *usb_notify_context;
+static UsbBotDiskOp mock_usb_pending_op;
+static uint32_t mock_usb_pending_lba;
+static uint32_t mock_usb_pending_sectors;
+static bool mock_usb_io_in_flight;
+static uint32_t usb_starts;
+static uint32_t usb_stops;
+static uint32_t usb_complete_ok_calls;
+static uint32_t sd_media_info_calls;
+static uint32_t sd_read_calls;
+static uint32_t sd_write_calls;
+static bool usb_added_track;
+
+static void write_le16(uint8_t *dst, int16_t sample)
+{
+    uint16_t raw = (uint16_t)sample;
+    dst[0] = (uint8_t)(raw & 0xFFU);
+    dst[1] = (uint8_t)(raw >> 8);
+}
+
+static void build_wav_pcm(uint32_t source_rate, uint16_t channels,
+                          uint32_t frames, uint32_t tone_hz)
+{
+    uint32_t out_rate = (source_rate == 22050U) ? 44100U : source_rate;
+    uint16_t block_align = (uint16_t)(channels * 2U);
+    size_t total_bytes = (size_t)frames * (size_t)block_align;
+    uint32_t i;
+
+    assert(total_bytes <= sizeof file_data);
+    for (i = 0U; i < frames; ++i) {
+        uint32_t phase = (uint32_t)((((uint64_t)i * (uint64_t)tone_hz) << 16) /
+                                    (uint64_t)source_rate) & 0xFFFFU;
+        int16_t val = (phase < 0x8000U) ? (int16_t)20000 : (int16_t)-20000;
+        write_le16(file_data + (size_t)i * block_align, val);
+        if (channels == 2U) {
+            write_le16(file_data + (size_t)i * block_align + 2U, val);
+        }
+    }
+    file_length = total_bytes;
+    memset(&mock_stream_info, 0, sizeof mock_stream_info);
+    mock_stream_info.codec = TRACK_CODEC_WAV;
+    mock_stream_info.sample_rate = out_rate;
+    mock_stream_info.source_sample_rate = source_rate;
+    mock_stream_info.channels = channels;
+    mock_stream_info.bits_per_sample = 16U;
+    mock_stream_info.block_align = block_align;
+    mock_stream_info.bitrate_bps = source_rate * (uint32_t)channels * 16U;
+    mock_stream_info.duration_ms =
+        (uint32_t)(((uint64_t)frames * 1000ULL) / (uint64_t)source_rate);
+    mock_stream_info.seekable =
+        (mock_stream_info.duration_ms > 0U && total_bytes > 0U);
+}
+
+static bool spectrum_all_zero(const SpectrumSnapshot *spec)
+{
+    size_t i;
+    if (spec->vu_left != 0U || spec->vu_right != 0U) {
+        return false;
+    }
+    for (i = 0U; i < SPECTRUM_BANDS; ++i) {
+        if (spec->bands[i] != 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool spectrum_has_signal(const SpectrumSnapshot *spec)
+{
+    size_t i;
+    uint8_t max_band = 0U;
+    for (i = 0U; i < SPECTRUM_BANDS; ++i) {
+        if (spec->bands[i] > max_band) {
+            max_band = spec->bands[i];
+        }
+    }
+    return spec->vu_left > 70U && spec->vu_right > 70U &&
+           max_band > 70U && spec->sequence > 0U;
+}
 
 static void pump_dma(void)
 {
@@ -255,9 +356,114 @@ void sd_diskio_reset(void)
     sd_fault_latched = false;
 }
 
+bool sd_diskio_media_info(uint32_t *block_count, uint16_t *block_bytes)
+{
+    assert(current_task == 1 && !mutex_locked && !opened);
+    assert(block_count != NULL && block_bytes != NULL);
+    sd_media_info_calls++;
+    if (card_missing || sd_fault_latched) {
+        return false;
+    }
+    *block_count = 32768U;
+    *block_bytes = USB_MSC_SECTOR_BYTES;
+    return true;
+}
+
+bool sd_diskio_read_blocks(uint32_t lba, uint32_t count, uint8_t *dst)
+{
+    assert(current_task == 1 && !mutex_locked && !opened && !in_isr);
+    assert(mock_usb_status.active && dst != NULL && count > 0U);
+    assert(lba < 16U && count <= 16U - lba);
+    memcpy(dst, mock_sd_sectors + lba * USB_MSC_SECTOR_BYTES,
+           count * USB_MSC_SECTOR_BYTES);
+    sd_read_calls++;
+    return true;
+}
+
+bool sd_diskio_write_blocks(uint32_t lba, uint32_t count, const uint8_t *src)
+{
+    assert(current_task == 1 && !mutex_locked && !opened && !in_isr);
+    assert(mock_usb_status.active && src != NULL && count > 0U);
+    assert(lba < 16U && count <= 16U - lba);
+    memcpy(mock_sd_sectors + lba * USB_MSC_SECTOR_BYTES, src,
+           count * USB_MSC_SECTOR_BYTES);
+    sd_write_calls++;
+    return true;
+}
+
+bool usb_msc_device_start(uint32_t block_count, bool media_present,
+                          UsbMscNotify callback, void *context)
+{
+    assert(current_task == 1 && !mutex_locked && !opened && callback != NULL);
+    assert(!mock_usb_status.active && sd_media_info_calls > 0U);
+    memset(&mock_usb_status, 0, sizeof mock_usb_status);
+    mock_usb_status.active = true;
+    mock_usb_status.configured = true;
+    mock_usb_status.media_present = media_present;
+    mock_usb_status.block_count = block_count;
+    usb_notify = callback;
+    usb_notify_context = context;
+    mock_usb_pending_op = USB_BOT_DISK_NONE;
+    mock_usb_io_in_flight = false;
+    usb_starts++;
+    return true;
+}
+
+void usb_msc_device_stop(void)
+{
+    assert(current_task == 1 && !mutex_locked && !opened);
+    assert(mock_usb_status.active && !mock_usb_io_in_flight);
+    mock_usb_status.active = false;
+    mock_usb_status.configured = false;
+    mock_usb_pending_op = USB_BOT_DISK_NONE;
+    usb_notify = NULL;
+    usb_notify_context = NULL;
+    usb_stops++;
+}
+
+bool usb_msc_device_pending_io(UsbBotDiskOp *op, uint32_t *lba,
+                               uint32_t *sectors, uint8_t **buffer)
+{
+    assert(current_task == 1 && !mutex_locked && !in_isr);
+    if (!mock_usb_status.active || mock_usb_io_in_flight ||
+        mock_usb_pending_op == USB_BOT_DISK_NONE) {
+        return false;
+    }
+    *op = mock_usb_pending_op;
+    *lba = mock_usb_pending_lba;
+    *sectors = mock_usb_pending_sectors;
+    *buffer = mock_usb_io_buf;
+    mock_usb_io_in_flight = true;
+    return true;
+}
+
+void usb_msc_device_complete_io(bool ok)
+{
+    assert(current_task == 1 && !mutex_locked && !in_isr);
+    assert(mock_usb_status.active && mock_usb_io_in_flight && ok);
+    if (mock_usb_pending_op == USB_BOT_DISK_READ) {
+        mock_usb_status.read_sectors += mock_usb_pending_sectors;
+    } else if (mock_usb_pending_op == USB_BOT_DISK_WRITE) {
+        mock_usb_status.write_sectors += mock_usb_pending_sectors;
+    }
+    mock_usb_pending_op = USB_BOT_DISK_NONE;
+    mock_usb_io_in_flight = false;
+    usb_complete_ok_calls++;
+}
+
+void usb_msc_device_get_status(UsbMscStatus *status)
+{
+    assert(status != NULL && !mutex_locked);
+    *status = mock_usb_status;
+}
+
 TrackReadResult track_open(const char *path)
 {
-    assert(current_task == 1 && !mutex_locked && strcmp(path, "demo.mp3") == 0);
+    assert(current_task == 1 && !mutex_locked && path != NULL && path[0] != '\0');
+    if (control_scenario < 22 && strcmp(path, "unsupported.wav") != 0) {
+        assert(strcmp(path, "demo.mp3") == 0);
+    }
+    strcpy_s(opened_path, sizeof opened_path, path);
     if (fail_open) {
         track_error = 4;
         return TRACK_NOT_FOUND;
@@ -271,7 +477,50 @@ TrackReadResult track_open(const char *path)
         track_error = 3;
         return TRACK_BAD_TAG;
     }
+    if (strcmp(path, "tone22k.wav") == 0) {
+        build_wav_pcm(22050U, 1U, 3000U, 1000U);
+    } else if (strcmp(path, "short200.wav") == 0) {
+        build_wav_pcm(48000U, 2U, 200U, 1000U);
+    } else if (strcmp(path, "stereo48k.wav") == 0) {
+        build_wav_pcm(48000U, 2U, 3500U, 8000U);
+    } else if (strcmp(path, "unsupported.wav") == 0) {
+        file_length = 64U;
+        memset(&mock_stream_info, 0, sizeof mock_stream_info);
+        mock_stream_info.codec = TRACK_CODEC_UNSUPPORTED;
+    } else if (strcmp(path, "added_over_usb.mp3") == 0) {
+        memset(&mock_stream_info, 0, sizeof mock_stream_info);
+        mock_stream_info.codec = TRACK_CODEC_MP3;
+        mock_stream_info.sample_rate = 44100U;
+        mock_stream_info.source_sample_rate = 44100U;
+        mock_stream_info.duration_ms = 6000U;
+        mock_stream_info.seekable = true;
+    } else if (strcmp(path, "demo32k.mp3") == 0) {
+        memset(&mock_stream_info, 0, sizeof mock_stream_info);
+        mock_stream_info.codec = TRACK_CODEC_MP3;
+        mock_stream_info.sample_rate = 32000U;
+#ifdef PLAYER_USE_HELIX
+        {
+            size_t f;
+            size_t bytes = mp3_fixture(file_data, sizeof file_data, 32000U, 2U, 128U, true, 0U);
+            assert(bytes == 576U);
+            for (f = 1U; f < 4U; ++f) {
+                memcpy(file_data + f * bytes, file_data, bytes);
+            }
+            file_length = 4U * bytes;
+            mock_stream_info.source_sample_rate = 32000U;
+        }
+#else
+        file_length = 12U;
+        mock_stream_info.source_sample_rate = 16000U;
+#endif
+        mock_stream_info.channels = 2U;
+        mock_stream_info.bitrate_bps = 128000U;
+        mock_stream_info.duration_ms = 144U;
+        mock_stream_info.seekable = true;
+    }
     file_position = 0;
+    track_started_this_play = false;
+    prestart_seek_this_play = 0U;
     opened = true;
     return TRACK_OK;
 }
@@ -307,8 +556,14 @@ void track_get_stream_info(TrackStreamInfo *info)
 {
     assert(current_task == 1 && opened && !mutex_locked && info != NULL);
     memset(info, 0, sizeof *info);
-    if (file_length != 0) {
+    if (strcmp(opened_path, "demo.mp3") != 0) {
+        *info = mock_stream_info;
+        return;
+    }
+    if (file_length != 0 && !force_unseekable) {
+        info->codec = TRACK_CODEC_MP3;
         info->sample_rate = 44100U;
+        info->source_sample_rate = 44100U;
         info->duration_ms = 6000U;
         info->seekable = true;
     }
@@ -316,12 +571,33 @@ void track_get_stream_info(TrackStreamInfo *info)
 
 TrackReadResult track_seek_ms(uint32_t target_ms, uint32_t *landed_ms)
 {
-    uint32_t clamped = target_ms > 6000U ? 6000U : target_ms;
+    uint32_t duration_ms = (strcmp(opened_path, "demo.mp3") != 0) ?
+                           mock_stream_info.duration_ms : 6000U;
+    uint32_t clamped = target_ms > duration_ms ? duration_ms : target_ms;
     assert(current_task == 1 && opened && !mutex_locked && landed_ms != NULL);
-    assert(file_length != 0);
+    assert(file_length != 0 && !force_unseekable);
     seek_calls++;
-    file_position = (size_t)(((uint64_t)clamped * file_length) / 6000U);
-    *landed_ms = clamped;
+    last_seek_target_ms = target_ms;
+    if (!track_started_this_play) {
+        assert(!audio_running && !audio_paused);
+        prestart_seek_calls++;
+        prestart_seek_this_play++;
+    }
+    if (strcmp(opened_path, "demo.mp3") != 0 &&
+        mock_stream_info.codec == TRACK_CODEC_WAV) {
+        uint64_t total_frames = file_length / mock_stream_info.block_align;
+        uint64_t target_frame = (target_ms >= duration_ms) ? total_frames :
+            ((uint64_t)clamped * (uint64_t)mock_stream_info.source_sample_rate) / 1000ULL;
+        if (target_frame > total_frames) {
+            target_frame = total_frames;
+        }
+        file_position = (size_t)(target_frame * (uint64_t)mock_stream_info.block_align);
+        *landed_ms = (uint32_t)((target_frame * 1000ULL) /
+                                (uint64_t)mock_stream_info.source_sample_rate);
+    } else {
+        file_position = (size_t)(((uint64_t)clamped * file_length) / duration_ms);
+        *landed_ms = clamped;
+    }
     return TRACK_OK;
 }
 
@@ -353,11 +629,24 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
     if (control_scenario == 9) {
         uint32_t step;
         assert(yield != NULL);
+        strcpy_s(index->paths[0], sizeof index->paths[0], "0:/Jazz/Blue.mp3");
+        strcpy_s(index->paths[1], sizeof index->paths[1], "0:/Rock/Song.mp3");
+        strcpy_s(index->paths[2], sizeof index->paths[2], "0:/root.mp3");
         for (step = 1U; step <= 33U; ++step) {
             PlayerLibrary snapshot;
+            PlaylistFolderEntry subs[4];
+            uint16_t direct[4];
+            uint32_t total_subs = 99U;
+            uint32_t direct_count = 99U;
             index->count = step;
             player_get_library(&snapshot);
             assert(snapshot.status == LIBRARY_SCANNING && snapshot.count == step - 1U);
+            assert(player_scan_library() == PLAYER_CONTROL_BUSY);
+            assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_BUSY);
+            assert(player_playlist_count() == 0U);
+            assert(player_find_track_by_hash(playlist_path_hash("0:/Jazz/Blue.mp3")) == -1);
+            player_list_folder("0:", &total_subs, 0U, subs, 4U, direct, &direct_count, 4U);
+            assert(total_subs == 0U && direct_count == 0U);
             yield(context);
             player_get_library(&snapshot);
             assert(snapshot.status == LIBRARY_SCANNING && snapshot.count == step);
@@ -368,10 +657,40 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
     index->status = LIBRARY_READY;
     index->count = 1;
     memcpy(index->paths[0], "demo.mp3", 9);
+    if (usb_added_track) {
+        index->count = 2U;
+        memcpy(index->paths[1], "added_over_usb.mp3", 19U);
+    }
     if (yield != NULL) {
         yield(context);
     }
     return index->status;
+}
+
+void playlist_scan(PlaylistCatalog *catalog, const LibraryIndex *library,
+                   const char *root, void (*yield)(void *), void *context)
+{
+    PlaylistInfo info;
+    uint16_t tracks[4];
+    (void)yield;
+    (void)context;
+    assert(current_task == 1 && catalog != NULL && library != NULL &&
+           strcmp(root, "0:") == 0 && !mutex_locked);
+    assert(library->status == LIBRARY_READY || library->status == LIBRARY_LIMIT);
+    playlist_scans++;
+    memset(catalog, 0, sizeof *catalog);
+    if (library->status == LIBRARY_READY && library->count > 0U) {
+        catalog->count = 1U;
+        catalog->entry_count = 1U;
+        memcpy(catalog->items[0].name, "Chill", 6U);
+        catalog->items[0].path_hash = playlist_path_hash("0:/Chill.m3u8");
+        catalog->items[0].start = 0U;
+        catalog->items[0].count = 1U;
+        catalog->entries[0] = 0U;
+    }
+    assert(player_playlist_count() == 0U);
+    assert(!player_playlist_info(0U, &info));
+    assert(player_playlist_tracks(0U, tracks, 4U) == 0U);
 }
 
 void metadata_load(const char *path, TrackMetadata *metadata)
@@ -406,7 +725,7 @@ Mp3Result mp3_reset(void)
 Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
                      size_t capacity, Mp3PcmInfo *info)
 {
-    size_t frame_bytes = control_scenario == 11 ? 3072U : 4U;
+    size_t frame_bytes = (control_scenario == 11 || control_scenario == 19) ? 3072U : 4U;
     size_t index;
     assert(current_task == 0 && !mutex_locked && capacity >= 2304);
     memset(info, 0, sizeof *info);
@@ -423,11 +742,26 @@ Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
     *input += frame_bytes;
     *left -= frame_bytes;
     frame_number++;
+    if (strcmp(opened_path, "demo32k.mp3") == 0) {
+        for (index = 0; index < PLAYER_PCM_FRAMES; ++index) {
+            uint32_t phase = (uint32_t)((((uint64_t)index * 1000ULL) << 16) / 32000ULL) & 0xFFFFU;
+            int16_t val = (phase < 0x8000U) ? (int16_t)20000 : (int16_t)-20000;
+            pcm[index * 2U + 0U] = val;
+            pcm[index * 2U + 1U] = val;
+        }
+        info->frames = 1152;
+        info->sample_rate = 32000U;
+        info->source_sample_rate = 16000U;
+        info->input_channels = 2;
+        info->bitrate = 64000U;
+        return MP3_FRAME_READY;
+    }
     for (index = 0; index < 2304; ++index) {
         pcm[index] = (int16_t)frame_number;
     }
     info->frames = 1152;
     info->sample_rate = 44100;
+    info->source_sample_rate = 44100;
     info->input_channels = 2;
     info->bitrate = frame_number == 2 ? 160000U : 128000U;
     return MP3_FRAME_READY;
@@ -442,6 +776,14 @@ int mp3_last_error(void)
 static int16_t block_label(const int16_t *pcm)
 {
     size_t index;
+    if (control_scenario == 22 || control_scenario == 23) {
+        for (index = 0; index < 2304; ++index) {
+            if (pcm[index] != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
     for (index = 1; index < 2304; ++index) {
         assert(pcm[index] == pcm[0]);
     }
@@ -450,7 +792,13 @@ static int16_t block_label(const int16_t *pcm)
 
 AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify callback, void *context)
 {
-    assert(!mutex_locked && rate == 44100 && callback != NULL);
+    assert(!mutex_locked && callback != NULL);
+    if (control_scenario == 22 || control_scenario == 23) {
+        assert(rate == 32000U || rate == 44100U || rate == 48000U);
+    } else {
+        assert(rate == 44100U);
+    }
+    last_init_rate = rate;
     notify = callback;
     notify_context = context;
     memset(&dma_progress, 0, sizeof dma_progress);
@@ -467,15 +815,27 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
 {
     assert(!mutex_locked && frames == 1152 && !audio_running);
 #ifdef PLAYER_USE_HELIX
-    assert(block_label(first) == 0 && block_label(second) == 0);
-    halves[0] = 1;
-    halves[1] = 2;
+    if (control_scenario == 22 || control_scenario == 23) {
+        halves[0] = block_label(first);
+        halves[1] = block_label(second);
+    } else {
+        assert(block_label(first) == 0 && block_label(second) == 0);
+        halves[0] = 1;
+        halves[1] = 2;
+    }
 #else
     halves[0] = block_label(first);
     halves[1] = block_label(second);
+    if (control_scenario != 22 && control_scenario != 23) {
+        if (prestart_seek_this_play == 0U) {
+            assert(halves[0] == 1);
+            assert(halves[1] == (file_length >= 8 ? 2 : 0));
+        } else {
+            assert((halves[0] == 0 && halves[1] == 0) ||
+                   (halves[0] == 1 && (halves[1] == 0 || halves[1] == 2)));
+        }
+    }
 #endif
-    assert(halves[0] == 1);
-    assert(halves[1] == (file_length >= 8 ? 2 : 0));
     return AUDIO_OUT_OK;
 }
 
@@ -507,11 +867,12 @@ AudioOutResult audio_out_reprime(const int16_t *first, const int16_t *second,
 
 AudioOutResult audio_out_start(void)
 {
-    assert(!mutex_locked && halves[0] == 1 && !audio_running);
+    assert(!mutex_locked && (halves[0] == 1 || prestart_seek_this_play > 0U) && !audio_running);
     if (fail_start) {
         return AUDIO_OUT_HW_ERROR;
     }
     starts++;
+    track_started_this_play = true;
     audio_running = true;
     return AUDIO_OUT_OK;
 }
@@ -534,9 +895,50 @@ AudioOutResult audio_out_resume(void)
 
 AudioOutResult audio_out_volume(uint32_t value)
 {
-    assert(value <= 100 && !mutex_locked);
+    assert(current_task == 0 && value <= 100 && !mutex_locked);
     volume = value;
     return AUDIO_OUT_OK;
+}
+
+AudioOutResult audio_out_set_eq(AudioEqPreset preset)
+{
+    assert(current_task == 0 && !mutex_locked &&
+           (unsigned int)preset <= (unsigned int)AUDIO_EQ_ROCK);
+    current_eq = preset;
+    eq_calls++;
+    return AUDIO_OUT_OK;
+}
+
+AudioOutResult audio_out_set_route(AudioOutputRoute route)
+{
+    assert(current_task == 0 && !mutex_locked &&
+           (unsigned int)route <= (unsigned int)AUDIO_ROUTE_BOTH);
+    current_route = route;
+    route_calls++;
+    return AUDIO_OUT_OK;
+}
+
+AudioOutResult audio_out_set_mute(bool muted)
+{
+    assert(current_task == 0 && !mutex_locked);
+    current_muted = muted;
+    mute_calls++;
+    return AUDIO_OUT_OK;
+}
+
+AudioEqPreset audio_out_get_eq(void)
+{
+    return current_eq;
+}
+
+AudioOutputRoute audio_out_get_route(void)
+{
+    return current_route;
+}
+
+bool audio_out_is_muted(void)
+{
+    return current_muted;
 }
 
 AudioDmaSnapshot audio_out_progress(void)
@@ -623,11 +1025,50 @@ static void execute(void)
         prev_dma_seq = snapshot.dma_sequence;
         if (control_scenario == 4 && !replay_requested) {
             PlayerLibrary library;
+            PlaylistInfo info;
+            uint16_t tracks[4] = {99U, 99U, 99U, 99U};
             char path[64];
             player_get_library(&library);
             if (library.status == LIBRARY_READY) {
                 assert(library.count == 1 && player_library_path(0, path, sizeof path));
+                assert(playlist_scans == 1U && player_playlist_count() == 1U);
+                assert(player_playlist_info(0U, &info) &&
+                       strcmp(info.name, "Chill") == 0 &&
+                       info.path_hash == playlist_path_hash("0:/Chill.m3u8") &&
+                       info.start == 0U && info.count == 1U);
+                assert(!player_playlist_info(1U, &info) && !player_playlist_info(0U, NULL));
+                assert(player_playlist_tracks(0U, tracks, 4U) == 1U && tracks[0] == 0U);
+                assert(player_playlist_tracks(1U, tracks, 4U) == 0U &&
+                       player_playlist_tracks(0U, NULL, 0U) == 0U);
+                assert(player_find_track_by_hash(playlist_path_hash("demo.mp3")) == 0);
+                assert(player_find_track_by_hash(playlist_path_hash("DEMO.MP3")) == 0);
+                assert(player_find_track_by_hash(playlist_path_hash("missing.mp3")) == -1);
+                assert(player_find_track_by_hash(0ULL) == -1);
                 assert(player_request(PLAYER_COMMAND_PLAY, path, 0) == PLAYER_CONTROL_OK);
+                replay_requested = true;
+            }
+        }
+        if (control_scenario == 21) {
+            PlayerLibrary library;
+            PlaylistInfo info;
+            PlaylistFolderEntry subs[4];
+            uint16_t tracks[4];
+            uint32_t total_subs = 99U;
+            uint32_t direct_count = 99U;
+            player_get_library(&library);
+            if (scans_requested == 0 && library.status == LIBRARY_READY) {
+                assert(player_playlist_count() == 1U);
+                card_missing = true;
+                assert(player_scan_library() == PLAYER_CONTROL_OK);
+                assert(player_playlist_count() == 0U);
+                scans_requested = 1;
+            } else if (scans_requested == 1 && library.status == LIBRARY_ERROR && !replay_requested) {
+                assert(playlist_scans == 1U && player_playlist_count() == 0U);
+                assert(!player_playlist_info(0U, &info));
+                assert(player_playlist_tracks(0U, tracks, 4U) == 0U);
+                assert(player_find_track_by_hash(playlist_path_hash("demo.mp3")) == -1);
+                player_list_folder("0:", &total_subs, 0U, subs, 4U, tracks, &direct_count, 4U);
+                assert(total_subs == 0U && direct_count == 0U);
                 replay_requested = true;
             }
         }
@@ -642,6 +1083,8 @@ static void execute(void)
                 assert(snapshot.state == PLAYER_ERROR &&
                        library.error == 3U &&
                        library.generation == 1U);
+                assert(playlist_scans == 0U && player_playlist_count() == 0U);
+                assert(player_find_track_by_hash(playlist_path_hash("demo.mp3")) == -1);
                 card_missing = false;
                 fail_open = false;
                 assert(player_scan_library() == PLAYER_CONTROL_OK);
@@ -649,6 +1092,7 @@ static void execute(void)
             } else if (scans_requested == 2 && library.status == LIBRARY_READY && !replay_requested) {
                 assert(snapshot.state == PLAYER_ERROR);
                 assert(library.count == 1U && library.error == 0U && library.generation == 2U);
+                assert(playlist_scans == 1U && player_playlist_count() == 1U);
                 assert(player_library_path(0, path, sizeof path));
                 assert(player_request(PLAYER_COMMAND_PLAY, path, 0) == PLAYER_CONTROL_OK);
                 replay_requested = true;
@@ -739,6 +1183,253 @@ static void execute(void)
             assert(snapshot.state == PLAYER_PAUSED && snapshot.consumed_frames == expected_consumed);
             assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0) == PLAYER_CONTROL_OK);
             resumed = true;
+        } else if (control_scenario == 17 && snapshot.state == PLAYER_PLAYING &&
+                   dma_progress.sequence == 0U && !seek_verified) {
+            assert(starts == 1U && reprimes == 0U &&
+                   seek_calls == 1U && prestart_seek_calls == 1U &&
+                   last_seek_target_ms == 2000U);
+            assert(snapshot.played_frames == 0U);
+            assert(snapshot.consumed_frames == (2000ULL * 44100ULL) / 1000ULL);
+            seek_verified = true;
+        } else if (control_scenario == 17 && seek_verified &&
+                   snapshot.state == PLAYER_STOPPED && !snapshot.command_pending &&
+                   !replay_requested) {
+            assert(snapshot.completed && starts == 1U && reprimes == 0U && stops == 1U);
+            assert(played_count == 2U && played[0] == 1U && played[1] == 2U);
+            assert(snapshot.played_frames == 2U * 1152U && snapshot.decoded_frames == 2U);
+            assert(snapshot.consumed_frames == (2000ULL * 44100ULL) / 1000ULL + 2ULL * 1152ULL);
+            force_unseekable = true;
+            assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 3000U) == PLAYER_CONTROL_OK);
+            replay_requested = true;
+        } else if (control_scenario == 18 && snapshot.state == PLAYER_DRAINING &&
+                   dma_progress.sequence == 0U && !seek_verified) {
+            assert(starts == 1U && reprimes == 0U &&
+                   seek_calls == 1U && prestart_seek_calls == 1U &&
+                   last_seek_target_ms == 7000U);
+            assert(snapshot.consumed_frames == (6000ULL * 44100ULL) / 1000ULL);
+            seek_verified = true;
+        } else if (control_scenario == 19 && seek_calls == 1U && starts == 0U &&
+                   !terminal_command_sent) {
+            assert(snapshot.state == PLAYER_STARTING);
+            assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 4000U) == PLAYER_CONTROL_OK);
+            terminal_command_sent = true;
+        } else if (control_scenario == 19 && terminal_command_sent &&
+                   snapshot.state == PLAYER_STOPPED && !snapshot.command_pending &&
+                   !replay_requested) {
+            assert(snapshot.completed && snapshot.generation == 2U);
+            assert(starts == 1U && stops == 1U && reprimes == 0U);
+            assert(seek_calls == 2U && prestart_seek_calls == 2U && last_seek_target_ms == 4000U);
+            assert(played_count == 2U && played[0] == 1U && played[1] == 2U);
+            assert(snapshot.consumed_frames == (4000ULL * 44100ULL) / 1000ULL + 2ULL * 1152ULL);
+            assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 3000U) == PLAYER_CONTROL_OK);
+            replay_requested = true;
+        } else if (control_scenario == 19 && replay_requested && seek_calls == 3U &&
+                   starts == 1U && !pause_requested) {
+            assert(snapshot.state == PLAYER_STARTING);
+            assert(player_request(PLAYER_COMMAND_STOP, NULL, 0) == PLAYER_CONTROL_OK);
+            pause_requested = true;
+        } else if (control_scenario == 22) {
+            SpectrumSnapshot spec;
+            player_get_spectrum(&spec);
+            if (multi_stage == 0U && snapshot.state == PLAYER_PLAYING &&
+                dma_progress.sequence == 1U) {
+                /* 22050 Hz mono WAV upsampled 2x to 44100 Hz after 20 ms pre-unmute seek. */
+                assert(last_init_rate == 44100U && prestart_seek_this_play == 1U);
+                assert(snapshot.codec == TRACK_CODEC_WAV);
+                assert(snapshot.sample_rate == 44100U && snapshot.source_sample_rate == 22050U);
+                assert(snapshot.input_channels == 1U && snapshot.min_bitrate == 22050U * 16U);
+                assert(spectrum_has_signal(&spec));
+                assert(player_request(PLAYER_COMMAND_SEEK, NULL, 10U) == PLAYER_CONTROL_OK);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && !snapshot.command_pending && reprimes == 1U) {
+                assert(snapshot.state == PLAYER_PLAYING);
+                assert(spectrum_has_signal(&spec));
+                assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 2U;
+            } else if (multi_stage == 2U && snapshot.state == PLAYER_PAUSED) {
+                assert(spectrum_all_zero(&spec));
+                assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 3U;
+            } else if (multi_stage == 3U && snapshot.state == PLAYER_PLAYING &&
+                       dma_progress.sequence >= 3U) {
+                assert(spectrum_has_signal(&spec));
+                assert(player_request(PLAYER_COMMAND_MUTE, NULL, 1U) == PLAYER_CONTROL_OK);
+                multi_stage = 4U;
+            } else if (multi_stage == 4U && snapshot.muted && !snapshot.command_pending) {
+                assert(current_muted && spectrum_all_zero(&spec));
+                assert(player_request(PLAYER_COMMAND_MUTE, NULL, 0U) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 5U;
+            } else if (multi_stage == 5U && snapshot.state == PLAYER_STOPPED &&
+                       !snapshot.command_pending) {
+                assert(!snapshot.muted && !current_muted && spectrum_all_zero(&spec));
+                /* Short 200-frame (< 1152) 48 kHz WAV plays cleanly without PLAYER_ERROR_EMPTY. */
+                assert(player_request(PLAYER_COMMAND_PLAY, "short200.wav", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 6U;
+            } else if (multi_stage == 6U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_DRAINING && dma_progress.sequence == 0U) {
+                size_t b;
+                uint8_t peak_band = 0U;
+                for (b = 0U; b < SPECTRUM_BANDS; ++b) {
+                    if (spec.bands[b] > peak_band) {
+                        peak_band = spec.bands[b];
+                    }
+                }
+                assert(last_init_rate == 48000U);
+                assert(snapshot.codec == TRACK_CODEC_WAV);
+                assert(snapshot.sample_rate == 48000U && snapshot.source_sample_rate == 48000U);
+                assert(snapshot.input_channels == 2U && snapshot.decoded_frames == 1U);
+                assert(spec.vu_left > 70U && spec.vu_right > 70U &&
+                       peak_band > 40U && spec.sequence > 0U);
+                multi_stage = 7U;
+            } else if (multi_stage == 7U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.played_frames == 1152U);
+                assert(spectrum_all_zero(&spec));
+                /* Play 48 kHz stereo WAV (4608B blocks) then switch live to 32 kHz MP3. */
+                assert(player_request(PLAYER_COMMAND_PLAY, "stereo48k.wav", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 8U;
+            } else if (multi_stage == 8U && snapshot.generation == 3U &&
+                       snapshot.state == PLAYER_PLAYING && dma_progress.sequence == 1U) {
+                assert(last_init_rate == 48000U && snapshot.codec == TRACK_CODEC_WAV);
+                assert(snapshot.sample_rate == 48000U && snapshot.source_sample_rate == 48000U);
+                assert(spectrum_has_signal(&spec));
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo32k.mp3", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 9U;
+            } else if (multi_stage == 9U && snapshot.generation == 4U &&
+                       snapshot.state == PLAYER_PLAYING && dma_progress.sequence == 1U) {
+                assert(last_init_rate == 32000U && snapshot.codec == TRACK_CODEC_MP3);
+                assert(snapshot.sample_rate == 32000U);
+#ifdef PLAYER_USE_HELIX
+                assert(snapshot.source_sample_rate == 32000U);
+#else
+                assert(snapshot.source_sample_rate == 16000U);
+                assert(spectrum_has_signal(&spec));
+#endif
+                multi_stage = 10U;
+            }
+        } else if (control_scenario == 23) {
+            SpectrumSnapshot spec;
+            player_get_spectrum(&spec);
+            if (multi_stage == 0U && snapshot.state == PLAYER_STOPPED &&
+                !snapshot.command_pending) {
+                assert(snapshot.eq_preset == AUDIO_EQ_BASS && current_eq == AUDIO_EQ_BASS);
+                assert(snapshot.output_route == AUDIO_ROUTE_SPEAKER &&
+                       current_route == AUDIO_ROUTE_SPEAKER);
+                assert(snapshot.muted && current_muted);
+                /* Queue PLAY and VOLUME together; EQ/ROUTE/MUTE/VOLUME must persist across PLAY. */
+                assert(player_request(PLAYER_COMMAND_PLAY, "tone22k.wav", 0U) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_VOLUME, NULL, 72U) == PLAYER_CONTROL_OK);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.state == PLAYER_PLAYING &&
+                       dma_progress.sequence == 1U && !snapshot.command_pending) {
+                assert(snapshot.volume == 72U && volume == 72U);
+                assert(snapshot.eq_preset == AUDIO_EQ_BASS);
+                assert(snapshot.output_route == AUDIO_ROUTE_SPEAKER);
+                assert(snapshot.muted && spectrum_all_zero(&spec));
+                /* Live unmute + EQ + Route updates during active playback. */
+                assert(player_request(PLAYER_COMMAND_MUTE, NULL, 0U) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_EQ, NULL, AUDIO_EQ_ROCK) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_ROUTE, NULL, AUDIO_ROUTE_BOTH) ==
+                       PLAYER_CONTROL_OK);
+                multi_stage = 2U;
+            } else if (multi_stage == 2U && !snapshot.muted &&
+                       snapshot.eq_preset == AUDIO_EQ_ROCK &&
+                       snapshot.output_route == AUDIO_ROUTE_BOTH &&
+                       dma_progress.sequence >= 2U) {
+                assert(!current_muted && current_eq == AUDIO_EQ_ROCK &&
+                       current_route == AUDIO_ROUTE_BOTH);
+                assert(spectrum_has_signal(&spec));
+                assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 3U;
+            } else if (multi_stage == 3U && snapshot.state == PLAYER_PAUSED) {
+                assert(spectrum_all_zero(&spec));
+                assert(player_request(PLAYER_COMMAND_EQ, NULL, AUDIO_EQ_VOCAL) ==
+                       PLAYER_CONTROL_OK);
+                multi_stage = 4U;
+            } else if (multi_stage == 4U && snapshot.state == PLAYER_PAUSED &&
+                       snapshot.eq_preset == AUDIO_EQ_VOCAL && !snapshot.command_pending) {
+                assert(current_eq == AUDIO_EQ_VOCAL);
+                assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 5U;
+            }
+        } else if (control_scenario == 24) {
+            PlayerLibrary library;
+            char path[64];
+            size_t b;
+            player_get_library(&library);
+            if (multi_stage == 0U && library.status == LIBRARY_READY) {
+                assert(library.count == 1U && library.generation == 1U && playlist_scans == 1U);
+                assert(!snapshot.usb_msc.active);
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_OK);
+                player_get_diagnostics(&snapshot);
+                assert(snapshot.usb_msc.active);
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_BUSY);
+                assert(player_scan_library() == PLAYER_CONTROL_BUSY);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && usb_starts == 1U) {
+                assert(scan_sequence_count == 5U);
+                assert(snapshot.usb_msc.active && snapshot.usb_msc.configured);
+                assert(snapshot.usb_msc.media_present && snapshot.usb_msc.block_count == 32768U);
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_BUSY);
+                assert(player_scan_library() == PLAYER_CONTROL_BUSY);
+                assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_BUSY);
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_OK);
+                assert(usb_starts == 1U && usb_notify != NULL);
+                for (b = 0U; b < 2U * USB_MSC_SECTOR_BYTES; ++b) {
+                    mock_usb_io_buf[b] = (uint8_t)((b * 7U + 0x3CU) & 0xFFU);
+                }
+                mock_usb_pending_op = USB_BOT_DISK_WRITE;
+                mock_usb_pending_lba = 4U;
+                mock_usb_pending_sectors = 2U;
+                in_isr = true;
+                usb_notify(usb_notify_context);
+                in_isr = false;
+                multi_stage = 2U;
+            } else if (multi_stage == 2U && usb_complete_ok_calls == 1U) {
+                assert(sd_write_calls == 1U && sd_read_calls == 0U);
+                assert(snapshot.usb_msc.write_sectors == 2U && snapshot.usb_msc.read_sectors == 0U);
+                memset(mock_usb_io_buf, 0, sizeof mock_usb_io_buf);
+                mock_usb_pending_op = USB_BOT_DISK_READ;
+                mock_usb_pending_lba = 4U;
+                mock_usb_pending_sectors = 2U;
+                in_isr = true;
+                usb_notify(usb_notify_context);
+                in_isr = false;
+                multi_stage = 3U;
+            } else if (multi_stage == 3U && usb_complete_ok_calls == 2U) {
+                assert(sd_read_calls == 1U && sd_write_calls == 1U);
+                assert(snapshot.usb_msc.read_sectors == 2U && snapshot.usb_msc.write_sectors == 2U);
+                for (b = 0U; b < 2U * USB_MSC_SECTOR_BYTES; ++b) {
+                    assert(mock_usb_io_buf[b] == (uint8_t)((b * 7U + 0x3CU) & 0xFFU));
+                }
+                mock_usb_status.ejected = true;
+                player_get_diagnostics(&snapshot);
+                assert(snapshot.usb_msc.active && snapshot.usb_msc.ejected);
+                usb_added_track = true;
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 4U;
+            } else if (multi_stage == 4U && !snapshot.usb_msc.active &&
+                       library.status == LIBRARY_READY) {
+                assert(usb_stops == 1U);
+                assert(!snapshot.usb_msc.configured && !snapshot.usb_msc.ejected);
+                assert(snapshot.usb_msc.read_sectors == 0U && snapshot.usb_msc.write_sectors == 0U);
+                assert(library.generation == 2U && library.count == 2U && playlist_scans == 2U);
+                assert(player_library_path(1U, path, sizeof path) &&
+                       strcmp(path, "added_over_usb.mp3") == 0);
+                assert(player_find_track_by_hash(playlist_path_hash("added_over_usb.mp3")) == 1);
+                assert(player_request(PLAYER_COMMAND_PLAY, path, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 5U;
+            } else if (multi_stage == 5U && snapshot.state == PLAYER_PLAYING &&
+                       dma_progress.sequence == 1U) {
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_INVALID);
+                assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 6U;
+            } else if (multi_stage == 6U && snapshot.state == PLAYER_PAUSED) {
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_INVALID);
+                assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 7U;
+            }
         }
         if (ready(&tasks[0])) {
             current_task = 0;
@@ -811,6 +1502,24 @@ static void scenario(const char *name)
         file_length = 24;
     } else if (strcmp(name, "helix-seek") == 0) {
         control_scenario = 15;
+    } else if (strcmp(name, "play-start-offset") == 0) {
+        control_scenario = 17;
+    } else if (strcmp(name, "play-start-eof") == 0) {
+        control_scenario = 18;
+    } else if (strcmp(name, "play-start-supersede") == 0) {
+        control_scenario = 19;
+        file_length = 6U * 3072U;
+        read_chunk = 2048U;
+    } else if (strcmp(name, "helix-start-offset") == 0) {
+        control_scenario = 20;
+    } else if (strcmp(name, "playlist-rescan-clear") == 0) {
+        control_scenario = 21;
+    } else if (strcmp(name, "wav-playback") == 0) {
+        control_scenario = 22;
+    } else if (strcmp(name, "audio-controls") == 0) {
+        control_scenario = 23;
+    } else if (strcmp(name, "usb-card-reader") == 0) {
+        control_scenario = 24;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -847,7 +1556,7 @@ static void scenario(const char *name)
     }
     memset(file_data, 0x55, sizeof file_data);
 #ifdef PLAYER_USE_HELIX
-    if (control_scenario == 15) {
+    if (control_scenario == 15 || control_scenario == 20) {
         size_t f;
         size_t bytes = mp3_fixture(file_data, sizeof file_data, 44100, 2, 128, false, 0);
         assert(bytes == 417);
@@ -875,11 +1584,61 @@ static void scenario(const char *name)
         assert(player_init(NULL));
         assert(player_request(PLAYER_COMMAND_PLAY, "skipped.mp3", 0) == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_OK);
-    } else {
-        assert(player_init(control_scenario == 4 || control_scenario == 9 ? NULL : "demo.mp3"));
-    }
-    if (control_scenario == 4 || control_scenario == 9) {
+    } else if (control_scenario == 17) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 4000U) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 2000U) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 18) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 7000U) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 19) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 3000U) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 20) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 2050U) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 22) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_PLAY, "tone22k.wav", 20U) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 23) {
+        assert(player_init(NULL));
+        assert(player_request((PlayerCommand)99, NULL, 0U) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_EQ, NULL, 4U) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_ROUTE, NULL, 3U) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_MUTE, NULL, 2U) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_EQ, NULL, AUDIO_EQ_BASS) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_ROUTE, NULL, AUDIO_ROUTE_SPEAKER) ==
+               PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_MUTE, NULL, 1U) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 24) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 2U) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 0U) == PLAYER_CONTROL_OK);
         assert(player_scan_library() == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_BUSY);
+    } else if (strcmp(name, "unsupported-wav") == 0) {
+        assert(player_init("unsupported.wav"));
+    } else {
+        assert(player_init(control_scenario == 4 || control_scenario == 9 || control_scenario == 21 ?
+                           NULL : "demo.mp3"));
+    }
+    if (control_scenario == 4 || control_scenario == 9 || control_scenario == 21) {
+        PlaylistInfo info;
+        PlaylistFolderEntry subs[4];
+        uint16_t tracks[4];
+        uint32_t total_subs = 99U;
+        uint32_t direct_count = 99U;
+        assert(player_playlist_count() == 0U);
+        assert(!player_playlist_info(0U, &info));
+        assert(player_playlist_tracks(0U, tracks, 4U) == 0U);
+        assert(player_find_track_by_hash(playlist_path_hash("demo.mp3")) == -1);
+        assert(player_scan_library() == PLAYER_CONTROL_OK);
+        assert(player_playlist_count() == 0U);
+        assert(!player_playlist_info(0U, &info));
+        assert(player_playlist_tracks(0U, tracks, 4U) == 0U);
+        assert(player_find_track_by_hash(playlist_path_hash("demo.mp3")) == -1);
+        player_list_folder("0:", &total_subs, 0U, subs, 4U, tracks, &direct_count, 4U);
+        assert(total_subs == 0U && direct_count == 0U);
         assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0) == PLAYER_CONTROL_BUSY);
     } else if (control_scenario == 12) {
         /* Reject seek before playback is active / seekable. */
@@ -906,6 +1665,24 @@ static void scenario(const char *name)
             }
             assert(delay_1ms_calls == 2U && ticks == 2U);
             assert(library.status == LIBRARY_READY && library.count == 33U);
+            assert(playlist_scans == 1U && player_playlist_count() == 1U);
+            {
+                PlaylistFolderEntry subs[4];
+                uint16_t direct[4] = {99U, 99U, 99U, 99U};
+                uint32_t total_subs = 0U;
+                uint32_t direct_count = 0U;
+                assert(player_find_track_by_hash(playlist_path_hash("0:/jazz/blue.mp3")) == 0);
+                player_list_folder("0:", &total_subs, 0U, subs, 4U, direct, &direct_count, 4U);
+                assert(total_subs == 2U && direct_count == 1U && direct[0] == 2U);
+                assert(strcmp(subs[0].name, "Jazz") == 0 &&
+                       strcmp(subs[0].path, "0:/Jazz") == 0 &&
+                       subs[0].track_count == 1U);
+                assert(strcmp(subs[1].name, "Rock") == 0 &&
+                       strcmp(subs[1].path, "0:/Rock") == 0 &&
+                       subs[1].track_count == 1U);
+                player_list_folder("0:/Jazz", &total_subs, 0U, subs, 4U, direct, &direct_count, 4U);
+                assert(total_subs == 0U && direct_count == 1U && direct[0] == 0U);
+            }
             assert(starts == 0 && stops == 0 && played_count == 0);
         } else if (control_scenario == 10) {
             static const ScanStep expected_steps[] = {
@@ -959,6 +1736,70 @@ static void scenario(const char *name)
             assert(starts == 1U && reprimes == 1U && stops == 1U);
             assert(diagnostics.played_frames == 4U * 1152U);
             assert(diagnostics.consumed_frames == (2050ULL * 44100ULL) / 1000ULL + 3ULL * 1152ULL);
+        } else if (control_scenario == 17) {
+            static const uint32_t expected[] = {1, 2, 1, 2, 3};
+            assert(seek_verified && replay_requested && diagnostics.completed);
+            assert(diagnostics.generation == 2U && seek_calls == 1U && prestart_seek_calls == 1U);
+            assert(starts == 2U && reprimes == 0U && stops == 2U);
+            assert(played_count == 5U && memcmp(played, expected, sizeof expected) == 0);
+            assert(diagnostics.played_frames == 3U * 1152U && diagnostics.decoded_frames == 3U);
+            assert(diagnostics.consumed_frames == 3ULL * 1152ULL && !diagnostics.seekable);
+        } else if (control_scenario == 18) {
+            assert(seek_verified && diagnostics.completed);
+            assert(diagnostics.generation == 1U && seek_calls == 1U && prestart_seek_calls == 1U);
+            assert(starts == 1U && reprimes == 0U && stops == 1U);
+            assert(played_count == 0U && diagnostics.played_frames == 0U && diagnostics.decoded_frames == 0U);
+            assert(diagnostics.sample_rate == 44100U);
+            assert(diagnostics.consumed_frames == (6000ULL * 44100ULL) / 1000ULL);
+        } else if (control_scenario == 19) {
+            assert(terminal_command_sent && replay_requested && pause_requested);
+            assert(!diagnostics.completed && diagnostics.generation == 3U);
+            assert(starts == 1U && reprimes == 0U && stops == 1U);
+            assert(seek_calls == 3U && prestart_seek_calls == 3U && played_count == 2U);
+        } else if (control_scenario == 20) {
+            assert(diagnostics.completed && diagnostics.generation == 1U && metadata_calls == 1U);
+            assert(seek_calls == 1U && prestart_seek_calls == 1U);
+            assert(starts == 1U && reprimes == 0U && stops == 1U);
+            assert(diagnostics.decoded_frames == 3U && diagnostics.played_frames == 3U * 1152U);
+            assert(diagnostics.consumed_frames == (2050ULL * 44100ULL) / 1000ULL + 3ULL * 1152ULL);
+        } else if (control_scenario == 21) {
+            static const ScanStep expected_steps[] = {
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN,
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN
+            };
+            assert(replay_requested && scans_requested == 1U);
+            assert(scan_sequence_count == 6U &&
+                   memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
+            assert(starts == 0U && stops == 0U && played_count == 0U);
+        } else if (control_scenario == 22) {
+            SpectrumSnapshot spec;
+            player_get_spectrum(&spec);
+            assert(multi_stage == 10U && diagnostics.completed && diagnostics.generation == 4U);
+            assert(starts == 4U && stops == 4U && reprimes == 1U);
+            assert(spectrum_all_zero(&spec));
+        } else if (control_scenario == 23) {
+            SpectrumSnapshot spec;
+            player_get_spectrum(&spec);
+            assert(multi_stage == 5U && diagnostics.completed && diagnostics.generation == 1U);
+            assert(diagnostics.eq_preset == AUDIO_EQ_VOCAL && current_eq == AUDIO_EQ_VOCAL);
+            assert(diagnostics.output_route == AUDIO_ROUTE_BOTH &&
+                   current_route == AUDIO_ROUTE_BOTH);
+            assert(!diagnostics.muted && !current_muted && diagnostics.volume == 72U);
+            assert(eq_calls == 3U && route_calls == 2U && mute_calls == 2U);
+            assert(spectrum_all_zero(&spec));
+        } else if (control_scenario == 24) {
+            static const ScanStep expected_steps[] = {
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN,
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET,
+                SCAN_STEP_UNMOUNT, SCAN_STEP_SD_RESET, SCAN_STEP_LIBRARY_SCAN
+            };
+            assert(multi_stage == 7U && diagnostics.completed && diagnostics.generation == 1U);
+            assert(!diagnostics.usb_msc.active && usb_starts == 1U && usb_stops == 1U);
+            assert(sd_write_calls == 1U && sd_read_calls == 1U && usb_complete_ok_calls == 2U);
+            assert(scan_sequence_count == 8U &&
+                   memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
+            assert(starts == 1U && stops == 1U && played_count == 3U);
+            assert(played[0] == 1U && played[1] == 2U && played[2] == 3U);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -1049,6 +1890,12 @@ static void scenario(const char *name)
             assert(diagnostics.first_error.code == PLAYER_ERROR_STORAGE);
             assert(diagnostics.first_error.source == PLAYER_SOURCE_READ);
         }
+        if (strcmp(name, "unsupported-wav") == 0) {
+            assert(starts == 0U && stops == 0U);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_DECODER);
+            assert(diagnostics.first_error.source == PLAYER_SOURCE_DECODER);
+            assert(diagnostics.first_error.detail == -10001);
+        }
     }
     DeleteFiber(tasks[0].fiber);
     DeleteFiber(tasks[1].fiber);
@@ -1060,7 +1907,7 @@ int main(int argc, char **argv)
 {
     static const char *cases[] = {
 #ifdef PLAYER_USE_HELIX
-        "buffered-resync", "helix-seek"
+        "buffered-resync", "helix-seek", "helix-start-offset", "wav-playback"
 #else
         "normal", "short-read", "single-frame", "empty", "missing", "read-error",
         "truncated", "missed-dma", "decoder-error", "stop-error", "notify-error",
@@ -1068,7 +1915,10 @@ int main(int argc, char **argv)
         "pause-resume", "replay", "volume", "library", "scan-throttle",
         "rescan-recovery", "stop-replay", "switch-active", "stop-paused",
         "metadata-timeout-replay", "audio-before-metadata", "open-io-recovery",
-        "seek-active", "seek-paused", "seek-paused-eof", "seek-paused-resume-mid-io"
+        "seek-active", "seek-paused", "seek-paused-eof", "seek-paused-resume-mid-io",
+        "play-start-offset", "play-start-eof", "play-start-supersede",
+        "playlist-rescan-clear", "unsupported-wav", "wav-playback", "audio-controls",
+        "usb-card-reader"
 #endif
     };
     size_t index;

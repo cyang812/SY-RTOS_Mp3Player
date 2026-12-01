@@ -62,8 +62,10 @@ FRESULT f_opendir(DIR *directory, const TCHAR *path)
 
 FRESULT f_readdir(DIR *directory, FILINFO *info)
 {
-    static const TCHAR * const root[] = {L"z.MP3", L"ignore.wav", L"Album", L"same.mp3"};
-    static const TCHAR * const album[] = {L"nested", L"same.mp3", L"\x97F3\x4E50.mp3"};
+    static const TCHAR * const root[] = {
+        L"z.MP3", L"drum.WAV", L"ignore.flac", L"Album", L"same.mp3", L"skip.ogg"
+    };
+    static const TCHAR * const album[] = {L"nested", L"same.mp3", L"chime.wav", L"\x97F3\x4E50.mp3"};
     unsigned int row = (unsigned int)directory->dptr++;
     memset(info, 0, sizeof *info);
     if (fail_read && directory->obj.sclust == 1) {
@@ -83,15 +85,15 @@ FRESULT f_readdir(DIR *directory, FILINFO *info)
         }
     } else if (case_ties) {
         static const TCHAR * const ties[] = {
-            L"c.mp3", L"Track.mp3", L"a.mp3", L"track.MP3", L"b.mp3"
+            L"c.mp3", L"Track.mp3", L"a.wav", L"track.MP3", L"b.WAV"
         };
         if (row < _countof(ties)) {
             assert(wcscpy_s(info->fname, _countof(info->fname), ties[row]) == 0);
         }
-    } else if (directory->obj.sclust == 0 && row < 4) {
+    } else if (directory->obj.sclust == 0 && row < _countof(root)) {
         assert(wcscpy_s(info->fname, _countof(info->fname), root[row]) == 0);
-        info->fattrib = row == 2 ? AM_DIR : 0;
-    } else if (directory->obj.sclust == 1 && row < 3) {
+        info->fattrib = row == 3 ? AM_DIR : 0;
+    } else if (directory->obj.sclust == 1 && row < _countof(album)) {
         assert(wcscpy_s(info->fname, _countof(info->fname), album[row]) == 0);
         info->fattrib = row == 0 ? AM_DIR : 0;
     } else if (directory->obj.sclust == 2 && row == 0) {
@@ -108,15 +110,40 @@ FRESULT f_closedir(DIR *directory)
     return fail_close ? FR_DISK_ERR : FR_OK;
 }
 
+FRESULT f_open(FIL *file, const TCHAR *path, BYTE mode)
+{
+    (void)file;
+    (void)path;
+    (void)mode;
+    return FR_NO_FILE;
+}
+
+FRESULT f_read(FIL *file, void *destination, UINT requested, UINT *actual)
+{
+    (void)file;
+    (void)destination;
+    (void)requested;
+    *actual = 0;
+    return FR_OK;
+}
+
+FRESULT f_close(FIL *file)
+{
+    (void)file;
+    return FR_OK;
+}
+
 int main(void)
 {
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_READY);
-    assert(library.count == 5 && handles == 0 && noted_fs_errors == 0);
-    assert(strcmp(library.paths[0], "0:/Album/nested/a.mp3") == 0);
-    assert(strcmp(library.paths[1], "0:/Album/same.mp3") == 0);
-    assert(strcmp(library.paths[2], "0:/Album/\xE9\x9F\xB3\xE4\xB9\x90.mp3") == 0);
-    assert(strcmp(library.paths[3], "0:/same.mp3") == 0);
-    assert(strcmp(library.paths[4], "0:/z.MP3") == 0);
+    assert(library.count == 7 && handles == 0 && noted_fs_errors == 0);
+    assert(strcmp(library.paths[0], "0:/Album/chime.wav") == 0);
+    assert(strcmp(library.paths[1], "0:/Album/nested/a.mp3") == 0);
+    assert(strcmp(library.paths[2], "0:/Album/same.mp3") == 0);
+    assert(strcmp(library.paths[3], "0:/Album/\xE9\x9F\xB3\xE4\xB9\x90.mp3") == 0);
+    assert(strcmp(library.paths[4], "0:/drum.WAV") == 0);
+    assert(strcmp(library.paths[5], "0:/same.mp3") == 0);
+    assert(strcmp(library.paths[6], "0:/z.MP3") == 0);
 
     fail_read = true;
     noted_fs_errors = 0;
@@ -167,8 +194,8 @@ int main(void)
         uint32_t yields = 0;
         assert(library_scan(&library, "0:", count_yields, &yields) == LIBRARY_READY);
         assert(library.count == 5U && handles == 0 && yields == 9U);
-        assert(strcmp(library.paths[0], "0:/a.mp3") == 0);
-        assert(strcmp(library.paths[1], "0:/b.mp3") == 0);
+        assert(strcmp(library.paths[0], "0:/a.wav") == 0);
+        assert(strcmp(library.paths[1], "0:/b.WAV") == 0);
         assert(strcmp(library.paths[2], "0:/c.mp3") == 0);
         assert(strcmp(library.paths[3], "0:/Track.mp3") == 0);
         assert(strcmp(library.paths[4], "0:/track.MP3") == 0);

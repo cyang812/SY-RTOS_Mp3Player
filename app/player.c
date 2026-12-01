@@ -9,6 +9,7 @@
 #include "stream_buffer.h"
 #include "track_reader.h"
 #include "text_encoding.h"
+#include "wav_stream.h"
 
 #define EVENT_DATA  1U
 #define EVENT_SPACE 2U
@@ -18,7 +19,11 @@
 #define EVENT_START 32U
 #define EVENT_SCAN 64U
 #define EVENT_SEEK 128U
+#define EVENT_USB 256U
 #define REFILL_GUARD (PLAYER_PCM_FRAMES / 4U + 32U)
+#define WAV_BLOCK_BYTES (PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS * sizeof(int16_t))
+#define DECODER_INPUT_CAPACITY \
+    (WAV_BLOCK_BYTES > PLAYER_INPUT_CAPACITY ? WAV_BLOCK_BYTES : PLAYER_INPUT_CAPACITY)
 
 typedef enum { PCM_READY, PCM_END, PCM_FAILED, PCM_CANCELLED } PcmResult;
 
@@ -36,18 +41,29 @@ static OsEventFlags events;
 static StreamBuffer ring;
 static uint8_t encoded[PLAYER_RING_CAPACITY];
 static uint8_t read_buffer[PLAYER_STORAGE_CHUNK];
-static uint8_t input[PLAYER_INPUT_CAPACITY];
+static uint8_t input[DECODER_INPUT_CAPACITY];
 static int16_t prime[2][PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
-static int16_t staging[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
 static char track_path[PLAYER_PATH_CAPACITY];
 static char requested_path[PLAYER_PATH_CAPACITY];
 static PlayerCommand requested_command;
 static uint32_t requested_value;
 static bool command_pending;
+static bool volume_pending;
+static uint32_t requested_volume;
+static bool eq_pending;
+static AudioEqPreset requested_eq;
+static bool route_pending;
+static AudioOutputRoute requested_route;
+static bool mute_pending;
+static bool requested_mute;
 static bool reader_active;
 static PlayerState resume_state;
 static bool scan_pending;
+static bool usb_active;
+static bool usb_start_pending;
+static bool usb_stop_pending;
 static PlayerLibrary library_snapshot;
+static PlaylistCatalog playlist_catalog;
 static bool metadata_ready;
 static unsigned int metadata_slot;
 #ifdef __ICCARM__
@@ -62,6 +78,11 @@ __no_init
 static TrackMetadata track_metadata[2];
 static size_t input_used;
 static uint32_t stream_rate;
+static TrackStreamInfo probed_stream_info;
+static TrackCodec active_codec;
+static WavStream wav_decoder;
+static SpectrumSnapshot spectrum_state;
+static uint32_t initial_seek_ms;
 static bool initialized;
 static bool reader_eof;
 static bool reader_error;
@@ -132,6 +153,120 @@ static OsResult await_events(uint32_t mask, uint32_t timeout)
     return value;
 }
 
+static bool valid_output_rate(uint32_t rate)
+{
+    return rate == 32000U || rate == 44100U || rate == 48000U;
+}
+
+static bool has_audio_controls_locked(void)
+{
+    return volume_pending || eq_pending || route_pending || mute_pending;
+}
+
+static bool usb_session_busy_locked(void)
+{
+    return usb_active || usb_start_pending || usb_stop_pending;
+}
+
+static void refresh_command_pending_locked(void)
+{
+    diagnostics.command_pending = command_pending || has_audio_controls_locked();
+}
+
+static bool service_audio_controls(void)
+{
+    for (;;) {
+        bool do_vol = false;
+        uint32_t vol_val = 0U;
+        bool do_eq = false;
+        AudioEqPreset eq_val = AUDIO_EQ_FLAT;
+        bool do_route = false;
+        AudioOutputRoute route_val = AUDIO_ROUTE_HEADPHONE;
+        bool do_mute = false;
+        bool mute_val = false;
+        AudioOutResult result = AUDIO_OUT_OK;
+
+        lock_shared();
+        if (volume_pending) {
+            do_vol = true;
+            vol_val = requested_volume;
+            volume_pending = false;
+        } else if (eq_pending) {
+            do_eq = true;
+            eq_val = requested_eq;
+            eq_pending = false;
+        } else if (route_pending) {
+            do_route = true;
+            route_val = requested_route;
+            route_pending = false;
+        } else if (mute_pending) {
+            do_mute = true;
+            mute_val = requested_mute;
+            mute_pending = false;
+        }
+        refresh_command_pending_locked();
+        unlock_shared();
+
+        if (!do_vol && !do_eq && !do_route && !do_mute) {
+            return true;
+        }
+        if (do_vol) {
+            result = audio_out_volume(vol_val);
+            if (result == AUDIO_OUT_OK) {
+                lock_shared();
+                diagnostics.volume = vol_val;
+                unlock_shared();
+            }
+        } else if (do_eq) {
+            result = audio_out_set_eq(eq_val);
+            if (result == AUDIO_OUT_OK) {
+                lock_shared();
+                diagnostics.eq_preset = eq_val;
+                unlock_shared();
+            }
+        } else if (do_route) {
+            result = audio_out_set_route(route_val);
+            if (result == AUDIO_OUT_OK) {
+                lock_shared();
+                diagnostics.output_route = route_val;
+                unlock_shared();
+            }
+        } else {
+            result = audio_out_set_mute(mute_val);
+            if (result == AUDIO_OUT_OK) {
+                lock_shared();
+                diagnostics.muted = mute_val;
+                if (mute_val) {
+                    spectrum_reset(&spectrum_state);
+                }
+                unlock_shared();
+            }
+        }
+        if (result != AUDIO_OUT_OK) {
+            record_error(PLAYER_ERROR_AUDIO, PLAYER_SOURCE_AUDIO_START, (int32_t)result);
+            return false;
+        }
+    }
+}
+
+static void publish_spectrum_block(const int16_t *pcm, SpectrumSnapshot *local_spec)
+{
+    bool muted;
+    lock_shared();
+    muted = diagnostics.muted;
+    unlock_shared();
+    if (muted) {
+        return;
+    }
+    spectrum_analyze_block(pcm, PLAYER_PCM_FRAMES, stream_rate, local_spec);
+    lock_shared();
+    if (!diagnostics.muted && diagnostics.state != PLAYER_PAUSED && !stop_requested) {
+        local_spec->sequence = spectrum_state.sequence + 1U;
+        spectrum_state = *local_spec;
+    }
+    unlock_shared();
+}
+
 static void refresh_audio_statistics(void)
 {
     AudioOutDiagnostics value;
@@ -170,6 +305,7 @@ static void finish_player(void)
     refresh_audio_statistics();
     lock_shared();
     diagnostics.seeking = false;
+    spectrum_reset(&spectrum_state);
     failed = diagnostics.first_error.code != PLAYER_ERROR_NONE;
     diagnostics.state = failed ? PLAYER_ERROR : PLAYER_STOPPED;
     unlock_shared();
@@ -186,6 +322,20 @@ bool player_init(const char *path)
     diagnostics.state = PLAYER_STARTING;
     diagnostics.min_ring_bytes = PLAYER_RING_CAPACITY;
     diagnostics.volume = 40U;
+    diagnostics.eq_preset = AUDIO_EQ_FLAT;
+    diagnostics.output_route = AUDIO_ROUTE_HEADPHONE;
+    diagnostics.muted = false;
+    volume_pending = false;
+    eq_pending = false;
+    route_pending = false;
+    mute_pending = false;
+    usb_active = false;
+    usb_start_pending = false;
+    usb_stop_pending = false;
+    memset(&probed_stream_info, 0, sizeof probed_stream_info);
+    active_codec = TRACK_CODEC_MP3;
+    wav_stream_reset(&wav_decoder);
+    spectrum_reset(&spectrum_state);
     if (path != NULL) {
         while (length < sizeof track_path && path[length] != '\0') {
             length++;
@@ -199,11 +349,14 @@ bool player_init(const char *path)
     if (path != NULL) {
         memcpy(requested_path, path, length + 1U);
         requested_command = PLAYER_COMMAND_PLAY;
+        requested_value = 0U;
         command_pending = true;
         diagnostics.command_pending = true;
     } else {
+        requested_value = 0U;
         diagnostics.state = PLAYER_STOPPED;
     }
+    initial_seek_ms = 0U;
     stream_buffer_init(&ring, encoded, sizeof encoded);
     value = os_mutex_init(&shared, OS_MUTEX_NORMAL);
     if (value == OS_SUCCESS) {
@@ -222,8 +375,10 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
 {
     size_t length = 0;
     PlayerControlResult result = PLAYER_CONTROL_OK;
+    bool is_audio_ctrl;
     bool supersedes;
-    if (!initialized || (unsigned int)command > PLAYER_COMMAND_SEEK) {
+    uint32_t signal_mask = 0U;
+    if (!initialized || (unsigned int)command > (unsigned int)PLAYER_COMMAND_USB_MSC) {
         return PLAYER_CONTROL_INVALID;
     }
     if (command == PLAYER_COMMAND_PLAY) {
@@ -238,11 +393,61 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         }
     } else if (command == PLAYER_COMMAND_VOLUME && value > 100U) {
         return PLAYER_CONTROL_INVALID;
+    } else if (command == PLAYER_COMMAND_EQ && value > (uint32_t)AUDIO_EQ_ROCK) {
+        return PLAYER_CONTROL_INVALID;
+    } else if (command == PLAYER_COMMAND_ROUTE && value > (uint32_t)AUDIO_ROUTE_BOTH) {
+        return PLAYER_CONTROL_INVALID;
+    } else if (command == PLAYER_COMMAND_MUTE && value > 1U) {
+        return PLAYER_CONTROL_INVALID;
+    } else if (command == PLAYER_COMMAND_USB_MSC && value > 1U) {
+        return PLAYER_CONTROL_INVALID;
     }
+    is_audio_ctrl = (command == PLAYER_COMMAND_VOLUME ||
+                     command == PLAYER_COMMAND_EQ ||
+                     command == PLAYER_COMMAND_ROUTE ||
+                     command == PLAYER_COMMAND_MUTE);
     lock_shared();
     supersedes = (requested_command == PLAYER_COMMAND_PLAY && command == PLAYER_COMMAND_PLAY) ||
                  (requested_command == PLAYER_COMMAND_SEEK && command == PLAYER_COMMAND_SEEK);
-    if ((command == PLAYER_COMMAND_PAUSE &&
+    if (command == PLAYER_COMMAND_USB_MSC) {
+        if (value == 0U) {
+            if (usb_active || usb_start_pending) {
+                usb_stop_pending = true;
+                signal_mask = EVENT_USB;
+            }
+        } else if (diagnostics.state != PLAYER_STOPPED &&
+                   diagnostics.state != PLAYER_ERROR) {
+            result = PLAYER_CONTROL_INVALID;
+        } else if (library_snapshot.status == LIBRARY_SCANNING || scan_pending ||
+                   reader_active || command_pending || usb_stop_pending) {
+            result = PLAYER_CONTROL_BUSY;
+        } else if (!usb_active) {
+            UsbMscStatus initial_usb = {0};
+            initial_usb.active = true;
+            usb_start_pending = true;
+            usb_active = true;
+            diagnostics.usb_msc = initial_usb;
+            signal_mask = EVENT_USB;
+        }
+    } else if (library_snapshot.status == LIBRARY_SCANNING || scan_pending) {
+        result = PLAYER_CONTROL_BUSY;
+    } else if (is_audio_ctrl) {
+        if (command == PLAYER_COMMAND_VOLUME) {
+            requested_volume = value;
+            volume_pending = true;
+        } else if (command == PLAYER_COMMAND_EQ) {
+            requested_eq = (AudioEqPreset)value;
+            eq_pending = true;
+        } else if (command == PLAYER_COMMAND_ROUTE) {
+            requested_route = (AudioOutputRoute)value;
+            route_pending = true;
+        } else {
+            requested_mute = (value != 0U);
+            mute_pending = true;
+        }
+        refresh_command_pending_locked();
+        signal_mask = EVENT_CONTROL | EVENT_DATA | EVENT_SPACE;
+    } else if ((command == PLAYER_COMMAND_PAUSE &&
          diagnostics.state != PLAYER_PLAYING && diagnostics.state != PLAYER_DRAINING) ||
         (command == PLAYER_COMMAND_RESUME && diagnostics.state != PLAYER_PAUSED) ||
         (command == PLAYER_COMMAND_SEEK &&
@@ -251,8 +456,7 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
            diagnostics.state != PLAYER_DRAINING) ||
           !diagnostics.seekable))) {
         result = PLAYER_CONTROL_INVALID;
-    } else if ((command_pending && !supersedes) ||
-               library_snapshot.status == LIBRARY_SCANNING) {
+    } else if (usb_session_busy_locked() || (command_pending && !supersedes)) {
         result = PLAYER_CONTROL_BUSY;
     } else {
         requested_command = command;
@@ -261,7 +465,7 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
             memcpy(requested_path, path, length + 1U);
         }
         command_pending = true;
-        diagnostics.command_pending = true;
+        refresh_command_pending_locked();
         if ((command == PLAYER_COMMAND_PLAY || command == PLAYER_COMMAND_STOP) &&
             reader_active) {
             stop_requested = true;
@@ -269,10 +473,11 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         if (command == PLAYER_COMMAND_STOP && diagnostics.state != PLAYER_STOPPED) {
             stop_requested = true;
         }
+        signal_mask = EVENT_CONTROL | EVENT_DATA | EVENT_SPACE;
     }
     unlock_shared();
-    if (result == PLAYER_CONTROL_OK) {
-        require_os(os_event_set(&events, EVENT_CONTROL | EVENT_DATA | EVENT_SPACE));
+    if (result == PLAYER_CONTROL_OK && signal_mask != 0U) {
+        require_os(os_event_set(&events, signal_mask));
     }
     return result;
 }
@@ -284,7 +489,8 @@ PlayerControlResult player_scan_library(void)
         return PLAYER_CONTROL_INVALID;
     }
     lock_shared();
-    if (command_pending || reader_active || scan_pending ||
+    if (command_pending || has_audio_controls_locked() || reader_active || scan_pending ||
+        library_snapshot.status == LIBRARY_SCANNING || usb_session_busy_locked() ||
         (diagnostics.state != PLAYER_STOPPED && diagnostics.state != PLAYER_ERROR)) {
         result = PLAYER_CONTROL_BUSY;
     } else {
@@ -309,6 +515,12 @@ void player_get_library(PlayerLibrary *snapshot)
     unlock_shared();
 }
 
+static bool library_ready_locked(void)
+{
+    return library_snapshot.status == LIBRARY_READY ||
+           library_snapshot.status == LIBRARY_LIMIT;
+}
+
 bool player_library_path(uint32_t index, char *path, size_t capacity)
 {
     bool available = false;
@@ -323,6 +535,109 @@ bool player_library_path(uint32_t index, char *path, size_t capacity)
     }
     unlock_shared();
     return available;
+}
+
+int32_t player_find_track_by_hash(uint64_t path_hash)
+{
+    int32_t result = -1;
+    if (!initialized || path_hash == 0ULL) {
+        return -1;
+    }
+    lock_shared();
+    if (library_ready_locked()) {
+        result = playlist_find_track_by_hash(&library_index, path_hash);
+    }
+    unlock_shared();
+    return result;
+}
+
+void player_list_folder(const char *folder,
+                        uint32_t *total_subfolders, uint32_t subfolder_offset,
+                        PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                        uint16_t *direct_tracks, uint32_t *direct_track_count,
+                        uint32_t direct_track_capacity)
+{
+    if (total_subfolders != NULL) {
+        *total_subfolders = 0U;
+    }
+    if (direct_track_count != NULL) {
+        *direct_track_count = 0U;
+    }
+    if (!initialized || folder == NULL) {
+        return;
+    }
+    lock_shared();
+    if (library_ready_locked()) {
+        playlist_list_folder(&library_index, folder,
+                             total_subfolders, subfolder_offset,
+                             subfolders, subfolder_capacity,
+                             direct_tracks, direct_track_count,
+                             direct_track_capacity);
+    }
+    unlock_shared();
+}
+
+uint32_t player_playlist_count(void)
+{
+    uint32_t count = 0U;
+    if (!initialized) {
+        return 0U;
+    }
+    lock_shared();
+    if (library_ready_locked()) {
+        count = playlist_catalog.count;
+    }
+    unlock_shared();
+    return count;
+}
+
+bool player_playlist_info(uint32_t index, PlaylistInfo *info)
+{
+    bool available = false;
+    if (info != NULL) {
+        memset(info, 0, sizeof *info);
+    }
+    if (!initialized || info == NULL) {
+        return false;
+    }
+    lock_shared();
+    if (library_ready_locked() &&
+        index < playlist_catalog.count &&
+        index < PLAYLIST_MAX_COUNT) {
+        *info = playlist_catalog.items[index];
+        available = true;
+    }
+    unlock_shared();
+    return available;
+}
+
+uint32_t player_playlist_tracks(uint32_t index, uint16_t *tracks, uint32_t capacity)
+{
+    uint32_t copied = 0U;
+    if (!initialized || tracks == NULL || capacity == 0U) {
+        return 0U;
+    }
+    lock_shared();
+    if (library_ready_locked() &&
+        index < playlist_catalog.count &&
+        index < PLAYLIST_MAX_COUNT) {
+        const PlaylistInfo *item = &playlist_catalog.items[index];
+        uint32_t entry_limit = playlist_catalog.entry_count <= PLAYLIST_MAX_ENTRIES ?
+                               playlist_catalog.entry_count : PLAYLIST_MAX_ENTRIES;
+        if (item->start < entry_limit) {
+            uint32_t avail = item->count;
+            if (avail > entry_limit - item->start) {
+                avail = entry_limit - item->start;
+            }
+            copied = avail < capacity ? avail : capacity;
+            if (copied > 0U) {
+                memcpy(tracks, &playlist_catalog.entries[item->start],
+                       copied * sizeof tracks[0]);
+            }
+        }
+    }
+    unlock_shared();
+    return copied;
 }
 
 const TrackMetadata *player_get_metadata(void)
@@ -382,18 +697,33 @@ static bool load_current_metadata(void)
     return !stop;
 }
 
-static void publish_stream_info(bool *published)
+static bool publish_stream_info(bool *published)
 {
     TrackStreamInfo info;
     if (*published) {
-        return;
+        return true;
     }
     track_get_stream_info(&info);
+    *published = true;
+    if (info.codec == TRACK_CODEC_UNSUPPORTED) {
+        lock_shared();
+        reader_error = true;
+        diagnostics.decoder_errors++;
+        record_locked(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10001);
+        unlock_shared();
+        require_os(os_event_set(&events, EVENT_DATA));
+        return false;
+    }
     lock_shared();
+    probed_stream_info = info;
+    diagnostics.codec = info.codec;
+    if (info.source_sample_rate != 0U) {
+        diagnostics.source_sample_rate = info.source_sample_rate;
+    }
     diagnostics.duration_ms = info.duration_ms;
     diagnostics.seekable = info.seekable;
     unlock_shared();
-    *published = true;
+    return true;
 }
 
 static bool service_pending_seek(void)
@@ -500,7 +830,9 @@ static void read_track(void)
         }
         value = track_read(read_buffer, space, &count);
         if (value == TRACK_EOF) {
-            publish_stream_info(&stream_info_published);
+            if (!publish_stream_info(&stream_info_published)) {
+                break;
+            }
             if (!metadata_loaded && !reader_error) {
                 metadata_loaded = true;
                 if (!load_current_metadata()) {
@@ -550,7 +882,9 @@ static void read_track(void)
             reader_failed(PLAYER_SOURCE_READ, UINT32_MAX);
             break;
         }
-        publish_stream_info(&stream_info_published);
+        if (!publish_stream_info(&stream_info_published)) {
+            break;
+        }
         lock_shared();
         stop = stop_requested;
         retry_seek = seek_pending;
@@ -580,26 +914,152 @@ static void read_track(void)
     require_os(os_event_set(&events, EVENT_DATA));
 }
 
+static void usb_notification(void *context)
+{
+    OsEventFlags *target = context;
+    OsResult value = os_event_set_from_isr(target, EVENT_USB);
+    if (value != OS_SUCCESS) {
+        isr_error = (uint32_t)value;
+    }
+}
+
+static void execute_library_scan(void)
+{
+    uint32_t scan_steps = 0;
+    memset(&playlist_catalog, 0, sizeof playlist_catalog);
+    (void)track_unmount();
+    sd_diskio_reset();
+    (void)library_scan(&library_index, "0:", scan_progress, &scan_steps);
+    if (library_index.status == LIBRARY_READY ||
+        library_index.status == LIBRARY_LIMIT) {
+        playlist_scan(&playlist_catalog, &library_index, "0:",
+                      scan_progress, &scan_steps);
+    }
+    lock_shared();
+    library_snapshot.status = library_index.status;
+    library_snapshot.count = library_index.count;
+    library_snapshot.error = library_index.error;
+    unlock_shared();
+}
+
+static void service_usb_msc(void)
+{
+    UsbMscStatus cleared_usb = {0};
+    uint32_t blocks = 0U;
+    uint16_t sector_bytes = 0U;
+    bool stop_now;
+    bool media_ok;
+
+    lock_shared();
+    stop_now = usb_stop_pending;
+    unlock_shared();
+
+    if (!stop_now) {
+        (void)track_unmount();
+        sd_diskio_reset();
+        media_ok = sd_diskio_media_info(&blocks, &sector_bytes) &&
+                   sector_bytes == USB_MSC_SECTOR_BYTES &&
+                   blocks > 0U;
+        if (!usb_msc_device_start(media_ok ? blocks : 0U, media_ok,
+                                  usb_notification, &events)) {
+            lock_shared();
+            usb_active = false;
+            usb_stop_pending = false;
+            diagnostics.usb_msc = cleared_usb;
+            diagnostics.storage_errors++;
+            record_locked(PLAYER_ERROR_STORAGE, PLAYER_SOURCE_OPEN, -1);
+            diagnostics.state = PLAYER_ERROR;
+            unlock_shared();
+            board_led_set(true);
+            return;
+        }
+        {
+            UsbMscStatus st;
+            usb_msc_device_get_status(&st);
+            st.active = true;
+            lock_shared();
+            if (usb_active) {
+                diagnostics.usb_msc = st;
+            }
+            unlock_shared();
+        }
+        for (;;) {
+            UsbBotDiskOp op = USB_BOT_DISK_NONE;
+            uint32_t lba = 0U;
+            uint32_t sectors = 0U;
+            uint8_t *buf = NULL;
+            while (usb_msc_device_pending_io(&op, &lba, &sectors, &buf)) {
+                bool ok = false;
+                if (buf != NULL && sectors > 0U) {
+                    if (op == USB_BOT_DISK_READ) {
+                        ok = sd_diskio_read_blocks(lba, sectors, buf);
+                    } else if (op == USB_BOT_DISK_WRITE) {
+                        ok = sd_diskio_write_blocks(lba, sectors, buf);
+                    }
+                }
+                usb_msc_device_complete_io(ok);
+            }
+            {
+                UsbMscStatus st;
+                usb_msc_device_get_status(&st);
+                st.active = true;
+                lock_shared();
+                stop_now = usb_stop_pending;
+                if (usb_active && !stop_now) {
+                    diagnostics.usb_msc = st;
+                }
+                unlock_shared();
+            }
+            if (stop_now) {
+                break;
+            }
+            (void)await_events(EVENT_USB, 100U);
+        }
+        usb_msc_device_stop();
+    }
+
+    lock_shared();
+    usb_active = false;
+    usb_stop_pending = false;
+    diagnostics.usb_msc = cleared_usb;
+    scan_pending = false;
+    library_snapshot.status = LIBRARY_SCANNING;
+    library_snapshot.count = 0;
+    library_snapshot.error = 0;
+    library_snapshot.generation++;
+    unlock_shared();
+
+    execute_library_scan();
+}
+
 void player_reader_task(void *argument)
 {
     (void)argument;
     for (;;) {
+        bool usb;
         bool scan;
-        require_os(await_events(EVENT_START | EVENT_SCAN, OS_WAIT_FOREVER));
+        bool active;
+        require_os(await_events(EVENT_START | EVENT_SCAN | EVENT_USB, OS_WAIT_FOREVER));
         lock_shared();
-        scan = scan_pending;
-        scan_pending = false;
-        unlock_shared();
+        usb = usb_start_pending;
+        if (usb) {
+            usb_start_pending = false;
+        }
+        scan = !usb && scan_pending;
         if (scan) {
-            uint32_t scan_steps = 0;
-            (void)track_unmount();
-            sd_diskio_reset();
-            (void)library_scan(&library_index, "0:", scan_progress, &scan_steps);
-            lock_shared();
-            library_snapshot.status = library_index.status;
-            library_snapshot.count = library_index.count;
-            library_snapshot.error = library_index.error;
-            unlock_shared();
+            scan_pending = false;
+        }
+        active = !usb && !scan && reader_active;
+        unlock_shared();
+        if (usb) {
+            service_usb_msc();
+            continue;
+        }
+        if (scan) {
+            execute_library_scan();
+            continue;
+        }
+        if (!active) {
             continue;
         }
         read_track();
@@ -629,6 +1089,8 @@ static bool progress_valid(const AudioDmaSnapshot *value, uint32_t expected)
 
 static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
 {
+    size_t input_limit = (active_codec == TRACK_CODEC_WAV) ?
+                         WAV_BLOCK_BYTES : PLAYER_INPUT_CAPACITY;
     for (;;) {
         size_t taken;
         size_t remaining;
@@ -638,8 +1100,6 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
         bool error;
         bool retry;
         bool stop;
-        Mp3Result value;
-        Mp3PcmInfo info;
         if (active) {
             AudioDmaSnapshot progress = audio_out_progress();
             if (!progress_valid(&progress, expected)) {
@@ -649,7 +1109,7 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
         lock_shared();
         stop = stop_requested;
         error = reader_error;
-        taken = stream_buffer_read(&ring, input + input_used, sizeof input - input_used);
+        taken = stream_buffer_read(&ring, input + input_used, input_limit - input_used);
         eof = reader_eof && stream_buffer_used(&ring) == 0;
         if (active && !reader_eof && stream_buffer_used(&ring) < diagnostics.min_ring_bytes) {
             diagnostics.min_ring_bytes = (uint32_t)stream_buffer_used(&ring);
@@ -665,80 +1125,136 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
         if (taken != 0) {
             require_os(os_event_set(&events, EVENT_SPACE));
         }
-        if (input_used == 0 && eof) {
-            return PCM_END;
-        }
-        cursor = input;
-        remaining = input_used;
-        value = mp3_decode(&cursor, &remaining, pcm,
-                            PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
-        if (seek_epoch != 0U && !synced_since_seek &&
-            (value == MP3_UNSUPPORTED || value == MP3_CORRUPT) &&
-            input_used > 0U && seek_resync_bytes < 4096U) {
-            size_t step = 1U;
-            if (value == MP3_UNSUPPORTED && (size_t)(cursor - input) < input_used) {
-                step = (size_t)(cursor - input) + 1U;
-            } else {
-                while (step < input_used && input[step - 1U] != 0xFFU) {
-                    step++;
-                }
+        if (active_codec == TRACK_CODEC_WAV) {
+            const uint8_t *wav_cursor;
+            WavPcmInfo wav_info;
+            WavStreamResult wav_value;
+            if (input_used == 0U && eof) {
+                return PCM_END;
             }
-            if (seek_resync_bytes + step <= 4096U) {
-                memmove(input, input + step, input_used - step);
-                input_used -= step;
-                seek_resync_bytes += (uint32_t)step;
-                if (value == MP3_CORRUPT && mp3_reset() != MP3_OK) {
-                    record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+            wav_cursor = input;
+            remaining = input_used;
+            wav_value = wav_stream_decode(&wav_decoder, &wav_cursor, &remaining, eof,
+                                          pcm, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS,
+                                          &wav_info);
+            consumed = input_used - remaining;
+            if (consumed != 0U) {
+                memmove(input, wav_cursor, remaining);
+            }
+            input_used = remaining;
+            if (wav_value == WAV_STREAM_FRAME_READY) {
+                if (wav_info.frames != PLAYER_PCM_FRAMES ||
+                    (wav_info.input_channels != 1U && wav_info.input_channels != 2U) ||
+                    wav_info.bitrate == 0U ||
+                    !valid_output_rate(wav_info.sample_rate) ||
+                    (stream_rate != 0U && stream_rate != wav_info.sample_rate)) {
+                    record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
                     return PCM_FAILED;
                 }
-                continue;
+                stream_rate = wav_info.sample_rate;
+                synced_since_seek = true;
+                lock_shared();
+                diagnostics.codec = TRACK_CODEC_WAV;
+                diagnostics.sample_rate = stream_rate;
+                diagnostics.source_sample_rate = wav_info.source_sample_rate != 0U ?
+                                                 wav_info.source_sample_rate : stream_rate;
+                diagnostics.input_channels = wav_info.input_channels;
+                if (diagnostics.min_bitrate == 0U || wav_info.bitrate < diagnostics.min_bitrate) {
+                    diagnostics.min_bitrate = wav_info.bitrate;
+                }
+                if (wav_info.bitrate > diagnostics.max_bitrate) {
+                    diagnostics.max_bitrate = wav_info.bitrate;
+                }
+                diagnostics.decoded_frames++;
+                unlock_shared();
+                return PCM_READY;
             }
-        }
-        consumed = input_used - remaining;
-        if (consumed != 0) {
-            memmove(input, cursor, remaining);
-        }
-        input_used = remaining;
-        if (value == MP3_FRAME_READY) {
-            if (info.frames != PLAYER_PCM_FRAMES ||
-                (info.input_channels != 1 && info.input_channels != 2) ||
-                info.bitrate == 0 ||
-                (info.sample_rate != 44100U && info.sample_rate != 48000U) ||
-                (stream_rate != 0 && stream_rate != info.sample_rate)) {
+            if (wav_value == WAV_STREAM_END) {
+                input_used = 0U;
+                return PCM_END;
+            }
+            if (wav_value != WAV_STREAM_NEED_INPUT) {
                 record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
                 return PCM_FAILED;
             }
-            stream_rate = info.sample_rate;
-            synced_since_seek = true;
-            lock_shared();
-            diagnostics.sample_rate = stream_rate;
-            diagnostics.input_channels = info.input_channels;
-            if (diagnostics.min_bitrate == 0 || info.bitrate < diagnostics.min_bitrate) {
-                diagnostics.min_bitrate = info.bitrate;
+        } else {
+            Mp3Result value;
+            Mp3PcmInfo info;
+            cursor = input;
+            remaining = input_used;
+            value = mp3_decode(&cursor, &remaining, pcm,
+                                PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+            if (seek_epoch != 0U && !synced_since_seek &&
+                (value == MP3_UNSUPPORTED || value == MP3_CORRUPT) &&
+                input_used > 0U && seek_resync_bytes < 4096U) {
+                size_t step = 1U;
+                if (value == MP3_UNSUPPORTED && (size_t)(cursor - input) < input_used) {
+                    step = (size_t)(cursor - input) + 1U;
+                } else {
+                    while (step < input_used && input[step - 1U] != 0xFFU) {
+                        step++;
+                    }
+                }
+                if (seek_resync_bytes + step <= 4096U) {
+                    memmove(input, input + step, input_used - step);
+                    input_used -= step;
+                    seek_resync_bytes += (uint32_t)step;
+                    if (value == MP3_CORRUPT && mp3_reset() != MP3_OK) {
+                        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+                        return PCM_FAILED;
+                    }
+                    continue;
+                }
             }
-            if (info.bitrate > diagnostics.max_bitrate) {
-                diagnostics.max_bitrate = info.bitrate;
+            consumed = input_used - remaining;
+            if (consumed != 0U) {
+                memmove(input, cursor, remaining);
             }
-            diagnostics.decoded_frames++;
-            unlock_shared();
-            return PCM_READY;
-        }
-        if (value == MP3_FRAME_SKIPPED && consumed != 0) {
-            continue;
-        }
-        if (value != MP3_NEED_INPUT) {
-            record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
-            return PCM_FAILED;
-        }
-        if (eof) {
-            if (input_used == 0 || (seek_epoch != 0U && !synced_since_seek)) {
-                input_used = 0;
-                return PCM_END;
+            input_used = remaining;
+            if (value == MP3_FRAME_READY) {
+                if (info.frames != PLAYER_PCM_FRAMES ||
+                    (info.input_channels != 1 && info.input_channels != 2) ||
+                    info.bitrate == 0 ||
+                    !valid_output_rate(info.sample_rate) ||
+                    (stream_rate != 0 && stream_rate != info.sample_rate)) {
+                    record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
+                    return PCM_FAILED;
+                }
+                stream_rate = info.sample_rate;
+                synced_since_seek = true;
+                lock_shared();
+                diagnostics.codec = TRACK_CODEC_MP3;
+                diagnostics.sample_rate = stream_rate;
+                diagnostics.source_sample_rate = info.source_sample_rate != 0U ?
+                                                 info.source_sample_rate : stream_rate;
+                diagnostics.input_channels = info.input_channels;
+                if (diagnostics.min_bitrate == 0 || info.bitrate < diagnostics.min_bitrate) {
+                    diagnostics.min_bitrate = info.bitrate;
+                }
+                if (info.bitrate > diagnostics.max_bitrate) {
+                    diagnostics.max_bitrate = info.bitrate;
+                }
+                diagnostics.decoded_frames++;
+                unlock_shared();
+                return PCM_READY;
             }
-            record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER, mp3_last_error());
-            return PCM_FAILED;
+            if (value == MP3_FRAME_SKIPPED && consumed != 0U) {
+                continue;
+            }
+            if (value != MP3_NEED_INPUT) {
+                record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+                return PCM_FAILED;
+            }
+            if (eof) {
+                if (input_used == 0 || (seek_epoch != 0U && !synced_since_seek)) {
+                    input_used = 0;
+                    return PCM_END;
+                }
+                record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER, mp3_last_error());
+                return PCM_FAILED;
+            }
         }
-        if (input_used == sizeof input) {
+        if (input_used == input_limit) {
             record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
             return PCM_FAILED;
         }
@@ -779,7 +1295,8 @@ static void audio_notification(void *context)
     }
 }
 
-static bool perform_seek(PlaybackRuntime *rt, uint32_t initial_target_ms, PlayerState state)
+static bool perform_seek(PlaybackRuntime *rt, uint32_t initial_target_ms,
+                         PlayerState state, SpectrumSnapshot *local_spec)
 {
     bool was_paused = (state == PLAYER_PAUSED);
     uint32_t target_ms = initial_target_ms;
@@ -813,7 +1330,9 @@ static bool perform_seek(PlaybackRuntime *rt, uint32_t initial_target_ms, Player
         input_used = 0;
         synced_since_seek = false;
         seek_resync_bytes = 0;
-        if (mp3_reset() != MP3_OK) {
+        if (active_codec == TRACK_CODEC_WAV) {
+            wav_stream_reset(&wav_decoder);
+        } else if (mp3_reset() != MP3_OK) {
             record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
             return false;
         }
@@ -835,7 +1354,7 @@ static bool perform_seek(PlaybackRuntime *rt, uint32_t initial_target_ms, Player
                 command_pending && requested_command == PLAYER_COMMAND_SEEK) {
                 target_ms = requested_value;
                 command_pending = false;
-                diagnostics.command_pending = false;
+                refresh_command_pending_locked();
                 superseded = true;
             }
             epoch_ready = !seek_pending && (reader_epoch == expected_epoch);
@@ -921,40 +1440,80 @@ static bool perform_seek(PlaybackRuntime *rt, uint32_t initial_target_ms, Player
     diagnostics.dma_sequence = rt->handled;
     diagnostics.consumed_frames = ((uint64_t)landed_ms * (uint64_t)stream_rate) / 1000ULL;
     diagnostics.state = was_paused ? PLAYER_PAUSED : post_state;
+    if (was_paused || !rt->valid[0]) {
+        spectrum_reset(&spectrum_state);
+    }
     unlock_shared();
+    if (!was_paused && rt->valid[0]) {
+        publish_spectrum_block(prime[0], local_spec);
+    }
     return true;
 }
 
-static bool active_control(PlaybackRuntime *rt)
+static bool active_control(PlaybackRuntime *rt, SpectrumSnapshot *local_spec)
 {
     PlayerCommand command = PLAYER_COMMAND_PLAY;
     uint32_t value = 0;
-    bool pending;
+    bool pending_transport;
+    bool pending_audio;
+    bool was_muted;
+    bool now_muted;
     bool stop;
     PlayerState state;
-    AudioOutResult result;
+    AudioOutResult result = AUDIO_OUT_OK;
     lock_shared();
     stop = stop_requested;
     state = diagnostics.state;
-    pending = command_pending;
-    if (pending) {
+    was_muted = diagnostics.muted;
+    pending_transport = command_pending;
+    pending_audio = has_audio_controls_locked();
+    if (pending_transport) {
         command = requested_command;
         value = requested_value;
     }
     unlock_shared();
-    if (stop || (pending && (command == PLAYER_COMMAND_PLAY || command == PLAYER_COMMAND_STOP))) {
+    if (stop || (pending_transport &&
+                 (command == PLAYER_COMMAND_PLAY || command == PLAYER_COMMAND_STOP))) {
         return false;
     }
-    if (!pending || (state != PLAYER_PAUSED && audio_out_progress().sequence != rt->handled)) {
+    if ((!pending_transport && !pending_audio) ||
+        (state != PLAYER_PAUSED && audio_out_progress().sequence != rt->handled)) {
+        return true;
+    }
+    if (pending_audio) {
+        if (!service_audio_controls()) {
+            return false;
+        }
+        lock_shared();
+        now_muted = diagnostics.muted;
+        unlock_shared();
+        if (was_muted && !now_muted && state != PLAYER_PAUSED) {
+            uint8_t active_half = (uint8_t)(audio_out_progress().sequence & 1U);
+            if (rt->valid[active_half]) {
+                publish_spectrum_block(prime[active_half], local_spec);
+            }
+        }
+    }
+    if (!pending_transport) {
         return true;
     }
     lock_shared();
+    if (!command_pending) {
+        unlock_shared();
+        return true;
+    }
+    command = requested_command;
+    value = requested_value;
+    if (command == PLAYER_COMMAND_PLAY || command == PLAYER_COMMAND_STOP) {
+        unlock_shared();
+        return false;
+    }
     command_pending = false;
-    diagnostics.command_pending = false;
+    refresh_command_pending_locked();
     diagnostics.seeking = (command == PLAYER_COMMAND_SEEK);
     unlock_shared();
     if (command == PLAYER_COMMAND_SEEK) {
-        return perform_seek(rt, value, state);
+        return perform_seek(rt, value, state, local_spec);
     }
     if (command == PLAYER_COMMAND_PAUSE) {
         result = audio_out_pause();
@@ -962,21 +1521,19 @@ static bool active_control(PlaybackRuntime *rt)
             resume_state = state;
             lock_shared();
             diagnostics.state = PLAYER_PAUSED;
+            spectrum_reset(&spectrum_state);
             unlock_shared();
         }
     } else if (command == PLAYER_COMMAND_RESUME) {
         result = audio_out_resume();
         if (result == AUDIO_OUT_OK) {
+            uint8_t active_half = (uint8_t)(audio_out_progress().sequence & 1U);
             lock_shared();
             diagnostics.state = resume_state;
             unlock_shared();
-        }
-    } else {
-        result = audio_out_volume(value);
-        if (result == AUDIO_OUT_OK) {
-            lock_shared();
-            diagnostics.volume = value;
-            unlock_shared();
+            if (rt->valid[active_half]) {
+                publish_spectrum_block(prime[active_half], local_spec);
+            }
         }
     }
     if (result != AUDIO_OUT_OK) {
@@ -989,10 +1546,20 @@ static bool active_control(PlaybackRuntime *rt)
 static void play_track(void)
 {
     PlaybackRuntime rt = {{true, false}, false, false, 0, 0, 0};
+    SpectrumSnapshot local_spec;
+    TrackStreamInfo stream_info;
     uint32_t dma_timeout;
+    uint32_t start_seek_ms = 0;
+    uint32_t landed_ms = 0;
+    uint32_t fallback_rate = 0;
+    bool seekable = false;
+    bool did_initial_seek = false;
     AudioOutResult output;
     PlayerSource output_source = PLAYER_SOURCE_AUDIO_INIT;
     PcmResult pcm;
+
+    spectrum_reset(&local_spec);
+    wav_stream_reset(&wav_decoder);
     if (mp3_reset() != MP3_OK) {
         record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
         finish_player();
@@ -1007,7 +1574,14 @@ static void play_track(void)
         buffered = stream_buffer_used(&ring);
         eof = reader_eof;
         error = reader_error;
-        stop = stop_requested;
+        stop = stop_requested ||
+               (command_pending &&
+                (requested_command == PLAYER_COMMAND_PLAY ||
+                 requested_command == PLAYER_COMMAND_STOP));
+        seekable = diagnostics.seekable;
+        start_seek_ms = initial_seek_ms;
+        stream_info = probed_stream_info;
+        fallback_rate = probed_stream_info.sample_rate;
         unlock_shared();
         if (error || stop) {
             finish_player();
@@ -1022,23 +1596,128 @@ static void play_track(void)
             return;
         }
     }
+    active_codec = stream_info.codec;
+    if (active_codec == TRACK_CODEC_UNSUPPORTED) {
+        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10001);
+        finish_player();
+        return;
+    }
+    if (active_codec == TRACK_CODEC_WAV &&
+        !wav_stream_init(&wav_decoder, stream_info.source_sample_rate,
+                         (uint8_t)stream_info.channels)) {
+        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10001);
+        finish_player();
+        return;
+    }
+    if (start_seek_ms > 0U && seekable) {
+        uint32_t expected_epoch;
+        lock_shared();
+        expected_epoch = ++seek_epoch;
+        seek_target_ms = start_seek_ms;
+        seek_pending = true;
+        reader_eof = false;
+        stream_buffer_init(&ring, encoded, sizeof encoded);
+        unlock_shared();
+        require_os(os_event_set(&events, EVENT_SEEK | EVENT_SPACE));
+
+        input_used = 0;
+        synced_since_seek = false;
+        seek_resync_bytes = 0;
+        if (active_codec == TRACK_CODEC_WAV) {
+            wav_stream_reset(&wav_decoder);
+        } else if (mp3_reset() != MP3_OK) {
+            record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+            finish_player();
+            return;
+        }
+        for (;;) {
+            size_t buffered;
+            bool eof;
+            bool error;
+            bool stop;
+            bool epoch_ready;
+            lock_shared();
+            stop = stop_requested ||
+                   (command_pending &&
+                    (requested_command == PLAYER_COMMAND_PLAY ||
+                     requested_command == PLAYER_COMMAND_STOP));
+            error = reader_error;
+            epoch_ready = !seek_pending && (reader_epoch == expected_epoch);
+            buffered = stream_buffer_used(&ring);
+            eof = reader_eof;
+            landed_ms = seek_landed_ms;
+            unlock_shared();
+            if (error || stop) {
+                finish_player();
+                return;
+            }
+            if (epoch_ready && (buffered >= PLAYER_PREFILL_BYTES || eof)) {
+                break;
+            }
+            if (await_events(EVENT_DATA | EVENT_CONTROL, 10000U) == OS_TIMEOUT) {
+                record_error(PLAYER_ERROR_STORAGE, PLAYER_SOURCE_READ, OS_TIMEOUT);
+                finish_player();
+                return;
+            }
+        }
+        did_initial_seek = true;
+    }
     pcm = next_pcm(prime[0], false, 0);
-    if (pcm == PCM_END) {
-        record_error(PLAYER_ERROR_EMPTY, PLAYER_SOURCE_DECODER, 0);
-    }
-    if (pcm != PCM_READY) {
+    if (!did_initial_seek) {
+        if (pcm == PCM_END) {
+            record_error(PLAYER_ERROR_EMPTY, PLAYER_SOURCE_DECODER, 0);
+        }
+        if (pcm != PCM_READY) {
+            finish_player();
+            return;
+        }
+    } else if (pcm == PCM_FAILED || pcm == PCM_CANCELLED) {
         finish_player();
         return;
     }
-    pcm = next_pcm(prime[1], false, 0);
-    if (pcm == PCM_FAILED || pcm == PCM_CANCELLED) {
-        finish_player();
-        return;
-    }
-    rt.valid[1] = pcm == PCM_READY;
-    rt.exhausted = pcm == PCM_END;
-    if (rt.exhausted) {
+    if (did_initial_seek && pcm == PCM_END) {
+        if (stream_rate == 0U) {
+            if (!valid_output_rate(fallback_rate)) {
+                record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
+                finish_player();
+                return;
+            }
+            stream_rate = fallback_rate;
+        }
+        memset(prime[0], 0, sizeof prime[0]);
         memset(prime[1], 0, sizeof prime[1]);
+        rt.valid[0] = false;
+        rt.valid[1] = false;
+        rt.exhausted = true;
+        rt.drain_target = 1U;
+        rt.drain_target_set = true;
+    } else {
+        pcm = next_pcm(prime[1], false, 0);
+        if (pcm == PCM_FAILED || pcm == PCM_CANCELLED) {
+            finish_player();
+            return;
+        }
+        rt.valid[0] = true;
+        rt.valid[1] = pcm == PCM_READY;
+        rt.exhausted = pcm == PCM_END;
+        if (rt.exhausted) {
+            memset(prime[1], 0, sizeof prime[1]);
+        }
+    }
+    if (did_initial_seek) {
+        lock_shared();
+        diagnostics.codec = active_codec;
+        diagnostics.sample_rate = stream_rate;
+        if (diagnostics.source_sample_rate == 0U) {
+            diagnostics.source_sample_rate = stream_info.source_sample_rate != 0U ?
+                                             stream_info.source_sample_rate : stream_rate;
+        }
+        diagnostics.consumed_frames = ((uint64_t)landed_ms * (uint64_t)stream_rate) / 1000ULL;
+        unlock_shared();
+    }
+    if (!service_audio_controls()) {
+        finish_player();
+        return;
     }
     audio_attempted = true;
     output = audio_out_init(stream_rate, audio_notification, &events);
@@ -1048,7 +1727,7 @@ static void play_track(void)
     if (output == AUDIO_OUT_OK) {
         bool failed;
         lock_shared();
-        failed = reader_error;
+        failed = reader_error || stop_requested;
         unlock_shared();
         if (failed) {
             finish_player();
@@ -1065,6 +1744,9 @@ static void play_track(void)
     lock_shared();
     diagnostics.state = rt.exhausted ? PLAYER_DRAINING : PLAYER_PLAYING;
     unlock_shared();
+    if (rt.valid[0]) {
+        publish_spectrum_block(prime[0], &local_spec);
+    }
     rt.last_dma_tick = os_time_ms();
     dma_timeout = (PLAYER_PCM_FRAMES * 1500U + stream_rate - 1U) / stream_rate;
     for (;;) {
@@ -1074,13 +1756,13 @@ static void play_track(void)
         bool pending;
         uint32_t elapsed;
         uint8_t half;
-        if (!active_control(&rt)) {
+        if (!active_control(&rt, &local_spec)) {
             finish_player();
             return;
         }
         lock_shared();
         paused = diagnostics.state == PLAYER_PAUSED;
-        pending = command_pending || stop_requested;
+        pending = command_pending || has_audio_controls_locked() || stop_requested;
         unlock_shared();
         if (paused) {
             if (!pending) {
@@ -1147,7 +1829,7 @@ static void play_track(void)
             return;
         }
         if (!rt.exhausted) {
-            pcm = next_pcm(staging, true, progress.sequence);
+            pcm = next_pcm(prime[half], true, progress.sequence);
             if (pcm == PCM_FAILED || pcm == PCM_CANCELLED) {
                 finish_player();
                 return;
@@ -1155,8 +1837,10 @@ static void play_track(void)
             rt.exhausted = pcm == PCM_END;
             rt.valid[half] = pcm == PCM_READY;
         }
+        if (rt.exhausted && !rt.valid[half]) {
+            memset(prime[half], 0, sizeof prime[half]);
+        }
         if (rt.exhausted) {
-            memset(staging, 0, sizeof staging);
             lock_shared();
             diagnostics.state = PLAYER_DRAINING;
             unlock_shared();
@@ -1172,7 +1856,7 @@ static void play_track(void)
                 return;
             }
         }
-        output = audio_out_refill(progress.sequence, staging, PLAYER_PCM_FRAMES);
+        output = audio_out_refill(progress.sequence, prime[half], PLAYER_PCM_FRAMES);
         if (output != AUDIO_OUT_OK) {
             record_error(output == AUDIO_OUT_LATE ? PLAYER_ERROR_DEADLINE : PLAYER_ERROR_AUDIO,
                          PLAYER_SOURCE_AUDIO_REFILL, (int32_t)output);
@@ -1180,6 +1864,16 @@ static void play_track(void)
             return;
         }
         rt.handled = progress.sequence;
+        {
+            uint8_t active_half = (uint8_t)(progress.sequence & 1U);
+            if (rt.valid[active_half]) {
+                publish_spectrum_block(prime[active_half], &local_spec);
+            } else {
+                lock_shared();
+                spectrum_reset(&spectrum_state);
+                unlock_shared();
+            }
+        }
         refresh_audio_statistics();
     }
 }
@@ -1192,11 +1886,12 @@ void player_audio_task(void *argument)
         uint32_t value;
         bool pending;
         lock_shared();
-        pending = command_pending;
+        pending = command_pending || has_audio_controls_locked();
         unlock_shared();
         if (!pending) {
             require_os(await_events(EVENT_CONTROL, OS_WAIT_FOREVER));
         }
+        (void)service_audio_controls();
         lock_shared();
         if (!command_pending) {
             unlock_shared();
@@ -1205,21 +1900,32 @@ void player_audio_task(void *argument)
         command = requested_command;
         value = requested_value;
         command_pending = false;
-        diagnostics.command_pending = false;
+        refresh_command_pending_locked();
         if (command == PLAYER_COMMAND_PLAY) {
             uint32_t generation = diagnostics.generation + 1U;
             uint32_t volume = diagnostics.volume;
+            AudioEqPreset eq_preset = diagnostics.eq_preset;
+            AudioOutputRoute output_route = diagnostics.output_route;
+            bool muted = diagnostics.muted;
             PlayerFault previous = diagnostics.first_error.code != PLAYER_ERROR_NONE ?
                                    diagnostics.last_error : diagnostics.previous_error;
             PlayerDiagnostics initial = {PLAYER_STARTING};
             initial.generation = generation;
             initial.volume = volume;
+            initial.eq_preset = eq_preset;
+            initial.output_route = output_route;
+            initial.muted = muted;
             initial.previous_error = previous;
             initial.min_ring_bytes = PLAYER_RING_CAPACITY;
+            initial.command_pending = has_audio_controls_locked();
             diagnostics = initial;
             memcpy(track_path, requested_path, strlen(requested_path) + 1U);
             input_used = 0;
             stream_rate = 0;
+            memset(&probed_stream_info, 0, sizeof probed_stream_info);
+            active_codec = TRACK_CODEC_MP3;
+            spectrum_reset(&spectrum_state);
+            initial_seek_ms = value;
             reader_eof = false;
             reader_error = false;
             stop_requested = false;
@@ -1243,15 +1949,6 @@ void player_audio_task(void *argument)
             board_led_set(false);
             require_os(os_event_set(&events, EVENT_START));
             play_track();
-        } else if (command == PLAYER_COMMAND_VOLUME) {
-            AudioOutResult result = audio_out_volume(value);
-            if (result != AUDIO_OUT_OK) {
-                record_error(PLAYER_ERROR_AUDIO, PLAYER_SOURCE_AUDIO_START, (int32_t)result);
-            } else {
-                lock_shared();
-                diagnostics.volume = value;
-                unlock_shared();
-            }
         }
     }
 }
@@ -1260,16 +1957,37 @@ void player_get_diagnostics(PlayerDiagnostics *out)
 {
     AudioOutDiagnostics audio;
     SdDiskDiagnostics sd;
+    UsbMscStatus usb;
     assert(out != NULL);
     audio_out_get_diagnostics(&audio);
     sd_diskio_get_diagnostics(&sd);
+    usb_msc_device_get_status(&usb);
     if (initialized) {
         lock_shared();
+    }
+    if (usb_active && usb.active) {
+        usb.active = true;
+        diagnostics.usb_msc = usb;
     }
     *out = diagnostics;
     out->isr_error = isr_error;
     out->audio = audio;
     out->sd = sd;
+    if (usb_active) {
+        out->usb_msc.active = true;
+    }
+    if (initialized) {
+        unlock_shared();
+    }
+}
+
+void player_get_spectrum(SpectrumSnapshot *snapshot)
+{
+    assert(snapshot != NULL);
+    if (initialized) {
+        lock_shared();
+    }
+    *snapshot = spectrum_state;
     if (initialized) {
         unlock_shared();
     }

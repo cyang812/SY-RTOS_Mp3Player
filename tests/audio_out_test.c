@@ -32,6 +32,9 @@ static uint32_t codec_resets;
 static uint32_t codec_delay_ms_total;
 static uint32_t notifications;
 static bool allow_notifications;
+static uint32_t last_plli2s_n;
+static uint32_t last_plli2s_q;
+static uint32_t last_plli2s_divq;
 static SAI_HandleTypeDef *active_sai_handle;
 static DMA_HandleTypeDef *active_dma_handle;
 static const int16_t *last_dma_samples;
@@ -108,6 +111,9 @@ void HAL_RCCEx_GetPeriphCLKConfig(RCC_PeriphCLKInitTypeDef *clocks)
 HAL_StatusTypeDef HAL_RCCEx_PeriphCLKConfig(RCC_PeriphCLKInitTypeDef *clocks)
 {
     assert(clocks->PeriphClockSelection == RCC_PERIPHCLK_SAI2);
+    last_plli2s_n = clocks->PLLI2S.PLLI2SN;
+    last_plli2s_q = clocks->PLLI2S.PLLI2SQ;
+    last_plli2s_divq = clocks->PLLI2SDivQ;
     return HAL_OK;
 }
 
@@ -387,6 +393,103 @@ int main(void)
         assert(diagnostics.error_flags == 0U);
         assert(audio_out_stop() == AUDIO_OUT_OK);
     }
+
+    /* 32 kHz PLLI2S + WM8994 5-band EQ, Timeslot-0 speaker/both routing, and sticky mute. */
+    assert(audio_out_init(22050U, notification, NULL) == AUDIO_OUT_INVALID);
+    assert(audio_out_init(96000U, notification, NULL) == AUDIO_OUT_INVALID);
+    assert(audio_out_set_eq((AudioEqPreset)4) == AUDIO_OUT_INVALID);
+    assert(audio_out_set_route((AudioOutputRoute)3) == AUDIO_OUT_INVALID);
+    assert(audio_out_get_eq() == AUDIO_EQ_FLAT);
+    assert(audio_out_get_route() == AUDIO_ROUTE_HEADPHONE);
+    assert(!audio_out_is_muted());
+
+    assert(audio_out_set_eq(AUDIO_EQ_BASS) == AUDIO_OUT_OK);
+    assert(audio_out_set_route(AUDIO_ROUTE_SPEAKER) == AUDIO_OUT_OK);
+    assert(audio_out_get_eq() == AUDIO_EQ_BASS);
+    assert(audio_out_get_route() == AUDIO_ROUTE_SPEAKER);
+
+    expected_muted = false;
+    prepare_track(32000U);
+    assert(last_plli2s_n == 344U && last_plli2s_q == 7U && last_plli2s_divq == 1U);
+    assert(active_sai_handle->Init.AudioFrequency == 32000U);
+    assert(codec_registers[0x210] == 0x0063U);
+    /* Speaker route uses AIF1 Timeslot 0 (0x0001) -> DAC2 with AIF1DAC1 enabled (0x030C)! */
+    assert(codec_registers[0x05] == 0x030CU);
+    assert(codec_registers[0x601] == 0x0000U && codec_registers[0x602] == 0x0000U);
+    assert(codec_registers[0x604] == 0x0001U && codec_registers[0x605] == 0x0001U);
+    assert(codec_registers[0x01] == 0x3003U && codec_registers[0x03] == 0x0300U);
+    assert(codec_registers[0x498] == 0U && codec_registers[0x499] == 0U);
+    /* Bass EQ programmed on AIF1 DAC1 EQ (0x480..0x481) + -4.5 dB headroom (0x01B4). */
+    assert(codec_registers[0x480] == 0x8BD9U && codec_registers[0x481] == 0x6340U);
+    assert(codec_registers[0x610] == 0x01B4U && codec_registers[0x611] == 0x01B4U);
+    assert(codec_registers[0x612] == 0x01B4U && codec_registers[0x613] == 0x01B4U);
+    assert(audio_out_start() == AUDIO_OUT_OK);
+
+    /* Live EQ & Route switches while playing. */
+    assert(audio_out_set_eq(AUDIO_EQ_VOCAL) == AUDIO_OUT_OK);
+    assert(codec_registers[0x480] == 0x5361U && codec_registers[0x481] == 0x7B00U);
+    assert(codec_registers[0x610] == 0x01B4U);
+
+    assert(audio_out_set_eq(AUDIO_EQ_ROCK) == AUDIO_OUT_OK);
+    assert(codec_registers[0x480] == 0x8355U && codec_registers[0x481] == 0x7400U);
+
+    assert(audio_out_set_eq(AUDIO_EQ_FLAT) == AUDIO_OUT_OK);
+    assert(codec_registers[0x480] == 0x6318U && codec_registers[0x481] == 0x6300U);
+    assert(codec_registers[0x610] == 0x01C0U && codec_registers[0x612] == 0x01C0U);
+
+    assert(audio_out_set_route(AUDIO_ROUTE_BOTH) == AUDIO_OUT_OK);
+    assert(codec_registers[0x05] == 0x030FU);
+    assert(codec_registers[0x601] == 0x0001U && codec_registers[0x602] == 0x0001U);
+    assert(codec_registers[0x604] == 0x0001U && codec_registers[0x605] == 0x0001U);
+    assert(codec_registers[0x01] == 0x3303U && codec_registers[0x03] == 0x0330U);
+
+    assert(audio_out_set_route(AUDIO_ROUTE_HEADPHONE) == AUDIO_OUT_OK);
+    assert(codec_registers[0x05] == 0x0303U);
+    assert(codec_registers[0x601] == 0x0001U && codec_registers[0x602] == 0x0001U);
+    assert(codec_registers[0x604] == 0x0000U && codec_registers[0x605] == 0x0000U);
+    assert(codec_registers[0x01] == 0x0303U && codec_registers[0x03] == 0x0030U);
+
+    /* Changing volume or unmuting while paused must NOT leave WM8994 soft-muted on resume! */
+    assert(audio_out_pause() == AUDIO_OUT_OK);
+    assert(audio_out_volume(60U) == AUDIO_OUT_OK);
+    assert(audio_out_resume() == AUDIO_OUT_OK);
+    assert(codec_registers[0x420] == 0x0010U && codec_registers[0x422] == 0x0010U);
+    assert(audio_out_set_mute(true) == AUDIO_OUT_OK);
+    assert(audio_out_pause() == AUDIO_OUT_OK);
+    assert(audio_out_set_mute(false) == AUDIO_OUT_OK);
+    assert(audio_out_resume() == AUDIO_OUT_OK);
+    assert(codec_registers[0x420] == 0x0010U && codec_registers[0x422] == 0x0010U);
+
+    /* Sticky mute: changing volume, pausing/resuming, or switching tracks stays muted! */
+    assert(audio_out_set_mute(true) == AUDIO_OUT_OK);
+    assert(audio_out_is_muted());
+    assert((codec_registers[0x420] & 0x0200U) != 0U && (codec_registers[0x422] & 0x0200U) != 0U);
+    assert(audio_out_volume(80U) == AUDIO_OUT_OK);
+    assert((codec_registers[0x420] & 0x0200U) != 0U && (codec_registers[0x422] & 0x0200U) != 0U);
+    assert((codec_registers[0x1C] & 0x3FU) == VOLUME_CONVERT(80U));
+    assert(audio_out_pause() == AUDIO_OUT_OK);
+    assert(audio_out_resume() == AUDIO_OUT_OK);
+    assert((codec_registers[0x420] & 0x0200U) != 0U && (codec_registers[0x422] & 0x0200U) != 0U);
+    assert(audio_out_stop() == AUDIO_OUT_OK);
+
+    expected_muted = true;
+    prepare_track(44100U);
+    assert(audio_out_start() == AUDIO_OUT_OK);
+    assert((codec_registers[0x420] & 0x0200U) != 0U && (codec_registers[0x422] & 0x0200U) != 0U);
+    assert(audio_out_set_mute(false) == AUDIO_OUT_OK);
+    assert(!audio_out_is_muted());
+    assert(codec_registers[0x420] == 0x0010U && codec_registers[0x422] == 0x0010U);
+
+    /* Live I2C fault during active playback quiets SAI/DMA safely and records AUDIO_OUT_ERROR_IO. */
+    fail_mute = true;
+    assert(audio_out_set_mute(true) == AUDIO_OUT_HW_ERROR);
+    fail_mute = false;
+    audio_out_get_diagnostics(&diagnostics);
+    assert((diagnostics.error_flags & AUDIO_OUT_ERROR_IO) != 0U);
+    assert((test_audio_sai.CR2 & SAI_xCR2_MUTE) != 0U);
+    assert((test_audio_sai.CR1 & SAI_xCR1_DMAEN) == 0U);
+    assert(audio_out_set_mute(false) == AUDIO_OUT_OK);
+    assert(audio_out_stop() == AUDIO_OUT_OK);
 
     puts("PASS: actual WM8994 startup preserves zero volume across tracks before DMA");
     puts("PASS: startup mute I/O failure is reported without starting DMA");
