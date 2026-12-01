@@ -41,9 +41,27 @@ the firmware update and separate QSPI font programming.
   toggle, a `Fav`/`Fav *` header toggle, and three mutually exclusive upper-deck
   curtains (`Vis` 12-band fixed-point Q14 Goertzel spectrum + L/R VU meters,
   `Audio` WM8994 5-band hardware EQ `Flat`/`Bass`/`Vocal`/`Rock` + `HP`/`Spk`/`Both`
-  output routing, and `Lyrics` 3-line highlighted `.lrc` curtain). EQ preset and
-  output route persist in `PersistRecord` alongside volume, playback mode, and
-  favorites.
+  output routing, and `Lyrics` 3-line highlighted `.lrc` curtain). EQ preset,
+  output route, and LCD auto-sleep timeout (`60s` default, `30s`, or `Off`)
+  persist in `PersistRecord` alongside volume, playback mode, and favorites.
+- Onboard User button (`PI11`) gestures support tactile eyes-free operation:
+  short press toggles `Play`/`Pause`/`Resume` (working even while the backlight
+  is off), double press advances to `Next`, and long press (`>= 600 ms`) toggles
+  the `PK3` LCD backlight on/off. Idle touch auto-sleep turns off `PK3` while
+  keeping LTDC scanout and FT5336 touch polling active; waking by touch consumes
+  the wake gesture through finger release so underlying buttons or sliders are
+  never accidentally triggered.
+- From the `Music library` header, `Stats` opens a live `4 Hz` diagnostics screen
+  reporting codec/sample-rate, `refill` latency (`µs`), `ring` low-water bytes,
+  `SD`/`QSPI`/`I2C`/`UART`/fault health, and all six painted stack high-water
+  marks (`audio`, `reader`, `status`, `ui`, `idle`, `msp`), plus `"Sleep: 60s/30s/Off"`
+  and instant `"Off"` backlight controls. While playback is stopped (or in error
+  state), `USB` enters USB 2.0 Mass Storage card reader mode on `CN13` (`USB_OTG_FS`
+  `PA11`/`PA12` only with `vbus_sensing_enable = DISABLE`, leaving `PA9` `USART1_TX`
+  ST-LINK VCP uninterrupted, and servicing raw `sd_diskio` `READ_10`/`WRITE_10`
+  sectors exclusively on `player_reader_task` while FatFs stays `_FS_READONLY = 1`);
+  tapping `Exit USB` / `Exit USB & Rescan` stops USB and automatically rescans
+  the card back into `Music library`.
 - Favorites (up to 208 tracks by 64-bit FNV-1a case-folded path hash), volume,
   playback mode, active queue identity, and last-played track/position persist
   across MCU resets (`4 KiB` word-aligned `BKPSRAM` at `0x40024000`, updated
@@ -252,11 +270,14 @@ application/HAL/kernel remain warnings-as-errors.
 ```
 
 Host application/tests use MSVC `/W4 /WX`; unmodified LVGL uses its separate
-`/W3` build profile. The complete host suite has 26 executables plus eight
+`/W3` build profile. The complete host suite has 32 executables plus eight
 Python evidence checks. The real LVGL headless test covers 4-tab library
 browsing (`All`, `Folders`, `Lists`, `Favs`), `Up` navigation, row and header
 `Fav` toggles, context-scoped queues, pre-loaded boot resume, `BKPSRAM`/QSPI
-persistence, touch selection, pause/resume, EOF advance, next/previous, stop,
+persistence, `PI11` physical button gestures (short/double/long press and pocket
+control), `PK3` idle auto-sleep and wake-touch consumption, live `Stats`
+diagnostics and stack watermarks, `USB` card reader UI lifecycle, touch
+selection, pause/resume, EOF advance, next/previous, stop,
 volume drag/release for both no-touch and explicit lift packets, sample-driven
 lyrics, unchanged-state redraw behavior, PNG/JPEG color decoding and corruption,
 font rendering, and UART context from a fatal UI assertion after emergency

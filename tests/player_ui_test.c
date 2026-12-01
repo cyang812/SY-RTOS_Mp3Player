@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lvgl.h"
+#include "board.h"
+#include "control_bus.h"
 #include "os.h"
 #include "console.h"
 #include "player.h"
@@ -49,6 +51,23 @@ static uint8_t mock_qspi[DISPLAY_QSPI_JOURNAL_BYTES];
 static uint32_t bkpsram_write_calls;
 static uint32_t qspi_write_calls;
 static uint32_t qspi_erase_calls;
+static bool mock_user_button;
+static bool mock_backlight_on = true;
+static uint32_t usb_msc_calls;
+static uint32_t last_usb_msc_val = UINT32_MAX;
+static bool simulate_usb_rescan_delay;
+static DisplayDiagnostics mock_display_diag;
+static ControlBusDiagnostics mock_bus_diag;
+static ConsoleDiagnostics mock_console_diag = { true };
+static OsStackUsage mock_stacks[5] = {
+    { "audio",  16384U, 1024U, 15360U },
+    { "reader", 16384U, 2048U, 14336U },
+    { "status", 16384U, 1536U, 14848U },
+    { "ui",     16384U, 6144U, 10240U },
+    { "idle",   16384U,  256U, 16128U }
+};
+static uint32_t mock_msp_used = 768U;
+static uint32_t mock_msp_total = 4096U;
 
 static bool count_artwork_yield(void *context)
 {
@@ -253,6 +272,28 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         } else {
             player.consumed_frames = ((uint64_t)value * player.sample_rate) / 1000ULL;
         }
+    } else if (command == PLAYER_COMMAND_USB_MSC) {
+        assert(path == NULL && value <= 1U);
+        usb_msc_calls++;
+        last_usb_msc_val = value;
+        if (value == 1U) {
+            if (player.state != PLAYER_STOPPED && player.state != PLAYER_ERROR) {
+                return PLAYER_CONTROL_INVALID;
+            }
+            if (library.status == LIBRARY_SCANNING || player.command_pending) {
+                return PLAYER_CONTROL_BUSY;
+            }
+            memset(&player.usb_msc, 0, sizeof player.usb_msc);
+            player.usb_msc.active = true;
+            player.usb_msc.media_present = true;
+            player.usb_msc.block_count = 65536U;
+        } else {
+            memset(&player.usb_msc, 0, sizeof player.usb_msc);
+            library.generation++;
+            if (simulate_usb_rescan_delay) {
+                library.status = LIBRARY_SCANNING;
+            }
+        }
     }
     return PLAYER_CONTROL_OK;
 }
@@ -286,7 +327,30 @@ bool display_touch(DisplayTouch *touch)
     }
     return display_decode_touch(packet, touch);
 }
-void display_get_diagnostics(DisplayDiagnostics *snapshot) { memset(snapshot, 0, sizeof *snapshot); }
+void display_set_backlight(bool on) { mock_backlight_on = on; }
+bool display_backlight_enabled(void) { return mock_backlight_on; }
+void display_get_diagnostics(DisplayDiagnostics *snapshot) { *snapshot = mock_display_diag; }
+void control_bus_get_diagnostics(ControlBusDiagnostics *snapshot) { *snapshot = mock_bus_diag; }
+void console_get_diagnostics(ConsoleDiagnostics *snapshot) { *snapshot = mock_console_diag; }
+bool board_user_button_pressed(void) { return mock_user_button; }
+bool board_msp_stack_usage(uint32_t *used_bytes, uint32_t *total_bytes)
+{
+    if (used_bytes == NULL || total_bytes == NULL) {
+        return false;
+    }
+    *used_bytes = mock_msp_used;
+    *total_bytes = mock_msp_total;
+    return true;
+}
+uint32_t os_stack_count(void) { return 5U; }
+bool os_stack_usage(uint32_t index, OsStackUsage *usage)
+{
+    if (usage == NULL || index >= 5U) {
+        return false;
+    }
+    *usage = mock_stacks[index];
+    return true;
+}
 const uint8_t *display_font_memory(size_t *capacity) { *capacity = 0; return NULL; }
 
 bool display_bkpsram_read_words(uint32_t offset_bytes, uint32_t *words, size_t word_count)
@@ -549,11 +613,13 @@ static void browser_and_queue_check(void)
 
     metadata.picture_result = METADATA_NONE;
 
-    /* Verify root header on Library view: 4 mode tabs + Now visible; Fav / Lyrics / Now playing hidden. */
+    /* Verify root header on Library view: 4 mode tabs + Stats + USB + Now visible; Fav / Lyrics / Now playing hidden. */
     assert(find_header_button("All") != NULL);
     assert(find_header_button("Folders") != NULL);
     assert(find_header_button("Lists") != NULL);
     assert(find_header_button("Favs") != NULL);
+    assert(find_header_button("Stats") != NULL);
+    assert(find_header_button("USB") != NULL);
     assert(find_header_button("Now") != NULL);
     assert(find_header_button("Fav") == NULL);
     assert(find_header_button("Fav *") == NULL);
@@ -1538,6 +1604,338 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
     stub_track_count = 3U;
 }
 
+static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font, size_t font_bytes)
+{
+    PersistState loaded;
+    lv_obj_t *lib_hdr[7];
+    lv_obj_t *stats_hdr[4];
+    lv_obj_t *usb_hdr[2];
+    lv_obj_t *stop_lbl;
+    lv_obj_t *stop_btn;
+    lv_area_t stop_area;
+    uint32_t qspi_before;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    bkpsram_write_calls = 0U;
+    qspi_write_calls = 0U;
+    qspi_erase_calls = 0U;
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    player.max_refill_cycles = 216000U; /* 1000 us at 216 MHz */
+    player.min_ring_bytes = 28672U;
+    player.storage_errors = 1U;
+    memset(&mock_display_diag, 0, sizeof mock_display_diag);
+    mock_display_diag.qspi_error = 2U;
+    mock_display_diag.touch_errors = 5U;
+    memset(&mock_bus_diag, 0, sizeof mock_bus_diag);
+    mock_bus_diag.failures = 3U;
+    memset(&mock_console_diag, 0, sizeof mock_console_diag);
+    mock_console_diag.ready = true;
+    mock_console_diag.failures = 4U;
+    mock_user_button = false;
+    mock_backlight_on = true;
+    usb_msc_calls = 0U;
+    last_usb_msc_val = UINT32_MAX;
+    simulate_usb_rescan_delay = false;
+    stub_track_count = 3U;
+    library.status = LIBRARY_READY;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    metadata_available = true;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    assert(display_backlight_enabled());
+
+    /* Verify all 7 Library header buttons are visible and disjoint inside 480x36. */
+    lib_hdr[0] = find_header_button("All");
+    lib_hdr[1] = find_header_button("Folders");
+    lib_hdr[2] = find_header_button("Lists");
+    lib_hdr[3] = find_header_button("Favs");
+    lib_hdr[4] = find_header_button("Stats");
+    lib_hdr[5] = find_header_button("USB");
+    lib_hdr[6] = find_header_button("Now");
+    assert_areas_inside_and_disjoint(lib_hdr, 7U);
+    assert(!lv_obj_has_state(lib_hdr[5], LV_STATE_DISABLED));
+
+    /* 1. PI11 Physical Button Gestures (#10): short press, double press, long press, pocket control. */
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
+    assert(find_header_button("Stats") == NULL && find_header_button("USB") == NULL);
+
+    /* 1-sample noisy bounce is ignored by 2-sample debounce. */
+    mock_user_button = true;
+    advance(1);
+    mock_user_button = false;
+    advance(8);
+    assert(player.state == PLAYER_PLAYING);
+
+    /* Short press (2 pressed steps + release + 7 idle steps > 280 ms) -> Play -> Pause -> Resume. */
+    mock_user_button = true;
+    advance(2);
+    mock_user_button = false;
+    advance(7);
+    assert(player.state == PLAYER_PAUSED && label(lv_screen_active(), "Paused") != NULL);
+
+    mock_user_button = true;
+    advance(2);
+    mock_user_button = false;
+    advance(7);
+    assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
+
+    /* Double press (2 short presses separated by 2 steps < 280 ms) -> Next track. */
+    mock_user_button = true;
+    advance(2);
+    mock_user_button = false;
+    advance(2);
+    mock_user_button = true;
+    advance(2);
+    mock_user_button = false;
+    advance(2);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
+    advance(6);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
+
+    /* Long press (14 pressed steps >= 600 ms) -> backlight true -> false without triggering Play/Pause on release. */
+    assert(display_backlight_enabled());
+    mock_user_button = true;
+    advance(14);
+    assert(!display_backlight_enabled());
+    assert(player.state == PLAYER_PLAYING);
+    mock_user_button = false;
+    advance(8);
+    assert(!display_backlight_enabled());
+    assert(player.state == PLAYER_PLAYING);
+
+    /* Short press while screen backlight is OFF toggles Pause -> Resume (pocket control, screen stays OFF). */
+    mock_user_button = true;
+    advance(2);
+    mock_user_button = false;
+    advance(7);
+    assert(player.state == PLAYER_PAUSED && !display_backlight_enabled());
+
+    mock_user_button = true;
+    advance(2);
+    mock_user_button = false;
+    advance(7);
+    assert(player.state == PLAYER_PLAYING && !display_backlight_enabled());
+
+    /* Second long press toggles backlight false -> true without triggering Pause on release. */
+    mock_user_button = true;
+    advance(14);
+    assert(display_backlight_enabled());
+    assert(player.state == PLAYER_PLAYING);
+    mock_user_button = false;
+    advance(8);
+    assert(display_backlight_enabled());
+    assert(player.state == PLAYER_PLAYING);
+
+    /* 2. On-Screen System Diagnostics (#11): live telemetry + 6 stack watermarks + sleep settings. */
+    click("Library");
+    /* USB button is disabled while audio is actively playing! */
+    assert(lv_obj_has_state(find_header_button("USB"), LV_STATE_DISABLED));
+    click_button_obj(find_header_button("Stats"));
+
+    stats_hdr[0] = label(lv_screen_active(), "System stats");
+    stats_hdr[1] = find_header_button("Sleep: 60s");
+    stats_hdr[2] = find_header_button("Off");
+    stats_hdr[3] = find_header_button("Back");
+    assert_areas_inside_and_disjoint(stats_hdr, 4U);
+
+    assert(label(lv_screen_active(), "refill 1000us") != NULL);
+    assert(label(lv_screen_active(), "ring 28672B") != NULL);
+    assert(label(lv_screen_active(), "SD:1") != NULL);
+    assert(label(lv_screen_active(), "QSPI:2") != NULL);
+    assert(label(lv_screen_active(), "I2C:3") != NULL);
+    assert(label(lv_screen_active(), "UART:4") != NULL);
+    assert(find_exact_label(lv_screen_active(), "audio") != NULL);
+    assert(find_exact_label(lv_screen_active(), "reader") != NULL);
+    assert(find_exact_label(lv_screen_active(), "status") != NULL);
+    assert(find_exact_label(lv_screen_active(), "ui") != NULL);
+    assert(find_exact_label(lv_screen_active(), "idle") != NULL);
+    assert(find_exact_label(lv_screen_active(), "msp") != NULL);
+    assert(label(lv_screen_active(), "1024/16384") != NULL);
+    assert(label(lv_screen_active(), "6144/16384") != NULL);
+    assert(label(lv_screen_active(), "768/4096") != NULL);
+    {
+        lv_obj_t *stats_body = lv_obj_get_parent(find_exact_label(lv_screen_active(), "audio"));
+        lv_obj_t *all_stats_objs[24];
+        uint32_t cnt = lv_obj_get_child_count(stats_body);
+        uint32_t idx;
+        assert(cnt == 20U);
+        for (idx = 0U; idx < 4U; ++idx) {
+            all_stats_objs[idx] = stats_hdr[idx];
+        }
+        for (idx = 0U; idx < cnt; ++idx) {
+            all_stats_objs[4U + idx] = lv_obj_get_child(stats_body, (int32_t)idx);
+        }
+        assert_areas_inside_and_disjoint(all_stats_objs, 24U);
+    }
+
+    /* Verify 250 ms live telemetry refresh updates refill_us dynamically. */
+    player.max_refill_cycles = 432000U; /* 2000 us at 216 MHz */
+    advance(6);
+    assert(label(lv_screen_active(), "refill 2000us") != NULL);
+
+    /* Cycle "Sleep: 60s" -> "Sleep: 30s" and verify persisted to QSPI. */
+    qspi_before = qspi_write_calls;
+    click_button_obj(find_header_button("Sleep: 60s"));
+    assert(find_header_button("Sleep: 30s") != NULL);
+    assert(qspi_write_calls > qspi_before);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded) && loaded.screen_timeout_mode == 1U);
+
+    /* "Off" turns backlight off immediately; waking over "Back" swallows the wake touch! */
+    click_button_obj(find_header_button("Off"));
+    assert(!display_backlight_enabled());
+    {
+        lv_area_t back_area;
+        lv_obj_get_coords(find_header_button("Back"), &back_area);
+        input.x = (uint16_t)((back_area.x1 + back_area.x2) / 2);
+        input.y = (uint16_t)((back_area.y1 + back_area.y2) / 2);
+        input.pressed = true;
+        advance(2);
+        assert(display_backlight_enabled());
+        input.pressed = false;
+        advance(3);
+        assert(label(lv_screen_active(), "System stats") != NULL);
+    }
+
+    /* "Back" returns cleanly to Music library. */
+    click_button_obj(find_header_button("Back"));
+    assert(find_header_button("All") != NULL && find_header_button("Stats") != NULL);
+
+    /* 3. Idle Auto-Sleep & Wake-on-Touch Consumption (#10, Review Focus #1). */
+    click("Now");
+    assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Now playing") != NULL);
+    stop_lbl = find_label(lv_screen_active(), "Stop", true);
+    assert(stop_lbl != NULL);
+    stop_btn = lv_obj_get_parent(stop_lbl);
+    lv_obj_get_coords(stop_btn, &stop_area);
+
+    /* Advance > 30,000 ms (610 * 50 ms = 30,500 ms) with no touch -> auto-sleeps! */
+    advance(610);
+    assert(!display_backlight_enabled());
+    assert(player.state == PLAYER_PLAYING);
+
+    /* Touch directly on "Stop" while asleep -> wakes screen AND swallows touch ("Stop" NOT clicked)! */
+    input.x = (uint16_t)((stop_area.x1 + stop_area.x2) / 2);
+    input.y = (uint16_t)((stop_area.y1 + stop_area.y2) / 2);
+    input.pressed = true;
+    advance(3);
+    assert(display_backlight_enabled());
+    assert(player.state == PLAYER_PLAYING);
+    input.pressed = false;
+    advance(3);
+    assert(display_backlight_enabled());
+    assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
+
+    /* Tap "Stop" a second time while awake -> now stops! */
+    click("Stop");
+    assert(player.state == PLAYER_STOPPED && label(lv_screen_active(), "Stopped") != NULL);
+
+    /* 4. USB Card Reader UI (#12). */
+    click("Library");
+    assert(!lv_obj_has_state(find_header_button("USB"), LV_STATE_DISABLED));
+    usb_msc_calls = 0U;
+    click_button_obj(find_header_button("USB"));
+    assert(usb_msc_calls == 1U && last_usb_msc_val == 1U && player.usb_msc.active);
+
+    usb_hdr[0] = label(lv_screen_active(), "USB card reader");
+    usb_hdr[1] = find_header_button("Exit USB");
+    assert_areas_inside_and_disjoint(usb_hdr, 2U);
+    assert(label(lv_screen_active(), "Waiting for USB host on CN13...") != NULL);
+    assert(label(lv_screen_active(), "32 MiB") != NULL);
+    assert(label(lv_screen_active(), "Read: 0 KB | Write: 0 KB | Err: 0") != NULL);
+    assert(find_label(lv_screen_active(), "Exit USB & Rescan", true) != NULL);
+    {
+        lv_obj_t *usb_body = lv_obj_get_parent(label(lv_screen_active(), "32 MiB"));
+        lv_obj_t *all_usb_objs[7];
+        uint32_t cnt = lv_obj_get_child_count(usb_body);
+        uint32_t idx;
+        assert(cnt == 5U);
+        all_usb_objs[0] = usb_hdr[0];
+        all_usb_objs[1] = usb_hdr[1];
+        for (idx = 0U; idx < cnt; ++idx) {
+            all_usb_objs[2U + idx] = lv_obj_get_child(usb_body, (int32_t)idx);
+        }
+        assert_areas_inside_and_disjoint(all_usb_objs, 7U);
+    }
+
+    player.usb_msc.media_present = false;
+    advance(2);
+    assert(label(lv_screen_active(), "No microSD card detected") != NULL);
+    player.usb_msc.media_present = true;
+
+    /* Live enumeration, Read/Write KB counters, and Host Ejected state; auto-sleep suppressed during USB! */
+    player.usb_msc.configured = true;
+    player.usb_msc.read_sectors = 128U;
+    player.usb_msc.write_sectors = 64U;
+    advance(2);
+    assert(label(lv_screen_active(), "Connected to PC - Ready") != NULL);
+    assert(label(lv_screen_active(), "Read: 64 KB | Write: 32 KB | Err: 0") != NULL);
+
+    advance(620);
+    assert(display_backlight_enabled()); /* Never auto-sleeps during active USB session! */
+
+    player.usb_msc.ejected = true;
+    advance(2);
+    assert(label(lv_screen_active(), "Host Ejected - Safe to Unplug") != NULL);
+
+    /* Tapping "Exit USB" sends PLAYER_COMMAND_USB_MSC (0U) and returns to Music library once rescan finishes! */
+    simulate_usb_rescan_delay = true;
+    stub_track_count = 4U;
+    library.count = 4U;
+    click_button_obj(find_header_button("Exit USB"));
+    assert(usb_msc_calls == 2U && last_usb_msc_val == 0U && !player.usb_msc.active);
+    assert(library.status == LIBRARY_SCANNING);
+    assert(label(lv_screen_active(), "USB card reader") != NULL);
+
+    simulate_usb_rescan_delay = false;
+    library.status = LIBRARY_READY;
+    advance(2);
+    assert(find_header_button("All") != NULL && label(lv_screen_active(), "4 tracks") != NULL);
+
+    /* Cold boot restores screen_timeout_mode == 1 ("Sleep: 30s") from QSPI. */
+    lv_deinit();
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    stub_track_count = 3U;
+    library.count = 3U;
+    library.generation++;
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    if (find_header_button("Library") != NULL) {
+        click_button_obj(find_header_button("Library"));
+    }
+    click_button_obj(find_header_button("Stats"));
+    assert(find_header_button("Sleep: 30s") != NULL);
+    click_button_obj(find_header_button("Sleep: 30s"));
+    assert(find_header_button("Sleep: Off") != NULL);
+    /* Sleep: Off disables idle auto-sleep past 60,000 ms. */
+    advance(1250);
+    assert(display_backlight_enabled());
+    click_button_obj(find_header_button("Sleep: Off"));
+    assert(find_header_button("Sleep: 60s") != NULL);
+    click_button_obj(find_header_button("Back"));
+
+    /* Also verify body "Exit USB & Rescan" button exits cleanly. */
+    click_button_obj(find_header_button("USB"));
+    assert(player.usb_msc.active);
+    click("Exit USB & Rescan");
+    assert(!player.usb_msc.active && find_header_button("All") != NULL);
+
+    memset(&mock_display_diag, 0, sizeof mock_display_diag);
+    memset(&mock_bus_diag, 0, sizeof mock_bus_diag);
+    memset(&mock_console_diag, 0, sizeof mock_console_diag);
+    mock_console_diag.ready = true;
+}
+
 static void write_bmp(const char *path)
 {
     FILE *file = NULL;
@@ -2121,6 +2519,8 @@ int main(int argc, char **argv)
     boot_resume_and_persistence_check(font, font_bytes, argc < 4);
     lv_deinit();
     milestone_2b_visualizer_audio_mute_and_wav_check(font, font_bytes);
+    lv_deinit();
+    milestone_2c_gestures_sleep_stats_and_usb_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);

@@ -17,6 +17,12 @@ typedef enum {
     PERSIST_QUEUE_FAVORITES = 3
 } PersistQueueKind;
 
+typedef enum {
+    PERSIST_SCREEN_TIMEOUT_60S = 0,
+    PERSIST_SCREEN_TIMEOUT_30S = 1,
+    PERSIST_SCREEN_TIMEOUT_OFF = 2
+} PersistScreenTimeout;
+
 typedef struct {
     uint32_t magic;
     uint16_t version;
@@ -34,7 +40,8 @@ typedef struct {
     char last_artist[128];
     uint64_t fav_hashes[PERSIST_MAX_FAVORITES];
     uint8_t output_route;
-    uint8_t reserved1[83];
+    uint8_t screen_timeout_mode;
+    uint8_t reserved1[82];
     uint32_t crc32;
 } PersistRecord;
 
@@ -44,6 +51,7 @@ typedef struct {
     uint8_t queue_kind;
     uint8_t eq_preset;
     uint8_t output_route;
+    uint8_t screen_timeout_mode;
     uint16_t fav_count;
     uint32_t sequence;
     uint64_t last_track_hash;

@@ -76,8 +76,27 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
   exclusive upper-deck curtains (`Vis` 12-band fixed-point spectrum + stereo VU
   visualizer, `Audio` WM8994 5-band hardware EQ `Flat`/`Bass`/`Vocal`/`Rock` +
   `HP`/`Spk`/`Both` output routing, and `Lyrics` 3-line highlighted `.lrc`
-  view). EQ preset and output route persist in `PersistRecord` alongside volume
-  and favorites. Rescanning is allowed while stopped or in
+  view). EQ preset, output route, and LCD auto-sleep timeout (`60s` default,
+  `30s`, or `Off`) persist in `PersistRecord` alongside volume and favorites.
+- The onboard blue User push-button (`PI11`) provides eyes-free playback and
+  screen control: a short press toggles `Play`/`Pause`/`Resume` (including pocket
+  control while the screen backlight is off), a double press advances to `Next`,
+  and a long press (`>= 600 ms`) toggles the `PK3` LCD backlight on/off. When
+  the backlight sleeps (via idle timeout, long press, or `Off`), the first touch
+  wakes the panel and swallows that press through finger release so waking never
+  triggers an unintended UI click or slider jump.
+- Two additional `Music library` header actions open `Stats` and `USB`:
+  `Stats` displays live `4 Hz` codec/sample-rate, `refill` latency (`µs`),
+  `ring` low-water bytes, underruns, `SD`/`QSPI`/`I2C`/`UART`/fault counters,
+  and all six stack high-water marks (`audio`, `reader`, `status`, `ui`, `idle`,
+  `msp`) on screen alongside `"Sleep: 60s/30s/Off"` and instant `"Off"` controls.
+  `USB` (available while stopped or in error state) exposes the microSD card on
+  `CN13` (`USB_OTG_FS` `PA11`/`PA12`, `vbus_sensing_enable = DISABLE` so `PA9`
+  `USART1_TX` ST-LINK VCP stays live) as a standard USB 2.0 Mass Storage Device
+  (`BOT` + Transparent SCSI) serviced by `player_reader_task`, while keeping
+  FatFs strictly read-only (`_FS_READONLY = 1`); tapping `Exit USB` stops `OTG_FS`
+  and automatically rescans the library and playlists.
+  Rescanning is allowed while stopped or in
   an error state: pressing **Rescan** unmounts FatFs and resets the SDMMC/DMA
   driver (`sd_diskio_reset()`), recovering cleanly from an absent card, microSD
   hot-swap while stopped, or prior SD read faults into `LIBRARY_READY`.

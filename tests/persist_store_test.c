@@ -12,7 +12,8 @@ _Static_assert(sizeof(PersistRecord) == PERSIST_RECORD_BYTES, "PersistRecord siz
 _Static_assert(offsetof(PersistRecord, eq_preset) == 13U, "PersistRecord eq_preset must sit at byte 13");
 _Static_assert(offsetof(PersistRecord, fav_count) == 14U, "PersistRecord fav_count must sit at byte 14");
 _Static_assert(offsetof(PersistRecord, output_route) == 1960U, "PersistRecord output_route must sit at byte 1960");
-_Static_assert(offsetof(PersistRecord, reserved1) == 1961U, "PersistRecord reserved1 must sit at byte 1961");
+_Static_assert(offsetof(PersistRecord, screen_timeout_mode) == 1961U, "PersistRecord screen_timeout_mode must sit at byte 1961");
+_Static_assert(offsetof(PersistRecord, reserved1) == 1962U, "PersistRecord reserved1 must sit at byte 1962");
 _Static_assert(offsetof(PersistRecord, crc32) == 2044U, "PersistRecord crc32 must sit at byte 2044");
 
 #define BKPSRAM_WORDS 1024U
@@ -141,6 +142,7 @@ static void test_defaults_and_blank_media(void)
     assert(state.queue_kind == PERSIST_QUEUE_ALL);
     assert(state.eq_preset == 0U);
     assert(state.output_route == 0U);
+    assert(state.screen_timeout_mode == 0U);
     assert(state.fav_count == 0U);
     assert(state.sequence == 0U);
     assert(state.last_track_hash == 0ULL);
@@ -388,6 +390,9 @@ static void test_validation_and_sequence_wrap(void)
     state.eq_preset = 0U;
     state.output_route = 3U;
     assert(!persist_save(&state, false));
+    state.output_route = 0U;
+    state.screen_timeout_mode = 3U;
+    assert(!persist_save(&state, false));
 }
 
 static uint32_t test_crc32_bytes(const uint8_t *data, size_t bytes)
@@ -464,6 +469,59 @@ static void test_eq_and_route_persistence_and_legacy_v1(void)
     assert(!persist_load(&loaded));
 }
 
+static void test_screen_timeout_persistence_and_legacy_v1(void)
+{
+    PersistState saved;
+    PersistState loaded;
+    PersistRecord raw;
+    uint8_t timeout_mode;
+
+    /* Round-trip every valid screen_timeout_mode (0..2) across BKPSRAM and cold QSPI. */
+    for (timeout_mode = 0U; timeout_mode <= 2U; ++timeout_mode) {
+        reset_storage_media();
+        persist_defaults(&saved);
+        saved.volume = 58U;
+        saved.screen_timeout_mode = timeout_mode;
+        assert(persist_save(&saved, true));
+        assert(persist_load(&loaded));
+        assert(loaded.screen_timeout_mode == timeout_mode);
+
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.screen_timeout_mode == timeout_mode);
+    }
+
+    /* Zero-filled legacy v1 record (byte 1961 == 0) loads as screen_timeout_mode == 0 (60s). */
+    reset_storage_media();
+    memset(&raw, 0, sizeof raw);
+    raw.magic = PERSIST_MAGIC;
+    raw.version = PERSIST_VERSION;
+    raw.volume = 45U;
+    raw.sequence = 11U;
+    raw.queue_kind = (uint8_t)PERSIST_QUEUE_ALL;
+    assert(((const uint8_t *)&raw)[1961] == 0U);
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(persist_load(&loaded));
+    assert(loaded.sequence == 11U && loaded.volume == 45U);
+    assert(loaded.screen_timeout_mode == 0U);
+
+    /* Out-of-range screen_timeout_mode (> 2) in raw record is rejected by record_valid(). */
+    reset_storage_media();
+    raw.screen_timeout_mode = 3U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    reset_storage_media();
+    raw.screen_timeout_mode = 0xFFU;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+}
+
 int main(void)
 {
     test_defaults_and_blank_media();
@@ -472,6 +530,7 @@ int main(void)
     test_favorites_operations();
     test_validation_and_sequence_wrap();
     test_eq_and_route_persistence_and_legacy_v1();
+    test_screen_timeout_persistence_and_legacy_v1();
     puts("PASS: persist_store hybrid BKPSRAM/QSPI journal and favorites verified");
     return 0;
 }
