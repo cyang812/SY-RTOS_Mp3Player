@@ -1,0 +1,905 @@
+#include "flac_stream.h"
+#include <stdbool.h>
+#include <limits.h>
+#include <string.h>
+#include "player_config.h"
+
+#define FLAC_MAX_BLOCK_SIZE     4608U
+#define FLAC_FRAME_BUF_CAPACITY 32768U
+#define FLAC_PCM_QUEUE_CAPACITY (FLAC_MAX_BLOCK_SIZE + PLAYER_PCM_FRAMES)
+
+#define FLAC_ERR_BAD_ARG     (-40000)
+#define FLAC_ERR_UNSUPPORTED (-40001)
+#define FLAC_ERR_CORRUPT     (-40002)
+#define FLAC_ERR_TRUNCATED   (-40003)
+
+typedef enum {
+    FLAC_STATE_MAGIC,
+    FLAC_STATE_META_HEADER,
+    FLAC_STATE_STREAMINFO,
+    FLAC_STATE_META_SKIP,
+    FLAC_STATE_FRAMES
+} FlacState;
+
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    size_t byte_pos;
+    uint32_t bit_buf;
+    unsigned int bit_count;
+} BitReader;
+
+static FlacState state;
+static bool streaminfo_seen;
+static bool meta_is_last;
+static uint32_t meta_skip_bytes;
+static uint8_t streaminfo_buf[34];
+static size_t streaminfo_used;
+
+static uint32_t stream_sample_rate;
+static uint8_t stream_channels;
+static uint8_t stream_bps;
+static uint32_t current_bitrate;
+static int last_error;
+
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+__no_init
+#endif
+static uint8_t frame_buf[FLAC_FRAME_BUF_CAPACITY];
+static size_t frame_used;
+
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+__no_init
+#endif
+static int32_t subframes[2][FLAC_MAX_BLOCK_SIZE];
+
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+__no_init
+#endif
+static int16_t pcm_queue[FLAC_PCM_QUEUE_CAPACITY * PLAYER_PCM_CHANNELS];
+static size_t pcm_head;
+static size_t pcm_count;
+
+static AudioDecoderResult fail(AudioDecoderResult result, int detail)
+{
+    last_error = detail;
+    return result;
+}
+
+static uint16_t read_be16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t read_be24(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2];
+}
+
+static uint8_t flac_crc8(const uint8_t *data, size_t length)
+{
+    uint8_t crc = 0;
+    size_t i;
+    for (i = 0; i < length; ++i) {
+        unsigned int bit;
+        crc ^= data[i];
+        for (bit = 0; bit < 8U; ++bit) {
+            if ((crc & 0x80U) != 0U) {
+                crc = (uint8_t)(((unsigned int)crc << 1) ^ 0x07U);
+            } else {
+                crc = (uint8_t)((unsigned int)crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+static uint16_t flac_crc16(const uint8_t *data, size_t length)
+{
+    uint16_t crc = 0;
+    size_t i;
+    for (i = 0; i < length; ++i) {
+        unsigned int bit;
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (bit = 0; bit < 8U; ++bit) {
+            if ((crc & 0x8000U) != 0U) {
+                crc = (uint16_t)(((unsigned int)crc << 1) ^ 0x8005U);
+            } else {
+                crc = (uint16_t)((unsigned int)crc << 1);
+            }
+        }
+    }
+    return crc;
+}
+
+static int64_t asr64(int64_t value, unsigned int shift)
+{
+    if (shift == 0U) {
+        return value;
+    }
+    if (value >= 0) {
+        return (int64_t)((uint64_t)value >> shift);
+    }
+    return -(int64_t)((((uint64_t)(-(value + 1))) >> shift) + 1U);
+}
+
+static int16_t clamp_s16(int32_t value)
+{
+    if (value > 32767) {
+        return 32767;
+    }
+    if (value < -32768) {
+        return -32768;
+    }
+    return (int16_t)value;
+}
+
+static void br_init(BitReader *br, const uint8_t *data, size_t size)
+{
+    br->data = data;
+    br->size = size;
+    br->byte_pos = 0;
+    br->bit_buf = 0;
+    br->bit_count = 0;
+}
+
+static bool br_read_bits(BitReader *br, unsigned int count, uint32_t *out)
+{
+    uint32_t result = 0;
+    if (count == 0U) {
+        *out = 0;
+        return true;
+    }
+    while (count > 0U) {
+        unsigned int take;
+        if (br->bit_count == 0U) {
+            if (br->byte_pos >= br->size) {
+                return false;
+            }
+            br->bit_buf = br->data[br->byte_pos++];
+            br->bit_count = 8U;
+        }
+        take = count < br->bit_count ? count : br->bit_count;
+        result = (result << take) | ((br->bit_buf >> (br->bit_count - take)) & ((UINT32_C(1) << take) - 1U));
+        br->bit_count -= take;
+        count -= take;
+    }
+    *out = result;
+    return true;
+}
+
+static bool br_read_signed(BitReader *br, unsigned int count, int32_t *out)
+{
+    uint32_t raw;
+    if (!br_read_bits(br, count, &raw)) {
+        return false;
+    }
+    if (count > 0U && count < 32U && (raw & (UINT32_C(1) << (count - 1U))) != 0U) {
+        raw |= ~((UINT32_C(1) << count) - 1U);
+    }
+    *out = (int32_t)raw;
+    return true;
+}
+
+static bool br_read_unary(BitReader *br, uint32_t *zeros_out)
+{
+    uint32_t zeros = 0;
+    for (;;) {
+        uint32_t bit;
+        if (!br_read_bits(br, 1U, &bit)) {
+            return false;
+        }
+        if (bit != 0U) {
+            *zeros_out = zeros;
+            return true;
+        }
+        zeros++;
+        if (zeros > 1000000U) {
+            return false;
+        }
+    }
+}
+
+static bool br_align_zero(BitReader *br)
+{
+    if (br->bit_count > 0U) {
+        uint32_t pad;
+        if (!br_read_bits(br, br->bit_count, &pad)) {
+            return false;
+        }
+        if (pad != 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool br_read_utf8(BitReader *br, bool allow_seven, uint64_t *value_out)
+{
+    uint32_t first;
+    unsigned int extra = 0;
+    uint64_t value;
+    unsigned int i;
+    if (!br_read_bits(br, 8U, &first)) {
+        return false;
+    }
+    if ((first & 0x80U) == 0U) {
+        *value_out = first;
+        return true;
+    }
+    if ((first & 0xE0U) == 0xC0U) {
+        extra = 1U;
+        value = first & 0x1FU;
+    } else if ((first & 0xF0U) == 0xE0U) {
+        extra = 2U;
+        value = first & 0x0FU;
+    } else if ((first & 0xF8U) == 0xF0U) {
+        extra = 3U;
+        value = first & 0x07U;
+    } else if ((first & 0xFCU) == 0xF8U) {
+        extra = 4U;
+        value = first & 0x03U;
+    } else if ((first & 0xFEU) == 0xFCU) {
+        extra = 5U;
+        value = first & 0x01U;
+    } else if (allow_seven && first == 0xFEU) {
+        extra = 6U;
+        value = 0;
+    } else {
+        return false;
+    }
+    for (i = 0; i < extra; ++i) {
+        uint32_t cont;
+        if (!br_read_bits(br, 8U, &cont)) {
+            return false;
+        }
+        if ((cont & 0xC0U) != 0x80U) {
+            return false;
+        }
+        value = (value << 6) | (cont & 0x3FU);
+    }
+    *value_out = value;
+    return true;
+}
+
+static AudioDecoderResult parse_streaminfo(void)
+{
+    uint16_t min_bs = read_be16(streaminfo_buf + 0);
+    uint16_t max_bs = read_be16(streaminfo_buf + 2);
+    uint32_t rate = ((uint32_t)streaminfo_buf[10] << 12) |
+                    ((uint32_t)streaminfo_buf[11] << 4) |
+                    ((uint32_t)streaminfo_buf[12] >> 4);
+    uint8_t ch = (uint8_t)(((streaminfo_buf[12] >> 1) & 0x07U) + 1U);
+    uint8_t bps = (uint8_t)((((streaminfo_buf[12] & 0x01U) << 4) |
+                             (streaminfo_buf[13] >> 4)) + 1U);
+
+    if (min_bs < 16U || max_bs < min_bs) {
+        return fail(AUDIO_DEC_CORRUPT, FLAC_ERR_CORRUPT);
+    }
+    if (max_bs > FLAC_MAX_BLOCK_SIZE ||
+        (rate != 44100U && rate != 48000U) ||
+        (ch != 1U && ch != 2U) ||
+        (bps != 8U && bps != 16U && bps != 24U)) {
+        return fail(AUDIO_DEC_UNSUPPORTED, FLAC_ERR_UNSUPPORTED);
+    }
+    stream_sample_rate = rate;
+    stream_channels = ch;
+    stream_bps = bps;
+    streaminfo_seen = true;
+    return AUDIO_DEC_OK;
+}
+
+static int decode_residual(BitReader *br, uint32_t block_size, uint32_t pred_order,
+                           int32_t *out)
+{
+    uint32_t method;
+    uint32_t part_order;
+    uint32_t partitions;
+    uint32_t part_samples;
+    uint32_t param_bits;
+    uint32_t escape;
+    uint32_t p;
+    uint32_t out_idx = pred_order;
+
+    if (!br_read_bits(br, 2U, &method) || !br_read_bits(br, 4U, &part_order)) {
+        return 0; /* need more input */
+    }
+    if (method > 1U) {
+        return -1; /* corrupt */
+    }
+    param_bits = method == 0U ? 4U : 5U;
+    escape = method == 0U ? 15U : 31U;
+    partitions = UINT32_C(1) << part_order;
+    if ((block_size % partitions) != 0U) {
+        return -1;
+    }
+    part_samples = block_size >> part_order;
+    if (part_samples < pred_order) {
+        return -1;
+    }
+
+    for (p = 0; p < partitions; ++p) {
+        uint32_t param;
+        uint32_t count = p == 0U ? (part_samples - pred_order) : part_samples;
+        uint32_t i;
+        if (!br_read_bits(br, param_bits, &param)) {
+            return 0;
+        }
+        if (param == escape) {
+            uint32_t raw_bits;
+            if (!br_read_bits(br, 5U, &raw_bits)) {
+                return 0;
+            }
+            if (raw_bits == 0U) {
+                for (i = 0; i < count; ++i) {
+                    out[out_idx++] = 0;
+                }
+            } else {
+                for (i = 0; i < count; ++i) {
+                    int32_t sample;
+                    if (!br_read_signed(br, raw_bits, &sample)) {
+                        return 0;
+                    }
+                    out[out_idx++] = sample;
+                }
+            }
+        } else {
+            for (i = 0; i < count; ++i) {
+                uint32_t q;
+                uint32_t r = 0;
+                uint32_t u;
+                if (!br_read_unary(br, &q)) {
+                    return 0;
+                }
+                if (param > 0U && !br_read_bits(br, param, &r)) {
+                    return 0;
+                }
+                if (q > (UINT32_MAX >> param)) {
+                    return -1;
+                }
+                u = (q << param) | r;
+                out[out_idx++] = (u & 1U) != 0U ? -(int32_t)(u >> 1) - 1 : (int32_t)(u >> 1);
+            }
+        }
+    }
+    return 1;
+}
+
+static int decode_subframe(BitReader *br, uint32_t block_size, unsigned int bps,
+                           int32_t *out)
+{
+    uint32_t pad;
+    uint32_t type;
+    uint32_t wasted_flag;
+    uint32_t wasted = 0;
+    unsigned int eff_bps;
+    uint32_t i;
+
+    if (!br_read_bits(br, 1U, &pad) ||
+        !br_read_bits(br, 6U, &type) ||
+        !br_read_bits(br, 1U, &wasted_flag)) {
+        return 0;
+    }
+    if (pad != 0U) {
+        return -1;
+    }
+    if (wasted_flag != 0U) {
+        if (!br_read_unary(br, &wasted)) {
+            return 0;
+        }
+        wasted += 1U;
+        if (wasted >= bps) {
+            return -1;
+        }
+    }
+    eff_bps = bps - wasted;
+
+    if (type == 0U) {
+        /* CONSTANT */
+        int32_t val;
+        if (!br_read_signed(br, eff_bps, &val)) {
+            return 0;
+        }
+        for (i = 0; i < block_size; ++i) {
+            out[i] = val;
+        }
+    } else if (type == 1U) {
+        /* VERBATIM */
+        for (i = 0; i < block_size; ++i) {
+            if (!br_read_signed(br, eff_bps, &out[i])) {
+                return 0;
+            }
+        }
+    } else if (type >= 8U && type <= 12U) {
+        /* FIXED */
+        uint32_t order = type - 8U;
+        int res;
+        if (order > block_size) {
+            return -1;
+        }
+        for (i = 0; i < order; ++i) {
+            if (!br_read_signed(br, eff_bps, &out[i])) {
+                return 0;
+            }
+        }
+        res = decode_residual(br, block_size, order, out);
+        if (res <= 0) {
+            return res;
+        }
+        for (i = order; i < block_size; ++i) {
+            int64_t pred = 0;
+            if (order == 1U) {
+                pred = (int64_t)out[i - 1U];
+            } else if (order == 2U) {
+                pred = 2 * (int64_t)out[i - 1U] - (int64_t)out[i - 2U];
+            } else if (order == 3U) {
+                pred = 3 * (int64_t)out[i - 1U] - 3 * (int64_t)out[i - 2U] + (int64_t)out[i - 3U];
+            } else if (order == 4U) {
+                pred = 4 * (int64_t)out[i - 1U] - 6 * (int64_t)out[i - 2U] +
+                       4 * (int64_t)out[i - 3U] - (int64_t)out[i - 4U];
+            }
+            out[i] = (int32_t)((int64_t)out[i] + pred);
+        }
+    } else if (type >= 32U) {
+        /* LPC */
+        uint32_t order = (type - 32U) + 1U;
+        uint32_t qlp_prec;
+        int32_t qlp_shift;
+        int32_t coeffs[32];
+        int res;
+        if (order > block_size || order > 32U) {
+            return -1;
+        }
+        for (i = 0; i < order; ++i) {
+            if (!br_read_signed(br, eff_bps, &out[i])) {
+                return 0;
+            }
+        }
+        if (!br_read_bits(br, 4U, &qlp_prec) || !br_read_signed(br, 5U, &qlp_shift)) {
+            return 0;
+        }
+        if (qlp_prec == 15U || qlp_shift < 0) {
+            return -1;
+        }
+        qlp_prec += 1U;
+        for (i = 0; i < order; ++i) {
+            if (!br_read_signed(br, qlp_prec, &coeffs[i])) {
+                return 0;
+            }
+        }
+        res = decode_residual(br, block_size, order, out);
+        if (res <= 0) {
+            return res;
+        }
+        for (i = order; i < block_size; ++i) {
+            int64_t sum = 0;
+            uint32_t j;
+            for (j = 0; j < order; ++j) {
+                sum += (int64_t)coeffs[j] * (int64_t)out[i - 1U - j];
+            }
+            out[i] = (int32_t)((int64_t)out[i] + asr64(sum, (unsigned int)qlp_shift));
+        }
+    } else {
+        return -1;
+    }
+
+    if (wasted > 0U) {
+        for (i = 0; i < block_size; ++i) {
+            out[i] = (int32_t)((uint32_t)out[i] << wasted);
+        }
+    }
+    return 1;
+}
+
+static int16_t scale_to_pcm16(int32_t sample, uint8_t bps)
+{
+    if (bps == 8U) {
+        return clamp_s16((int32_t)((uint32_t)sample << 8));
+    }
+    if (bps == 16U) {
+        return clamp_s16(sample);
+    }
+    /* 24-bit */
+    return clamp_s16((int32_t)asr64(sample, 8U));
+}
+
+/* Returns: 1 = decoded frame, 0 = need more input, -1 = corrupt, -2 = unsupported */
+static int try_decode_frame(size_t *consumed_out)
+{
+    BitReader br;
+    uint32_t sync;
+    uint32_t reserved0;
+    uint32_t blocking_strategy;
+    uint32_t bs_code;
+    uint32_t sr_code;
+    uint32_t ch_assign;
+    uint32_t ss_code;
+    uint32_t reserved1;
+    uint64_t frame_or_sample_num;
+    uint32_t block_size = 0;
+    uint32_t rate = 0;
+    uint8_t ch = 0;
+    uint8_t bps = 0;
+    uint32_t hdr_crc_read;
+    size_t hdr_bytes;
+    uint32_t footer_crc_read;
+    size_t frame_bytes;
+    unsigned int c;
+    uint32_t i;
+
+    if (frame_used < 6U) {
+        return 0;
+    }
+    br_init(&br, frame_buf, frame_used);
+    if (!br_read_bits(&br, 14U, &sync) ||
+        !br_read_bits(&br, 1U, &reserved0) ||
+        !br_read_bits(&br, 1U, &blocking_strategy)) {
+        return 0;
+    }
+    if (sync != 0x3FFEU || reserved0 != 0U) {
+        return -1;
+    }
+    if (!br_read_bits(&br, 4U, &bs_code) ||
+        !br_read_bits(&br, 4U, &sr_code) ||
+        !br_read_bits(&br, 4U, &ch_assign) ||
+        !br_read_bits(&br, 3U, &ss_code) ||
+        !br_read_bits(&br, 1U, &reserved1)) {
+        return 0;
+    }
+    if (reserved1 != 0U || bs_code == 0U || sr_code == 15U || ss_code == 3U || ss_code == 7U) {
+        return -1;
+    }
+    if (!br_read_utf8(&br, blocking_strategy != 0U, &frame_or_sample_num)) {
+        return br.byte_pos >= br.size ? 0 : -1;
+    }
+    (void)frame_or_sample_num;
+
+    /* Block size */
+    if (bs_code == 1U) {
+        block_size = 192U;
+    } else if (bs_code >= 2U && bs_code <= 5U) {
+        block_size = 576U << (bs_code - 2U);
+    } else if (bs_code == 6U) {
+        uint32_t v;
+        if (!br_read_bits(&br, 8U, &v)) {
+            return 0;
+        }
+        block_size = v + 1U;
+    } else if (bs_code == 7U) {
+        uint32_t v;
+        if (!br_read_bits(&br, 16U, &v)) {
+            return 0;
+        }
+        block_size = v + 1U;
+    } else {
+        block_size = 256U << (bs_code - 8U);
+    }
+    if (block_size == 0U || block_size > FLAC_MAX_BLOCK_SIZE) {
+        return -2;
+    }
+
+    /* Sample rate */
+    if (sr_code == 0U) {
+        rate = stream_sample_rate;
+    } else if (sr_code == 9U) {
+        rate = 44100U;
+    } else if (sr_code == 10U) {
+        rate = 48000U;
+    } else if (sr_code == 12U) {
+        uint32_t v;
+        if (!br_read_bits(&br, 8U, &v)) {
+            return 0;
+        }
+        rate = v * 1000U;
+    } else if (sr_code == 13U) {
+        uint32_t v;
+        if (!br_read_bits(&br, 16U, &v)) {
+            return 0;
+        }
+        rate = v;
+    } else if (sr_code == 14U) {
+        uint32_t v;
+        if (!br_read_bits(&br, 16U, &v)) {
+            return 0;
+        }
+        rate = v * 10U;
+    } else {
+        return -2;
+    }
+    if (rate != stream_sample_rate) {
+        return -2;
+    }
+
+    /* Channels */
+    if (ch_assign == 0U) {
+        ch = 1U;
+    } else if (ch_assign == 1U || (ch_assign >= 8U && ch_assign <= 10U)) {
+        ch = 2U;
+    } else {
+        return -2;
+    }
+    if (ch != stream_channels) {
+        return -2;
+    }
+
+    /* Sample size */
+    if (ss_code == 0U) {
+        bps = stream_bps;
+    } else if (ss_code == 1U) {
+        bps = 8U;
+    } else if (ss_code == 4U) {
+        bps = 16U;
+    } else if (ss_code == 6U) {
+        bps = 24U;
+    } else {
+        return -2;
+    }
+
+    /* Header CRC-8 */
+    hdr_bytes = br.byte_pos;
+    if (!br_read_bits(&br, 8U, &hdr_crc_read)) {
+        return 0;
+    }
+    if (flac_crc8(frame_buf, hdr_bytes) != (uint8_t)hdr_crc_read) {
+        return -1;
+    }
+
+    /* Subframes */
+    for (c = 0; c < ch; ++c) {
+        unsigned int sub_bps = bps;
+        int sub_res;
+        if ((ch_assign == 8U && c == 1U) ||
+            (ch_assign == 9U && c == 0U) ||
+            (ch_assign == 10U && c == 1U)) {
+            sub_bps += 1U;
+        }
+        sub_res = decode_subframe(&br, block_size, sub_bps, subframes[c]);
+        if (sub_res <= 0) {
+            return sub_res;
+        }
+    }
+
+    /* Byte alignment + CRC-16 footer */
+    if (!br_align_zero(&br)) {
+        return br.byte_pos >= br.size ? 0 : -1;
+    }
+    frame_bytes = br.byte_pos;
+    if (!br_read_bits(&br, 16U, &footer_crc_read)) {
+        return 0;
+    }
+    if (flac_crc16(frame_buf, frame_bytes) != (uint16_t)footer_crc_read) {
+        return -1;
+    }
+
+    /* Inter-channel decorrelation */
+    if (ch_assign == 8U) {
+        for (i = 0; i < block_size; ++i) {
+            subframes[1][i] = subframes[0][i] - subframes[1][i];
+        }
+    } else if (ch_assign == 9U) {
+        for (i = 0; i < block_size; ++i) {
+            subframes[0][i] = subframes[0][i] + subframes[1][i];
+        }
+    } else if (ch_assign == 10U) {
+        for (i = 0; i < block_size; ++i) {
+            int64_t side = (int64_t)subframes[1][i];
+            int64_t mid = ((int64_t)subframes[0][i] * 2) + (side & 1);
+            subframes[0][i] = (int32_t)((mid + side) / 2);
+            subframes[1][i] = (int32_t)((mid - side) / 2);
+        }
+    }
+
+    /* Enqueue decoded stereo 16-bit PCM */
+    for (i = 0; i < block_size; ++i) {
+        size_t slot = (pcm_head + pcm_count) % FLAC_PCM_QUEUE_CAPACITY;
+        int16_t left = scale_to_pcm16(subframes[0][i], bps);
+        int16_t right = ch == 2U ? scale_to_pcm16(subframes[1][i], bps) : left;
+        pcm_queue[slot * 2U + 0U] = left;
+        pcm_queue[slot * 2U + 1U] = right;
+        pcm_count++;
+    }
+
+    *consumed_out = br.byte_pos;
+    {
+        uint64_t br_calc = (uint64_t)br.byte_pos * 8U * stream_sample_rate / block_size;
+        current_bitrate = br_calc > UINT32_MAX ? UINT32_MAX : (uint32_t)(br_calc == 0U ? 1U : br_calc);
+    }
+    return 1;
+}
+
+static void emit_queued_frame(int16_t *pcm, AudioPcmInfo *info)
+{
+    size_t count = pcm_count < PLAYER_PCM_FRAMES ? pcm_count : PLAYER_PCM_FRAMES;
+    size_t i;
+    for (i = 0; i < count; ++i) {
+        size_t slot = (pcm_head + i) % FLAC_PCM_QUEUE_CAPACITY;
+        pcm[i * 2U + 0U] = pcm_queue[slot * 2U + 0U];
+        pcm[i * 2U + 1U] = pcm_queue[slot * 2U + 1U];
+    }
+    if (count < PLAYER_PCM_FRAMES) {
+        memset(pcm + count * PLAYER_PCM_CHANNELS, 0,
+               (PLAYER_PCM_FRAMES - count) * PLAYER_PCM_CHANNELS * sizeof(int16_t));
+    }
+    pcm_head = (pcm_head + count) % FLAC_PCM_QUEUE_CAPACITY;
+    pcm_count -= count;
+    info->sample_rate = stream_sample_rate;
+    info->frames = PLAYER_PCM_FRAMES;
+    info->input_channels = stream_channels;
+    info->bitrate = current_bitrate != 0U ? current_bitrate :
+                    (stream_sample_rate * stream_channels * stream_bps);
+}
+
+AudioDecoderResult flac_reset(void)
+{
+    state = FLAC_STATE_MAGIC;
+    streaminfo_seen = false;
+    meta_is_last = false;
+    meta_skip_bytes = 0;
+    streaminfo_used = 0;
+    stream_sample_rate = 0;
+    stream_channels = 0;
+    stream_bps = 0;
+    current_bitrate = 0;
+    last_error = 0;
+    frame_used = 0;
+    pcm_head = 0;
+    pcm_count = 0;
+    return AUDIO_DEC_OK;
+}
+
+AudioDecoderResult flac_decode(uint8_t **input, size_t *bytes_left,
+                               int16_t *pcm, size_t pcm_capacity_samples,
+                               AudioPcmInfo *info)
+{
+    if (input == NULL || bytes_left == NULL || pcm == NULL || info == NULL ||
+        pcm_capacity_samples < PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS ||
+        (*input == NULL && *bytes_left != 0U)) {
+        return fail(AUDIO_DEC_BAD_ARGUMENT, FLAC_ERR_BAD_ARG);
+    }
+    memset(info, 0, sizeof *info);
+    last_error = 0;
+
+    for (;;) {
+        if (pcm_count >= PLAYER_PCM_FRAMES) {
+            emit_queued_frame(pcm, info);
+            return AUDIO_DEC_FRAME_READY;
+        }
+        if (state == FLAC_STATE_MAGIC) {
+            if (*bytes_left < 4U) {
+                return AUDIO_DEC_NEED_INPUT;
+            }
+            if (memcmp(*input, "fLaC", 4) != 0) {
+                return fail(AUDIO_DEC_CORRUPT, FLAC_ERR_CORRUPT);
+            }
+            *input += 4U;
+            *bytes_left -= 4U;
+            state = FLAC_STATE_META_HEADER;
+            continue;
+        }
+        if (state == FLAC_STATE_META_HEADER) {
+            uint8_t block_type;
+            uint32_t block_len;
+            if (*bytes_left < 4U) {
+                return AUDIO_DEC_NEED_INPUT;
+            }
+            meta_is_last = ((*input)[0] & 0x80U) != 0U;
+            block_type = (uint8_t)((*input)[0] & 0x7FU);
+            block_len = read_be24(*input + 1);
+            *input += 4U;
+            *bytes_left -= 4U;
+            if (block_type == 127U) {
+                return fail(AUDIO_DEC_CORRUPT, FLAC_ERR_CORRUPT);
+            }
+            if (!streaminfo_seen) {
+                if (block_type != 0U || block_len != 34U) {
+                    return fail(AUDIO_DEC_CORRUPT, FLAC_ERR_CORRUPT);
+                }
+                streaminfo_used = 0;
+                state = FLAC_STATE_STREAMINFO;
+                continue;
+            }
+            meta_skip_bytes = block_len;
+            if (meta_skip_bytes == 0U) {
+                state = meta_is_last ? FLAC_STATE_FRAMES : FLAC_STATE_META_HEADER;
+            } else {
+                state = FLAC_STATE_META_SKIP;
+            }
+            continue;
+        }
+        if (state == FLAC_STATE_STREAMINFO) {
+            size_t need = sizeof streaminfo_buf - streaminfo_used;
+            size_t take = *bytes_left < need ? *bytes_left : need;
+            if (take > 0U) {
+                memcpy(streaminfo_buf + streaminfo_used, *input, take);
+                *input += take;
+                *bytes_left -= take;
+                streaminfo_used += take;
+            }
+            if (streaminfo_used < sizeof streaminfo_buf) {
+                return AUDIO_DEC_NEED_INPUT;
+            }
+            {
+                AudioDecoderResult parsed = parse_streaminfo();
+                if (parsed != AUDIO_DEC_OK) {
+                    return parsed;
+                }
+            }
+            state = meta_is_last ? FLAC_STATE_FRAMES : FLAC_STATE_META_HEADER;
+            continue;
+        }
+        if (state == FLAC_STATE_META_SKIP) {
+            size_t take = *bytes_left < meta_skip_bytes ? *bytes_left : meta_skip_bytes;
+            *input += take;
+            *bytes_left -= take;
+            meta_skip_bytes -= (uint32_t)take;
+            if (meta_skip_bytes == 0U) {
+                state = meta_is_last ? FLAC_STATE_FRAMES : FLAC_STATE_META_HEADER;
+                continue;
+            }
+            return AUDIO_DEC_NEED_INPUT;
+        }
+        /* FLAC_STATE_FRAMES */
+        if (*bytes_left > 0U && frame_used < sizeof frame_buf) {
+            size_t space = sizeof frame_buf - frame_used;
+            size_t take = *bytes_left < space ? *bytes_left : space;
+            memcpy(frame_buf + frame_used, *input, take);
+            *input += take;
+            *bytes_left -= take;
+            frame_used += take;
+        }
+        if (frame_used == 0U) {
+            return AUDIO_DEC_NEED_INPUT;
+        }
+        {
+            size_t consumed = 0;
+            int res = try_decode_frame(&consumed);
+            if (res == 1) {
+                if (consumed < frame_used) {
+                    memmove(frame_buf, frame_buf + consumed, frame_used - consumed);
+                }
+                frame_used -= consumed;
+                continue;
+            }
+            if (res == 0) {
+                if (*bytes_left > 0U && frame_used < sizeof frame_buf) {
+                    continue;
+                }
+                if (frame_used == sizeof frame_buf) {
+                    return fail(AUDIO_DEC_CORRUPT, FLAC_ERR_CORRUPT);
+                }
+                return AUDIO_DEC_NEED_INPUT;
+            }
+            if (res == -2) {
+                return fail(AUDIO_DEC_UNSUPPORTED, FLAC_ERR_UNSUPPORTED);
+            }
+            return fail(AUDIO_DEC_CORRUPT, FLAC_ERR_CORRUPT);
+        }
+    }
+}
+
+AudioDecoderResult flac_finish(int16_t *pcm, size_t pcm_capacity_samples,
+                               AudioPcmInfo *info)
+{
+    if (pcm == NULL || info == NULL ||
+        pcm_capacity_samples < PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS) {
+        return fail(AUDIO_DEC_BAD_ARGUMENT, FLAC_ERR_BAD_ARG);
+    }
+    memset(info, 0, sizeof *info);
+    last_error = 0;
+    if (pcm_count > 0U) {
+        emit_queued_frame(pcm, info);
+        return AUDIO_DEC_FRAME_READY;
+    }
+    if (state != FLAC_STATE_FRAMES || frame_used != 0U) {
+        return fail(AUDIO_DEC_TRUNCATED, FLAC_ERR_TRUNCATED);
+    }
+    return AUDIO_DEC_END;
+}
+
+int flac_last_error(void)
+{
+    return last_error;
+}
