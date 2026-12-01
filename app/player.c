@@ -1918,6 +1918,7 @@ void player_audio_task(void *argument)
             initial.previous_error = previous;
             initial.min_ring_bytes = PLAYER_RING_CAPACITY;
             initial.command_pending = has_audio_controls_locked();
+            initial.track_path_hash = playlist_path_hash(requested_path);
             diagnostics = initial;
             memcpy(track_path, requested_path, strlen(requested_path) + 1U);
             input_used = 0;

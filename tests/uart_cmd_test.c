@@ -136,11 +136,13 @@ uint32_t player_playlist_count(void)
 
 bool player_playlist_info(uint32_t index, PlaylistInfo *info)
 {
+    static const char name[] = "favorites.m3u8";
     if (index != 0U || info == NULL) {
         return false;
     }
     memset(info, 0, sizeof *info);
-    strcpy(info->name, "favorites.m3u8");
+    assert(sizeof name <= sizeof info->name);
+    memcpy(info->name, name, sizeof name);
     info->count = 2U;
     return true;
 }

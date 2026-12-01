@@ -109,6 +109,7 @@ typedef struct {
     AudioOutputRoute output_route;
     bool muted;
     UsbMscStatus usb_msc;
+    uint64_t track_path_hash;
 } PlayerDiagnostics;
 
 typedef struct {
