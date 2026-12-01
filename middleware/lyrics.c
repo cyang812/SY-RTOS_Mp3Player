@@ -169,7 +169,8 @@ LyricsResult lyrics_parse(const char *source, size_t bytes, Lyrics *lyrics)
     return lyrics->count == 0 ? LYRICS_EMPTY : LYRICS_OK;
 }
 
-int32_t lyrics_current(const Lyrics *lyrics, uint64_t sample_frames, uint32_t sample_rate)
+int32_t lyrics_current_with_offset(const Lyrics *lyrics, uint64_t sample_frames,
+                                   uint32_t sample_rate, int32_t offset_ms)
 {
     uint32_t low = 0;
     uint32_t high;
@@ -179,6 +180,16 @@ int32_t lyrics_current(const Lyrics *lyrics, uint64_t sample_frames, uint32_t sa
     }
     milliseconds = sample_frames / sample_rate * 1000U +
                    sample_frames % sample_rate * 1000U / sample_rate;
+    if (offset_ms >= 0) {
+        uint64_t delta = (uint64_t)(uint32_t)offset_ms;
+        milliseconds = (UINT64_MAX - milliseconds < delta) ? UINT64_MAX : milliseconds + delta;
+    } else {
+        uint64_t delta = (uint64_t)(-(int64_t)offset_ms);
+        if (milliseconds < delta) {
+            return -1;
+        }
+        milliseconds -= delta;
+    }
     high = lyrics->count;
     while (low < high) {
         uint32_t middle = low + (high - low) / 2U;
@@ -189,4 +200,26 @@ int32_t lyrics_current(const Lyrics *lyrics, uint64_t sample_frames, uint32_t sa
         }
     }
     return low == 0 ? -1 : (int32_t)(low - 1U);
+}
+
+int32_t lyrics_current(const Lyrics *lyrics, uint64_t sample_frames, uint32_t sample_rate)
+{
+    return lyrics_current_with_offset(lyrics, sample_frames, sample_rate, 0);
+}
+
+bool lyrics_line_time_ms(const Lyrics *lyrics, int32_t index,
+                         int32_t offset_ms, uint32_t *time_ms)
+{
+    int64_t adjusted;
+    if (lyrics == NULL || time_ms == NULL || index < 0 || (uint32_t)index >= lyrics->count) {
+        return false;
+    }
+    adjusted = (int64_t)lyrics->lines[index].milliseconds - (int64_t)offset_ms;
+    if (adjusted < 0) {
+        adjusted = 0;
+    } else if (adjusted > (int64_t)UINT32_MAX) {
+        adjusted = (int64_t)UINT32_MAX;
+    }
+    *time_ms = (uint32_t)adjusted;
+    return true;
 }

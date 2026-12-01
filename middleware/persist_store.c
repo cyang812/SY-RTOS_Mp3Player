@@ -10,16 +10,22 @@
 #define PERSIST_DEFAULT_VOLUME   40U
 #define PERSIST_MAX_VOLUME       100U
 #define PERSIST_MAX_PLAY_MODE    3U
-#define PERSIST_MAX_EQ_PRESET    3U
+#define PERSIST_MAX_EQ_PRESET    4U
 #define PERSIST_MAX_OUTPUT_ROUTE 2U
 #define PERSIST_MAX_SCREEN_TIMEOUT_MODE 2U
+#define PERSIST_EQ_MIN_DB        (-12)
+#define PERSIST_EQ_MAX_DB        12
+#define PERSIST_BALANCE_MIN_DB   (-12)
+#define PERSIST_BALANCE_MAX_DB   12
 
 _Static_assert(sizeof(PersistRecord) == PERSIST_RECORD_BYTES, "PersistRecord must be 2048 bytes");
 _Static_assert((PERSIST_RECORD_BYTES % sizeof(uint32_t)) == 0U, "PersistRecord must be word multiple");
 _Static_assert(offsetof(PersistRecord, eq_preset) == 13U, "PersistRecord eq_preset offset mismatch");
 _Static_assert(offsetof(PersistRecord, output_route) == 1960U, "PersistRecord output_route offset mismatch");
 _Static_assert(offsetof(PersistRecord, screen_timeout_mode) == 1961U, "PersistRecord screen_timeout_mode offset mismatch");
-_Static_assert(offsetof(PersistRecord, reserved1) == 1962U, "PersistRecord reserved1 offset mismatch");
+_Static_assert(offsetof(PersistRecord, custom_eq_bands) == 1962U, "PersistRecord custom_eq_bands offset mismatch");
+_Static_assert(offsetof(PersistRecord, stereo_balance) == 1967U, "PersistRecord stereo_balance offset mismatch");
+_Static_assert(offsetof(PersistRecord, reserved1) == 1968U, "PersistRecord reserved1 offset mismatch");
 _Static_assert(DISPLAY_QSPI_JOURNAL_BYTES == PERSIST_QSPI_SLOTS * PERSIST_RECORD_BYTES,
                "QSPI journal must hold 4 PersistRecord slots");
 
@@ -122,6 +128,20 @@ static bool seq_newer(uint32_t candidate, uint32_t current)
     return diff != 0U && (diff & UINT32_C(0x80000000)) == 0U;
 }
 
+static bool audio_tuning_valid(const int8_t bands[PERSIST_EQ_BANDS], int8_t balance)
+{
+    uint32_t i;
+    if (balance < PERSIST_BALANCE_MIN_DB || balance > PERSIST_BALANCE_MAX_DB) {
+        return false;
+    }
+    for (i = 0U; i < PERSIST_EQ_BANDS; ++i) {
+        if (bands[i] < PERSIST_EQ_MIN_DB || bands[i] > PERSIST_EQ_MAX_DB) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool state_valid(const PersistState *state)
 {
     uint16_t i;
@@ -132,6 +152,7 @@ static bool state_valid(const PersistState *state)
         state->eq_preset > PERSIST_MAX_EQ_PRESET ||
         state->output_route > PERSIST_MAX_OUTPUT_ROUTE ||
         state->screen_timeout_mode > PERSIST_MAX_SCREEN_TIMEOUT_MODE ||
+        !audio_tuning_valid(state->custom_eq_bands, state->stereo_balance) ||
         state->fav_count > PERSIST_MAX_FAVORITES ||
         !valid_utf8_field(state->last_title, sizeof state->last_title) ||
         !valid_utf8_field(state->last_artist, sizeof state->last_artist)) {
@@ -156,6 +177,7 @@ static bool record_valid(const PersistRecord *rec)
         rec->eq_preset > PERSIST_MAX_EQ_PRESET ||
         rec->output_route > PERSIST_MAX_OUTPUT_ROUTE ||
         rec->screen_timeout_mode > PERSIST_MAX_SCREEN_TIMEOUT_MODE ||
+        !audio_tuning_valid(rec->custom_eq_bands, rec->stereo_balance) ||
         rec->fav_count > PERSIST_MAX_FAVORITES ||
         !valid_utf8_field(rec->last_title, sizeof rec->last_title) ||
         !valid_utf8_field(rec->last_artist, sizeof rec->last_artist)) {
@@ -194,6 +216,8 @@ static void unpack_record(const PersistRecord *rec, PersistState *state)
     state->eq_preset = rec->eq_preset;
     state->output_route = rec->output_route;
     state->screen_timeout_mode = rec->screen_timeout_mode;
+    memcpy(state->custom_eq_bands, rec->custom_eq_bands, sizeof state->custom_eq_bands);
+    state->stereo_balance = rec->stereo_balance;
     state->fav_count = rec->fav_count;
     state->sequence = rec->sequence;
     state->last_track_hash = rec->last_track_hash;
@@ -233,6 +257,8 @@ static void pack_record(const PersistState *state, uint32_t sequence, PersistRec
     }
     rec->output_route = state->output_route;
     rec->screen_timeout_mode = state->screen_timeout_mode;
+    memcpy(rec->custom_eq_bands, state->custom_eq_bands, sizeof rec->custom_eq_bands);
+    rec->stereo_balance = state->stereo_balance;
     rec->crc32 = persist_crc32((const uint8_t *)rec, offsetof(PersistRecord, crc32));
 }
 

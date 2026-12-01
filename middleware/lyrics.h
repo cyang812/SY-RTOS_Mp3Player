@@ -1,6 +1,7 @@
 #ifndef LYRICS_H
 #define LYRICS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -28,5 +29,9 @@ typedef struct {
 
 LyricsResult lyrics_parse(const char *source, size_t bytes, Lyrics *lyrics);
 int32_t lyrics_current(const Lyrics *lyrics, uint64_t sample_frames, uint32_t sample_rate);
+int32_t lyrics_current_with_offset(const Lyrics *lyrics, uint64_t sample_frames,
+                                   uint32_t sample_rate, int32_t offset_ms);
+bool lyrics_line_time_ms(const Lyrics *lyrics, int32_t index,
+                         int32_t offset_ms, uint32_t *time_ms);
 
 #endif
