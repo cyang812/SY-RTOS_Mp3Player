@@ -119,6 +119,7 @@
     <file><name>$PROJ_DIR$\..\app\player.c</name></file>
     <file><name>$PROJ_DIR$\..\app\stream_buffer.c</name></file>
     <file><name>$PROJ_DIR$\..\app\status_report.c</name></file>
+    <file><name>$PROJ_DIR$\..\app\uart_cmd.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\id3_skip.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\track_reader.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\mp3_stream.c</name></file>

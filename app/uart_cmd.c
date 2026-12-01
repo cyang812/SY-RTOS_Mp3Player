@@ -1,0 +1,621 @@
+#include "uart_cmd.h"
+#include <inttypes.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "console.h"
+#include "display.h"
+#include "player.h"
+#include "player_config.h"
+
+#define UART_CMD_LINE_CAPACITY 256U
+#define UART_CMD_REPLY_CAPACITY 768U
+#define UART_CMD_MAX_POLL_BYTES 512U
+#define UART_CMD_DEFAULT_TRACK_LIMIT 16U
+#define UART_CMD_MAX_TRACK_LIMIT 32U
+
+static char rx_line[UART_CMD_LINE_CAPACITY];
+static size_t rx_length;
+static bool rx_overflow;
+static char reply_buffer[UART_CMD_REPLY_CAPACITY];
+static char path_buffer[PLAYER_PATH_CAPACITY];
+
+static char ascii_lower(char ch)
+{
+    if (ch >= 'A' && ch <= 'Z') {
+        return (char)(ch - 'A' + 'a');
+    }
+    return ch;
+}
+
+static bool equals_ci(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (ascii_lower(*a) != ascii_lower(*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool is_space(char ch)
+{
+    return ch == ' ' || ch == '\t';
+}
+
+static const char *skip_spaces(const char *p)
+{
+    while (*p != '\0' && is_space(*p)) {
+        p++;
+    }
+    return p;
+}
+
+static bool next_token(const char **cursor, char *out, size_t capacity)
+{
+    const char *p = skip_spaces(*cursor);
+    size_t len = 0U;
+    if (*p == '\0' || out == NULL || capacity == 0U) {
+        *cursor = p;
+        return false;
+    }
+    if (*p == '"') {
+        p++;
+        while (*p != '\0' && *p != '"') {
+            if (len + 1U >= capacity) {
+                return false;
+            }
+            out[len++] = *p++;
+        }
+        if (*p != '"') {
+            return false;
+        }
+        p++;
+        if (*p != '\0' && !is_space(*p)) {
+            return false;
+        }
+    } else {
+        while (*p != '\0' && !is_space(*p)) {
+            if (len + 1U >= capacity) {
+                return false;
+            }
+            out[len++] = *p++;
+        }
+    }
+    out[len] = '\0';
+    *cursor = p;
+    return true;
+}
+
+static bool has_more_tokens(const char *cursor)
+{
+    return *skip_spaces(cursor) != '\0';
+}
+
+static bool parse_u32(const char *text, uint32_t *out)
+{
+    uint64_t value = 0ULL;
+    if (text == NULL || *text == '\0' || out == NULL) {
+        return false;
+    }
+    while (*text != '\0') {
+        if (*text < '0' || *text > '9') {
+            return false;
+        }
+        value = value * 10ULL + (uint64_t)(unsigned char)(*text - '0');
+        if (value > UINT32_MAX) {
+            return false;
+        }
+        text++;
+    }
+    *out = (uint32_t)value;
+    return true;
+}
+
+static bool parse_bool_toggle(const char *text, bool current, bool *out)
+{
+    if (equals_ci(text, "1") || equals_ci(text, "on") || equals_ci(text, "true")) {
+        *out = true;
+        return true;
+    }
+    if (equals_ci(text, "0") || equals_ci(text, "off") || equals_ci(text, "false")) {
+        *out = false;
+        return true;
+    }
+    if (equals_ci(text, "toggle")) {
+        *out = !current;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_bool_strict(const char *text, bool *out)
+{
+    if (equals_ci(text, "1") || equals_ci(text, "on") || equals_ci(text, "true")) {
+        *out = true;
+        return true;
+    }
+    if (equals_ci(text, "0") || equals_ci(text, "off") || equals_ci(text, "false")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static void send_reply(const char *fmt, ...)
+{
+    va_list args;
+    int length;
+    va_start(args, fmt);
+    length = vsnprintf(reply_buffer, sizeof reply_buffer, fmt, args);
+    va_end(args);
+    if (length > 0 && (size_t)length < sizeof reply_buffer) {
+        (void)console_write((const unsigned char *)reply_buffer, (size_t)length);
+    } else {
+        static const unsigned char truncated[] = "[cmd] err - reason=reply_overflow\r\n";
+        (void)console_write(truncated, sizeof truncated - 1U);
+    }
+}
+
+static void send_error(const char *cmd, const char *reason)
+{
+    send_reply("[cmd] err %s reason=%s\r\n", cmd != NULL ? cmd : "-", reason);
+}
+
+static const char *control_error_reason(PlayerControlResult result)
+{
+    if (result == PLAYER_CONTROL_BUSY) {
+        return "busy";
+    }
+    return "invalid";
+}
+
+static const char *state_name(PlayerState state)
+{
+    static const char *const names[] = {
+        "STARTING", "PLAYING", "DRAINING", "STOPPED", "ERROR", "PAUSED"
+    };
+    return (unsigned int)state < (sizeof names / sizeof names[0]) ? names[state] : "UNKNOWN";
+}
+
+static const char *eq_name(AudioEqPreset preset)
+{
+    static const char *const names[] = {"flat", "bass", "vocal", "rock"};
+    return (unsigned int)preset < (sizeof names / sizeof names[0]) ? names[preset] : "unknown";
+}
+
+static const char *route_name(AudioOutputRoute route)
+{
+    static const char *const names[] = {"hp", "spk", "both"};
+    return (unsigned int)route < (sizeof names / sizeof names[0]) ? names[route] : "unknown";
+}
+
+static const char *codec_name(TrackCodec codec)
+{
+    switch (codec) {
+    case TRACK_CODEC_MP3:
+        return "mp3";
+    case TRACK_CODEC_WAV:
+        return "wav";
+    case TRACK_CODEC_UNSUPPORTED:
+        return "unsupported";
+    default:
+        return "unknown";
+    }
+}
+
+static void handle_status(void)
+{
+    PlayerDiagnostics player;
+    PlayerLibrary library;
+    ConsoleDiagnostics console;
+    uint32_t pos_ms = 0U;
+    player_get_diagnostics(&player);
+    player_get_library(&library);
+    console_get_diagnostics(&console);
+    if (player.sample_rate > 0U) {
+        uint64_t ms = (player.consumed_frames * 1000ULL) / player.sample_rate;
+        pos_ms = ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+    }
+    send_reply(
+        "[cmd] ok status state=%s gen=%" PRIu32 " pending=%u completed=%u"
+        " vol=%" PRIu32 " mute=%u eq=%s route=%s"
+        " pos_ms=%" PRIu32 " dur_ms=%" PRIu32 " seekable=%u codec=%s fs=%" PRIu32
+        " lib=%u/%" PRIu32 " screen=%u usb=%u"
+        " rx=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "\r\n",
+        state_name(player.state), player.generation,
+        player.command_pending ? 1U : 0U, player.completed ? 1U : 0U,
+        player.volume, player.muted ? 1U : 0U,
+        eq_name(player.eq_preset), route_name(player.output_route),
+        pos_ms, player.duration_ms, player.seekable ? 1U : 0U,
+        codec_name(player.codec), player.sample_rate,
+        (unsigned int)library.status, library.count,
+        display_backlight_enabled() ? 1U : 0U,
+        player.usb_msc.active ? 1U : 0U,
+        console.rx_bytes, console.rx_overflows, console.rx_errors);
+}
+
+static void handle_tracks(const char *cursor)
+{
+    PlayerLibrary library;
+    char token[32];
+    uint32_t offset = 0U;
+    uint32_t limit = UART_CMD_DEFAULT_TRACK_LIMIT;
+    uint32_t shown = 0U;
+    uint32_t index;
+    if (has_more_tokens(cursor)) {
+        if (!next_token(&cursor, token, sizeof token) || !parse_u32(token, &offset)) {
+            send_error("tracks", "bad_args");
+            return;
+        }
+    }
+    if (has_more_tokens(cursor)) {
+        if (!next_token(&cursor, token, sizeof token) || !parse_u32(token, &limit) ||
+            limit == 0U || limit > UART_CMD_MAX_TRACK_LIMIT) {
+            send_error("tracks", "bad_args");
+            return;
+        }
+    }
+    if (has_more_tokens(cursor)) {
+        send_error("tracks", "bad_args");
+        return;
+    }
+    player_get_library(&library);
+    for (index = offset; index < library.count && shown < limit; ++index) {
+        if (player_library_path(index, path_buffer, sizeof path_buffer)) {
+            send_reply("[cmd] item index=%" PRIu32 " path=%s\r\n", index, path_buffer);
+            shown++;
+        }
+    }
+    send_reply("[cmd] ok tracks status=%u total=%" PRIu32 " shown=%" PRIu32 " offset=%" PRIu32 "\r\n",
+               (unsigned int)library.status, library.count, shown, offset);
+}
+
+static void handle_playlists(const char *cursor)
+{
+    uint32_t count;
+    uint32_t index;
+    if (has_more_tokens(cursor)) {
+        send_error("playlists", "bad_args");
+        return;
+    }
+    count = player_playlist_count();
+    for (index = 0U; index < count; ++index) {
+        PlaylistInfo info;
+        if (player_playlist_info(index, &info)) {
+            send_reply(                       "[cmd] item index=%lu tracks=%u name=%s\r\n",
+                       (unsigned long)index, (unsigned)info.count, info.name);
+        }
+    }
+    send_reply("[cmd] ok playlists count=%" PRIu32 "\r\n", count);
+}
+
+static void handle_play(const char *cursor)
+{
+    char target[UART_CMD_LINE_CAPACITY];
+    char start_token[32];
+    uint32_t start_ms = 0U;
+    uint32_t index = 0U;
+    const char *play_path = target;
+    PlayerControlResult result;
+
+    if (!next_token(&cursor, target, sizeof target)) {
+        send_error("play", "bad_args");
+        return;
+    }
+    if (has_more_tokens(cursor)) {
+        if (!next_token(&cursor, start_token, sizeof start_token) ||
+            !parse_u32(start_token, &start_ms) || has_more_tokens(cursor)) {
+            send_error("play", "bad_args");
+            return;
+        }
+    }
+    if (parse_u32(target, &index)) {
+        if (!player_library_path(index, path_buffer, sizeof path_buffer)) {
+            send_error("play", "not_found");
+            return;
+        }
+        play_path = path_buffer;
+    }
+    result = player_request(PLAYER_COMMAND_PLAY, play_path, start_ms);
+    if (result != PLAYER_CONTROL_OK) {
+        send_error("play", control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok play path=%s start_ms=%" PRIu32 "\r\n", play_path, start_ms);
+}
+
+static void handle_simple_player_cmd(const char *cmd, const char *cursor, PlayerCommand command)
+{
+    PlayerControlResult result;
+    if (has_more_tokens(cursor)) {
+        send_error(cmd, "bad_args");
+        return;
+    }
+    result = player_request(command, NULL, 0U);
+    if (result != PLAYER_CONTROL_OK) {
+        send_error(cmd, control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok %s\r\n", cmd);
+}
+
+static void handle_seek(const char *cursor)
+{
+    char token[32];
+    uint32_t ms = 0U;
+    PlayerControlResult result;
+    if (!next_token(&cursor, token, sizeof token) || !parse_u32(token, &ms) ||
+        has_more_tokens(cursor)) {
+        send_error("seek", "bad_args");
+        return;
+    }
+    result = player_request(PLAYER_COMMAND_SEEK, NULL, ms);
+    if (result != PLAYER_CONTROL_OK) {
+        send_error("seek", control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok seek ms=%" PRIu32 "\r\n", ms);
+}
+
+static void handle_vol(const char *cursor)
+{
+    char token[32];
+    uint32_t value = 0U;
+    PlayerControlResult result;
+    if (!next_token(&cursor, token, sizeof token) || !parse_u32(token, &value) ||
+        value > 100U || has_more_tokens(cursor)) {
+        send_error("vol", "bad_args");
+        return;
+    }
+    result = player_request(PLAYER_COMMAND_VOLUME, NULL, value);
+    if (result != PLAYER_CONTROL_OK) {
+        send_error("vol", control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok vol value=%" PRIu32 "\r\n", value);
+}
+
+static void handle_mute(const char *cursor)
+{
+    PlayerDiagnostics player;
+    char token[32];
+    bool next_muted;
+    PlayerControlResult result;
+    player_get_diagnostics(&player);
+    if (!has_more_tokens(cursor)) {
+        next_muted = !player.muted;
+    } else if (!next_token(&cursor, token, sizeof token) || has_more_tokens(cursor) ||
+               !parse_bool_toggle(token, player.muted, &next_muted)) {
+        send_error("mute", "bad_args");
+        return;
+    }
+    result = player_request(PLAYER_COMMAND_MUTE, NULL, next_muted ? 1U : 0U);
+    if (result != PLAYER_CONTROL_OK) {
+        send_error("mute", control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok mute value=%u\r\n", next_muted ? 1U : 0U);
+}
+
+static void handle_eq(const char *cursor)
+{
+    char token[32];
+    AudioEqPreset preset;
+    PlayerControlResult result;
+    if (!next_token(&cursor, token, sizeof token) || has_more_tokens(cursor)) {
+        send_error("eq", "bad_args");
+        return;
+    }
+    if (equals_ci(token, "flat") || equals_ci(token, "0")) {
+        preset = AUDIO_EQ_FLAT;
+    } else if (equals_ci(token, "bass") || equals_ci(token, "1")) {
+        preset = AUDIO_EQ_BASS;
+    } else if (equals_ci(token, "vocal") || equals_ci(token, "2")) {
+        preset = AUDIO_EQ_VOCAL;
+    } else if (equals_ci(token, "rock") || equals_ci(token, "3")) {
+        preset = AUDIO_EQ_ROCK;
+    } else {
+        send_error("eq", "bad_args");
+        return;
+    }
+    result = player_request(PLAYER_COMMAND_EQ, NULL, (uint32_t)preset);
+    if (result != PLAYER_CONTROL_OK) {
+        send_error("eq", control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok eq preset=%s\r\n", eq_name(preset));
+}
+
+static void handle_route(const char *cursor)
+{
+    char token[32];
+    AudioOutputRoute route;
+    PlayerControlResult result;
+    if (!next_token(&cursor, token, sizeof token) || has_more_tokens(cursor)) {
+        send_error("route", "bad_args");
+        return;
+    }
+    if (equals_ci(token, "hp") || equals_ci(token, "headphone") || equals_ci(token, "0")) {
+        route = AUDIO_ROUTE_HEADPHONE;
+    } else if (equals_ci(token, "spk") || equals_ci(token, "speaker") || equals_ci(token, "1")) {
+        route = AUDIO_ROUTE_SPEAKER;
+    } else if (equals_ci(token, "both") || equals_ci(token, "2")) {
+        route = AUDIO_ROUTE_BOTH;
+    } else {
+        send_error("route", "bad_args");
+        return;
+    }
+    result = player_request(PLAYER_COMMAND_ROUTE, NULL, (uint32_t)route);
+    if (result != PLAYER_CONTROL_OK) {
+        send_error("route", control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok route value=%s\r\n", route_name(route));
+}
+
+static void handle_rescan(const char *cursor)
+{
+    PlayerControlResult result;
+    if (has_more_tokens(cursor)) {
+        send_error("rescan", "bad_args");
+        return;
+    }
+    result = player_scan_library();
+    if (result != PLAYER_CONTROL_OK) {
+        send_error("rescan", control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok rescan\r\n");
+}
+
+static void handle_screen(const char *cursor)
+{
+    char token[32];
+    bool next_on;
+    bool current = display_backlight_enabled();
+    if (!has_more_tokens(cursor)) {
+        next_on = !current;
+    } else if (!next_token(&cursor, token, sizeof token) || has_more_tokens(cursor) ||
+               !parse_bool_toggle(token, current, &next_on)) {
+        send_error("screen", "bad_args");
+        return;
+    }
+    display_set_backlight(next_on);
+    send_reply("[cmd] ok screen on=%u\r\n", display_backlight_enabled() ? 1U : 0U);
+}
+
+static void handle_usb(const char *cursor)
+{
+    char token[32];
+    bool enable;
+    PlayerControlResult result;
+    if (!next_token(&cursor, token, sizeof token) || has_more_tokens(cursor) ||
+        !parse_bool_strict(token, &enable)) {
+        send_error("usb", "bad_args");
+        return;
+    }
+    result = player_request(PLAYER_COMMAND_USB_MSC, NULL, enable ? 1U : 0U);
+    if (result != PLAYER_CONTROL_OK) {
+        send_error("usb", control_error_reason(result));
+        return;
+    }
+    send_reply("[cmd] ok usb enable=%u\r\n", enable ? 1U : 0U);
+}
+
+void uart_cmd_reset(void)
+{
+    rx_length = 0U;
+    rx_overflow = false;
+    rx_line[0] = '\0';
+}
+
+void uart_cmd_process_line(const char *line)
+{
+    char verb[32];
+    const char *cursor = line;
+    if (line == NULL) {
+        return;
+    }
+    if (!has_more_tokens(cursor)) {
+        return;
+    }
+    if (!next_token(&cursor, verb, sizeof verb)) {
+        send_error("-", "bad_args");
+        return;
+    }
+    if (equals_ci(verb, "ping")) {
+        if (has_more_tokens(cursor)) {
+            send_error("ping", "bad_args");
+        } else {
+            send_reply("[cmd] ok ping\r\n");
+        }
+    } else if (equals_ci(verb, "help")) {
+        if (has_more_tokens(cursor)) {
+            send_error("help", "bad_args");
+        } else {
+            send_reply("[cmd] ok help cmds=ping,status,tracks,playlists,play,pause,resume,"
+                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,help\r\n");
+        }
+    } else if (equals_ci(verb, "status")) {
+        if (has_more_tokens(cursor)) {
+            send_error("status", "bad_args");
+        } else {
+            handle_status();
+        }
+    } else if (equals_ci(verb, "tracks")) {
+        handle_tracks(cursor);
+    } else if (equals_ci(verb, "playlists")) {
+        handle_playlists(cursor);
+    } else if (equals_ci(verb, "play")) {
+        handle_play(cursor);
+    } else if (equals_ci(verb, "pause")) {
+        handle_simple_player_cmd("pause", cursor, PLAYER_COMMAND_PAUSE);
+    } else if (equals_ci(verb, "resume")) {
+        handle_simple_player_cmd("resume", cursor, PLAYER_COMMAND_RESUME);
+    } else if (equals_ci(verb, "stop")) {
+        handle_simple_player_cmd("stop", cursor, PLAYER_COMMAND_STOP);
+    } else if (equals_ci(verb, "seek")) {
+        handle_seek(cursor);
+    } else if (equals_ci(verb, "vol") || equals_ci(verb, "volume")) {
+        handle_vol(cursor);
+    } else if (equals_ci(verb, "mute")) {
+        handle_mute(cursor);
+    } else if (equals_ci(verb, "eq")) {
+        handle_eq(cursor);
+    } else if (equals_ci(verb, "route")) {
+        handle_route(cursor);
+    } else if (equals_ci(verb, "rescan")) {
+        handle_rescan(cursor);
+    } else if (equals_ci(verb, "screen")) {
+        handle_screen(cursor);
+    } else if (equals_ci(verb, "usb")) {
+        handle_usb(cursor);
+    } else {
+        send_error(verb, "unknown_cmd");
+    }
+}
+
+bool uart_cmd_poll(void)
+{
+    uint8_t byte;
+    uint32_t processed = 0U;
+    bool handled = false;
+    while (processed < UART_CMD_MAX_POLL_BYTES && console_read_byte(&byte)) {
+        processed++;
+        if (byte == '\r' || byte == '\n') {
+            if (rx_overflow) {
+                rx_overflow = false;
+                rx_length = 0U;
+                send_error("-", "line_too_long");
+                handled = true;
+            } else if (rx_length > 0U) {
+                rx_line[rx_length] = '\0';
+                rx_length = 0U;
+                uart_cmd_process_line(rx_line);
+                handled = true;
+            }
+        } else if (byte == '\b' || byte == 0x7FU) {
+            if (!rx_overflow && rx_length > 0U) {
+                rx_length--;
+            }
+        } else if (byte == '\t' || byte >= 0x20U) {
+            if (!rx_overflow) {
+                if (rx_length + 1U < sizeof rx_line) {
+                    rx_line[rx_length++] = (char)byte;
+                } else {
+                    rx_overflow = true;
+                }
+            }
+        }
+    }
+    return handled;
+}

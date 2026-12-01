@@ -13,6 +13,7 @@
 #include "control_bus.h"
 #include "display.h"
 #include "player_ui.h"
+#include "uart_cmd.h"
 
 uint32_t SystemCoreClock = 216000000U;
 
@@ -26,6 +27,10 @@ static unsigned int total_write_calls;
 static unsigned int target_phases = 3U;
 static unsigned int phase;
 static unsigned int delays;
+static uint32_t fake_now_ms;
+static uint32_t cmd_reset_calls;
+static uint32_t cmd_poll_calls;
+static bool wake_mid_period;
 static bool io_failure;
 static bool force_msp_fail;
 static OsStackUsage fake_stacks[5];
@@ -302,9 +307,24 @@ void console_get_diagnostics(ConsoleDiagnostics *out)
     }
 }
 
-void os_delay_ms(uint32_t milliseconds)
+uint32_t os_time_ms(void)
 {
-    assert(milliseconds == 1000U);
+    return fake_now_ms;
+}
+
+void uart_cmd_reset(void)
+{
+    cmd_reset_calls++;
+}
+
+bool uart_cmd_poll(void)
+{
+    cmd_poll_calls++;
+    return false;
+}
+
+static void finish_report_period(void)
+{
     assert(phase_write_count == 3U);
     assert(phase_write_lengths[0] > 1U && phase_write_lengths[1] > 1U && phase_write_lengths[2] > 1U);
     assert(strncmp(phase_writes[0], "[mp3] ", 6) == 0 ||
@@ -324,6 +344,28 @@ void os_delay_ms(uint32_t milliseconds)
     }
 }
 
+bool console_wait_rx(uint32_t timeout_ms)
+{
+    if (wake_mid_period && phase == 0U && timeout_ms == 1000U) {
+        fake_now_ms += 250U;
+        return true;
+    }
+    if (wake_mid_period && phase == 0U) {
+        assert(timeout_ms == 750U);
+    } else {
+        assert(timeout_ms == 1000U);
+    }
+    fake_now_ms += timeout_ms;
+    finish_report_period();
+    return false;
+}
+
+void os_delay_ms(uint32_t milliseconds)
+{
+    fake_now_ms += milliseconds;
+    finish_report_period();
+}
+
 static void reporter_check(bool fail_output)
 {
     reset_fake_stacks();
@@ -332,6 +374,10 @@ static void reporter_check(bool fail_output)
     target_phases = 3U;
     phase = 0U;
     delays = 0U;
+    fake_now_ms = 0U;
+    cmd_reset_calls = 0U;
+    cmd_poll_calls = 0U;
+    wake_mid_period = !fail_output;
     phase_write_count = 0U;
     total_write_calls = 0U;
     captured_bytes = 0U;
@@ -341,6 +387,8 @@ static void reporter_check(bool fail_output)
         assert(!"Reporter task returned");
     }
     assert(delays == 3U && total_write_calls == 9U);
+    assert(cmd_reset_calls == 1U);
+    assert(cmd_poll_calls == (fail_output ? 3U : 4U));
     assert(strstr(captured, "state=PLAYING") != NULL);
     assert(strstr(captured, "state=STOPPED") != NULL);
     assert(strstr(captured, "[ui] gen=7 pending=0") != NULL);
@@ -376,6 +424,8 @@ static void fallback_and_write_failure_count_check(void)
     target_phases = 1U;
     phase = 0U;
     delays = 0U;
+    fake_now_ms = 0U;
+    wake_mid_period = false;
     phase_write_count = 0U;
     total_write_calls = 0U;
     captured_bytes = 0U;

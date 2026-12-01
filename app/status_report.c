@@ -8,6 +8,7 @@
 #include "control_bus.h"
 #include "display.h"
 #include "player_ui.h"
+#include "uart_cmd.h"
 
 static volatile uint32_t report_failures;
 
@@ -174,8 +175,10 @@ void status_report_task(void *argument)
     DisplayDiagnostics display;
     ControlBusDiagnostics bus;
     (void)argument;
+    uart_cmd_reset();
     for (;;) {
         int length;
+        uint32_t period_start;
         player_get_diagnostics(&player);
         console_get_diagnostics(&console);
         length = status_format(buffer, sizeof buffer, &player, &console, SystemCoreClock);
@@ -205,6 +208,23 @@ void status_report_task(void *argument)
         length = status_format_stacks(buffer, sizeof buffer);
         emit_or_fallback(buffer, sizeof buffer, length, "stack");
 
-        os_delay_ms(1000U);
+        period_start = os_time_ms();
+        for (;;) {
+            uint32_t elapsed;
+            uint32_t remaining;
+            (void)uart_cmd_poll();
+            elapsed = os_time_ms() - period_start;
+            if (elapsed >= 1000U) {
+                break;
+            }
+            remaining = 1000U - elapsed;
+            if (!console_wait_rx(remaining)) {
+                elapsed = os_time_ms() - period_start;
+                if (elapsed < 1000U) {
+                    os_delay_ms(1000U - elapsed);
+                }
+                break;
+            }
+        }
     }
 }

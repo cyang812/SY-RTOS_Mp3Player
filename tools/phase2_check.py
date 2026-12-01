@@ -170,6 +170,10 @@ def check_run(text: str, rate: int, seconds: int) -> dict:
             continue
         if not boot_banner:
             raise ValueError("capture must start with the boot banner")
+        if line.startswith("[cmd]"):
+            if stage != "mp3":
+                raise ValueError("incomplete snapshot before [cmd]")
+            continue
         if line.startswith("[mp3]"):
             if stage != "mp3":
                 raise ValueError("incomplete snapshot before [mp3]")
