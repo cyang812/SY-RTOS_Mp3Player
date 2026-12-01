@@ -10,6 +10,7 @@
 #include "spectrum.h"
 #include "track_metadata.h"
 #include "track_reader.h"
+#include "usb_msc_device.h"
 
 typedef enum {
     PLAYER_STARTING,
@@ -29,7 +30,8 @@ typedef enum {
     PLAYER_COMMAND_SEEK,
     PLAYER_COMMAND_EQ,
     PLAYER_COMMAND_ROUTE,
-    PLAYER_COMMAND_MUTE
+    PLAYER_COMMAND_MUTE,
+    PLAYER_COMMAND_USB_MSC
 } PlayerCommand;
 
 typedef enum {
@@ -106,6 +108,7 @@ typedef struct {
     AudioEqPreset eq_preset;
     AudioOutputRoute output_route;
     bool muted;
+    UsbMscStatus usb_msc;
 } PlayerDiagnostics;
 
 typedef struct {

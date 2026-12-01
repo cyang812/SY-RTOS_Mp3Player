@@ -19,6 +19,7 @@
 #define EVENT_START 32U
 #define EVENT_SCAN 64U
 #define EVENT_SEEK 128U
+#define EVENT_USB 256U
 #define REFILL_GUARD (PLAYER_PCM_FRAMES / 4U + 32U)
 #define WAV_BLOCK_BYTES (PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS * sizeof(int16_t))
 #define DECODER_INPUT_CAPACITY \
@@ -58,6 +59,9 @@ static bool requested_mute;
 static bool reader_active;
 static PlayerState resume_state;
 static bool scan_pending;
+static bool usb_active;
+static bool usb_start_pending;
+static bool usb_stop_pending;
 static PlayerLibrary library_snapshot;
 static PlaylistCatalog playlist_catalog;
 static bool metadata_ready;
@@ -157,6 +161,11 @@ static bool valid_output_rate(uint32_t rate)
 static bool has_audio_controls_locked(void)
 {
     return volume_pending || eq_pending || route_pending || mute_pending;
+}
+
+static bool usb_session_busy_locked(void)
+{
+    return usb_active || usb_start_pending || usb_stop_pending;
 }
 
 static void refresh_command_pending_locked(void)
@@ -320,6 +329,9 @@ bool player_init(const char *path)
     eq_pending = false;
     route_pending = false;
     mute_pending = false;
+    usb_active = false;
+    usb_start_pending = false;
+    usb_stop_pending = false;
     memset(&probed_stream_info, 0, sizeof probed_stream_info);
     active_codec = TRACK_CODEC_MP3;
     wav_stream_reset(&wav_decoder);
@@ -365,7 +377,8 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     PlayerControlResult result = PLAYER_CONTROL_OK;
     bool is_audio_ctrl;
     bool supersedes;
-    if (!initialized || (unsigned int)command > (unsigned int)PLAYER_COMMAND_MUTE) {
+    uint32_t signal_mask = 0U;
+    if (!initialized || (unsigned int)command > (unsigned int)PLAYER_COMMAND_USB_MSC) {
         return PLAYER_CONTROL_INVALID;
     }
     if (command == PLAYER_COMMAND_PLAY) {
@@ -386,6 +399,8 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         return PLAYER_CONTROL_INVALID;
     } else if (command == PLAYER_COMMAND_MUTE && value > 1U) {
         return PLAYER_CONTROL_INVALID;
+    } else if (command == PLAYER_COMMAND_USB_MSC && value > 1U) {
+        return PLAYER_CONTROL_INVALID;
     }
     is_audio_ctrl = (command == PLAYER_COMMAND_VOLUME ||
                      command == PLAYER_COMMAND_EQ ||
@@ -394,7 +409,27 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     lock_shared();
     supersedes = (requested_command == PLAYER_COMMAND_PLAY && command == PLAYER_COMMAND_PLAY) ||
                  (requested_command == PLAYER_COMMAND_SEEK && command == PLAYER_COMMAND_SEEK);
-    if (library_snapshot.status == LIBRARY_SCANNING) {
+    if (command == PLAYER_COMMAND_USB_MSC) {
+        if (value == 0U) {
+            if (usb_active || usb_start_pending) {
+                usb_stop_pending = true;
+                signal_mask = EVENT_USB;
+            }
+        } else if (diagnostics.state != PLAYER_STOPPED &&
+                   diagnostics.state != PLAYER_ERROR) {
+            result = PLAYER_CONTROL_INVALID;
+        } else if (library_snapshot.status == LIBRARY_SCANNING || scan_pending ||
+                   reader_active || command_pending || usb_stop_pending) {
+            result = PLAYER_CONTROL_BUSY;
+        } else if (!usb_active) {
+            UsbMscStatus initial_usb = {0};
+            initial_usb.active = true;
+            usb_start_pending = true;
+            usb_active = true;
+            diagnostics.usb_msc = initial_usb;
+            signal_mask = EVENT_USB;
+        }
+    } else if (library_snapshot.status == LIBRARY_SCANNING || scan_pending) {
         result = PLAYER_CONTROL_BUSY;
     } else if (is_audio_ctrl) {
         if (command == PLAYER_COMMAND_VOLUME) {
@@ -411,6 +446,7 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
             mute_pending = true;
         }
         refresh_command_pending_locked();
+        signal_mask = EVENT_CONTROL | EVENT_DATA | EVENT_SPACE;
     } else if ((command == PLAYER_COMMAND_PAUSE &&
          diagnostics.state != PLAYER_PLAYING && diagnostics.state != PLAYER_DRAINING) ||
         (command == PLAYER_COMMAND_RESUME && diagnostics.state != PLAYER_PAUSED) ||
@@ -420,7 +456,7 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
            diagnostics.state != PLAYER_DRAINING) ||
           !diagnostics.seekable))) {
         result = PLAYER_CONTROL_INVALID;
-    } else if (command_pending && !supersedes) {
+    } else if (usb_session_busy_locked() || (command_pending && !supersedes)) {
         result = PLAYER_CONTROL_BUSY;
     } else {
         requested_command = command;
@@ -437,10 +473,11 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         if (command == PLAYER_COMMAND_STOP && diagnostics.state != PLAYER_STOPPED) {
             stop_requested = true;
         }
+        signal_mask = EVENT_CONTROL | EVENT_DATA | EVENT_SPACE;
     }
     unlock_shared();
-    if (result == PLAYER_CONTROL_OK) {
-        require_os(os_event_set(&events, EVENT_CONTROL | EVENT_DATA | EVENT_SPACE));
+    if (result == PLAYER_CONTROL_OK && signal_mask != 0U) {
+        require_os(os_event_set(&events, signal_mask));
     }
     return result;
 }
@@ -453,6 +490,7 @@ PlayerControlResult player_scan_library(void)
     }
     lock_shared();
     if (command_pending || has_audio_controls_locked() || reader_active || scan_pending ||
+        library_snapshot.status == LIBRARY_SCANNING || usb_session_busy_locked() ||
         (diagnostics.state != PLAYER_STOPPED && diagnostics.state != PLAYER_ERROR)) {
         result = PLAYER_CONTROL_BUSY;
     } else {
@@ -876,32 +914,152 @@ static void read_track(void)
     require_os(os_event_set(&events, EVENT_DATA));
 }
 
+static void usb_notification(void *context)
+{
+    OsEventFlags *target = context;
+    OsResult value = os_event_set_from_isr(target, EVENT_USB);
+    if (value != OS_SUCCESS) {
+        isr_error = (uint32_t)value;
+    }
+}
+
+static void execute_library_scan(void)
+{
+    uint32_t scan_steps = 0;
+    memset(&playlist_catalog, 0, sizeof playlist_catalog);
+    (void)track_unmount();
+    sd_diskio_reset();
+    (void)library_scan(&library_index, "0:", scan_progress, &scan_steps);
+    if (library_index.status == LIBRARY_READY ||
+        library_index.status == LIBRARY_LIMIT) {
+        playlist_scan(&playlist_catalog, &library_index, "0:",
+                      scan_progress, &scan_steps);
+    }
+    lock_shared();
+    library_snapshot.status = library_index.status;
+    library_snapshot.count = library_index.count;
+    library_snapshot.error = library_index.error;
+    unlock_shared();
+}
+
+static void service_usb_msc(void)
+{
+    UsbMscStatus cleared_usb = {0};
+    uint32_t blocks = 0U;
+    uint16_t sector_bytes = 0U;
+    bool stop_now;
+    bool media_ok;
+
+    lock_shared();
+    stop_now = usb_stop_pending;
+    unlock_shared();
+
+    if (!stop_now) {
+        (void)track_unmount();
+        sd_diskio_reset();
+        media_ok = sd_diskio_media_info(&blocks, &sector_bytes) &&
+                   sector_bytes == USB_MSC_SECTOR_BYTES &&
+                   blocks > 0U;
+        if (!usb_msc_device_start(media_ok ? blocks : 0U, media_ok,
+                                  usb_notification, &events)) {
+            lock_shared();
+            usb_active = false;
+            usb_stop_pending = false;
+            diagnostics.usb_msc = cleared_usb;
+            diagnostics.storage_errors++;
+            record_locked(PLAYER_ERROR_STORAGE, PLAYER_SOURCE_OPEN, -1);
+            diagnostics.state = PLAYER_ERROR;
+            unlock_shared();
+            board_led_set(true);
+            return;
+        }
+        {
+            UsbMscStatus st;
+            usb_msc_device_get_status(&st);
+            st.active = true;
+            lock_shared();
+            if (usb_active) {
+                diagnostics.usb_msc = st;
+            }
+            unlock_shared();
+        }
+        for (;;) {
+            UsbBotDiskOp op = USB_BOT_DISK_NONE;
+            uint32_t lba = 0U;
+            uint32_t sectors = 0U;
+            uint8_t *buf = NULL;
+            while (usb_msc_device_pending_io(&op, &lba, &sectors, &buf)) {
+                bool ok = false;
+                if (buf != NULL && sectors > 0U) {
+                    if (op == USB_BOT_DISK_READ) {
+                        ok = sd_diskio_read_blocks(lba, sectors, buf);
+                    } else if (op == USB_BOT_DISK_WRITE) {
+                        ok = sd_diskio_write_blocks(lba, sectors, buf);
+                    }
+                }
+                usb_msc_device_complete_io(ok);
+            }
+            {
+                UsbMscStatus st;
+                usb_msc_device_get_status(&st);
+                st.active = true;
+                lock_shared();
+                stop_now = usb_stop_pending;
+                if (usb_active && !stop_now) {
+                    diagnostics.usb_msc = st;
+                }
+                unlock_shared();
+            }
+            if (stop_now) {
+                break;
+            }
+            (void)await_events(EVENT_USB, 100U);
+        }
+        usb_msc_device_stop();
+    }
+
+    lock_shared();
+    usb_active = false;
+    usb_stop_pending = false;
+    diagnostics.usb_msc = cleared_usb;
+    scan_pending = false;
+    library_snapshot.status = LIBRARY_SCANNING;
+    library_snapshot.count = 0;
+    library_snapshot.error = 0;
+    library_snapshot.generation++;
+    unlock_shared();
+
+    execute_library_scan();
+}
+
 void player_reader_task(void *argument)
 {
     (void)argument;
     for (;;) {
+        bool usb;
         bool scan;
-        require_os(await_events(EVENT_START | EVENT_SCAN, OS_WAIT_FOREVER));
+        bool active;
+        require_os(await_events(EVENT_START | EVENT_SCAN | EVENT_USB, OS_WAIT_FOREVER));
         lock_shared();
-        scan = scan_pending;
-        scan_pending = false;
-        unlock_shared();
+        usb = usb_start_pending;
+        if (usb) {
+            usb_start_pending = false;
+        }
+        scan = !usb && scan_pending;
         if (scan) {
-            uint32_t scan_steps = 0;
-            memset(&playlist_catalog, 0, sizeof playlist_catalog);
-            (void)track_unmount();
-            sd_diskio_reset();
-            (void)library_scan(&library_index, "0:", scan_progress, &scan_steps);
-            if (library_index.status == LIBRARY_READY ||
-                library_index.status == LIBRARY_LIMIT) {
-                playlist_scan(&playlist_catalog, &library_index, "0:",
-                              scan_progress, &scan_steps);
-            }
-            lock_shared();
-            library_snapshot.status = library_index.status;
-            library_snapshot.count = library_index.count;
-            library_snapshot.error = library_index.error;
-            unlock_shared();
+            scan_pending = false;
+        }
+        active = !usb && !scan && reader_active;
+        unlock_shared();
+        if (usb) {
+            service_usb_msc();
+            continue;
+        }
+        if (scan) {
+            execute_library_scan();
+            continue;
+        }
+        if (!active) {
             continue;
         }
         read_track();
@@ -1799,16 +1957,25 @@ void player_get_diagnostics(PlayerDiagnostics *out)
 {
     AudioOutDiagnostics audio;
     SdDiskDiagnostics sd;
+    UsbMscStatus usb;
     assert(out != NULL);
     audio_out_get_diagnostics(&audio);
     sd_diskio_get_diagnostics(&sd);
+    usb_msc_device_get_status(&usb);
     if (initialized) {
         lock_shared();
+    }
+    if (usb_active && usb.active) {
+        usb.active = true;
+        diagnostics.usb_msc = usb;
     }
     *out = diagnostics;
     out->isr_error = isr_error;
     out->audio = audio;
     out->sd = sd;
+    if (usb_active) {
+        out->usb_msc.active = true;
+    }
     if (initialized) {
         unlock_shared();
     }
