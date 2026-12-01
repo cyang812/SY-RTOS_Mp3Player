@@ -52,6 +52,10 @@ static bool volume_pending;
 static uint32_t requested_volume;
 static bool eq_pending;
 static AudioEqPreset requested_eq;
+static bool custom_eq_pending;
+static int8_t requested_custom_eq[AUDIO_EQ_BANDS];
+static bool balance_pending;
+static int8_t requested_balance;
 static bool route_pending;
 static AudioOutputRoute requested_route;
 static bool mute_pending;
@@ -160,7 +164,8 @@ static bool valid_output_rate(uint32_t rate)
 
 static bool has_audio_controls_locked(void)
 {
-    return volume_pending || eq_pending || route_pending || mute_pending;
+    return volume_pending || eq_pending || custom_eq_pending ||
+           balance_pending || route_pending || mute_pending;
 }
 
 static bool usb_session_busy_locked(void)
@@ -180,6 +185,10 @@ static bool service_audio_controls(void)
         uint32_t vol_val = 0U;
         bool do_eq = false;
         AudioEqPreset eq_val = AUDIO_EQ_FLAT;
+        bool do_custom_eq = false;
+        int8_t custom_eq_val[AUDIO_EQ_BANDS];
+        bool do_balance = false;
+        int8_t balance_val = 0;
         bool do_route = false;
         AudioOutputRoute route_val = AUDIO_ROUTE_HEADPHONE;
         bool do_mute = false;
@@ -195,6 +204,14 @@ static bool service_audio_controls(void)
             do_eq = true;
             eq_val = requested_eq;
             eq_pending = false;
+        } else if (custom_eq_pending) {
+            do_custom_eq = true;
+            memcpy(custom_eq_val, requested_custom_eq, sizeof custom_eq_val);
+            custom_eq_pending = false;
+        } else if (balance_pending) {
+            do_balance = true;
+            balance_val = requested_balance;
+            balance_pending = false;
         } else if (route_pending) {
             do_route = true;
             route_val = requested_route;
@@ -207,7 +224,7 @@ static bool service_audio_controls(void)
         refresh_command_pending_locked();
         unlock_shared();
 
-        if (!do_vol && !do_eq && !do_route && !do_mute) {
+        if (!do_vol && !do_eq && !do_custom_eq && !do_balance && !do_route && !do_mute) {
             return true;
         }
         if (do_vol) {
@@ -222,6 +239,23 @@ static bool service_audio_controls(void)
             if (result == AUDIO_OUT_OK) {
                 lock_shared();
                 diagnostics.eq_preset = eq_val;
+                unlock_shared();
+            }
+        } else if (do_custom_eq) {
+            result = audio_out_set_custom_eq(custom_eq_val);
+            if (result == AUDIO_OUT_OK) {
+                size_t band;
+                lock_shared();
+                for (band = 0U; band < AUDIO_EQ_BANDS; ++band) {
+                    diagnostics.custom_eq_bands[band] = custom_eq_val[band];
+                }
+                unlock_shared();
+            }
+        } else if (do_balance) {
+            result = audio_out_set_balance(balance_val);
+            if (result == AUDIO_OUT_OK) {
+                lock_shared();
+                diagnostics.stereo_balance = balance_val;
                 unlock_shared();
             }
         } else if (do_route) {
@@ -327,6 +361,10 @@ bool player_init(const char *path)
     diagnostics.muted = false;
     volume_pending = false;
     eq_pending = false;
+    custom_eq_pending = false;
+    memset(requested_custom_eq, 0, sizeof requested_custom_eq);
+    balance_pending = false;
+    requested_balance = 0;
     route_pending = false;
     mute_pending = false;
     usb_active = false;
@@ -393,7 +431,12 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         }
     } else if (command == PLAYER_COMMAND_VOLUME && value > 100U) {
         return PLAYER_CONTROL_INVALID;
-    } else if (command == PLAYER_COMMAND_EQ && value > (uint32_t)AUDIO_EQ_ROCK) {
+    } else if (command == PLAYER_COMMAND_EQ && value > (uint32_t)AUDIO_EQ_CUSTOM) {
+        return PLAYER_CONTROL_INVALID;
+    } else if (command == PLAYER_COMMAND_EQ_BAND &&
+               ((value >> 8U) >= AUDIO_EQ_BANDS || (value & 0xFFU) > 24U)) {
+        return PLAYER_CONTROL_INVALID;
+    } else if (command == PLAYER_COMMAND_BALANCE && value > 24U) {
         return PLAYER_CONTROL_INVALID;
     } else if (command == PLAYER_COMMAND_ROUTE && value > (uint32_t)AUDIO_ROUTE_BOTH) {
         return PLAYER_CONTROL_INVALID;
@@ -404,6 +447,8 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     }
     is_audio_ctrl = (command == PLAYER_COMMAND_VOLUME ||
                      command == PLAYER_COMMAND_EQ ||
+                     command == PLAYER_COMMAND_EQ_BAND ||
+                     command == PLAYER_COMMAND_BALANCE ||
                      command == PLAYER_COMMAND_ROUTE ||
                      command == PLAYER_COMMAND_MUTE);
     lock_shared();
@@ -438,6 +483,20 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         } else if (command == PLAYER_COMMAND_EQ) {
             requested_eq = (AudioEqPreset)value;
             eq_pending = true;
+        } else if (command == PLAYER_COMMAND_EQ_BAND) {
+            uint32_t band = (value >> 8U);
+            int8_t gain = (int8_t)((int32_t)(value & 0xFFU) - 12);
+            if (!custom_eq_pending) {
+                size_t i;
+                for (i = 0U; i < AUDIO_EQ_BANDS; ++i) {
+                    requested_custom_eq[i] = diagnostics.custom_eq_bands[i];
+                }
+            }
+            requested_custom_eq[band] = gain;
+            custom_eq_pending = true;
+        } else if (command == PLAYER_COMMAND_BALANCE) {
+            requested_balance = (int8_t)((int32_t)value - 12);
+            balance_pending = true;
         } else if (command == PLAYER_COMMAND_ROUTE) {
             requested_route = (AudioOutputRoute)value;
             route_pending = true;
@@ -1905,14 +1964,20 @@ void player_audio_task(void *argument)
             uint32_t generation = diagnostics.generation + 1U;
             uint32_t volume = diagnostics.volume;
             AudioEqPreset eq_preset = diagnostics.eq_preset;
+            int8_t stereo_balance = diagnostics.stereo_balance;
             AudioOutputRoute output_route = diagnostics.output_route;
             bool muted = diagnostics.muted;
+            size_t band;
             PlayerFault previous = diagnostics.first_error.code != PLAYER_ERROR_NONE ?
                                    diagnostics.last_error : diagnostics.previous_error;
             PlayerDiagnostics initial = {PLAYER_STARTING};
             initial.generation = generation;
             initial.volume = volume;
             initial.eq_preset = eq_preset;
+            for (band = 0U; band < AUDIO_EQ_BANDS; ++band) {
+                initial.custom_eq_bands[band] = diagnostics.custom_eq_bands[band];
+            }
+            initial.stereo_balance = stereo_balance;
             initial.output_route = output_route;
             initial.muted = muted;
             initial.previous_error = previous;

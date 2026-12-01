@@ -13,7 +13,9 @@ _Static_assert(offsetof(PersistRecord, eq_preset) == 13U, "PersistRecord eq_pres
 _Static_assert(offsetof(PersistRecord, fav_count) == 14U, "PersistRecord fav_count must sit at byte 14");
 _Static_assert(offsetof(PersistRecord, output_route) == 1960U, "PersistRecord output_route must sit at byte 1960");
 _Static_assert(offsetof(PersistRecord, screen_timeout_mode) == 1961U, "PersistRecord screen_timeout_mode must sit at byte 1961");
-_Static_assert(offsetof(PersistRecord, reserved1) == 1962U, "PersistRecord reserved1 must sit at byte 1962");
+_Static_assert(offsetof(PersistRecord, custom_eq_bands) == 1962U, "PersistRecord custom_eq_bands must sit at byte 1962");
+_Static_assert(offsetof(PersistRecord, stereo_balance) == 1967U, "PersistRecord stereo_balance must sit at byte 1967");
+_Static_assert(offsetof(PersistRecord, reserved1) == 1968U, "PersistRecord reserved1 must sit at byte 1968");
 _Static_assert(offsetof(PersistRecord, crc32) == 2044U, "PersistRecord crc32 must sit at byte 2044");
 
 #define BKPSRAM_WORDS 1024U
@@ -385,9 +387,19 @@ static void test_validation_and_sequence_wrap(void)
     state.fav_count = PERSIST_MAX_FAVORITES + 1U;
     assert(!persist_save(&state, false));
     state.fav_count = 0U;
-    state.eq_preset = 4U;
+    state.eq_preset = 5U;
     assert(!persist_save(&state, false));
     state.eq_preset = 0U;
+    state.custom_eq_bands[0] = 13;
+    assert(!persist_save(&state, false));
+    state.custom_eq_bands[0] = -13;
+    assert(!persist_save(&state, false));
+    state.custom_eq_bands[0] = 0;
+    state.stereo_balance = 13;
+    assert(!persist_save(&state, false));
+    state.stereo_balance = -13;
+    assert(!persist_save(&state, false));
+    state.stereo_balance = 0;
     state.output_route = 3U;
     assert(!persist_save(&state, false));
     state.output_route = 0U;
@@ -417,21 +429,31 @@ static void test_eq_and_route_persistence_and_legacy_v1(void)
     uint8_t eq;
     uint8_t route;
 
-    /* Round-trip every valid eq_preset (0..3) and output_route (0..2) across BKPSRAM and cold QSPI. */
-    for (eq = 0U; eq <= 3U; ++eq) {
+    /* Round-trip every valid eq_preset (0..4) and output_route (0..2) across BKPSRAM and cold QSPI. */
+    for (eq = 0U; eq <= 4U; ++eq) {
         for (route = 0U; route <= 2U; ++route) {
             reset_storage_media();
             persist_defaults(&saved);
             saved.volume = 62U;
             saved.eq_preset = eq;
             saved.output_route = route;
+            saved.custom_eq_bands[0] = 6;
+            saved.custom_eq_bands[1] = 2;
+            saved.custom_eq_bands[2] = -3;
+            saved.custom_eq_bands[3] = 4;
+            saved.custom_eq_bands[4] = -5;
+            saved.stereo_balance = -4;
             assert(persist_save(&saved, true));
             assert(persist_load(&loaded));
             assert(loaded.eq_preset == eq && loaded.output_route == route);
+            assert(memcmp(loaded.custom_eq_bands, saved.custom_eq_bands, sizeof saved.custom_eq_bands) == 0);
+            assert(loaded.stereo_balance == -4);
 
             memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
             assert(persist_load(&loaded));
             assert(loaded.eq_preset == eq && loaded.output_route == route);
+            assert(memcmp(loaded.custom_eq_bands, saved.custom_eq_bands, sizeof saved.custom_eq_bands) == 0);
+            assert(loaded.stereo_balance == -4);
         }
     }
 
@@ -451,14 +473,31 @@ static void test_eq_and_route_persistence_and_legacy_v1(void)
     assert(loaded.sequence == 7U && loaded.volume == 48U && loaded.play_mode == 1U);
     assert(loaded.eq_preset == 0U && loaded.output_route == 0U);
 
-    /* Out-of-range eq_preset (> 3) or output_route (> 2) in raw record is rejected even with valid CRC-32. */
+    /* Out-of-range eq_preset (> 4), output_route (> 2), custom EQ, or balance in raw record is rejected even with valid CRC-32. */
     reset_storage_media();
-    raw.eq_preset = 4U;
+    raw.eq_preset = 5U;
     raw.output_route = 0U;
     raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
     memcpy(mock_qspi, &raw, sizeof raw);
     memcpy(mock_bkpsram, &raw, sizeof raw);
     assert(!persist_load(&loaded));
+
+    reset_storage_media();
+    raw.eq_preset = 4U;
+    raw.custom_eq_bands[2] = 13;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    reset_storage_media();
+    raw.custom_eq_bands[2] = 0;
+    raw.stereo_balance = -13;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+    raw.stereo_balance = 0;
 
     reset_storage_media();
     raw.eq_preset = 2U;

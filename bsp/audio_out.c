@@ -29,6 +29,8 @@ static uint32_t pause_cycles;
 static uint32_t pause_interrupts;
 static uint32_t codec_volume = 40U;
 static AudioEqPreset codec_eq = AUDIO_EQ_FLAT;
+static int8_t codec_custom_eq[AUDIO_EQ_BANDS];
+static int8_t codec_balance;
 static AudioOutputRoute codec_route = AUDIO_ROUTE_HEADPHONE;
 static bool user_muted;
 static bool sai_ready;
@@ -198,22 +200,15 @@ static bool apply_codec_route(void)
 
 static bool apply_codec_eq(void)
 {
-    static const uint16_t eq_words[4][2] = {
-        {0x6318U, 0x6300U}, /* Flat:  0,  0,  0,  0,  0 dB (bypass) */
-        {0x8BD9U, 0x6340U}, /* Bass: +5, +3,  0,  0, +1 dB */
-        {0x5361U, 0x7B00U}, /* Vocal:-2, +1, +4, +3,  0 dB */
-        {0x8355U, 0x7400U}  /* Rock: +4, +1, -2, +2, +4 dB */
-    };
-    uint16_t g1 = eq_words[(unsigned int)codec_eq][0];
-    uint16_t g2 = eq_words[(unsigned int)codec_eq][1];
-    uint16_t dac_vol = codec_eq == AUDIO_EQ_FLAT ? 0x01C0U : 0x01B4U;
+    AudioEqRegisters regs;
 
-    AUDIO_IO_Write(CODEC_ADDRESS, 0x480U, g1);
-    AUDIO_IO_Write(CODEC_ADDRESS, 0x481U, g2);
-    AUDIO_IO_Write(CODEC_ADDRESS, 0x610U, dac_vol);
-    AUDIO_IO_Write(CODEC_ADDRESS, 0x611U, dac_vol);
-    AUDIO_IO_Write(CODEC_ADDRESS, 0x612U, dac_vol);
-    AUDIO_IO_Write(CODEC_ADDRESS, 0x613U, dac_vol);
+    audio_eq_encode((uint8_t)codec_eq, codec_custom_eq, &regs);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x480U, regs.eq_gains_1);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x481U, regs.eq_gains_2);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x610U, regs.dac_volume);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x611U, regs.dac_volume);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x612U, regs.dac_volume);
+    AUDIO_IO_Write(CODEC_ADDRESS, 0x613U, regs.dac_volume);
     return !io_failed;
 }
 
@@ -221,15 +216,16 @@ static bool apply_codec_volume_and_mute(bool allow_unmute)
 {
     if (codec_volume > 0U) {
         uint8_t converted = VOLUME_CONVERT(codec_volume);
-        uint16_t pga;
+        uint16_t left_pga;
+        uint16_t right_pga;
         if (converted > 0x3EU) {
             converted = 0x3FU;
         }
-        pga = (uint16_t)converted | 0x0140U;
-        AUDIO_IO_Write(CODEC_ADDRESS, 0x1CU, pga);
-        AUDIO_IO_Write(CODEC_ADDRESS, 0x1DU, pga);
-        AUDIO_IO_Write(CODEC_ADDRESS, 0x26U, pga);
-        AUDIO_IO_Write(CODEC_ADDRESS, 0x27U, pga);
+        audio_eq_balance_pga(converted, codec_balance, &left_pga, &right_pga);
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x1CU, left_pga);
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x1DU, right_pga);
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x26U, left_pga);
+        AUDIO_IO_Write(CODEC_ADDRESS, 0x27U, right_pga);
     }
     if (allow_unmute && !user_muted && codec_volume > 0U) {
         if (wm8994_SetMute(CODEC_ADDRESS, AUDIO_MUTE_OFF) != 0U) {
@@ -569,13 +565,45 @@ AudioOutResult audio_out_volume(uint32_t volume)
 
 AudioOutResult audio_out_set_eq(AudioEqPreset preset)
 {
-    if ((unsigned int)preset > (unsigned int)AUDIO_EQ_ROCK) {
+    if ((unsigned int)preset > (unsigned int)AUDIO_EQ_CUSTOM) {
         return result(AUDIO_OUT_INVALID);
     }
     codec_eq = preset;
     if (codec_ready && codec_initialized) {
         io_failed = false;
         if (!apply_codec_eq()) {
+            handle_live_codec_io_error();
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+    }
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_set_custom_eq(const int8_t bands[AUDIO_EQ_BANDS])
+{
+    if (!audio_eq_bands_valid(bands)) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    memcpy(codec_custom_eq, bands, sizeof codec_custom_eq);
+    if (codec_eq == AUDIO_EQ_CUSTOM && codec_ready && codec_initialized) {
+        io_failed = false;
+        if (!apply_codec_eq()) {
+            handle_live_codec_io_error();
+            return result(AUDIO_OUT_HW_ERROR);
+        }
+    }
+    return result(AUDIO_OUT_OK);
+}
+
+AudioOutResult audio_out_set_balance(int8_t balance_db)
+{
+    if (!audio_eq_balance_valid(balance_db)) {
+        return result(AUDIO_OUT_INVALID);
+    }
+    codec_balance = balance_db;
+    if (codec_ready && codec_initialized) {
+        io_failed = false;
+        if (!apply_codec_volume_and_mute(running || paused)) {
             handle_live_codec_io_error();
             return result(AUDIO_OUT_HW_ERROR);
         }
@@ -615,6 +643,11 @@ AudioOutResult audio_out_set_mute(bool muted)
 AudioEqPreset audio_out_get_eq(void)
 {
     return codec_eq;
+}
+
+int8_t audio_out_get_balance(void)
+{
+    return codec_balance;
 }
 
 AudioOutputRoute audio_out_get_route(void)

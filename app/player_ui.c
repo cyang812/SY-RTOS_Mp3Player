@@ -15,8 +15,14 @@
 #include "display.h"
 #include "font_pack.h"
 #include "ui_artwork.h"
+#include "audio_eq.h"
+#include "sleep_timer.h"
 
 #define PAGE_TRACKS 8U
+#define LYRIC_NUDGE_STEP_MS 500
+#define LYRIC_NUDGE_MAX_MS 10000
+#define CUSTOM_EQ_STEP_DB 3
+#define STEREO_BALANCE_STEP_DB 2
 #define BOOT_DURATION_MS 1200U
 #define LIVE_CHECKPOINT_MS 5000U
 #define STATS_REFRESH_MS 250U
@@ -89,11 +95,14 @@ static lv_obj_t *usb_state_label, *usb_media_label, *usb_io_label, *usb_hint_lab
 static lv_obj_t *boot_pulse, *boot_vinyl, *boot_bar;
 static lv_obj_t *library_status, *track_list, *page_text, *rescan, *previous_page, *next_page;
 static lv_obj_t *track_title, *track_artist, *lyric_preview, *cover;
-static lv_obj_t *lyrics_curtain, *lyric_prev, *lyric_curr, *lyric_next;
+static lv_obj_t *lyrics_curtain, *lyric_prev, *lyric_curr, *lyric_next, *lyric_offset_label;
 static lv_obj_t *vis_curtain, *vu_bar_left, *vu_bar_right;
 static lv_obj_t *vis_bars[SPECTRUM_BANDS], *vis_peaks[SPECTRUM_BANDS];
 static lv_obj_t *audio_curtain, *codec_info_label;
-static lv_obj_t *eq_buttons[4], *route_buttons[3];
+static lv_obj_t *eq_buttons[5], *route_buttons[3];
+static lv_obj_t *sleep_timer_button;
+static lv_obj_t *balance_label;
+static lv_obj_t *eq_band_buttons[AUDIO_EQ_BANDS];
 static lv_obj_t *time_elapsed, *seek_slider, *time_total;
 static lv_obj_t *play_button, *previous_button, *next_button, *stop_button, *mode_button;
 static lv_obj_t *playback_status, *volume_slider, *volume_text;
@@ -153,9 +162,18 @@ static bool boot_restored;
 static bool volume_restore_pending;
 static bool eq_restore_pending;
 static bool route_restore_pending;
+static bool balance_restore_pending;
+static uint8_t eq_band_restore_mask;
 static int8_t drawn_muted_state = -1;
 static uint8_t drawn_eq_preset = UINT8_MAX;
 static uint8_t drawn_output_route = UINT8_MAX;
+static int8_t drawn_custom_eq[AUDIO_EQ_BANDS];
+static int8_t drawn_stereo_balance = INT8_MAX;
+static bool drawn_custom_eq_valid;
+static SleepTimer sleep_timer;
+static char sleep_timer_caption[24];
+static int32_t lyric_offset_ms;
+static int32_t current_lyric_line = -1;
 static uint8_t vis_bar_level[SPECTRUM_BANDS];
 static uint8_t vis_peak_level[SPECTRUM_BANDS];
 static uint8_t vis_peak_hold[SPECTRUM_BANDS];
@@ -593,17 +611,152 @@ static void lyrics_toggle_event(lv_event_t *event)
 static void set_text(lv_obj_t *object, const char *text);
 static void notify_result(PlayerControlResult result);
 
+static void refresh_lyric_offset_label(void)
+{
+    char buf[16];
+    int32_t abs_ms = lyric_offset_ms < 0 ? -lyric_offset_ms : lyric_offset_ms;
+    int32_t whole = abs_ms / 1000;
+    int32_t tenths = (abs_ms % 1000) / 100;
+    if (lyric_offset_label == NULL) {
+        return;
+    }
+    if (lyric_offset_ms == 0) {
+        (void)snprintf(buf, sizeof buf, "0.0s");
+    } else {
+        (void)snprintf(buf, sizeof buf, "%s%ld.%lds",
+                       lyric_offset_ms < 0 ? "-" : "+",
+                       (long)whole, (long)tenths);
+    }
+    set_text(lyric_offset_label, buf);
+}
+
+static void lyric_nudge_event(lv_event_t *event)
+{
+    intptr_t delta = (intptr_t)lv_event_get_user_data(event);
+    if (delta == 0) {
+        lyric_offset_ms = 0;
+    } else {
+        int32_t next = lyric_offset_ms + (int32_t)delta;
+        if (next < -LYRIC_NUDGE_MAX_MS) next = -LYRIC_NUDGE_MAX_MS;
+        if (next > LYRIC_NUDGE_MAX_MS) next = LYRIC_NUDGE_MAX_MS;
+        lyric_offset_ms = next;
+    }
+    refresh_lyric_offset_label();
+}
+
+static void lyric_line_seek_event(lv_event_t *event)
+{
+    intptr_t rel = (intptr_t)lv_event_get_user_data(event);
+    int32_t target_line;
+    uint32_t target_ms;
+    PlayerControlResult result;
+    if (visuals == NULL || visuals->lyrics_result != LYRICS_OK || visuals->lyrics.count == 0U) {
+        return;
+    }
+    if (current_lyric_line < 0) {
+        target_line = rel > 0 ? 0 : -1;
+    } else {
+        target_line = current_lyric_line + (int32_t)rel;
+    }
+    if (target_line < 0 || (uint32_t)target_line >= visuals->lyrics.count) {
+        return;
+    }
+    if (!lyrics_line_time_ms(&visuals->lyrics, (uint32_t)target_line, lyric_offset_ms, &target_ms)) {
+        return;
+    }
+    result = player_request(PLAYER_COMMAND_SEEK, NULL, target_ms);
+    notify_result(result);
+    if (result == PLAYER_CONTROL_OK) {
+        seek_in_flight = true;
+    }
+}
+
+static void refresh_sleep_timer_button(void)
+{
+    char next_caption[24];
+    if (sleep_timer_button == NULL) {
+        return;
+    }
+    sleep_timer_format(&sleep_timer, next_caption, sizeof next_caption);
+    if (strcmp(sleep_timer_caption, next_caption) != 0) {
+        (void)snprintf(sleep_timer_caption, sizeof sleep_timer_caption, "%s", next_caption);
+        set_button_text(sleep_timer_button, sleep_timer_caption);
+        set_button_accent(sleep_timer_button, sleep_timer.mode != SLEEP_TIMER_OFF);
+    }
+}
+
+static void sleep_timer_cycle_event(lv_event_t *event)
+{
+    PlayerDiagnostics snap;
+    uint8_t restore_vol = 0U;
+    (void)event;
+    player_get_diagnostics(&snap);
+    if (sleep_timer_cycle(&sleep_timer, (uint8_t)snap.volume, &restore_vol)) {
+        (void)player_request(PLAYER_COMMAND_VOLUME, NULL, restore_vol);
+    }
+    refresh_sleep_timer_button();
+}
+
 static void eq_preset_event(lv_event_t *event)
 {
     uint32_t preset = (uint32_t)(uintptr_t)lv_event_get_user_data(event);
     PlayerControlResult result;
-    if (preset > (uint32_t)AUDIO_EQ_ROCK) {
+    if (preset > (uint32_t)AUDIO_EQ_CUSTOM) {
         return;
     }
     result = player_request(PLAYER_COMMAND_EQ, NULL, preset);
     notify_result(result);
     if (result == PLAYER_CONTROL_OK) {
         persist_state.eq_preset = (uint8_t)preset;
+        persist_dirty_bkp = true;
+        persist_dirty_flash = true;
+    }
+}
+
+static void eq_band_step_event(lv_event_t *event)
+{
+    uint32_t band = (uint32_t)(uintptr_t)lv_event_get_user_data(event);
+    int32_t next_gain;
+    uint32_t encoded;
+    PlayerControlResult result;
+    if (band >= AUDIO_EQ_BANDS) {
+        return;
+    }
+    next_gain = (int32_t)persist_state.custom_eq_bands[band] + CUSTOM_EQ_STEP_DB;
+    if (next_gain > AUDIO_EQ_MAX_DB) {
+        next_gain = AUDIO_EQ_MIN_DB;
+    }
+    encoded = (band << 8U) | (uint32_t)(next_gain - AUDIO_EQ_MIN_DB);
+    result = player_request(PLAYER_COMMAND_EQ_BAND, NULL, encoded);
+    notify_result(result);
+    if (result == PLAYER_CONTROL_OK) {
+        persist_state.custom_eq_bands[band] = (int8_t)next_gain;
+        persist_dirty_bkp = true;
+        persist_dirty_flash = true;
+        if (persist_state.eq_preset != (uint8_t)AUDIO_EQ_CUSTOM) {
+            if (player_request(PLAYER_COMMAND_EQ, NULL, (uint32_t)AUDIO_EQ_CUSTOM) == PLAYER_CONTROL_OK) {
+                persist_state.eq_preset = (uint8_t)AUDIO_EQ_CUSTOM;
+            } else {
+                persist_state.eq_preset = (uint8_t)AUDIO_EQ_CUSTOM;
+                eq_restore_pending = true;
+            }
+        }
+    }
+}
+
+static void balance_step_event(lv_event_t *event)
+{
+    intptr_t delta = (intptr_t)lv_event_get_user_data(event);
+    int32_t next_bal = (int32_t)persist_state.stereo_balance + (int32_t)delta;
+    uint32_t encoded;
+    PlayerControlResult result;
+    if (next_bal < AUDIO_BALANCE_MIN_DB) next_bal = AUDIO_BALANCE_MIN_DB;
+    if (next_bal > AUDIO_BALANCE_MAX_DB) next_bal = AUDIO_BALANCE_MAX_DB;
+    encoded = (uint32_t)(next_bal - AUDIO_BALANCE_MIN_DB);
+    result = player_request(PLAYER_COMMAND_BALANCE, NULL, encoded);
+    notify_result(result);
+    if (result == PLAYER_CONTROL_OK) {
+        persist_state.stereo_balance = (int8_t)next_bal;
         persist_dirty_bkp = true;
         persist_dirty_flash = true;
     }
@@ -651,10 +804,39 @@ static void refresh_audio_curtain_state(const PlayerDiagnostics *player)
     }
     if (drawn_eq_preset != (uint8_t)player->eq_preset) {
         drawn_eq_preset = (uint8_t)player->eq_preset;
-        for (i = 0U; i < 4U; ++i) {
+        for (i = 0U; i < 5U; ++i) {
             set_button_accent(eq_buttons[i], i == (uint32_t)player->eq_preset);
         }
     }
+    if (!drawn_custom_eq_valid ||
+        memcmp(drawn_custom_eq, player->custom_eq_bands, sizeof drawn_custom_eq) != 0) {
+        static const char *const band_names[AUDIO_EQ_BANDS] = {
+            "B1", "B2", "B3", "B4", "B5"
+        };
+        char band_buf[16];
+        drawn_custom_eq_valid = true;
+        memcpy(drawn_custom_eq, player->custom_eq_bands, sizeof drawn_custom_eq);
+        for (i = 0U; i < AUDIO_EQ_BANDS; ++i) {
+            int32_t gain = (int32_t)player->custom_eq_bands[i];
+            (void)snprintf(band_buf, sizeof band_buf, "%s:%+ld",
+                           band_names[i], (long)gain);
+            set_button_text(eq_band_buttons[i], band_buf);
+            set_button_accent(eq_band_buttons[i], gain != 0);
+        }
+    }
+    if (drawn_stereo_balance != player->stereo_balance) {
+        char bal_buf[16];
+        drawn_stereo_balance = player->stereo_balance;
+        if (player->stereo_balance == 0) {
+            (void)snprintf(bal_buf, sizeof bal_buf, "Bal 0");
+        } else if (player->stereo_balance < 0) {
+            (void)snprintf(bal_buf, sizeof bal_buf, "L %lddB", (long)(-player->stereo_balance));
+        } else {
+            (void)snprintf(bal_buf, sizeof bal_buf, "R %lddB", (long)player->stereo_balance);
+        }
+        set_text(balance_label, bal_buf);
+    }
+    refresh_sleep_timer_button();
     if (drawn_output_route != (uint8_t)player->output_route) {
         drawn_output_route = (uint8_t)player->output_route;
         for (i = 0U; i < 3U; ++i) {
@@ -948,6 +1130,9 @@ static void clear_visuals(void)
     }
     visuals = NULL;
     lyrics_generation = UINT32_MAX;
+    lyric_offset_ms = 0;
+    current_lyric_line = -1;
+    refresh_lyric_offset_label();
     cover_generation = UINT32_MAX;
     title_drawn_generation = UINT32_MAX;
     persisted_meta_generation = UINT32_MAX;
@@ -1554,8 +1739,10 @@ static void volume_event(lv_event_t *event)
     if (code == LV_EVENT_VALUE_CHANGED) {
         notify_result(player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)value));
         persist_state.volume = (uint8_t)value;
+        sleep_timer_update_base_volume(&sleep_timer, (uint8_t)value);
     } else if (code == LV_EVENT_RELEASED) {
         persist_state.volume = (uint8_t)value;
+        sleep_timer_update_base_volume(&sleep_timer, (uint8_t)value);
         persist_dirty_bkp = true;
     }
 }
@@ -2178,6 +2365,24 @@ static void restore_boot_state(const PlayerLibrary *library)
                 route_restore_pending = true;
             }
         }
+        {
+            uint32_t b;
+            for (b = 0U; b < AUDIO_EQ_BANDS; ++b) {
+                if (snap.custom_eq_bands[b] != persist_state.custom_eq_bands[b]) {
+                    uint32_t enc = (b << 8U) |
+                        (uint32_t)((int32_t)persist_state.custom_eq_bands[b] - AUDIO_EQ_MIN_DB);
+                    if (player_request(PLAYER_COMMAND_EQ_BAND, NULL, enc) != PLAYER_CONTROL_OK) {
+                        eq_band_restore_mask |= (uint8_t)(1U << b);
+                    }
+                }
+            }
+        }
+        if (snap.stereo_balance != persist_state.stereo_balance) {
+            uint32_t enc = (uint32_t)((int32_t)persist_state.stereo_balance - AUDIO_BALANCE_MIN_DB);
+            if (player_request(PLAYER_COMMAND_BALANCE, NULL, enc) != PLAYER_CONTROL_OK) {
+                balance_restore_pending = true;
+            }
+        }
         play_mode = (PlayMode)persist_state.play_mode;
         set_button_text(mode_button, mode_caption(play_mode));
         set_button_accent(mode_button, play_mode != PLAY_MODE_SEQUENTIAL);
@@ -2405,8 +2610,9 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     }
     if (visuals != NULL && !preloaded_resume) {
         if (visuals->lyrics_result == LYRICS_OK) {
-            int32_t line = lyrics_current(&visuals->lyrics, player->consumed_frames,
-                                          player->sample_rate);
+            int32_t line = lyrics_current_with_offset(&visuals->lyrics, player->consumed_frames,
+                                                      player->sample_rate, lyric_offset_ms);
+            current_lyric_line = line;
             if (line >= 0) {
                 const char *curr = visuals->lyrics.text + visuals->lyrics.lines[line].offset;
                 const char *prev = line > 0 ?
@@ -2592,6 +2798,27 @@ static void update(void)
             route_restore_pending = false;
             refreshed = true;
         }
+        if (eq_band_restore_mask != 0U) {
+            uint32_t b;
+            for (b = 0U; b < AUDIO_EQ_BANDS; ++b) {
+                if ((eq_band_restore_mask & (uint8_t)(1U << b)) != 0U) {
+                    uint32_t enc = (b << 8U) |
+                        (uint32_t)((int32_t)persist_state.custom_eq_bands[b] - AUDIO_EQ_MIN_DB);
+                    if (player_request(PLAYER_COMMAND_EQ_BAND, NULL, enc) == PLAYER_CONTROL_OK) {
+                        eq_band_restore_mask &= (uint8_t)~(1U << b);
+                        refreshed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if (balance_restore_pending) {
+            uint32_t enc = (uint32_t)((int32_t)persist_state.stereo_balance - AUDIO_BALANCE_MIN_DB);
+            if (player_request(PLAYER_COMMAND_BALANCE, NULL, enc) == PLAYER_CONTROL_OK) {
+                balance_restore_pending = false;
+                refreshed = true;
+            }
+        }
         if (refreshed) {
             player_get_diagnostics(&player);
         }
@@ -2627,7 +2854,16 @@ static void update(void)
 
     if (player.completed && player.state == PLAYER_STOPPED && !player.command_pending &&
         !pending_switch && selected >= 0 && player.generation != advanced_generation) {
+        uint8_t restore_vol = 0U;
         advanced_generation = player.generation;
+        if (sleep_timer_on_track_end(&sleep_timer, &restore_vol) == SLEEP_ACTION_STOP_AND_SLEEP) {
+            persist_state.last_position_ms = 0U;
+            persist_dirty_bkp = true;
+            persist_dirty_flash = true;
+            refresh_sleep_timer_button();
+            display_set_backlight(false);
+            return;
+        }
         if (play_mode == PLAY_MODE_REPEAT_ONE) {
             (void)start_track_core((uint32_t)selected, 0U);
             return;
@@ -2757,6 +2993,9 @@ static void update(void)
             if (player.generation != lyrics_generation) {
                 visuals = metadata;
                 lyrics_generation = player.generation;
+                lyric_offset_ms = 0;
+                current_lyric_line = -1;
+                refresh_lyric_offset_label();
                 diagnostics.image_error = 0;
                 if (metadata->picture_result != METADATA_READY) {
                     cover_generation = player.generation;
@@ -2852,9 +3091,18 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     volume_restore_pending = false;
     eq_restore_pending = false;
     route_restore_pending = false;
+    balance_restore_pending = false;
+    eq_band_restore_mask = 0U;
     drawn_muted_state = -1;
     drawn_eq_preset = UINT8_MAX;
     drawn_output_route = UINT8_MAX;
+    memset(drawn_custom_eq, 0, sizeof drawn_custom_eq);
+    drawn_stereo_balance = INT8_MAX;
+    drawn_custom_eq_valid = false;
+    sleep_timer_init(&sleep_timer);
+    sleep_timer_caption[0] = '\0';
+    lyric_offset_ms = 0;
+    current_lyric_line = -1;
     memset(vis_bar_level, 0, sizeof vis_bar_level);
     memset(vis_peak_level, 0, sizeof vis_peak_level);
     memset(vis_peak_hold, 0, sizeof vis_peak_hold);
@@ -3104,17 +3352,30 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_remove_flag(lyrics_curtain, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(lyrics_curtain, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(lyrics_curtain, lyrics_toggle_event, LV_EVENT_CLICKED, NULL);
-    lyric_prev = label(lyrics_curtain, 8, 2, 444, 30, "", text_font);
+    lyric_prev = label(lyrics_curtain, 8, 2, 376, 30, "", text_font);
     lv_obj_set_style_text_color(lyric_prev, lv_color_hex(0x67849B), 0);
     lv_obj_set_style_text_align(lyric_prev, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(lyric_prev, LV_LABEL_LONG_CLIP);
-    lyric_curr = label(lyrics_curtain, 8, 34, 444, 32, "", text_font);
+    lv_obj_add_flag(lyric_prev, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(lyric_prev, lyric_line_seek_event, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
+    lyric_curr = label(lyrics_curtain, 8, 34, 376, 32, "", text_font);
     lv_obj_set_style_text_color(lyric_curr, lv_color_hex(0x58DBCA), 0);
     lv_obj_set_style_text_align(lyric_curr, LV_TEXT_ALIGN_CENTER, 0);
-    lyric_next = label(lyrics_curtain, 8, 68, 444, 30, "", text_font);
+    lyric_next = label(lyrics_curtain, 8, 68, 376, 30, "", text_font);
     lv_obj_set_style_text_color(lyric_next, lv_color_hex(0x67849B), 0);
     lv_obj_set_style_text_align(lyric_next, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(lyric_next, LV_LABEL_LONG_CLIP);
+    lv_obj_add_flag(lyric_next, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(lyric_next, lyric_line_seek_event, LV_EVENT_CLICKED, (void *)(intptr_t)1);
+    (void)button(lyrics_curtain, 388, 4, 66, 28, "-0.5s", lyric_nudge_event,
+                 (void *)(intptr_t)-LYRIC_NUDGE_STEP_MS);
+    lyric_offset_label = label(lyrics_curtain, 388, 38, 66, 24, "0.0s", &lv_font_montserrat_16);
+    lv_obj_set_style_text_color(lyric_offset_label, lv_color_hex(0x9BB8CD), 0);
+    lv_obj_set_style_text_align(lyric_offset_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_add_flag(lyric_offset_label, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(lyric_offset_label, lyric_nudge_event, LV_EVENT_CLICKED, (void *)(intptr_t)0);
+    (void)button(lyrics_curtain, 388, 68, 66, 28, "+0.5s", lyric_nudge_event,
+                 (void *)(intptr_t)LYRIC_NUDGE_STEP_MS);
 
     vis_curtain = lv_obj_create(now_view);
     lv_obj_set_pos(vis_curtain, 10, 4);
@@ -3191,21 +3452,35 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_bg_opa(audio_curtain, LV_OPA_COVER, 0);
     lv_obj_remove_flag(audio_curtain, LV_OBJ_FLAG_SCROLLABLE);
     {
-        lv_obj_t *eq_lbl = label(audio_curtain, 12, 13, 34, 22, "EQ", &lv_font_montserrat_16);
-        lv_obj_t *out_lbl = label(audio_curtain, 12, 59, 36, 22, "Out", &lv_font_montserrat_16);
+        lv_obj_t *eq_lbl = label(audio_curtain, 8, 8, 28, 22, "EQ", &lv_font_montserrat_16);
+        lv_obj_t *out_lbl = label(audio_curtain, 8, 41, 30, 22, "Out", &lv_font_montserrat_16);
+        uint32_t b;
         lv_obj_set_style_text_color(eq_lbl, lv_color_hex(0x9BB8CD), 0);
         lv_obj_set_style_text_color(out_lbl, lv_color_hex(0x9BB8CD), 0);
-        eq_buttons[0] = button(audio_curtain, 50, 6, 92, 34, "Flat", eq_preset_event, (void *)(uintptr_t)0U);
-        eq_buttons[1] = button(audio_curtain, 148, 6, 92, 34, "Bass", eq_preset_event, (void *)(uintptr_t)1U);
-        eq_buttons[2] = button(audio_curtain, 246, 6, 98, 34, "Vocal", eq_preset_event, (void *)(uintptr_t)2U);
-        eq_buttons[3] = button(audio_curtain, 350, 6, 96, 34, "Rock", eq_preset_event, (void *)(uintptr_t)3U);
-        route_buttons[0] = button(audio_curtain, 50, 52, 64, 34, "HP", output_route_event, (void *)(uintptr_t)0U);
-        route_buttons[1] = button(audio_curtain, 120, 52, 68, 34, "Spk", output_route_event, (void *)(uintptr_t)1U);
-        route_buttons[2] = button(audio_curtain, 194, 52, 72, 34, "Both", output_route_event, (void *)(uintptr_t)2U);
-        codec_info_label = label(audio_curtain, 270, 58, 180, 22, "MP3 --.- kHz", &lv_font_montserrat_16);
+        eq_buttons[0] = button(audio_curtain, 40, 4, 78, 30, "Flat", eq_preset_event, (void *)(uintptr_t)0U);
+        eq_buttons[1] = button(audio_curtain, 122, 4, 78, 30, "Bass", eq_preset_event, (void *)(uintptr_t)1U);
+        eq_buttons[2] = button(audio_curtain, 204, 4, 82, 30, "Vocal", eq_preset_event, (void *)(uintptr_t)2U);
+        eq_buttons[3] = button(audio_curtain, 290, 4, 78, 30, "Rock", eq_preset_event, (void *)(uintptr_t)3U);
+        eq_buttons[4] = button(audio_curtain, 372, 4, 80, 30, "Cust", eq_preset_event, (void *)(uintptr_t)4U);
+        route_buttons[0] = button(audio_curtain, 40, 38, 52, 28, "HP", output_route_event, (void *)(uintptr_t)0U);
+        route_buttons[1] = button(audio_curtain, 96, 38, 56, 28, "Spk", output_route_event, (void *)(uintptr_t)1U);
+        route_buttons[2] = button(audio_curtain, 156, 38, 62, 28, "Both", output_route_event, (void *)(uintptr_t)2U);
+        sleep_timer_button = button(audio_curtain, 222, 38, 114, 28, "Timer: Off", sleep_timer_cycle_event, NULL);
+        codec_info_label = label(audio_curtain, 340, 41, 114, 22, "MP3 --.- kHz", &lv_font_montserrat_16);
         lv_obj_set_style_text_color(codec_info_label, lv_color_hex(0x9BB8CD), 0);
         lv_obj_set_style_text_align(codec_info_label, LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(codec_info_label, LV_LABEL_LONG_CLIP);
+        (void)button(audio_curtain, 8, 70, 32, 26, "L", balance_step_event,
+                     (void *)(intptr_t)-STEREO_BALANCE_STEP_DB);
+        balance_label = label(audio_curtain, 42, 73, 68, 20, "Bal 0", &lv_font_montserrat_16);
+        lv_obj_set_style_text_color(balance_label, lv_color_hex(0x9BB8CD), 0);
+        lv_obj_set_style_text_align(balance_label, LV_TEXT_ALIGN_CENTER, 0);
+        (void)button(audio_curtain, 112, 70, 32, 26, "R", balance_step_event,
+                     (void *)(intptr_t)STEREO_BALANCE_STEP_DB);
+        for (b = 0U; b < AUDIO_EQ_BANDS; ++b) {
+            eq_band_buttons[b] = button(audio_curtain, 152 + (int32_t)b * 60, 70, 56, 26, "B:+0",
+                                        eq_band_step_event, (void *)(uintptr_t)b);
+        }
     }
 
     time_elapsed = label(now_view, 10, 114, 52, 20, "00:00", &lv_font_montserrat_16);
@@ -3314,6 +3589,23 @@ void player_ui_step(uint32_t elapsed_ms)
     lv_tick_inc(elapsed_ms);
     (void)lv_timer_handler();
     poll_user_button();
+    if (sleep_timer.mode != SLEEP_TIMER_OFF) {
+        PlayerDiagnostics snap;
+        uint8_t target_vol = 0U;
+        SleepTimerAction action;
+        player_get_diagnostics(&snap);
+        action = sleep_timer_tick(&sleep_timer, elapsed_ms, snap.state == PLAYER_PLAYING, &target_vol);
+        if (action == SLEEP_ACTION_SET_VOLUME) {
+            (void)player_request(PLAYER_COMMAND_VOLUME, NULL, target_vol);
+        } else if (action == SLEEP_ACTION_STOP_AND_SLEEP) {
+            persist_state.volume = target_vol;
+            volume_restore_pending = true;
+            (void)player_request(PLAYER_COMMAND_STOP, NULL, 0U);
+            persist_dirty_bkp = true;
+            persist_dirty_flash = true;
+            display_set_backlight(false);
+        }
+    }
     update();
     flush_pending_persistence();
     diagnostics.frames++;

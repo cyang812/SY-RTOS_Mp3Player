@@ -903,10 +903,31 @@ AudioOutResult audio_out_volume(uint32_t value)
 AudioOutResult audio_out_set_eq(AudioEqPreset preset)
 {
     assert(current_task == 0 && !mutex_locked &&
-           (unsigned int)preset <= (unsigned int)AUDIO_EQ_ROCK);
+           (unsigned int)preset <= (unsigned int)AUDIO_EQ_CUSTOM);
     current_eq = preset;
     eq_calls++;
     return AUDIO_OUT_OK;
+}
+
+AudioOutResult audio_out_set_custom_eq(const int8_t bands[AUDIO_EQ_BANDS])
+{
+    uint32_t i;
+    assert(current_task == 0 && !mutex_locked && bands != NULL);
+    for (i = 0U; i < AUDIO_EQ_BANDS; ++i) {
+        assert(bands[i] >= AUDIO_EQ_MIN_DB && bands[i] <= AUDIO_EQ_MAX_DB);
+    }
+    return AUDIO_OUT_OK;
+}
+
+AudioOutResult audio_out_set_balance(int8_t balance_db)
+{
+    assert(current_task == 0 && !mutex_locked && balance_db >= -12 && balance_db <= 12);
+    return AUDIO_OUT_OK;
+}
+
+int8_t audio_out_get_balance(void)
+{
+    return 0;
 }
 
 AudioOutResult audio_out_set_route(AudioOutputRoute route)
@@ -1603,7 +1624,7 @@ static void scenario(const char *name)
     } else if (control_scenario == 23) {
         assert(player_init(NULL));
         assert(player_request((PlayerCommand)99, NULL, 0U) == PLAYER_CONTROL_INVALID);
-        assert(player_request(PLAYER_COMMAND_EQ, NULL, 4U) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_EQ, NULL, 5U) == PLAYER_CONTROL_INVALID);
         assert(player_request(PLAYER_COMMAND_ROUTE, NULL, 3U) == PLAYER_CONTROL_INVALID);
         assert(player_request(PLAYER_COMMAND_MUTE, NULL, 2U) == PLAYER_CONTROL_INVALID);
         assert(player_request(PLAYER_COMMAND_EQ, NULL, AUDIO_EQ_BASS) == PLAYER_CONTROL_OK);

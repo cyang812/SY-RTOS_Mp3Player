@@ -268,6 +268,11 @@ static void test_playback_and_audio_commands(void)
     assert(strcmp(tx_buf, "[cmd] ok eq preset=rock\r\n") == 0);
 
     reset_env();
+    uart_cmd_process_line("eq custom");
+    assert(last_command == PLAYER_COMMAND_EQ && last_value == (uint32_t)AUDIO_EQ_CUSTOM);
+    assert(strcmp(tx_buf, "[cmd] ok eq preset=custom\r\n") == 0);
+
+    reset_env();
     uart_cmd_process_line("route both");
     assert(last_command == PLAYER_COMMAND_ROUTE && last_value == (uint32_t)AUDIO_ROUTE_BOTH);
     assert(strcmp(tx_buf, "[cmd] ok route value=both\r\n") == 0);
