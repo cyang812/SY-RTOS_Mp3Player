@@ -181,14 +181,21 @@ static MetadataResult picture_frame(FIL *file, uint32_t offset, uint32_t bytes,
     return image_dimensions(metadata);
 }
 
-static void artwork(FIL *file, TrackMetadata *metadata)
+static uint32_t little32(const uint8_t *data)
+{
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+static void id3_artwork(FIL *file, uint32_t base, uint32_t region_size,
+                        TrackMetadata *metadata)
 {
     uint8_t header[10];
-    uint32_t bytes = f_size(file) < sizeof header ? (uint32_t)f_size(file) : (uint32_t)sizeof header;
+    uint32_t bytes = region_size < sizeof header ? region_size : (uint32_t)sizeof header;
     uint32_t audio_offset;
-    uint32_t position = 10;
+    uint32_t position;
     uint32_t end;
-    MetadataResult result = read_at(file, 0, header, bytes, metadata);
+    MetadataResult result = read_at(file, base, header, bytes, metadata);
     if (result != METADATA_READY) {
         metadata->picture_result = result;
         return;
@@ -196,7 +203,7 @@ static void artwork(FIL *file, TrackMetadata *metadata)
     if (bytes < 3 || memcmp(header, "ID3", 3) != 0) {
         return;
     }
-    if (id3_audio_offset(header, bytes, (uint32_t)f_size(file), &audio_offset) != ID3_SKIP_OK) {
+    if (id3_audio_offset(header, bytes, region_size, &audio_offset) != ID3_SKIP_OK) {
         metadata->picture_result = METADATA_INVALID;
         return;
     }
@@ -204,7 +211,8 @@ static void artwork(FIL *file, TrackMetadata *metadata)
         metadata->picture_result = METADATA_UNSUPPORTED;
         return;
     }
-    end = audio_offset - ((header[5] & 0x10U) != 0 ? 10U : 0U);
+    position = base + 10U;
+    end = base + audio_offset - ((header[5] & 0x10U) != 0 ? 10U : 0U);
     while (position <= end && end - position >= 10U) {
         uint8_t frame[10];
         uint32_t length;
@@ -242,6 +250,182 @@ static void artwork(FIL *file, TrackMetadata *metadata)
     }
     if (metadata->picture_result != METADATA_READY) {
         metadata->picture_bytes = 0;
+    }
+}
+
+static MetadataResult flac_picture_block(FIL *file, uint32_t offset, uint32_t length,
+                                         TrackMetadata *metadata)
+{
+    uint8_t head[8];
+    uint8_t mime[16];
+    uint8_t tail[20];
+    uint32_t pic_type;
+    uint32_t mime_len;
+    uint32_t desc_len;
+    uint32_t data_len;
+    uint32_t pos = offset;
+    uint32_t end = offset + length;
+    MetadataImage format;
+    MetadataResult result;
+    if (length < 32U) {
+        return METADATA_INVALID;
+    }
+    result = read_at(file, pos, head, sizeof head, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    pic_type = big32(head);
+    mime_len = big32(head + 4);
+    pos += 8U;
+    if (mime_len > end - pos || mime_len > sizeof mime) {
+        return mime_len > end - pos ? METADATA_INVALID : METADATA_UNSUPPORTED;
+    }
+    result = read_at(file, pos, mime, mime_len, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    pos += mime_len;
+    format = mime_len == 9U && memcmp(mime, "image/png", 9) == 0 ? METADATA_PNG :
+             mime_len == 10U && memcmp(mime, "image/jpeg", 10) == 0 ? METADATA_JPEG :
+             METADATA_NO_IMAGE;
+    if (format == METADATA_NO_IMAGE) {
+        return METADATA_UNSUPPORTED;
+    }
+    if (end - pos < 4U) {
+        return METADATA_INVALID;
+    }
+    result = read_at(file, pos, head, 4U, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    desc_len = big32(head);
+    pos += 4U;
+    if (desc_len > end - pos || end - pos - desc_len < sizeof tail) {
+        return METADATA_INVALID;
+    }
+    pos += desc_len;
+    result = read_at(file, pos, tail, sizeof tail, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    pos += sizeof tail;
+    data_len = big32(tail + 16);
+    if (data_len == 0U || data_len > end - pos) {
+        return METADATA_INVALID;
+    }
+    if (metadata->picture_result == METADATA_READY &&
+        (metadata->picture_type == 3 || pic_type != 3U)) {
+        return METADATA_READY;
+    }
+    if (data_len > sizeof metadata->picture) {
+        return METADATA_LIMIT;
+    }
+    result = read_at(file, pos, metadata->picture, data_len, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    metadata->picture_bytes = data_len;
+    metadata->picture_format = format;
+    metadata->picture_type = pic_type <= 255U ? (uint8_t)pic_type : 0U;
+    return image_dimensions(metadata);
+}
+
+static void flac_artwork(FIL *file, uint32_t base, TrackMetadata *metadata)
+{
+    uint32_t size = (uint32_t)f_size(file);
+    uint32_t pos = base + 4U;
+    while (pos <= size && size - pos >= 4U) {
+        uint8_t hdr[4];
+        bool is_last;
+        uint8_t block_type;
+        uint32_t block_len;
+        MetadataResult result = read_at(file, pos, hdr, sizeof hdr, metadata);
+        if (result != METADATA_READY) {
+            metadata->picture_result = result;
+            break;
+        }
+        is_last = (hdr[0] & 0x80U) != 0U;
+        block_type = (uint8_t)(hdr[0] & 0x7FU);
+        block_len = ((uint32_t)hdr[1] << 16) | ((uint32_t)hdr[2] << 8) | hdr[3];
+        pos += 4U;
+        if (block_len > size - pos) {
+            metadata->picture_result = METADATA_INVALID;
+            break;
+        }
+        if (block_type == 6U) {
+            result = flac_picture_block(file, pos, block_len, metadata);
+            if (result != METADATA_READY || metadata->picture_result != METADATA_READY) {
+                metadata->picture_result = result;
+            }
+            if (result == METADATA_IO || (result == METADATA_READY && metadata->picture_type == 3)) {
+                break;
+            }
+        }
+        pos += block_len;
+        if (is_last) {
+            break;
+        }
+    }
+    if (metadata->picture_result != METADATA_READY) {
+        metadata->picture_bytes = 0;
+    }
+}
+
+static void chunked_id3_artwork(FIL *file, bool big_endian_sizes, TrackMetadata *metadata)
+{
+    uint32_t size = (uint32_t)f_size(file);
+    uint32_t pos = 12U;
+    while (pos <= size && size - pos >= 8U) {
+        uint8_t hdr[8];
+        uint32_t chunk_len;
+        uint32_t advance;
+        MetadataResult result = read_at(file, pos, hdr, sizeof hdr, metadata);
+        if (result != METADATA_READY) {
+            metadata->picture_result = result;
+            return;
+        }
+        chunk_len = big_endian_sizes ? big32(hdr + 4) : little32(hdr + 4);
+        pos += 8U;
+        if (chunk_len > size - pos) {
+            return;
+        }
+        if (memcmp(hdr, "id3 ", 4) == 0 || memcmp(hdr, "ID3 ", 4) == 0) {
+            id3_artwork(file, pos, chunk_len, metadata);
+            return;
+        }
+        advance = chunk_len + (chunk_len & 1U);
+        if (advance < chunk_len || advance > size - pos) {
+            return;
+        }
+        pos += advance;
+    }
+}
+
+static void artwork(FIL *file, TrackMetadata *metadata)
+{
+    uint8_t header[12];
+    uint32_t file_size = (uint32_t)f_size(file);
+    uint32_t bytes = file_size < sizeof header ? file_size : (uint32_t)sizeof header;
+    MetadataResult result = read_at(file, 0, header, bytes, metadata);
+    if (result != METADATA_READY) {
+        metadata->picture_result = result;
+        return;
+    }
+    if (bytes >= 3U && memcmp(header, "ID3", 3) == 0) {
+        id3_artwork(file, 0, file_size, metadata);
+        return;
+    }
+    if (bytes >= 4U && memcmp(header, "fLaC", 4) == 0) {
+        flac_artwork(file, 0, metadata);
+        return;
+    }
+    if (bytes >= 12U && memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WAVE", 4) == 0) {
+        chunked_id3_artwork(file, false, metadata);
+        return;
+    }
+    if (bytes >= 12U && memcmp(header, "FORM", 4) == 0 &&
+        (memcmp(header + 8, "AIFF", 4) == 0 || memcmp(header + 8, "AIFC", 4) == 0)) {
+        chunked_id3_artwork(file, true, metadata);
     }
 }
 

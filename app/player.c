@@ -2,8 +2,9 @@
 #include <assert.h>
 #include <stddef.h>
 #include <string.h>
+#include "audio_decoder.h"
+#include "audio_format.h"
 #include "board.h"
-#include "mp3_stream.h"
 #include "os.h"
 #include "player_config.h"
 #include "stream_buffer.h"
@@ -453,6 +454,52 @@ static bool progress_valid(const AudioDmaSnapshot *value, uint32_t expected)
     return true;
 }
 
+static PcmResult record_decoded_frame(const AudioPcmInfo *info)
+{
+    if (info->frames != PLAYER_PCM_FRAMES ||
+        (info->input_channels != 1 && info->input_channels != 2) ||
+        info->bitrate == 0 ||
+        (info->sample_rate != 44100U && info->sample_rate != 48000U) ||
+        (stream_rate != 0 && stream_rate != info->sample_rate)) {
+        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
+        return PCM_FAILED;
+    }
+    stream_rate = info->sample_rate;
+    lock_shared();
+    diagnostics.sample_rate = stream_rate;
+    diagnostics.input_channels = info->input_channels;
+    if (diagnostics.min_bitrate == 0 || info->bitrate < diagnostics.min_bitrate) {
+        diagnostics.min_bitrate = info->bitrate;
+    }
+    if (info->bitrate > diagnostics.max_bitrate) {
+        diagnostics.max_bitrate = info->bitrate;
+    }
+    diagnostics.decoded_frames++;
+    unlock_shared();
+    return PCM_READY;
+}
+
+static PcmResult finish_decoder_eof(int16_t *pcm)
+{
+    AudioPcmInfo info;
+    AudioDecoderResult finished = audio_decoder_finish(
+        pcm, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+    if (finished == AUDIO_DEC_FRAME_READY) {
+        return record_decoded_frame(&info);
+    }
+    if (finished == AUDIO_DEC_END) {
+        return PCM_END;
+    }
+    if (finished == AUDIO_DEC_TRUNCATED) {
+        record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER,
+                     audio_decoder_last_error());
+    } else {
+        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER,
+                     audio_decoder_last_error());
+    }
+    return PCM_FAILED;
+}
+
 static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
 {
     for (;;) {
@@ -464,8 +511,8 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
         bool error;
         bool retry;
         bool stop;
-        Mp3Result value;
-        Mp3PcmInfo info;
+        AudioDecoderResult value;
+        AudioPcmInfo info;
         if (active) {
             AudioDmaSnapshot progress = audio_out_progress();
             if (!progress_valid(&progress, expected)) {
@@ -492,52 +539,42 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
             require_os(os_event_set(&events, EVENT_SPACE));
         }
         if (input_used == 0 && eof) {
-            return PCM_END;
+            return finish_decoder_eof(pcm);
         }
         cursor = input;
         remaining = input_used;
-        value = mp3_decode(&cursor, &remaining, pcm,
-                            PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+        value = audio_decoder_decode(&cursor, &remaining, pcm,
+                                     PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
         consumed = input_used - remaining;
         if (consumed != 0) {
             memmove(input, cursor, remaining);
         }
         input_used = remaining;
-        if (value == MP3_FRAME_READY) {
-            if (info.frames != PLAYER_PCM_FRAMES ||
-                (info.input_channels != 1 && info.input_channels != 2) ||
-                info.bitrate == 0 ||
-                (info.sample_rate != 44100U && info.sample_rate != 48000U) ||
-                (stream_rate != 0 && stream_rate != info.sample_rate)) {
-                record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
-                return PCM_FAILED;
-            }
-            stream_rate = info.sample_rate;
-            lock_shared();
-            diagnostics.sample_rate = stream_rate;
-            diagnostics.input_channels = info.input_channels;
-            if (diagnostics.min_bitrate == 0 || info.bitrate < diagnostics.min_bitrate) {
-                diagnostics.min_bitrate = info.bitrate;
-            }
-            if (info.bitrate > diagnostics.max_bitrate) {
-                diagnostics.max_bitrate = info.bitrate;
-            }
-            diagnostics.decoded_frames++;
-            unlock_shared();
-            return PCM_READY;
+        if (value == AUDIO_DEC_FRAME_READY) {
+            return record_decoded_frame(&info);
         }
-        if (value == MP3_FRAME_SKIPPED && consumed != 0) {
+        if (value == AUDIO_DEC_END) {
+            return PCM_END;
+        }
+        if (value == AUDIO_DEC_FRAME_SKIPPED && consumed != 0) {
             continue;
         }
-        if (value != MP3_NEED_INPUT) {
-            record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+        if (value == AUDIO_DEC_TRUNCATED) {
+            record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER,
+                         audio_decoder_last_error());
+            return PCM_FAILED;
+        }
+        if (value != AUDIO_DEC_NEED_INPUT) {
+            record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER,
+                         audio_decoder_last_error());
             return PCM_FAILED;
         }
         if (eof) {
             if (input_used == 0) {
-                return PCM_END;
+                return finish_decoder_eof(pcm);
             }
-            record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER, mp3_last_error());
+            record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER,
+                         audio_decoder_last_error());
             return PCM_FAILED;
         }
         if (input_used == sizeof input) {
@@ -649,9 +686,13 @@ static void play_track(void)
     uint32_t dma_timeout;
     AudioOutResult output;
     PlayerSource output_source = PLAYER_SOURCE_AUDIO_INIT;
+    AudioFormat format = audio_format_from_path(track_path);
     PcmResult pcm;
-    if (mp3_reset() != MP3_OK) {
-        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+    lock_shared();
+    diagnostics.format = format;
+    unlock_shared();
+    if (audio_decoder_reset(format) != AUDIO_DEC_OK) {
+        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, audio_decoder_last_error());
         finish_player();
         return;
     }

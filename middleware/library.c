@@ -1,6 +1,7 @@
 #include "library.h"
 #include <stdbool.h>
 #include <string.h>
+#include "audio_format.h"
 #include "filesystem_path.h"
 #include "track_reader.h"
 
@@ -24,15 +25,6 @@ static int compare_paths(const char *left, const char *right)
         right++;
     }
     return (int)fold((unsigned char)*left) - (int)fold((unsigned char)*right);
-}
-
-static bool is_mp3(const char *filename)
-{
-    size_t length = strlen(filename);
-    return length >= 4 && filename[length - 4] == '.' &&
-           fold((unsigned char)filename[length - 3]) == 'm' &&
-           fold((unsigned char)filename[length - 2]) == 'p' &&
-           filename[length - 1] == '3';
 }
 
 LibraryStatus library_scan(LibraryIndex *index, const char *root,
@@ -127,7 +119,7 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
             depth++;
             opened++;
             prefixes[depth] = strlen(path);
-        } else if (is_mp3(name)) {
+        } else if (audio_format_supported_path(name)) {
             if (index->count == LIBRARY_MAX_TRACKS) {
                 index->error = FR_NOT_ENOUGH_CORE;
                 index->status = LIBRARY_LIMIT;

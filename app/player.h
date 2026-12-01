@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "audio_format.h"
 #include "audio_out.h"
 #include "sd_diskio.h"
 #include "library.h"
@@ -91,6 +92,7 @@ typedef struct {
     bool command_pending;
     PlayerFault previous_error;
     uint64_t consumed_frames;
+    AudioFormat format;
 } PlayerDiagnostics;
 
 typedef struct {

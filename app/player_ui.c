@@ -420,7 +420,7 @@ static void update(void)
                    library.status == LIBRARY_SCANNING ? " | scanning..." :
                    library.status == LIBRARY_LIMIT ? " | library limit reached" :
                    library.status == LIBRARY_ERROR ? " | SD scan error" :
-                   library.status == LIBRARY_EMPTY ? " | no MP3 files" : "");
+                   library.status == LIBRARY_EMPTY ? " | no audio files" : "");
     set_text(library_status, status);
     if (player.completed && player.state == PLAYER_STOPPED && !player.command_pending &&
         selected >= 0 && player.generation != advanced_generation) {
