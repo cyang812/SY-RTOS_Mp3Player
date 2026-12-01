@@ -276,9 +276,15 @@ class _MockBoardSerial:
         self._rx_out: queue.Queue[bytes] = queue.Queue()
         self._closed = False
         self._state = "STOPPED"
+        self._gen = 0
         self._played = 1152
         self._screen = 1
         self._inject_fault = inject_fault
+        self._tracks = [
+            "0:/MP3/First Song.mp3",
+            "0:/MP3/Second Song.mp3",
+            "0:/MP3/\ub098 - Korean Track.mp3",
+        ]
 
     def _emit(self, line: str) -> None:
         self._rx_out.put((line + "\r\n").encode("utf-8"))
@@ -307,16 +313,21 @@ class _MockBoardSerial:
             self._emit("[cmd] ok ping")
         elif verb == "status":
             self._emit(
-                f"[cmd] ok status state={self._state} gen=1 pending=0 completed=0 "
+                f"[cmd] ok status state={self._state} gen={self._gen} pending=0 completed=0 "
                 f"vol=35 mute=0 eq=flat route=hp pos_ms=1000 dur_ms=60000 seekable=1 "
-                f"codec=mp3 fs=48000 lib=1/1 screen={self._screen} usb=0 rx=64/0/0"
+                f"codec=mp3 fs=48000 lib=1/{len(self._tracks)} screen={self._screen} usb=0 rx=64/0/0"
             )
         elif verb == "tracks":
-            self._emit("[cmd] item index=0 path=demo.mp3")
-            self._emit("[cmd] ok tracks status=1 total=1 shown=1 offset=0")
+            for idx, track in enumerate(self._tracks):
+                self._emit(f"[cmd] item index={idx} path={track}")
+            self._emit(f"[cmd] ok tracks status=1 total={len(self._tracks)} shown={len(self._tracks)} offset=0")
         elif verb == "play":
+            idx = int(parts[1], 10) if len(parts) > 1 and parts[1].isdigit() else 0
+            path = self._tracks[idx % len(self._tracks)]
             self._state = "PLAYING"
-            self._emit("[cmd] ok play path=demo.mp3 start_ms=0")
+            self._gen += 1
+            self._played = 200000 if self._gen == 1 else 1152
+            self._emit(f"[cmd] ok play path={path} start_ms=0")
             self._emit(
                 f"[mp3] state=PLAYING fs=48000 ch=2 br=128000/128000 decoded=10 "
                 f"played={self._played} dma=10 underrun=0 sd_err=0 dec_err=0 "
@@ -369,10 +380,17 @@ class UartControlTests(unittest.TestCase):
     def test_smoke_controls_board_and_monitors_telemetry(self):
         mock = _MockBoardSerial()
         with uart_test.BoardSession(mock, echo=False) as session:
-            summary = uart_test.run_smoke_test(session, play_seconds=0.1, track_index=0)
-        self.assertEqual(summary["total_tracks"], 1)
-        self.assertEqual(summary["played_track"], "demo.mp3")
-        self.assertGreater(summary["played_delta_frames"], 0)
+            summary = uart_test.run_smoke_test(session, play_seconds=0.1, seed=7, switch_count=1)
+        self.assertEqual(summary["total_tracks"], 3)
+        self.assertEqual(len(summary["played_tracks"]), 2)
+        first, second = summary["played_tracks"]
+        self.assertEqual(second["index"], (first["index"] + 1) % 3)
+        self.assertEqual(first["path"], mock._tracks[first["index"]])
+        self.assertEqual(second["path"], mock._tracks[second["index"]])
+        self.assertEqual(second["generation"], first["generation"] + 1)
+        self.assertGreater(first["played_delta_frames"], 0)
+        self.assertGreater(second["played_delta_frames"], 0)
+        self.assertEqual(summary["played_track"], first["path"])
         self.assertEqual(summary["faults"], [])
 
     def test_smoke_detects_concurrent_telemetry_fault(self):
@@ -380,6 +398,20 @@ class UartControlTests(unittest.TestCase):
         with uart_test.BoardSession(mock, echo=False) as session:
             with self.assertRaises(RuntimeError):
                 uart_test.run_smoke_test(session, play_seconds=0.1, track_index=0)
+
+    def test_session_flushes_stale_input_and_resyncs_embedded_cmd(self):
+        mock = _MockBoardSerial()
+        flushed = []
+        mock.reset_input_buffer = lambda: flushed.append(True)
+        mock._rx_out.put(b"] state=STOPPED underr[cmd] ok ping\r\n")
+        with uart_test.BoardSession(mock, echo=False) as session:
+            self.assertEqual(flushed, [True])
+            _, positional, _, raw = session._cmd_queue.get(timeout=1.0)
+            self.assertEqual(positional, ["ok", "ping"])
+            self.assertEqual(raw, "[cmd] ok ping")
+            res = session.send_cmd("ping", timeout=1.0)
+            self.assertTrue(res.ok)
+            self.assertEqual(res.command, "ping")
 
 
 if __name__ == "__main__":

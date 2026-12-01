@@ -2505,6 +2505,33 @@ int main(int argc, char **argv)
     click("Library");
     assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
     assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
+
+    /* External play (e.g. UART RX command) syncs UI from Library to Now Playing and tracks switches. */
+    {
+        bool prev_meta_avail = metadata_available;
+        metadata_available = false;
+        player.state = PLAYER_PLAYING;
+        player.completed = false;
+        player.command_pending = false;
+        player.generation++;
+        player.track_path_hash = playlist_path_hash(paths[1]);
+        advance(4);
+        assert(find_label(lv_screen_active(), "Lyrics", true) != NULL);
+        assert(label(lv_screen_active(), "another.mp3") != NULL);
+
+        player.generation++;
+        player.track_path_hash = playlist_path_hash(paths[2]);
+        advance(4);
+        assert(find_label(lv_screen_active(), "Lyrics", true) != NULL);
+        assert(label(lv_screen_active(), "z.mp3") != NULL);
+
+        click("Stop");
+        click("Library");
+        assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
+        player.track_path_hash = 0ULL;
+        metadata_available = prev_meta_avail;
+    }
+
     browser_and_queue_check();
     player_ui_get_diagnostics(&diagnostics);
     assert(diagnostics.fault == 0 && diagnostics.frames != 0);

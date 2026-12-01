@@ -182,6 +182,8 @@ static uint32_t shuffle_pos;
 static uint32_t shuffle_queue_revision = UINT32_MAX;
 static uint32_t shuffle_rng_state;
 static uint32_t advanced_generation = UINT32_MAX;
+static uint32_t synced_generation;
+static bool pending_ui_start;
 static const TrackMetadata *visuals;
 static char current_path[PLAYER_PATH_CAPACITY];
 static ActiveScreen active_screen;
@@ -1125,6 +1127,10 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
 
         player_get_diagnostics(&after);
         pending_switch = after.command_pending || after.generation == before.generation;
+        pending_ui_start = pending_switch;
+        if (!pending_switch) {
+            synced_generation = after.generation;
+        }
         pending_track_qspi_flush = true;
         track_qspi_deadline = lv_tick_get() + 120U;
         pending_from_generation = before.generation;
@@ -1134,6 +1140,33 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
         }
     }
     return true;
+}
+
+static void sync_external_track(uint32_t index, const char *path, uint64_t hash)
+{
+    uint32_t slot;
+    clear_visuals();
+    preserve_resumed_meta = false;
+    persisted_meta_generation = UINT32_MAX;
+    selected = (int32_t)index;
+    preloaded_resume = false;
+    resume_position_ms = 0U;
+    resume_duration_ms = 0U;
+    memcpy(current_path, path, strlen(path) + 1U);
+    current_track_hash = hash;
+    for (slot = 0U; slot < active_queue_count; ++slot) {
+        if (active_queue[slot] == (uint16_t)index) {
+            active_queue_pos = (int32_t)slot;
+            removed_queue_slot = slot;
+            break;
+        }
+    }
+    refresh_header_fav_button();
+    cover_ready_at = lv_tick_get() + 80U;
+    last_activity_ms = lv_tick_get();
+    if (active_screen == SCREEN_LIBRARY) {
+        show_screen(SCREEN_NOW);
+    }
 }
 
 static void start_queue_slot(uint32_t slot)
@@ -2533,6 +2566,10 @@ static void update(void)
     if (pending_switch && !player.command_pending &&
         player.generation != pending_from_generation) {
         pending_switch = false;
+        if (pending_ui_start) {
+            synced_generation = player.generation;
+            pending_ui_start = false;
+        }
     }
 
     if (!boot_restored && library.status != LIBRARY_SCANNING) {
@@ -2571,6 +2608,21 @@ static void update(void)
         last_library_generation = library.generation;
         last_library_status = library.status;
         last_library_count = library.count;
+    }
+
+    if (!pending_switch && !pending_ui_start &&
+        player.generation != 0U && player.generation != synced_generation &&
+        library.status != LIBRARY_SCANNING) {
+        if (player.track_path_hash != 0ULL &&
+            (player.state == PLAYER_STARTING || player.state == PLAYER_PLAYING ||
+             player.state == PLAYER_PAUSED)) {
+            int32_t ext_index = player_find_track_by_hash(player.track_path_hash);
+            if (ext_index >= 0 &&
+                player_library_path((uint32_t)ext_index, scratch_path, sizeof scratch_path)) {
+                sync_external_track((uint32_t)ext_index, scratch_path, player.track_path_hash);
+            }
+        }
+        synced_generation = player.generation;
     }
 
     if (player.completed && player.state == PLAYER_STOPPED && !player.command_pending &&
@@ -2827,6 +2879,8 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     shuffle_pos = 0U;
     shuffle_queue_revision = UINT32_MAX;
     advanced_generation = UINT32_MAX;
+    synced_generation = 0U;
+    pending_ui_start = false;
     visuals = NULL;
     current_path[0] = '\0';
     active_screen = SCREEN_LIBRARY;

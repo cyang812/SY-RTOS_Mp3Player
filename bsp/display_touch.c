@@ -2,6 +2,8 @@
 
 bool display_decode_touch(const uint8_t packet[5], DisplayTouch *touch)
 {
+    uint8_t count;
+    uint8_t event;
     uint16_t raw_x;
     uint16_t raw_y;
     if (packet == NULL || touch == NULL) {
@@ -10,10 +12,16 @@ bool display_decode_touch(const uint8_t packet[5], DisplayTouch *touch)
     touch->pressed = false;
     touch->x = 0;
     touch->y = 0;
-    if ((packet[0] & 0x0FU) > 5) {
+    count = packet[0] & 0x0FU;
+    /* FT5336 leaves TD_STATUS at 0xFF/0x0F after reset until the first touch. */
+    if (count == 0x0FU) {
+        return true;
+    }
+    if (count > 5U) {
         return false;
     }
-    if ((packet[0] & 0x0FU) == 0 || (packet[1] >> 6) == 1) {
+    event = packet[1] >> 6;
+    if (count == 0U || event == 1U || event == 3U) {
         return true;
     }
     raw_x = (uint16_t)(((uint16_t)(packet[1] & 0x0FU) << 8) | packet[2]);

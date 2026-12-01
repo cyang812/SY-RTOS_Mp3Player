@@ -311,6 +311,7 @@ bool console_wait_rx(uint32_t timeout_ms)
 {
     uint32_t matched = 0U;
     uint32_t mask;
+    uint32_t tail;
     bool has_data;
     if (invalid_context() || !diagnostics.ready || !task_tx) {
         return false;
@@ -320,7 +321,8 @@ bool console_wait_rx(uint32_t timeout_ms)
     }
     mask = __get_PRIMASK();
     __disable_irq();
-    has_data = rx_tail != rx_head;
+    tail = rx_tail;
+    has_data = tail != rx_head;
     __set_PRIMASK(mask);
     if (has_data) {
         return true;
@@ -334,7 +336,8 @@ bool console_wait_rx(uint32_t timeout_ms)
     }
     mask = __get_PRIMASK();
     __disable_irq();
-    has_data = rx_tail != rx_head;
+    tail = rx_tail;
+    has_data = tail != rx_head;
     __set_PRIMASK(mask);
     return has_data;
 }
