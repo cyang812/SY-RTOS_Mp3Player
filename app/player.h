@@ -29,6 +29,8 @@ typedef enum {
     PLAYER_COMMAND_VOLUME,
     PLAYER_COMMAND_SEEK,
     PLAYER_COMMAND_EQ,
+    PLAYER_COMMAND_EQ_BAND,
+    PLAYER_COMMAND_BALANCE,
     PLAYER_COMMAND_ROUTE,
     PLAYER_COMMAND_MUTE,
     PLAYER_COMMAND_USB_MSC
@@ -106,6 +108,8 @@ typedef struct {
     TrackCodec codec;
     uint32_t source_sample_rate;
     AudioEqPreset eq_preset;
+    int8_t custom_eq_bands[AUDIO_EQ_BANDS];
+    int8_t stereo_balance;
     AudioOutputRoute output_route;
     bool muted;
     UsbMscStatus usb_msc;

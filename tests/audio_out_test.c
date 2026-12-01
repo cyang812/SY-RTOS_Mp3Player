@@ -397,10 +397,16 @@ int main(void)
     /* 32 kHz PLLI2S + WM8994 5-band EQ, Timeslot-0 speaker/both routing, and sticky mute. */
     assert(audio_out_init(22050U, notification, NULL) == AUDIO_OUT_INVALID);
     assert(audio_out_init(96000U, notification, NULL) == AUDIO_OUT_INVALID);
-    assert(audio_out_set_eq((AudioEqPreset)4) == AUDIO_OUT_INVALID);
+    assert(audio_out_set_eq((AudioEqPreset)5) == AUDIO_OUT_INVALID);
     assert(audio_out_set_route((AudioOutputRoute)3) == AUDIO_OUT_INVALID);
+    {
+        static const int8_t bad_bands[AUDIO_EQ_BANDS] = {13, 0, 0, 0, 0};
+        assert(audio_out_set_custom_eq(bad_bands) == AUDIO_OUT_INVALID);
+    }
+    assert(audio_out_set_balance(13) == AUDIO_OUT_INVALID);
     assert(audio_out_get_eq() == AUDIO_EQ_FLAT);
     assert(audio_out_get_route() == AUDIO_ROUTE_HEADPHONE);
+    assert(audio_out_get_balance() == 0);
     assert(!audio_out_is_muted());
 
     assert(audio_out_set_eq(AUDIO_EQ_BASS) == AUDIO_OUT_OK);
@@ -432,6 +438,17 @@ int main(void)
 
     assert(audio_out_set_eq(AUDIO_EQ_ROCK) == AUDIO_OUT_OK);
     assert(codec_registers[0x480] == 0x8355U && codec_registers[0x481] == 0x7400U);
+
+    {
+        static const int8_t custom_bands[AUDIO_EQ_BANDS] = {6, 0, 0, 0, -6};
+        assert(audio_out_set_custom_eq(custom_bands) == AUDIO_OUT_OK);
+    }
+    assert(audio_out_set_eq(AUDIO_EQ_CUSTOM) == AUDIO_OUT_OK);
+    assert(codec_registers[0x480] == 0x9319U && codec_registers[0x481] == 0x6180U);
+    assert(codec_registers[0x610] == 0x01B0U);
+    assert(audio_out_set_balance(-6) == AUDIO_OUT_OK);
+    assert(audio_out_get_balance() == -6);
+    assert(audio_out_set_balance(0) == AUDIO_OUT_OK);
 
     assert(audio_out_set_eq(AUDIO_EQ_FLAT) == AUDIO_OUT_OK);
     assert(codec_registers[0x480] == 0x6318U && codec_registers[0x481] == 0x6300U);

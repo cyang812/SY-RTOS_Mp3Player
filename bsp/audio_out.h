@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "audio_dma_state.h"
+#include "audio_eq.h"
 
 #define AUDIO_OUT_ERROR_LATE UINT32_C(0x80000000)
 #define AUDIO_OUT_ERROR_IO   UINT32_C(0x40000000)
@@ -20,7 +21,8 @@ typedef enum {
     AUDIO_EQ_FLAT = 0,
     AUDIO_EQ_BASS = 1,
     AUDIO_EQ_VOCAL = 2,
-    AUDIO_EQ_ROCK = 3
+    AUDIO_EQ_ROCK = 3,
+    AUDIO_EQ_CUSTOM = 4
 } AudioEqPreset;
 
 typedef enum {
@@ -55,9 +57,12 @@ AudioOutResult audio_out_pause(void);
 AudioOutResult audio_out_resume(void);
 AudioOutResult audio_out_volume(uint32_t volume);
 AudioOutResult audio_out_set_eq(AudioEqPreset preset);
+AudioOutResult audio_out_set_custom_eq(const int8_t bands[AUDIO_EQ_BANDS]);
+AudioOutResult audio_out_set_balance(int8_t balance_db);
 AudioOutResult audio_out_set_route(AudioOutputRoute route);
 AudioOutResult audio_out_set_mute(bool muted);
 AudioEqPreset audio_out_get_eq(void);
+int8_t audio_out_get_balance(void);
 AudioOutputRoute audio_out_get_route(void);
 bool audio_out_is_muted(void);
 void audio_out_emergency_stop(void);

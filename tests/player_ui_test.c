@@ -247,10 +247,19 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         assert(value <= 100);
         player.volume = value;
     } else if (command == PLAYER_COMMAND_EQ) {
-        assert(path == NULL && value <= (uint32_t)AUDIO_EQ_ROCK);
+        assert(path == NULL && value <= (uint32_t)AUDIO_EQ_CUSTOM);
         eq_calls++;
         last_eq_preset = (AudioEqPreset)value;
         player.eq_preset = (AudioEqPreset)value;
+    } else if (command == PLAYER_COMMAND_EQ_BAND) {
+        uint32_t band = (value >> 8U) & 0xFFU;
+        int32_t gain = (int32_t)(value & 0xFFU) - 12;
+        assert(path == NULL && band < 5U && gain >= -12 && gain <= 12);
+        player.custom_eq_bands[band] = (int8_t)gain;
+    } else if (command == PLAYER_COMMAND_BALANCE) {
+        int32_t bal = (int32_t)value - 12;
+        assert(path == NULL && bal >= -12 && bal <= 12);
+        player.stereo_balance = (int8_t)bal;
     } else if (command == PLAYER_COMMAND_ROUTE) {
         assert(path == NULL && value <= (uint32_t)AUDIO_ROUTE_BOTH);
         route_calls++;
