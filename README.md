@@ -35,19 +35,29 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 
 ## Media and behavior
 
-- One read-only FAT32 partition. Scan `.mp3` and `.wav` files plus UTF-8 `.m3u`/`.m3u8`
-  playlists recursively, including Unicode long filenames. The bounded library
-  holds 256 tracks, 16 directory levels, paths shorter than 1,024 UTF-8 bytes,
-  and up to 32 playlists (1,024 total playlist track entries, supporting UTF-8
-  BOM, `#EXTM3U`/`#EXTINF` comments, and relative/`../`/root/drive paths);
-  incomplete scans are visible.
-- MPEG-1 (`32`/`44.1`/`48 kHz`), MPEG-2 (`16`/`22.05`/`24 kHz`), and MPEG-2.5
-  (`8`/`11.025`/`12 kHz`) Layer III MP3 (mono/stereo, CBR/VBR) plus uncompressed
-  16-bit PCM `.wav` (`WAVE_FORMAT_PCM` and `WAVE_FORMAT_EXTENSIBLE`, mono/stereo,
-  `8–48 kHz`, clamping reads strictly to the `data` chunk and aligning seeks to
-  `block_align`). Output is 16-bit stereo at `32`/`44.1`/`48 kHz` (`2x`/`4x`
-  integer linear interpolation for sub-`32 kHz` rates; mid-stream rate changes
-  remain rejected).
+- One read-only FAT32 partition. Scan `.mp3`, `.wav`, `.aif`, `.aiff`, and
+  `.flac` files plus UTF-8 `.m3u`/`.m3u8` playlists recursively, including
+  Unicode long filenames. The bounded library holds 256 tracks, 16 directory
+  levels, paths shorter than 1,024 UTF-8 bytes, and up to 32 playlists (1,024
+  total playlist track entries, supporting UTF-8 BOM, `#EXTM3U`/`#EXTINF`
+  comments, and relative/`../`/root/drive paths); incomplete scans are visible.
+- Supported audio formats (pure C11 integer/fixed-point, zero dynamic heap, no
+  FPU):
+  - **MP3**: MPEG-1 (`32`/`44.1`/`48 kHz`), MPEG-2 (`16`/`22.05`/`24 kHz`), and
+    MPEG-2.5 (`8`/`11.025`/`12 kHz`) Layer III (mono/stereo, CBR/VBR) with
+    Xing/VBRI/CBR seek support.
+  - **WAV**: 16-bit PCM (`8–48 kHz`, mono/stereo, seekable with `2x`/`4x`
+    upsampling for sub-`32 kHz` rates) plus extended RIFF/WAVE (`44.1`/`48 kHz`
+    8/24/32-bit PCM, `WAVE_FORMAT_EXTENSIBLE`, G.711 A-law/μ-law, and
+    Microsoft IMA ADPCM).
+  - **AIFF / AIFC**: `44.1`/`48 kHz` mono/stereo 8/16/24/32-bit PCM (`NONE`
+    big-endian, `sowt` little-endian) and G.711 A-law/μ-law, with embedded
+    `ID3 `/`id3 ` metadata/artwork support.
+  - **FLAC**: RFC 9639 integer-only subset (`44.1`/`48 kHz`, mono/stereo,
+    8/16/24-bit, block size up to `4,608` samples, CRC-8/CRC-16 verified) with
+    embedded `PICTURE` cover art support.
+  Output is 16-bit stereo at `32`/`44.1`/`48 kHz`; mid-stream rate changes
+  remain rejected.
 - Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered;
   `TIT2` (Title), `TPE1` (Artist), and `TALB` (Album) text frames (`ISO-8859-1`,
   `UTF-16` BOM, `UTF-16BE`, `UTF-8`) populate `Now playing` (`Title` and

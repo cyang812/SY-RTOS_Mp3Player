@@ -268,6 +268,16 @@ static void test_playback_and_audio_commands(void)
     assert(strcmp(tx_buf, "[cmd] ok eq preset=rock\r\n") == 0);
 
     reset_env();
+    fake_player.codec = TRACK_CODEC_FLAC;
+    uart_cmd_process_line("status");
+    assert(strstr(tx_buf, "codec=flac") != NULL);
+
+    reset_env();
+    fake_player.codec = TRACK_CODEC_AIFF;
+    uart_cmd_process_line("status");
+    assert(strstr(tx_buf, "codec=aiff") != NULL);
+
+    reset_env();
     uart_cmd_process_line("eq custom");
     assert(last_command == PLAYER_COMMAND_EQ && last_value == (uint32_t)AUDIO_EQ_CUSTOM);
     assert(strcmp(tx_buf, "[cmd] ok eq preset=custom\r\n") == 0);

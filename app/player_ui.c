@@ -790,11 +790,26 @@ static void mute_toggle_event(lv_event_t *event)
     notify_result(result);
 }
 
+static const char *codec_badge(TrackCodec codec)
+{
+    switch (codec) {
+    case TRACK_CODEC_WAV:
+    case TRACK_CODEC_WAV_EXT:
+        return "WAV";
+    case TRACK_CODEC_AIFF:
+        return "AIFF";
+    case TRACK_CODEC_FLAC:
+        return "FLAC";
+    default:
+        return "MP3";
+    }
+}
+
 static void refresh_audio_curtain_state(const PlayerDiagnostics *player)
 {
     uint32_t i;
     char codec_buf[40];
-    const char *codec_name = player->codec == TRACK_CODEC_WAV ? "WAV" : "MP3";
+    const char *codec_name = codec_badge(player->codec);
     int8_t muted_val = player->muted ? 1 : 0;
 
     if (drawn_muted_state != muted_val) {
@@ -2089,8 +2104,7 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
     uint32_t i;
     uint32_t refill_us = (uint32_t)(((uint64_t)player->max_refill_cycles + (CORE_CLOCK_MHZ / 2U)) /
                                     CORE_CLOCK_MHZ);
-    const char *codec = player->sample_rate == 0U ? "IDLE" :
-                        (player->codec == TRACK_CODEC_WAV ? "WAV" : "MP3");
+    const char *codec = player->sample_rate == 0U ? "IDLE" : codec_badge(player->codec);
     const char *fault = (unsigned int)player->last_error.code <
                         (sizeof fault_names / sizeof fault_names[0]) ?
                         fault_names[player->last_error.code] : "ERR";

@@ -2,6 +2,7 @@
 #include "playlist.h"
 #include <stdbool.h>
 #include <string.h>
+#include "audio_format.h"
 #include "filesystem_path.h"
 #include "track_reader.h"
 
@@ -37,21 +38,7 @@ static int compare_paths(const char *left, const char *right)
 
 static bool is_supported_audio(const char *filename)
 {
-    size_t length = strlen(filename);
-    if (length < 4U || filename[length - 4U] != '.') {
-        return false;
-    }
-    if (fold((unsigned char)filename[length - 3U]) == 'm' &&
-        fold((unsigned char)filename[length - 2U]) == 'p' &&
-        filename[length - 1U] == '3') {
-        return true;
-    }
-    if (fold((unsigned char)filename[length - 3U]) == 'w' &&
-        fold((unsigned char)filename[length - 2U]) == 'a' &&
-        fold((unsigned char)filename[length - 1U]) == 'v') {
-        return true;
-    }
-    return false;
+    return audio_format_supported_path(filename);
 }
 
 LibraryStatus library_scan(LibraryIndex *index, const char *root,

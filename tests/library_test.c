@@ -63,7 +63,7 @@ FRESULT f_opendir(DIR *directory, const TCHAR *path)
 FRESULT f_readdir(DIR *directory, FILINFO *info)
 {
     static const TCHAR * const root[] = {
-        L"z.MP3", L"drum.WAV", L"ignore.flac", L"Album", L"same.mp3", L"skip.ogg"
+        L"z.MP3", L"drum.WAV", L"lossless.flac", L"Album", L"same.mp3", L"skip.ogg", L"studio.AIFF"
     };
     static const TCHAR * const album[] = {L"nested", L"same.mp3", L"chime.wav", L"\x97F3\x4E50.mp3"};
     unsigned int row = (unsigned int)directory->dptr++;
@@ -136,14 +136,16 @@ FRESULT f_close(FIL *file)
 int main(void)
 {
     assert(library_scan(&library, "0:", NULL, NULL) == LIBRARY_READY);
-    assert(library.count == 7 && handles == 0 && noted_fs_errors == 0);
+    assert(library.count == 9 && handles == 0 && noted_fs_errors == 0);
     assert(strcmp(library.paths[0], "0:/Album/chime.wav") == 0);
     assert(strcmp(library.paths[1], "0:/Album/nested/a.mp3") == 0);
     assert(strcmp(library.paths[2], "0:/Album/same.mp3") == 0);
     assert(strcmp(library.paths[3], "0:/Album/\xE9\x9F\xB3\xE4\xB9\x90.mp3") == 0);
     assert(strcmp(library.paths[4], "0:/drum.WAV") == 0);
-    assert(strcmp(library.paths[5], "0:/same.mp3") == 0);
-    assert(strcmp(library.paths[6], "0:/z.MP3") == 0);
+    assert(strcmp(library.paths[5], "0:/lossless.flac") == 0);
+    assert(strcmp(library.paths[6], "0:/same.mp3") == 0);
+    assert(strcmp(library.paths[7], "0:/studio.AIFF") == 0);
+    assert(strcmp(library.paths[8], "0:/z.MP3") == 0);
 
     fail_read = true;
     noted_fs_errors = 0;
