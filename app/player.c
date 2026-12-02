@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stddef.h>
 #include <string.h>
+#include "audio_decoder.h"
 #include "board.h"
 #include "mp3_stream.h"
 #include "os.h"
@@ -1146,10 +1147,25 @@ static bool progress_valid(const AudioDmaSnapshot *value, uint32_t expected)
     return true;
 }
 
+static AudioFormat codec_to_decoder_format(TrackCodec codec)
+{
+    switch (codec) {
+    case TRACK_CODEC_WAV_EXT:
+        return AUDIO_FORMAT_WAV;
+    case TRACK_CODEC_AIFF:
+        return AUDIO_FORMAT_AIFF;
+    case TRACK_CODEC_FLAC:
+        return AUDIO_FORMAT_FLAC;
+    default:
+        return AUDIO_FORMAT_UNKNOWN;
+    }
+}
+
 static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
 {
-    size_t input_limit = (active_codec == TRACK_CODEC_WAV) ?
-                         WAV_BLOCK_BYTES : PLAYER_INPUT_CAPACITY;
+    AudioFormat ext_format = codec_to_decoder_format(active_codec);
+    size_t input_limit = (active_codec == TRACK_CODEC_WAV || ext_format != AUDIO_FORMAT_UNKNOWN) ?
+                         DECODER_INPUT_CAPACITY : PLAYER_INPUT_CAPACITY;
     for (;;) {
         size_t taken;
         size_t remaining;
@@ -1234,6 +1250,107 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
             }
             if (wav_value != WAV_STREAM_NEED_INPUT) {
                 record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
+                return PCM_FAILED;
+            }
+        } else if (ext_format != AUDIO_FORMAT_UNKNOWN) {
+            AudioDecoderResult value;
+            AudioPcmInfo info;
+            cursor = input;
+            remaining = input_used;
+            value = audio_decoder_decode(&cursor, &remaining, pcm,
+                                         PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+            consumed = input_used - remaining;
+            if (consumed != 0U) {
+                memmove(input, cursor, remaining);
+            }
+            input_used = remaining;
+            if (value == AUDIO_DEC_FRAME_READY) {
+                if (info.frames != PLAYER_PCM_FRAMES ||
+                    (info.input_channels != 1U && info.input_channels != 2U) ||
+                    !valid_output_rate(info.sample_rate) ||
+                    (stream_rate != 0U && stream_rate != info.sample_rate)) {
+                    record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
+                    return PCM_FAILED;
+                }
+                stream_rate = info.sample_rate;
+                synced_since_seek = true;
+                lock_shared();
+                diagnostics.codec = active_codec;
+                diagnostics.sample_rate = stream_rate;
+                diagnostics.source_sample_rate = stream_rate;
+                diagnostics.input_channels = info.input_channels;
+                if (info.bitrate != 0U) {
+                    if (diagnostics.min_bitrate == 0U || info.bitrate < diagnostics.min_bitrate) {
+                        diagnostics.min_bitrate = info.bitrate;
+                    }
+                    if (info.bitrate > diagnostics.max_bitrate) {
+                        diagnostics.max_bitrate = info.bitrate;
+                    }
+                }
+                diagnostics.decoded_frames++;
+                unlock_shared();
+                return PCM_READY;
+            }
+            if (value == AUDIO_DEC_END) {
+                input_used = 0U;
+                return PCM_END;
+            }
+            if (value == AUDIO_DEC_FRAME_SKIPPED && consumed != 0U) {
+                continue;
+            }
+            if (value == AUDIO_DEC_TRUNCATED) {
+                record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER,
+                             audio_decoder_last_error());
+                return PCM_FAILED;
+            }
+            if (value != AUDIO_DEC_NEED_INPUT) {
+                record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER,
+                             audio_decoder_last_error());
+                return PCM_FAILED;
+            }
+            if (eof) {
+                if (consumed != 0U && input_used != 0U) {
+                    continue;
+                }
+                value = audio_decoder_finish(pcm, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+                if (value == AUDIO_DEC_FRAME_READY) {
+                    if (info.frames != PLAYER_PCM_FRAMES ||
+                        (info.input_channels != 1U && info.input_channels != 2U) ||
+                        !valid_output_rate(info.sample_rate) ||
+                        (stream_rate != 0U && stream_rate != info.sample_rate)) {
+                        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
+                        return PCM_FAILED;
+                    }
+                    stream_rate = info.sample_rate;
+                    synced_since_seek = true;
+                    lock_shared();
+                    diagnostics.codec = active_codec;
+                    diagnostics.sample_rate = stream_rate;
+                    diagnostics.source_sample_rate = stream_rate;
+                    diagnostics.input_channels = info.input_channels;
+                    if (info.bitrate != 0U) {
+                        if (diagnostics.min_bitrate == 0U || info.bitrate < diagnostics.min_bitrate) {
+                            diagnostics.min_bitrate = info.bitrate;
+                        }
+                        if (info.bitrate > diagnostics.max_bitrate) {
+                            diagnostics.max_bitrate = info.bitrate;
+                        }
+                    }
+                    diagnostics.decoded_frames++;
+                    unlock_shared();
+                    return PCM_READY;
+                }
+                if (value == AUDIO_DEC_END) {
+                    input_used = 0U;
+                    return PCM_END;
+                }
+                if (value == AUDIO_DEC_TRUNCATED) {
+                    record_error(PLAYER_ERROR_TRUNCATED, PLAYER_SOURCE_DECODER,
+                                 audio_decoder_last_error());
+                    return PCM_FAILED;
+                }
+                record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER,
+                             audio_decoder_last_error());
                 return PCM_FAILED;
             }
         } else {
@@ -1665,6 +1782,12 @@ static void play_track(void)
         !wav_stream_init(&wav_decoder, stream_info.source_sample_rate,
                          (uint8_t)stream_info.channels)) {
         record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10001);
+        finish_player();
+        return;
+    }
+    if (codec_to_decoder_format(active_codec) != AUDIO_FORMAT_UNKNOWN &&
+        audio_decoder_reset(codec_to_decoder_format(active_codec)) != AUDIO_DEC_OK) {
+        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, audio_decoder_last_error());
         finish_player();
         return;
     }

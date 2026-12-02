@@ -24,8 +24,8 @@ $optimization = if ($Configuration -eq 'Debug') { '/Od' } else { '/O2' }
 $storageTests = @(
     @{ Name = 'track-metadata'; Sources = @('tests\track_metadata_test.c', 'middleware\track_metadata.c', 'middleware\lyrics.c', 'middleware\id3_skip.c', 'middleware\filesystem_path.c', 'middleware\text_encoding.c') },
     @{ Name = 'lyrics'; Sources = @('tests\lyrics_test.c', 'middleware\lyrics.c', 'middleware\text_encoding.c') },
-    @{ Name = 'library'; Sources = @('tests\library_test.c', 'middleware\playlist.c', 'middleware\library.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
-    @{ Name = 'playlist'; Sources = @('tests\playlist_test.c', 'middleware\playlist.c', 'middleware\library.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
+    @{ Name = 'library'; Sources = @('tests\library_test.c', 'middleware\playlist.c', 'middleware\library.c', 'middleware\decoders\audio_format.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
+    @{ Name = 'playlist'; Sources = @('tests\playlist_test.c', 'middleware\playlist.c', 'middleware\library.c', 'middleware\decoders\audio_format.c', 'middleware\text_encoding.c', 'middleware\filesystem_path.c') },
     @{ Name = 'persist-store'; Sources = @('tests\persist_store_test.c', 'middleware\persist_store.c', 'middleware\text_encoding.c') },
     @{ Name = 'sleep-timer'; Sources = @('tests\sleep_timer_test.c', 'middleware\sleep_timer.c') },
     @{ Name = 'audio-eq'; Sources = @('tests\audio_eq_test.c', 'middleware\audio_eq.c') },
@@ -47,6 +47,11 @@ if ($Suite -eq 'Decoder') {
         @{ Name = 'mp3-reference'; Architecture = 'x86'; Defines = '/DHELIX_REFERENCE=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','third_party\helix\real\buffers.c') + $core },
         @{ Name = 'mp3-stream'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\mp3_stream_test.c','tests\mp3_fixture.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core },
         @{ Name = 'wav-stream'; Sources = @('tests\wav_stream_test.c','middleware\wav_stream.c') },
+        @{ Name = 'audio-format'; Sources = @('tests\audio_format_test.c','middleware\decoders\audio_format.c') },
+        @{ Name = 'wav-ext-stream'; Sources = @('tests\wav_ext_stream_test.c','middleware\decoders\wav_ext_stream.c') },
+        @{ Name = 'aiff-stream'; Sources = @('tests\aiff_stream_test.c','middleware\decoders\aiff_stream.c') },
+        @{ Name = 'flac-stream'; Sources = @('tests\flac_stream_test.c','middleware\decoders\flac_stream.c') },
+        @{ Name = 'audio-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\audio_decoder_test.c','tests\mp3_fixture.c','middleware\decoders\audio_decoder.c','middleware\decoders\audio_format.c','middleware\mp3_stream.c','middleware\decoders\wav_ext_stream.c','middleware\decoders\aiff_stream.c','middleware\decoders\flac_stream.c','middleware\helix\helix_memory.c') + $core },
         @{ Name = 'spectrum'; Sources = @('tests\spectrum_test.c','middleware\spectrum.c') }
     )
 } elseif ($Suite -eq 'Dma') {
@@ -59,8 +64,8 @@ if ($Suite -eq 'Decoder') {
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c') },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\decoders\audio_decoder.c','middleware\decoders\wav_ext_stream.c','middleware\decoders\aiff_stream.c','middleware\decoders\flac_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c') },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\decoders\audio_decoder.c','middleware\decoders\wav_ext_stream.c','middleware\decoders\aiff_stream.c','middleware\decoders\flac_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
@@ -114,7 +119,7 @@ foreach ($test in $tests) {
         $sources = '@"' + $response + '"'
     }
     $exe = Join-Path $build ($test.Name + '.exe')
-    $command = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /std:c11 /utf-8 /W4 /WX /DUNICODE /D_UNICODE {2} /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\middleware\fatfs" /I"{3}\third_party\sy-rtos\kernel" /I"{3}\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src" /I"{3}\third_party\helix\real" /I"{3}\third_party\helix\pub" /I"{3}\third_party\wm8994-port" /I"{3}\third_party\stm32cubef7\Drivers\BSP\Components\Common" {6} {4} /Fe"{5}" && "{5}"' -f $vcvars, $build, $optimization, $root, $sources, $exe, $defines
+    $command = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /std:c11 /utf-8 /W4 /WX /DUNICODE /D_UNICODE {2} /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\middleware\decoders" /I"{3}\middleware\fatfs" /I"{3}\third_party\sy-rtos\kernel" /I"{3}\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src" /I"{3}\third_party\helix\real" /I"{3}\third_party\helix\pub" /I"{3}\third_party\wm8994-port" /I"{3}\third_party\stm32cubef7\Drivers\BSP\Components\Common" {6} {4} /Fe"{5}" && "{5}"' -f $vcvars, $build, $optimization, $root, $sources, $exe, $defines
     $log = Join-Path $build ($test.Name + '.log')
     & $env:ComSpec /c $command 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE -ne 0) { throw "$Suite/$($test.Name) failed (exit $LASTEXITCODE)." }

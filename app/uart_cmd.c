@@ -204,7 +204,12 @@ static const char *codec_name(TrackCodec codec)
     case TRACK_CODEC_MP3:
         return "mp3";
     case TRACK_CODEC_WAV:
+    case TRACK_CODEC_WAV_EXT:
         return "wav";
+    case TRACK_CODEC_AIFF:
+        return "aiff";
+    case TRACK_CODEC_FLAC:
+        return "flac";
     case TRACK_CODEC_UNSUPPORTED:
         return "unsupported";
     default:

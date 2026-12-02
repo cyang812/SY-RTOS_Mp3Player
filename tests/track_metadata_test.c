@@ -625,6 +625,74 @@ static void test_wav_riff_list_info_and_id3_chunks(void)
         assert(metadata.lyrics.lines[0].milliseconds == 2000U);
         assert(strcmp(metadata.lyrics.text + metadata.lyrics.lines[0].offset, "WAV lyric") == 0);
         assert(handles == 0);
+
+        /* 3. Embedded AIFF "ID3 " chunk (big-endian chunk size) */
+        pos = 12U;
+        memset(mp3, 0, sizeof mp3);
+        memcpy(mp3, "FORM", 4U);
+        memcpy(mp3 + 8U, "AIFF", 4U);
+        memcpy(mp3 + pos, "COMM", 4U);
+        mp3[pos + 7U] = 18U;
+        pos += 8U + 18U;
+        memcpy(mp3 + pos, "ID3 ", 4U);
+        mp3[pos + 4U] = (uint8_t)((id3_pos >> 24) & 0xFFU);
+        mp3[pos + 5U] = (uint8_t)((id3_pos >> 16) & 0xFFU);
+        mp3[pos + 6U] = (uint8_t)((id3_pos >> 8) & 0xFFU);
+        mp3[pos + 7U] = (uint8_t)(id3_pos & 0xFFU);
+        memcpy(mp3 + pos + 8U, id3_blob, id3_pos);
+        pos += 8U + id3_pos + (id3_pos & 1U);
+        mp3[4U] = (uint8_t)(((pos - 8U) >> 24) & 0xFFU);
+        mp3[5U] = (uint8_t)(((pos - 8U) >> 16) & 0xFFU);
+        mp3[6U] = (uint8_t)(((pos - 8U) >> 8) & 0xFFU);
+        mp3[7U] = (uint8_t)((pos - 8U) & 0xFFU);
+        mp3_bytes = pos;
+        read_bytes = 0U;
+        lrc_missing = true;
+
+        metadata_load("0:/Music/studio.aiff", &metadata);
+        assert(strcmp(metadata.title, "WAV Art") == 0);
+        assert(strcmp(metadata.artist, "RIFF Band") == 0);
+        assert(metadata.picture_result == METADATA_READY && metadata.picture_format == METADATA_PNG);
+        assert(metadata.picture_width == 2U && metadata.picture_height == 2U);
+        assert(handles == 0);
+
+        /* 4. FLAC PICTURE metadata block (block type 6, front cover type 3, image/png) */
+        {
+            static const char mime[] = "image/png";
+            size_t block_len = 8U + 9U + 4U + 20U + sizeof test_cover_png;
+            pos = 0U;
+            memset(mp3, 0, sizeof mp3);
+            memcpy(mp3, "fLaC", 4U);
+            pos = 4U;
+            /* STREAMINFO block (type 0, length 34) */
+            mp3[pos++] = 0x00U;
+            mp3[pos++] = 0U; mp3[pos++] = 0U; mp3[pos++] = 34U;
+            pos += 34U;
+            /* PICTURE block (last=1, type 6) */
+            mp3[pos++] = 0x86U;
+            mp3[pos++] = (uint8_t)((block_len >> 16) & 0xFFU);
+            mp3[pos++] = (uint8_t)((block_len >> 8) & 0xFFU);
+            mp3[pos++] = (uint8_t)(block_len & 0xFFU);
+            /* pic_type = 3 (front cover) */
+            mp3[pos + 3U] = 3U; pos += 4U;
+            /* mime_len = 9 */
+            mp3[pos + 3U] = 9U; pos += 4U;
+            memcpy(mp3 + pos, mime, 9U); pos += 9U;
+            /* desc_len = 0, width/height/depth/colors = 0 */
+            pos += 4U + 16U;
+            /* data_len */
+            mp3[pos + 3U] = (uint8_t)(sizeof test_cover_png); pos += 4U;
+            memcpy(mp3 + pos, test_cover_png, sizeof test_cover_png);
+            pos += sizeof test_cover_png;
+            mp3_bytes = pos;
+            read_bytes = 0U;
+            lrc_missing = true;
+
+            metadata_load("0:/Music/lossless.flac", &metadata);
+            assert(metadata.picture_result == METADATA_READY && metadata.picture_format == METADATA_PNG);
+            assert(metadata.picture_width == 2U && metadata.picture_height == 2U);
+            assert(metadata.picture_type == 3U && handles == 0);
+        }
         lrc_missing = false;
     }
 }

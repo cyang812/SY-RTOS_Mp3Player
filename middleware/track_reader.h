@@ -17,7 +17,10 @@ typedef enum {
 typedef enum {
     TRACK_CODEC_MP3 = 0,
     TRACK_CODEC_WAV = 1,
-    TRACK_CODEC_UNSUPPORTED = 2
+    TRACK_CODEC_UNSUPPORTED = 2,
+    TRACK_CODEC_WAV_EXT = 3,
+    TRACK_CODEC_AIFF = 4,
+    TRACK_CODEC_FLAC = 5
 } TrackCodec;
 
 typedef struct {

@@ -647,9 +647,62 @@ static void riff_wave_pcm_extensible_padding_eof_clamp_and_seek(void)
     fixture(wav, 644U);
     assert(track_open("pcm24.wav") == TRACK_OK);
     track_get_stream_info(&info);
-    assert(info.codec == TRACK_CODEC_UNSUPPORTED && !info.seekable);
-    assert(track_read(probe, sizeof probe, &count) == TRACK_EOF && count == 0U);
+    assert(info.codec == TRACK_CODEC_WAV_EXT && !info.seekable);
+    assert(info.sample_rate == 44100U && info.channels == 2U && info.bits_per_sample == 24U);
+    assert(track_read(probe, sizeof probe, &count) == TRACK_OK && count == 4U &&
+           memcmp(probe, "RIFF", 4) == 0);
     assert(track_close() == TRACK_OK);
+
+    /* FLAC STREAMINFO probe (44.1 kHz stereo 16-bit, 44100 samples = 1000 ms) */
+    {
+        uint8_t flac[42];
+        memset(flac, 0, sizeof flac);
+        memcpy(flac, "fLaC", 4);
+        flac[4] = 0x80U; /* last metadata block, type 0 (STREAMINFO) */
+        flac[5] = 0U; flac[6] = 0U; flac[7] = 34U;
+        flac[8] = 0x04U; flac[9] = 0x80U; /* min block 1152 */
+        flac[10] = 0x04U; flac[11] = 0x80U; /* max block 1152 */
+        /* sample_rate=44100 (0x0AC44), ch=2 (1), bps=16 (15), total=44100 */
+        flac[18] = 0x0AU;
+        flac[19] = 0xC4U;
+        flac[20] = (uint8_t)((0x4U << 4) | (1U << 1) | 0U);
+        flac[21] = (uint8_t)((15U << 4) | 0U);
+        flac[22] = 0U; flac[23] = 0U; flac[24] = 0xACU; flac[25] = 0x44U;
+        fixture(flac, sizeof flac);
+        assert(track_open("lossless.flac") == TRACK_OK);
+        track_get_stream_info(&info);
+        assert(info.codec == TRACK_CODEC_FLAC && !info.seekable);
+        assert(info.sample_rate == 44100U && info.channels == 2U &&
+               info.bits_per_sample == 16U && info.duration_ms == 1000U);
+        assert(track_read(probe, sizeof probe, &count) == TRACK_OK && count == 4U &&
+               memcmp(probe, "fLaC", 4) == 0);
+        assert(track_close() == TRACK_OK);
+    }
+
+    /* AIFF COMM probe (48 kHz mono 16-bit, 48000 frames = 1000 ms) */
+    {
+        uint8_t aiff[38];
+        memset(aiff, 0, sizeof aiff);
+        memcpy(aiff, "FORM", 4);
+        aiff[7] = 30U;
+        memcpy(aiff + 8, "AIFFCOMM", 8);
+        aiff[19] = 18U;
+        aiff[21] = 1U; /* 1 ch */
+        aiff[24] = 0xBBU; aiff[25] = 0x80U; /* 48000 frames */
+        aiff[27] = 16U; /* 16-bit */
+        /* 48000.0 in 80-bit IEEE 754 extended: exp=16398 (0x400E), mant=0xBB80000000000000 */
+        aiff[28] = 0x40U; aiff[29] = 0x0EU;
+        aiff[30] = 0xBBU; aiff[31] = 0x80U;
+        fixture(aiff, sizeof aiff);
+        assert(track_open("studio.aiff") == TRACK_OK);
+        track_get_stream_info(&info);
+        assert(info.codec == TRACK_CODEC_AIFF && !info.seekable);
+        assert(info.sample_rate == 48000U && info.channels == 1U &&
+               info.bits_per_sample == 16U && info.duration_ms == 1000U);
+        assert(track_read(probe, sizeof probe, &count) == TRACK_OK && count == 4U &&
+               memcmp(probe, "FORM", 4) == 0);
+        assert(track_close() == TRACK_OK);
+    }
 
     /* ADPCM (wFormatTag = 2) */
     write_le16(wav + 12U + 8U, 2U);

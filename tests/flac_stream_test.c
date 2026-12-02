@@ -1,0 +1,376 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "flac_stream.h"
+#include "player_config.h"
+
+typedef struct {
+    uint8_t *data;
+    size_t capacity;
+    size_t byte_pos;
+    uint8_t cur;
+    unsigned int bits_in_cur;
+} BitWriter;
+
+static void bw_init(BitWriter *bw, uint8_t *data, size_t capacity)
+{
+    bw->data = data;
+    bw->capacity = capacity;
+    bw->byte_pos = 0;
+    bw->cur = 0;
+    bw->bits_in_cur = 0;
+}
+
+static void bw_write_bits(BitWriter *bw, uint32_t value, unsigned int count)
+{
+    while (count > 0U) {
+        unsigned int bit = (value >> (count - 1U)) & 1U;
+        bw->cur = (uint8_t)(((unsigned int)bw->cur << 1) | bit);
+        bw->bits_in_cur++;
+        if (bw->bits_in_cur == 8U) {
+            assert(bw->byte_pos < bw->capacity);
+            bw->data[bw->byte_pos++] = bw->cur;
+            bw->cur = 0;
+            bw->bits_in_cur = 0;
+        }
+        count--;
+    }
+}
+
+static void bw_write_signed(BitWriter *bw, int32_t value, unsigned int count)
+{
+    uint32_t mask = count == 32U ? UINT32_MAX : ((UINT32_C(1) << count) - 1U);
+    bw_write_bits(bw, (uint32_t)value & mask, count);
+}
+
+static void bw_align_zero(BitWriter *bw)
+{
+    if (bw->bits_in_cur > 0U) {
+        bw_write_bits(bw, 0U, 8U - bw->bits_in_cur);
+    }
+}
+
+static uint8_t calc_crc8(const uint8_t *data, size_t length)
+{
+    uint8_t crc = 0;
+    size_t i;
+    for (i = 0; i < length; ++i) {
+        unsigned int b;
+        crc ^= data[i];
+        for (b = 0; b < 8U; ++b) {
+            crc = (crc & 0x80U) != 0U ?
+                  (uint8_t)(((unsigned int)crc << 1) ^ 0x07U) :
+                  (uint8_t)((unsigned int)crc << 1);
+        }
+    }
+    return crc;
+}
+
+static uint16_t calc_crc16(const uint8_t *data, size_t length)
+{
+    uint16_t crc = 0;
+    size_t i;
+    for (i = 0; i < length; ++i) {
+        unsigned int b;
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (b = 0; b < 8U; ++b) {
+            crc = (crc & 0x8000U) != 0U ?
+                  (uint16_t)(((unsigned int)crc << 1) ^ 0x8005U) :
+                  (uint16_t)((unsigned int)crc << 1);
+        }
+    }
+    return crc;
+}
+
+static void write_streaminfo(BitWriter *bw, bool is_last, uint16_t block_size,
+                             uint32_t rate, uint8_t channels, uint8_t bps,
+                             uint64_t total_samples)
+{
+    unsigned int i;
+    bw_write_bits(bw, 'f', 8);
+    bw_write_bits(bw, 'L', 8);
+    bw_write_bits(bw, 'a', 8);
+    bw_write_bits(bw, 'C', 8);
+    bw_write_bits(bw, is_last ? 0x80U : 0x00U, 8);
+    bw_write_bits(bw, 34U, 24);
+    bw_write_bits(bw, block_size, 16);
+    bw_write_bits(bw, block_size, 16);
+    bw_write_bits(bw, 0U, 24);
+    bw_write_bits(bw, 0U, 24);
+    bw_write_bits(bw, rate, 20);
+    bw_write_bits(bw, (uint32_t)(channels - 1U), 3);
+    bw_write_bits(bw, (uint32_t)(bps - 1U), 5);
+    bw_write_bits(bw, (uint32_t)(total_samples >> 32), 4);
+    bw_write_bits(bw, (uint32_t)(total_samples & 0xFFFFFFFFU), 32);
+    for (i = 0; i < 16U; ++i) {
+        bw_write_bits(bw, 0U, 8);
+    }
+}
+
+static void bw_write_rice_residual(BitWriter *bw, const int32_t *res, size_t count,
+                                   unsigned int param)
+{
+    size_t i;
+    bw_write_bits(bw, 0U, 2); /* Rice */
+    bw_write_bits(bw, 0U, 4); /* partition order 0 */
+    bw_write_bits(bw, param, 4);
+    for (i = 0; i < count; ++i) {
+        uint32_t u = res[i] >= 0 ? ((uint32_t)res[i] << 1) : ((uint32_t)(-res[i] - 1) << 1) | 1U;
+        uint32_t q = u >> param;
+        uint32_t r = u & ((UINT32_C(1) << param) - 1U);
+        while (q > 0U) {
+            bw_write_bits(bw, 0U, 1);
+            q--;
+        }
+        bw_write_bits(bw, 1U, 1);
+        if (param > 0U) {
+            bw_write_bits(bw, r, param);
+        }
+    }
+}
+
+static size_t decode_all(const uint8_t *data, size_t size, size_t step,
+                         int16_t *out_pcm, size_t max_frames,
+                         AudioPcmInfo *last_info, AudioDecoderResult *final_res)
+{
+    uint8_t window[512];
+    size_t pos = 0;
+    size_t used = 0;
+    size_t frames_out = 0;
+    int16_t block[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+    AudioPcmInfo info;
+    assert(flac_reset() == AUDIO_DEC_OK);
+    for (;;) {
+        uint8_t *cursor;
+        size_t rem;
+        AudioDecoderResult r;
+        if (used < sizeof window && pos < size) {
+            size_t want = step < (sizeof window - used) ? step : (sizeof window - used);
+            if (want > size - pos) {
+                want = size - pos;
+            }
+            memcpy(window + used, data + pos, want);
+            pos += want;
+            used += want;
+        }
+        cursor = window;
+        rem = used;
+        r = flac_decode(&cursor, &rem, block, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+        if (rem != used) {
+            memmove(window, cursor, rem);
+            used = rem;
+        }
+        if (r == AUDIO_DEC_FRAME_READY) {
+            assert(info.frames == PLAYER_PCM_FRAMES);
+            assert(frames_out + PLAYER_PCM_FRAMES <= max_frames);
+            memcpy(out_pcm + frames_out * 2U, block, sizeof block);
+            frames_out += PLAYER_PCM_FRAMES;
+            *last_info = info;
+            continue;
+        }
+        if (r == AUDIO_DEC_END) {
+            *final_res = AUDIO_DEC_END;
+            return frames_out;
+        }
+        if (r == AUDIO_DEC_NEED_INPUT) {
+            if (pos < size) {
+                continue;
+            }
+            for (;;) {
+                r = flac_finish(block, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+                if (r == AUDIO_DEC_FRAME_READY) {
+                    assert(frames_out + PLAYER_PCM_FRAMES <= max_frames);
+                    memcpy(out_pcm + frames_out * 2U, block, sizeof block);
+                    frames_out += PLAYER_PCM_FRAMES;
+                    *last_info = info;
+                    continue;
+                }
+                *final_res = r;
+                return frames_out;
+            }
+        }
+        *final_res = r;
+        return frames_out;
+    }
+}
+
+static void test_constant_and_fixed_mono(void)
+{
+    static uint8_t stream[4096];
+    static int16_t out[PLAYER_PCM_FRAMES * 2U];
+    BitWriter bw;
+    size_t frame_start;
+    int32_t expected[192];
+    int32_t residuals[192];
+    size_t i;
+    AudioPcmInfo info;
+    AudioDecoderResult res;
+    size_t total;
+
+    bw_init(&bw, stream, sizeof stream);
+    /* STREAMINFO (not last) + PADDING (last) */
+    write_streaminfo(&bw, false, 192U, 44100U, 1U, 16U, 384U);
+    bw_write_bits(&bw, 0x81U, 8); /* last + PADDING */
+    bw_write_bits(&bw, 4U, 24);
+    bw_write_bits(&bw, 0U, 32);
+
+    /* Frame 0: CONSTANT (192 samples of 1234) */
+    frame_start = bw.byte_pos;
+    bw_write_bits(&bw, 0xFFF8U, 16);
+    bw_write_bits(&bw, 0x19U, 8); /* bs=1 (192), sr=9 (44.1k) */
+    bw_write_bits(&bw, 0x08U, 8); /* ch=0 (mono), ss=4 (16-bit), res=0 */
+    bw_write_bits(&bw, 0U, 8);    /* frame_num = 0 */
+    bw_write_bits(&bw, calc_crc8(stream + frame_start, bw.byte_pos - frame_start), 8);
+    bw_write_bits(&bw, 0x00U, 8); /* CONSTANT, no wasted */
+    bw_write_signed(&bw, 1234, 16);
+    bw_align_zero(&bw);
+    bw_write_bits(&bw, calc_crc16(stream + frame_start, bw.byte_pos - frame_start), 16);
+
+    /* Frame 1: FIXED order 2 (linear ramp + small residual) */
+    for (i = 0; i < 192U; ++i) {
+        expected[i] = (int32_t)(i * 10U) - 500 + (int32_t)(i & 3U);
+    }
+    for (i = 2; i < 192U; ++i) {
+        residuals[i - 2U] = expected[i] - (2 * expected[i - 1U] - expected[i - 2U]);
+    }
+    frame_start = bw.byte_pos;
+    bw_write_bits(&bw, 0xFFF8U, 16);
+    bw_write_bits(&bw, 0x19U, 8);
+    bw_write_bits(&bw, 0x08U, 8);
+    bw_write_bits(&bw, 1U, 8); /* frame_num = 1 */
+    bw_write_bits(&bw, calc_crc8(stream + frame_start, bw.byte_pos - frame_start), 8);
+    bw_write_bits(&bw, (uint32_t)((8U + 2U) << 1), 8); /* FIXED order 2 */
+    bw_write_signed(&bw, expected[0], 16);
+    bw_write_signed(&bw, expected[1], 16);
+    bw_write_rice_residual(&bw, residuals, 190U, 2U);
+    bw_align_zero(&bw);
+    bw_write_bits(&bw, calc_crc16(stream + frame_start, bw.byte_pos - frame_start), 16);
+
+    total = decode_all(stream, bw.byte_pos, 1U, out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_END && total == PLAYER_PCM_FRAMES);
+    assert(info.sample_rate == 44100U && info.input_channels == 1U);
+    for (i = 0; i < 192U; ++i) {
+        assert(out[i * 2U + 0U] == 1234 && out[i * 2U + 1U] == 1234);
+    }
+    for (i = 0; i < 192U; ++i) {
+        assert(out[(192U + i) * 2U + 0U] == expected[i]);
+        assert(out[(192U + i) * 2U + 1U] == expected[i]);
+    }
+    for (i = 384U; i < PLAYER_PCM_FRAMES; ++i) {
+        assert(out[i * 2U + 0U] == 0 && out[i * 2U + 1U] == 0);
+    }
+}
+
+static void test_lpc_and_midside_stereo(void)
+{
+    static uint8_t stream[4096];
+    static int16_t out[PLAYER_PCM_FRAMES * 2U];
+    BitWriter bw;
+    size_t frame_start;
+    int32_t left[16];
+    int32_t right[16];
+    int32_t mid[16];
+    int32_t side[16];
+    int32_t lpc_res[16];
+    size_t i;
+    AudioPcmInfo info;
+    AudioDecoderResult res;
+
+    for (i = 0; i < 16U; ++i) {
+        left[i] = (int32_t)(i * 100U) - 500;
+        right[i] = (int32_t)(-(int32_t)(i * 50U)) + 300;
+        mid[i] = (left[i] + right[i]) >> 1;
+        side[i] = left[i] - right[i];
+    }
+    /* LPC order 1 on mid: coeff = 1 (shift 0) => pred[i] = mid[i-1] */
+    for (i = 1; i < 16U; ++i) {
+        lpc_res[i - 1U] = mid[i] - mid[i - 1U];
+    }
+
+    bw_init(&bw, stream, sizeof stream);
+    write_streaminfo(&bw, true, 16U, 48000U, 2U, 16U, 16U);
+
+    frame_start = bw.byte_pos;
+    bw_write_bits(&bw, 0xFFF8U, 16);
+    bw_write_bits(&bw, 0x6AU, 8); /* bs=6 (8-bit custom), sr=10 (48k) */
+    bw_write_bits(&bw, 0xA8U, 8); /* ch=10 (mid-side), ss=4 (16-bit), res=0 */
+    bw_write_bits(&bw, 0U, 8);    /* frame_num = 0 */
+    bw_write_bits(&bw, 15U, 8);   /* block_size = 15 + 1 = 16 */
+    bw_write_bits(&bw, calc_crc8(stream + frame_start, bw.byte_pos - frame_start), 8);
+
+    /* Subframe 0 (mid, 16-bit): LPC order 1 */
+    bw_write_bits(&bw, (uint32_t)(32U << 1), 8); /* LPC order 1, no wasted */
+    bw_write_signed(&bw, mid[0], 16);
+    bw_write_bits(&bw, 3U, 4); /* qlp_prec = 4 bits */
+    bw_write_signed(&bw, 0, 5); /* qlp_shift = 0 */
+    bw_write_signed(&bw, 1, 4); /* coeff[0] = 1 */
+    bw_write_rice_residual(&bw, lpc_res, 15U, 4U);
+
+    /* Subframe 1 (side, 17-bit!): VERBATIM */
+    bw_write_bits(&bw, (uint32_t)(1U << 1), 8); /* VERBATIM, no wasted */
+    for (i = 0; i < 16U; ++i) {
+        bw_write_signed(&bw, side[i], 17);
+    }
+
+    bw_align_zero(&bw);
+    bw_write_bits(&bw, calc_crc16(stream + frame_start, bw.byte_pos - frame_start), 16);
+
+    assert(decode_all(stream, bw.byte_pos, 3U, out, PLAYER_PCM_FRAMES, &info, &res) == PLAYER_PCM_FRAMES);
+    assert(res == AUDIO_DEC_END && info.sample_rate == 48000U && info.input_channels == 2U);
+    for (i = 0; i < 16U; ++i) {
+        assert(out[i * 2U + 0U] == left[i]);
+        assert(out[i * 2U + 1U] == right[i]);
+    }
+}
+
+static void test_errors(void)
+{
+    uint8_t bad[128];
+    static int16_t out[PLAYER_PCM_FRAMES * 2U];
+    BitWriter bw;
+    AudioPcmInfo info;
+    AudioDecoderResult res;
+
+    /* Bad magic */
+    memcpy(bad, "NOPE", 4);
+    decode_all(bad, 4, 4, out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_CORRUPT && flac_last_error() == -40002);
+
+    /* Unsupported sample rate (96 kHz) */
+    bw_init(&bw, bad, sizeof bad);
+    write_streaminfo(&bw, true, 192U, 96000U, 2U, 16U, 192U);
+    decode_all(bad, bw.byte_pos, 64, out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_UNSUPPORTED && flac_last_error() == -40001);
+
+    /* Truncated frame at EOF */
+    bw_init(&bw, bad, sizeof bad);
+    write_streaminfo(&bw, true, 192U, 44100U, 1U, 16U, 192U);
+    bw_write_bits(&bw, 0xFFF8U, 16);
+    bw_write_bits(&bw, 0x19U, 8);
+    decode_all(bad, bw.byte_pos, 64, out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_TRUNCATED && flac_last_error() == -40003);
+
+    /* Bad CRC-8 */
+    bw_init(&bw, bad, sizeof bad);
+    write_streaminfo(&bw, true, 192U, 44100U, 1U, 16U, 192U);
+    bw_write_bits(&bw, 0xFFF8U, 16);
+    bw_write_bits(&bw, 0x19U, 8);
+    bw_write_bits(&bw, 0x08U, 8);
+    bw_write_bits(&bw, 0U, 8);
+    bw_write_bits(&bw, 0xFFU, 8); /* wrong CRC-8 */
+    decode_all(bad, bw.byte_pos, 64, out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_CORRUPT && flac_last_error() == -40002);
+
+    assert(flac_decode(NULL, NULL, out, PLAYER_PCM_FRAMES * 2U, &info) == AUDIO_DEC_BAD_ARGUMENT);
+}
+
+int main(void)
+{
+    test_constant_and_fixed_mono();
+    test_lpc_and_midside_stereo();
+    test_errors();
+    puts("PASS: FLAC STREAMINFO, CONSTANT, FIXED, LPC, VERBATIM, mid-side, CRC-8/16, and errors");
+    return 0;
+}

@@ -173,6 +173,168 @@ static void build_wav_pcm(uint32_t source_rate, uint16_t channels,
         (mock_stream_info.duration_ms > 0U && total_bytes > 0U);
 }
 
+static uint8_t test_flac_crc8(const uint8_t *data, size_t len)
+{
+    uint8_t crc = 0U;
+    size_t i;
+    for (i = 0U; i < len; ++i) {
+        unsigned int b;
+        crc ^= data[i];
+        for (b = 0U; b < 8U; ++b) {
+            crc = (crc & 0x80U) != 0U ?
+                  (uint8_t)(((unsigned int)crc << 1) ^ 0x07U) :
+                  (uint8_t)((unsigned int)crc << 1);
+        }
+    }
+    return crc;
+}
+
+static uint16_t test_flac_crc16(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0U;
+    size_t i;
+    for (i = 0U; i < len; ++i) {
+        unsigned int b;
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (b = 0U; b < 8U; ++b) {
+            crc = (crc & 0x8000U) != 0U ?
+                  (uint16_t)(((unsigned int)crc << 1) ^ 0x8005U) :
+                  (uint16_t)((unsigned int)crc << 1);
+        }
+    }
+    return crc;
+}
+
+static void build_flac_fixture(void)
+{
+    /* 12 frames x 192 samples = 2304 samples (2 full 1152-frame DMA blocks) at 44.1 kHz mono 16-bit */
+    size_t p = 0U;
+    uint32_t f;
+    memset(file_data, 0, sizeof file_data);
+    memcpy(file_data + p, "fLaC", 4U); p += 4U;
+    file_data[p++] = 0x80U; /* last block, STREAMINFO */
+    file_data[p++] = 0U; file_data[p++] = 0U; file_data[p++] = 34U;
+    file_data[p++] = 0U; file_data[p++] = 192U; /* min block 192 */
+    file_data[p++] = 0U; file_data[p++] = 192U; /* max block 192 */
+    p += 6U; /* min/max frame size = 0 */
+    /* rate=44100 (0x0AC44), ch=1 (0), bps=16 (15), total=2304 (0x900) */
+    file_data[p++] = 0x0AU;
+    file_data[p++] = 0xC4U;
+    file_data[p++] = 0x40U;
+    file_data[p++] = 0xF0U;
+    file_data[p++] = 0U; file_data[p++] = 0U; file_data[p++] = 0x09U; file_data[p++] = 0x00U;
+    p += 16U; /* MD5 zeros */
+    for (f = 0U; f < 12U; ++f) {
+        size_t start = p;
+        uint16_t crc16;
+        file_data[p++] = 0xFFU;
+        file_data[p++] = 0xF8U;
+        file_data[p++] = 0x19U; /* bs=1 (192), sr=9 (44.1 kHz) */
+        file_data[p++] = 0x08U; /* mono, 16-bit */
+        file_data[p++] = (uint8_t)f;
+        file_data[p++] = test_flac_crc8(file_data + start, p - start);
+        file_data[p++] = 0x00U; /* CONSTANT subframe */
+        file_data[p++] = 0x12U;
+        file_data[p++] = 0x34U;
+        crc16 = test_flac_crc16(file_data + start, p - start);
+        file_data[p++] = (uint8_t)(crc16 >> 8);
+        file_data[p++] = (uint8_t)(crc16 & 0xFFU);
+    }
+    file_length = p;
+    memset(&mock_stream_info, 0, sizeof mock_stream_info);
+    mock_stream_info.codec = TRACK_CODEC_FLAC;
+    mock_stream_info.sample_rate = 44100U;
+    mock_stream_info.source_sample_rate = 44100U;
+    mock_stream_info.channels = 1U;
+    mock_stream_info.bits_per_sample = 16U;
+    mock_stream_info.duration_ms = 52U;
+    mock_stream_info.seekable = false;
+}
+
+static void build_aiff_fixture(void)
+{
+    /* 200 frames of 48 kHz mono 16-bit AIFF (exercises audio_decoder_finish partial final block) */
+    size_t p = 0U;
+    uint32_t i;
+    uint32_t ssnd_size = 8U + 200U * 2U;
+    uint32_t form_size = 4U + 8U + 18U + 8U + ssnd_size;
+    memset(file_data, 0, sizeof file_data);
+    memcpy(file_data + p, "FORM", 4U); p += 4U;
+    file_data[p++] = (uint8_t)(form_size >> 24);
+    file_data[p++] = (uint8_t)(form_size >> 16);
+    file_data[p++] = (uint8_t)(form_size >> 8);
+    file_data[p++] = (uint8_t)(form_size & 0xFFU);
+    memcpy(file_data + p, "AIFFCOMM", 8U); p += 8U;
+    file_data[p + 3U] = 18U; p += 4U;
+    file_data[p + 1U] = 1U; p += 2U; /* 1 ch */
+    file_data[p + 3U] = 200U; p += 4U; /* 200 frames */
+    file_data[p + 1U] = 16U; p += 2U; /* 16-bit */
+    file_data[p++] = 0x40U; file_data[p++] = 0x0EU;
+    file_data[p++] = 0xBBU; file_data[p++] = 0x80U;
+    p += 6U;
+    memcpy(file_data + p, "SSND", 4U); p += 4U;
+    file_data[p++] = (uint8_t)(ssnd_size >> 24);
+    file_data[p++] = (uint8_t)(ssnd_size >> 16);
+    file_data[p++] = (uint8_t)(ssnd_size >> 8);
+    file_data[p++] = (uint8_t)(ssnd_size & 0xFFU);
+    p += 8U; /* offset=0, blockSize=0 */
+    for (i = 0U; i < 200U; ++i) {
+        file_data[p++] = 0x20U;
+        file_data[p++] = 0x00U;
+    }
+    file_length = p;
+    memset(&mock_stream_info, 0, sizeof mock_stream_info);
+    mock_stream_info.codec = TRACK_CODEC_AIFF;
+    mock_stream_info.sample_rate = 48000U;
+    mock_stream_info.source_sample_rate = 48000U;
+    mock_stream_info.channels = 1U;
+    mock_stream_info.bits_per_sample = 16U;
+    mock_stream_info.duration_ms = 4U;
+    mock_stream_info.seekable = false;
+}
+
+static void build_wav24_fixture(void)
+{
+    /* 200 frames of 44.1 kHz mono 24-bit PCM WAV via wav_ext_stream */
+    size_t p = 0U;
+    uint32_t i;
+    uint32_t data_bytes = 200U * 3U;
+    uint32_t riff_size = 36U + data_bytes;
+    memset(file_data, 0, sizeof file_data);
+    memcpy(file_data + p, "RIFF", 4U); p += 4U;
+    file_data[p++] = (uint8_t)(riff_size & 0xFFU);
+    file_data[p++] = (uint8_t)(riff_size >> 8);
+    file_data[p++] = (uint8_t)(riff_size >> 16);
+    file_data[p++] = (uint8_t)(riff_size >> 24);
+    memcpy(file_data + p, "WAVEfmt ", 8U); p += 8U;
+    file_data[p] = 16U; p += 4U;
+    write_le16(file_data + p, 1U); p += 2U; /* PCM */
+    write_le16(file_data + p, 1U); p += 2U; /* mono */
+    file_data[p++] = 0x44U; file_data[p++] = 0xACU; file_data[p++] = 0U; file_data[p++] = 0U;
+    file_data[p++] = 0xCCU; file_data[p++] = 0x04U; file_data[p++] = 0x02U; file_data[p++] = 0U;
+    write_le16(file_data + p, 3U); p += 2U; /* block_align = 3 */
+    write_le16(file_data + p, 24U); p += 2U; /* 24-bit */
+    memcpy(file_data + p, "data", 4U); p += 4U;
+    file_data[p++] = (uint8_t)(data_bytes & 0xFFU);
+    file_data[p++] = (uint8_t)(data_bytes >> 8);
+    file_data[p++] = (uint8_t)(data_bytes >> 16);
+    file_data[p++] = (uint8_t)(data_bytes >> 24);
+    for (i = 0U; i < 200U; ++i) {
+        file_data[p++] = 0x00U;
+        file_data[p++] = 0x34U;
+        file_data[p++] = 0x12U;
+    }
+    file_length = p;
+    memset(&mock_stream_info, 0, sizeof mock_stream_info);
+    mock_stream_info.codec = TRACK_CODEC_WAV_EXT;
+    mock_stream_info.sample_rate = 44100U;
+    mock_stream_info.source_sample_rate = 44100U;
+    mock_stream_info.channels = 1U;
+    mock_stream_info.bits_per_sample = 24U;
+    mock_stream_info.duration_ms = 4U;
+    mock_stream_info.seekable = false;
+}
+
 static bool spectrum_all_zero(const SpectrumSnapshot *spec)
 {
     size_t i;
@@ -483,6 +645,12 @@ TrackReadResult track_open(const char *path)
         build_wav_pcm(48000U, 2U, 200U, 1000U);
     } else if (strcmp(path, "stereo48k.wav") == 0) {
         build_wav_pcm(48000U, 2U, 3500U, 8000U);
+    } else if (strcmp(path, "test.flac") == 0) {
+        build_flac_fixture();
+    } else if (strcmp(path, "test.aiff") == 0) {
+        build_aiff_fixture();
+    } else if (strcmp(path, "pcm24.wav") == 0) {
+        build_wav24_fixture();
     } else if (strcmp(path, "unsupported.wav") == 0) {
         file_length = 64U;
         memset(&mock_stream_info, 0, sizeof mock_stream_info);
@@ -776,7 +944,7 @@ int mp3_last_error(void)
 static int16_t block_label(const int16_t *pcm)
 {
     size_t index;
-    if (control_scenario == 22 || control_scenario == 23) {
+    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25) {
         for (index = 0; index < 2304; ++index) {
             if (pcm[index] != 0) {
                 return 1;
@@ -793,7 +961,7 @@ static int16_t block_label(const int16_t *pcm)
 AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify callback, void *context)
 {
     assert(!mutex_locked && callback != NULL);
-    if (control_scenario == 22 || control_scenario == 23) {
+    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25) {
         assert(rate == 32000U || rate == 44100U || rate == 48000U);
     } else {
         assert(rate == 44100U);
@@ -815,7 +983,7 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
 {
     assert(!mutex_locked && frames == 1152 && !audio_running);
 #ifdef PLAYER_USE_HELIX
-    if (control_scenario == 22 || control_scenario == 23) {
+    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25) {
         halves[0] = block_label(first);
         halves[1] = block_label(second);
     } else {
@@ -826,7 +994,15 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
 #else
     halves[0] = block_label(first);
     halves[1] = block_label(second);
-    if (control_scenario != 22 && control_scenario != 23) {
+    if (control_scenario == 25) {
+        if (strcmp(opened_path, "test.flac") == 0) {
+            assert(first[0] == 0x1234 && first[1] == 0x1234 && second[0] == 0x1234);
+        } else if (strcmp(opened_path, "test.aiff") == 0) {
+            assert(first[0] == 0x2000 && first[1] == 0x2000 && second[0] == 0);
+        } else if (strcmp(opened_path, "pcm24.wav") == 0) {
+            assert(first[0] == 0x1234 && first[1] == 0x1234 && second[0] == 0);
+        }
+    } else if (control_scenario != 22 && control_scenario != 23) {
         if (prestart_seek_this_play == 0U) {
             assert(halves[0] == 1);
             assert(halves[1] == (file_length >= 8 ? 2 : 0));
@@ -867,7 +1043,10 @@ AudioOutResult audio_out_reprime(const int16_t *first, const int16_t *second,
 
 AudioOutResult audio_out_start(void)
 {
-    assert(!mutex_locked && (halves[0] == 1 || prestart_seek_this_play > 0U) && !audio_running);
+    assert(!mutex_locked &&
+           (halves[0] == 1 || prestart_seek_this_play > 0U ||
+            (control_scenario == 25 && halves[0] != 0)) &&
+           !audio_running);
     if (fail_start) {
         return AUDIO_OUT_HW_ERROR;
     }
@@ -1451,6 +1630,28 @@ static void execute(void)
                 assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0U) == PLAYER_CONTROL_OK);
                 multi_stage = 7U;
             }
+        } else if (control_scenario == 25) {
+            if (multi_stage == 0U && snapshot.generation == 1U &&
+                snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.codec == TRACK_CODEC_FLAC);
+                assert(snapshot.sample_rate == 44100U && snapshot.played_frames == 2304U);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(player_request(PLAYER_COMMAND_PLAY, "test.aiff", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.codec == TRACK_CODEC_AIFF);
+                assert(snapshot.sample_rate == 48000U && snapshot.played_frames == 1152U);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(player_request(PLAYER_COMMAND_PLAY, "pcm24.wav", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 2U;
+            } else if (multi_stage == 2U && snapshot.generation == 3U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.codec == TRACK_CODEC_WAV_EXT);
+                assert(snapshot.sample_rate == 44100U && snapshot.played_frames == 1152U);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                multi_stage = 3U;
+            }
         }
         if (ready(&tasks[0])) {
             current_task = 0;
@@ -1541,6 +1742,8 @@ static void scenario(const char *name)
         control_scenario = 23;
     } else if (strcmp(name, "usb-card-reader") == 0) {
         control_scenario = 24;
+    } else if (strcmp(name, "multiformat-playback") == 0) {
+        control_scenario = 25;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -1637,6 +1840,8 @@ static void scenario(const char *name)
         assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 0U) == PLAYER_CONTROL_OK);
         assert(player_scan_library() == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_BUSY);
+    } else if (control_scenario == 25) {
+        assert(player_init("test.flac"));
     } else if (strcmp(name, "unsupported-wav") == 0) {
         assert(player_init("unsupported.wav"));
     } else {
@@ -1821,6 +2026,10 @@ static void scenario(const char *name)
                    memcmp(scan_sequence, expected_steps, sizeof expected_steps) == 0);
             assert(starts == 1U && stops == 1U && played_count == 3U);
             assert(played[0] == 1U && played[1] == 2U && played[2] == 3U);
+        } else if (control_scenario == 25) {
+            assert(multi_stage == 3U && diagnostics.completed && diagnostics.generation == 3U);
+            assert(diagnostics.codec == TRACK_CODEC_WAV_EXT && diagnostics.sample_rate == 44100U);
+            assert(starts == 3U && stops == 3U);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -1939,7 +2148,7 @@ int main(int argc, char **argv)
         "seek-active", "seek-paused", "seek-paused-eof", "seek-paused-resume-mid-io",
         "play-start-offset", "play-start-eof", "play-start-supersede",
         "playlist-rescan-clear", "unsupported-wav", "wav-playback", "audio-controls",
-        "usb-card-reader"
+        "usb-card-reader", "multiformat-playback"
 #endif
     };
     size_t index;

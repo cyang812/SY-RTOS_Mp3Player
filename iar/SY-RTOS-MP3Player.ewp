@@ -61,6 +61,7 @@
           <state>$PROJ_DIR$\..\bsp</state>
           <state>$PROJ_DIR$\..\config</state>
           <state>$PROJ_DIR$\..\middleware</state>
+          <state>$PROJ_DIR$\..\middleware\decoders</state>
           <state>$PROJ_DIR$\..\third_party\helix\pub</state>
           <state>$PROJ_DIR$\..\third_party\helix\real</state>
           <state>$PROJ_DIR$\..\third_party\wm8994-port</state>
@@ -184,6 +185,26 @@
     <file><name>$PROJ_DIR$\..\third_party\helix\real\stproc.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix\real\subband.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix\real\trigtabs.c</name></file>
+  </group>
+  <group>
+    <name>Decoders</name>
+    <configuration>
+      <name>Debug</name>
+      <settings>
+        <name>ICCARM</name>
+        <data>
+          <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+          <option><name>CCOptLevel</name><state>3</state></option>
+          <option><name>CCOptLevelSlave</name><state>3</state></option>
+          <option><name>CCOptStrategy</name><state>1</state></option>
+        </data>
+      </settings>
+    </configuration>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\audio_format.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\audio_decoder.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\wav_ext_stream.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\aiff_stream.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\flac_stream.c</name></file>
   </group>
   <group>
     <name>Codec</name>
