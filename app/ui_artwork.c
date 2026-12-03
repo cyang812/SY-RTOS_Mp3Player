@@ -309,3 +309,268 @@ lv_draw_buf_t *ui_artwork_decode(const TrackMetadata *metadata, uint32_t *error,
     active_yield_context = NULL;
     return NULL;
 }
+
+static uint32_t isqrt32(uint32_t value)
+{
+    uint32_t bit = 1U << 30;
+    uint32_t result = 0U;
+    while (bit > value) {
+        bit >>= 2;
+    }
+    while (bit != 0U) {
+        if (value >= result + bit) {
+            value -= result + bit;
+            result = (result >> 1) + bit;
+        } else {
+            result >>= 1;
+        }
+        bit >>= 2;
+    }
+    return result;
+}
+
+static uint32_t pack_rgb(uint32_t r, uint32_t g, uint32_t b)
+{
+    if (r > 255U) r = 255U;
+    if (g > 255U) g = 255U;
+    if (b > 255U) b = 255U;
+    return (r << 16) | (g << 8) | b;
+}
+
+static uint32_t mix_rgb(uint32_t base_hex, uint32_t target_hex, uint32_t weight256)
+{
+    uint32_t inv = 256U - weight256;
+    uint32_t r = (((base_hex >> 16) & 0xFFU) * inv + ((target_hex >> 16) & 0xFFU) * weight256) >> 8;
+    uint32_t g = (((base_hex >> 8) & 0xFFU) * inv + ((target_hex >> 8) & 0xFFU) * weight256) >> 8;
+    uint32_t b = ((base_hex & 0xFFU) * inv + (target_hex & 0xFFU) * weight256) >> 8;
+    return pack_rgb(r, g, b);
+}
+
+void ui_artwork_default_palette(UiArtworkPalette *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    out->accent = 0x36DCC8U;
+    out->accent_deep = 0x168A96U;
+    out->accent_glow = 0x86F6E8U;
+    out->on_accent = 0x061A20U;
+    out->surface_tint = 0x142636U;
+    out->surface_deep = 0x0C1622U;
+    out->border_tint = 0x264B62U;
+    out->valid = false;
+}
+
+void ui_artwork_extract_palette(const lv_draw_buf_t *buf, UiArtworkPalette *out)
+{
+    uint32_t bin_weight[12];
+    uint32_t bin_r[12];
+    uint32_t bin_g[12];
+    uint32_t bin_b[12];
+    uint32_t w;
+    uint32_t h;
+    uint32_t step_x;
+    uint32_t step_y;
+    uint32_t x;
+    uint32_t y;
+    uint32_t best_bin = 0U;
+    uint32_t best_weight = 0U;
+    uint32_t i;
+
+    if (out == NULL) {
+        return;
+    }
+    ui_artwork_default_palette(out);
+    if (buf == NULL || buf->data == NULL ||
+        buf->header.w == 0U || buf->header.h == 0U ||
+        buf->header.cf != LV_COLOR_FORMAT_ARGB8888) {
+        return;
+    }
+
+    memset(bin_weight, 0, sizeof bin_weight);
+    memset(bin_r, 0, sizeof bin_r);
+    memset(bin_g, 0, sizeof bin_g);
+    memset(bin_b, 0, sizeof bin_b);
+
+    w = buf->header.w;
+    h = buf->header.h;
+    step_x = w > 32U ? (w / 32U) : 1U;
+    step_y = h > 32U ? (h / 32U) : 1U;
+
+    for (y = 0U; y < h; y += step_y) {
+        const uint8_t *row = buf->data + (size_t)y * buf->header.stride;
+        for (x = 0U; x < w; x += step_x) {
+            const uint8_t *px = row + (size_t)x * 4U;
+            uint32_t b = px[0];
+            uint32_t g = px[1];
+            uint32_t r = px[2];
+            uint32_t a = px[3];
+            uint32_t max_c;
+            uint32_t min_c;
+            uint32_t delta;
+            uint32_t sat;
+            int32_t hue;
+            uint32_t bin;
+            uint32_t weight;
+
+            if (a < 128U) {
+                continue;
+            }
+            max_c = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            min_c = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            delta = max_c - min_c;
+            if (max_c < 36U || (max_c > 246U && delta < 16U) || delta == 0U) {
+                continue;
+            }
+            sat = (delta * 255U) / max_c;
+            if (sat < 36U) {
+                continue;
+            }
+            if (max_c == r) {
+                hue = (((int32_t)g - (int32_t)b) * 60) / (int32_t)delta;
+                if (hue < 0) {
+                    hue += 360;
+                }
+            } else if (max_c == g) {
+                hue = 120 + (((int32_t)b - (int32_t)r) * 60) / (int32_t)delta;
+            } else {
+                hue = 240 + (((int32_t)r - (int32_t)g) * 60) / (int32_t)delta;
+            }
+            bin = (uint32_t)((hue + 15) / 30) % 12U;
+            weight = (sat * sat) / 64U + 1U;
+            if (max_c < 64U) {
+                weight = (weight + 1U) / 2U;
+            }
+            bin_weight[bin] += weight;
+            bin_r[bin] += r * weight;
+            bin_g[bin] += g * weight;
+            bin_b[bin] += b * weight;
+        }
+    }
+
+    for (i = 0U; i < 12U; ++i) {
+        if (bin_weight[i] > best_weight) {
+            best_weight = bin_weight[i];
+            best_bin = i;
+        }
+    }
+    if (best_weight == 0U) {
+        return;
+    }
+
+    {
+        uint32_t ar = bin_r[best_bin] / best_weight;
+        uint32_t ag = bin_g[best_bin] / best_weight;
+        uint32_t ab = bin_b[best_bin] / best_weight;
+        uint32_t max_c = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+        uint32_t min_c = ar < ag ? (ar < ab ? ar : ab) : (ag < ab ? ag : ab);
+        uint32_t luma;
+        uint32_t accent;
+
+        /* Normalize dark dominant hues so accents always shine on obsidian dark. */
+        if (max_c > 0U && max_c < 224U) {
+            uint32_t scale = (224U * 256U) / max_c;
+            ar = (ar * scale) >> 8;
+            ag = (ag * scale) >> 8;
+            ab = (ab * scale) >> 8;
+            if (ar > 255U) ar = 255U;
+            if (ag > 255U) ag = 255U;
+            if (ab > 255U) ab = 255U;
+        }
+        /* Keep chroma crisp without clipping into muddy grays. */
+        max_c = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+        min_c = ar < ag ? (ar < ab ? ar : ab) : (ag < ab ? ag : ab);
+        if (max_c > min_c && (max_c - min_c) < 96U) {
+            uint32_t mid = (max_c + min_c) / 2U;
+            int32_t dr = ((int32_t)ar - (int32_t)mid) * 5 / 4;
+            int32_t dg = ((int32_t)ag - (int32_t)mid) * 5 / 4;
+            int32_t db = ((int32_t)ab - (int32_t)mid) * 5 / 4;
+            int32_t nr = (int32_t)mid + dr;
+            int32_t ng = (int32_t)mid + dg;
+            int32_t nb = (int32_t)mid + db;
+            ar = nr < 0 ? 0U : (nr > 255 ? 255U : (uint32_t)nr);
+            ag = ng < 0 ? 0U : (ng > 255 ? 255U : (uint32_t)ng);
+            ab = nb < 0 ? 0U : (nb > 255 ? 255U : (uint32_t)nb);
+        }
+
+        accent = pack_rgb(ar, ag, ab);
+        luma = (ar * 77U + ag * 150U + ab * 29U) >> 8;
+        /* Lift deep cobalt/violet hues whose pure RGB luma sits low on dark screens. */
+        if (luma < 118U) {
+            uint32_t lift = ((118U - luma) * 2U);
+            if (lift > 110U) lift = 110U;
+            accent = mix_rgb(accent, 0xEDF4FFU, lift);
+            ar = (accent >> 16) & 0xFFU;
+            ag = (accent >> 8) & 0xFFU;
+            ab = accent & 0xFFU;
+            luma = (ar * 77U + ag * 150U + ab * 29U) >> 8;
+        }
+
+        out->accent = accent;
+        out->accent_deep = mix_rgb(accent, 0x08101AU, 96U);
+        out->accent_glow = mix_rgb(accent, 0xFFFFFFU, 96U);
+        out->on_accent = luma >= 148U ? 0x071119U : 0xF5F8FCU;
+        out->surface_tint = mix_rgb(0x111A26U, accent, 54U);
+        out->surface_deep = mix_rgb(0x090F17U, accent, 20U);
+        out->border_tint = mix_rgb(0x223347U, accent, 96U);
+        out->valid = true;
+    }
+}
+
+void ui_artwork_apply_rounded_mask(lv_draw_buf_t *buf, uint32_t radius_px)
+{
+    uint32_t w;
+    uint32_t h;
+    uint32_t max_r;
+    uint32_t r;
+    uint32_t r4;
+    uint32_t inner4;
+    uint32_t outer4;
+    uint32_t y;
+
+    if (buf == NULL || buf->data == NULL ||
+        buf->header.cf != LV_COLOR_FORMAT_ARGB8888 ||
+        buf->header.w < 16U || buf->header.h < 16U ||
+        radius_px < 2U) {
+        return;
+    }
+
+    w = buf->header.w;
+    h = buf->header.h;
+    max_r = (w < h ? w : h) / 4U;
+    r = radius_px > max_r ? max_r : radius_px;
+    if (r < 2U) {
+        return;
+    }
+
+    r4 = r * 4U;
+    inner4 = r4 - 2U;
+    outer4 = r4 + 2U;
+
+    for (y = 0U; y < r; ++y) {
+        uint32_t dy4 = r4 - (y * 4U + 2U);
+        uint32_t dy4_sq = dy4 * dy4;
+        uint8_t *top_row = buf->data + (size_t)y * buf->header.stride;
+        uint8_t *bot_row = buf->data + (size_t)(h - 1U - y) * buf->header.stride;
+        uint32_t x;
+        for (x = 0U; x < r; ++x) {
+            uint32_t dx4 = r4 - (x * 4U + 2U);
+            uint32_t dist4 = isqrt32(dx4 * dx4 + dy4_sq);
+            uint32_t cov;
+            if (dist4 <= inner4) {
+                break;
+            }
+            cov = dist4 >= outer4 ? 0U : ((outer4 - dist4) * 255U) / 4U;
+            {
+                uint8_t *tl = top_row + (size_t)x * 4U;
+                uint8_t *tr = top_row + (size_t)(w - 1U - x) * 4U;
+                uint8_t *bl = bot_row + (size_t)x * 4U;
+                uint8_t *br = bot_row + (size_t)(w - 1U - x) * 4U;
+                tl[3] = (uint8_t)(((uint32_t)tl[3] * cov) / 255U);
+                tr[3] = (uint8_t)(((uint32_t)tr[3] * cov) / 255U);
+                bl[3] = (uint8_t)(((uint32_t)bl[3] * cov) / 255U);
+                br[3] = (uint8_t)(((uint32_t)br[3] * cov) / 255U);
+            }
+        }
+    }
+}
