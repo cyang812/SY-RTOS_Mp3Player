@@ -694,9 +694,9 @@ static void browser_and_queue_check(void)
 
     click("z.mp3");
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
-    click("Next");
+    click(LV_SYMBOL_NEXT);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
-    click("Prev");
+    click(LV_SYMBOL_PREV);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
 
     /* Toggle Fav on Now playing header (z.mp3 -> Fav *). */
@@ -736,7 +736,7 @@ static void browser_and_queue_check(void)
     click("z.mp3");
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
     assert(find_header_button("Fav *") != NULL);
-    click("Next");
+    click(LV_SYMBOL_NEXT);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
     assert(find_header_button("Fav *") != NULL);
 
@@ -757,8 +757,8 @@ static void browser_and_queue_check(void)
     /* Return to Now playing: playback continues cleanly and Prev/Next are safely disabled! */
     click("Now");
     assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
-    prev_lbl = find_label(lv_screen_active(), "Prev", true);
-    next_lbl = find_label(lv_screen_active(), "Next", true);
+    prev_lbl = find_label(lv_screen_active(), LV_SYMBOL_PREV, true);
+    next_lbl = find_label(lv_screen_active(), LV_SYMBOL_NEXT, true);
     assert(prev_lbl != NULL && lv_obj_has_state(lv_obj_get_parent(prev_lbl), LV_STATE_DISABLED));
     assert(next_lbl != NULL && lv_obj_has_state(lv_obj_get_parent(next_lbl), LV_STATE_DISABLED));
 
@@ -882,7 +882,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
      * then commits real ID3 title/artist/duration_ms to QSPI as soon as metadata arrives (before Pause/Stop). */
     simulate_pending_switch = true;
     metadata_available = false;
-    click("Play");
+    click(LV_SYMBOL_PLAY);
     assert(strcmp(selected_path, paths[1]) == 0);
     assert(last_play_start_ms >= 40000U && last_play_start_ms <= 50000U);
     assert(label(lv_screen_active(), "Opening") != NULL);
@@ -936,16 +936,16 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     player.consumed_frames = 75ULL * 44100ULL;
     advance(1);
     qspi_before = qspi_write_calls;
-    click("Pause");
+    click(LV_SYMBOL_PAUSE);
     assert(player.state == PLAYER_PAUSED && qspi_write_calls > qspi_before);
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     assert(persist_load(&loaded) && loaded.last_position_ms == 75000U);
     assert(loaded.fav_count == 1U && loaded.fav_hashes[0] == playlist_path_hash(paths[2]));
 
-    click("Resume");
+    click(LV_SYMBOL_PLAY);
     assert(player.state == PLAYER_PLAYING);
     qspi_before = qspi_write_calls;
-    click("Stop");
+    click(LV_SYMBOL_STOP);
     assert(player.state == PLAYER_STOPPED && qspi_write_calls > qspi_before);
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     assert(persist_load(&loaded) && loaded.last_position_ms == 0U);
@@ -976,7 +976,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     assert(player_ui_init(font, font_bytes));
     advance(30);
     assert(label(lv_screen_active(), "Now playing") != NULL);
-    click("Play");
+    click(LV_SYMBOL_PLAY);
     assert(strcmp(selected_path, paths[2]) == 0 && last_play_start_ms == 12000U);
 
     /* Async rapid Next -> Prev -> Next coalesces QSPI writes to zero while pending,
@@ -984,13 +984,13 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     simulate_pending_switch = true;
     metadata_available = false;
     qspi_before = qspi_write_calls;
-    click("Next");
+    click(LV_SYMBOL_NEXT);
     assert(strcmp(selected_path, paths[0]) == 0);
     assert(qspi_write_calls == qspi_before);
-    click("Prev");
+    click(LV_SYMBOL_PREV);
     assert(strcmp(selected_path, paths[2]) == 0);
     assert(qspi_write_calls == qspi_before);
-    click("Next");
+    click(LV_SYMBOL_NEXT);
     assert(strcmp(selected_path, paths[0]) == 0);
     assert(label(lv_screen_active(), "Opening") != NULL);
     assert(qspi_write_calls == qspi_before);
@@ -1019,7 +1019,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     simulate_pending_switch = true;
     metadata_available = false;
     qspi_before = qspi_write_calls;
-    click("Prev");
+    click(LV_SYMBOL_PREV);
     assert(strcmp(selected_path, paths[2]) == 0);
     assert(qspi_write_calls == qspi_before);
     simulate_pending_switch = false;
@@ -1048,7 +1048,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
         simulate_prio0_preemption = true;
         metadata_available = false;
         qspi_before = qspi_write_calls;
-        click("Next");
+        click(LV_SYMBOL_NEXT);
         assert(strcmp(selected_path, paths[0]) == 0);
         assert(!player.command_pending && player.generation == gen_before + 1U);
         assert(player.state == PLAYER_STARTING && player_get_metadata() == NULL);
@@ -1306,8 +1306,80 @@ static void cover_render_check(bool red_fixture)
         lv_obj_get_coords(image, &area);
         assert(area.x1 >= 0 && area.y1 >= 0 &&
                area.x2 < (int32_t)DISPLAY_WIDTH && area.y2 < (int32_t)DISPLAY_HEIGHT);
-        assert(framebuffer[(size_t)(area.y1 + 4) * DISPLAY_WIDTH + area.x1 + 4] == 0xf800);
+        assert(framebuffer[(size_t)(area.y1 + 4) * DISPLAY_WIDTH + (size_t)(area.x1 + 4)] == 0xf800);
+        /* Top-left corner pixel is clipped by the anti-aliased rounded mask rather than solid red. */
+        assert(framebuffer[(size_t)area.y1 * DISPLAY_WIDTH + (size_t)area.x1] != 0xf800);
     }
+}
+
+static void artwork_palette_and_mask_check(void)
+{
+    uint32_t pixels[32U * 32U];
+    lv_draw_buf_t buf;
+    UiArtworkPalette def;
+    UiArtworkPalette crimson;
+    UiArtworkPalette ocean;
+    UiArtworkPalette gray;
+    size_t i;
+
+    memset(&buf, 0, sizeof buf);
+    buf.header.magic = LV_IMAGE_HEADER_MAGIC;
+    buf.header.cf = LV_COLOR_FORMAT_ARGB8888;
+    buf.header.w = 32U;
+    buf.header.h = 32U;
+    buf.header.stride = 32U * sizeof(uint32_t);
+    buf.data_size = sizeof pixels;
+    buf.data = (uint8_t *)pixels;
+
+    ui_artwork_default_palette(&def);
+    assert(def.accent != 0U && def.accent_glow != 0U && def.on_accent != 0U);
+
+    /* Solid crimson artwork extracts a warm red-dominant accent with tinted surface. */
+    for (i = 0U; i < 32U * 32U; ++i) {
+        pixels[i] = 0xFFDC2626U;
+    }
+    ui_artwork_extract_palette(&buf, &crimson);
+    assert(((crimson.accent >> 16) & 0xFFU) > ((crimson.accent >> 8) & 0xFFU));
+    assert(((crimson.accent >> 16) & 0xFFU) > (crimson.accent & 0xFFU));
+    assert(crimson.surface_tint != def.surface_tint);
+
+    /* Solid ocean-cyan artwork extracts a cool blue/cyan-dominant accent. */
+    for (i = 0U; i < 32U * 32U; ++i) {
+        pixels[i] = 0xFF0EA5E9U;
+    }
+    ui_artwork_extract_palette(&buf, &ocean);
+    assert((ocean.accent & 0xFFU) > ((ocean.accent >> 16) & 0xFFU));
+    assert(ocean.accent != crimson.accent);
+
+    /* Pure monochrome gray falls back cleanly to the default Hi-Fi cyan palette. */
+    for (i = 0U; i < 32U * 32U; ++i) {
+        pixels[i] = 0xFF555555U;
+    }
+    ui_artwork_extract_palette(&buf, &gray);
+    assert(gray.accent == def.accent && gray.surface_tint == def.surface_tint);
+
+    /* Smooth ease-out palette interpolation covers endpoints and blended midpoints. */
+    {
+        UiArtworkPalette blended;
+        ui_artwork_lerp_palette(&crimson, &ocean, 0U, &blended);
+        assert(blended.accent == crimson.accent && blended.surface_tint == crimson.surface_tint);
+        ui_artwork_lerp_palette(&crimson, &ocean, 256U, &blended);
+        assert(blended.accent == ocean.accent && blended.surface_tint == ocean.surface_tint);
+        ui_artwork_lerp_palette(&crimson, &ocean, 128U, &blended);
+        assert(blended.accent != crimson.accent && blended.accent != ocean.accent);
+    }
+
+    /* Anti-aliased rounded mask zeroes outer corners, preserves center alpha, and blends edges. */
+    for (i = 0U; i < 32U * 32U; ++i) {
+        pixels[i] = 0xFF112233U;
+    }
+    ui_artwork_apply_rounded_mask(&buf, 8U);
+    assert((pixels[0] >> 24) == 0U);
+    assert((pixels[31] >> 24) == 0U);
+    assert((pixels[31U * 32U] >> 24) == 0U);
+    assert((pixels[31U * 32U + 31U] >> 24) == 0U);
+    assert((pixels[16U * 32U + 16U] >> 24) == 255U);
+    assert((pixels[2U * 32U + 2U] >> 24) > 0U && (pixels[2U * 32U + 2U] >> 24) < 255U);
 }
 
 static void assert_areas_inside_and_disjoint(lv_obj_t *const *objs, size_t count)
@@ -1498,7 +1570,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
     assert(vu_count == 2U && vu_min == 68 && vu_max == 82);
 
     /* Pausing decays all 12 spectrum bars, peak-hold caps, and L/R VU meters cleanly to 0. */
-    click("Pause");
+    click(LV_SYMBOL_PAUSE);
     assert(player.state == PLAYER_PAUSED);
     advance(60);
     inspect_vis_curtain_widgets(vis_curtain, &spec_total, &spec_active, &peak_visible,
@@ -1507,7 +1579,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
     assert(vu_count == 2U && vu_min == 0 && vu_max == 0);
 
     /* Resuming re-animates spectrum & VU; clicking Mute toggles to Muted and decays to 0. */
-    click("Resume");
+    click(LV_SYMBOL_PLAY);
     advance(2);
     inspect_vis_curtain_widgets(vis_curtain, &spec_total, &spec_active, &peak_visible,
                                 &vu_count, &vu_min, &vu_max);
@@ -1823,7 +1895,7 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     /* 3. Idle Auto-Sleep & Wake-on-Touch Consumption (#10, Review Focus #1). */
     click("Now");
     assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Now playing") != NULL);
-    stop_lbl = find_label(lv_screen_active(), "Stop", true);
+    stop_lbl = find_label(lv_screen_active(), LV_SYMBOL_STOP, true);
     assert(stop_lbl != NULL);
     stop_btn = lv_obj_get_parent(stop_lbl);
     lv_obj_get_coords(stop_btn, &stop_area);
@@ -1846,7 +1918,7 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
 
     /* Tap "Stop" a second time while awake -> now stops! */
-    click("Stop");
+    click(LV_SYMBOL_STOP);
     assert(player.state == PLAYER_STOPPED && label(lv_screen_active(), "Stopped") != NULL);
 
     /* 4. USB Card Reader UI (#12). */
@@ -2209,7 +2281,7 @@ int main(int argc, char **argv)
         lv_obj_t *image;
         const lv_image_dsc_t *src;
         metadata.picture_result = METADATA_NONE;
-        click("Next");
+        click(LV_SYMBOL_NEXT);
         assert(label(lv_screen_active(), "another.mp3") != NULL);
         assert(label(lv_screen_active(), "0:/Album") != NULL);
         image = now_cover_image();
@@ -2220,7 +2292,7 @@ int main(int argc, char **argv)
         assert(lv_image_get_scale_x(image) == LV_SCALE_NONE);
         assert_no_cover_status_labels();
         metadata.picture_result = saved_result;
-        click("Prev");
+        click(LV_SYMBOL_PREV);
         advance(3);
     }
     volume_release_check(false);
@@ -2228,10 +2300,10 @@ int main(int argc, char **argv)
     player.consumed_frames = 44100;
     advance(3);
     assert(label(lv_screen_active(), "Line one") != NULL);
-    click("Pause");
+    click(LV_SYMBOL_PAUSE);
     for (index = 0; index < 100; ++index) player_ui_step(50);
     assert(label(lv_screen_active(), "Paused") != NULL && label(lv_screen_active(), "Line one") != NULL);
-    click("Resume");
+    click(LV_SYMBOL_PLAY);
 
     /* 2. 3-Line Highlighted Lyrics Curtain toggle (header button + direct tap). */
     player.consumed_frames = 2U * 44100U;
@@ -2244,7 +2316,7 @@ int main(int argc, char **argv)
     assert(label(lv_screen_active(), "Hello \xE4\xB8\xAD\xE6\x96\x87") != NULL);
     assert(label(lv_screen_active(), "Next line") != NULL);
     assert(label(lv_screen_active(), "00:02") != NULL && label(lv_screen_active(), "03:00") != NULL);
-    assert(find_label(lv_screen_active(), "Pause", true) != NULL);
+    assert(find_label(lv_screen_active(), LV_SYMBOL_PAUSE, true) != NULL);
     assert(find_label(lv_screen_active(), "Seq", true) != NULL);
     assert(!lv_obj_is_visible(now_cover_image()));
     click("Lyrics");
@@ -2286,7 +2358,7 @@ int main(int argc, char **argv)
         lv_obj_t *slider = NULL;
         lv_area_t area;
         uint32_t idx;
-        click("Pause");
+        click(LV_SYMBOL_PAUSE);
         assert(player.state == PLAYER_PAUSED && label(lv_screen_active(), "Paused") != NULL);
         status_lbl = label(lv_screen_active(), "Paused");
         view = lv_obj_get_parent(status_lbl);
@@ -2352,7 +2424,7 @@ int main(int argc, char **argv)
         assert(lv_obj_has_state(slider, LV_STATE_DISABLED));
         player.duration_ms = 180000U;
         player.seekable = true;
-        click("Resume");
+        click(LV_SYMBOL_PLAY);
     }
     assert(max_flush_rows >= 46U);
     {
@@ -2360,7 +2432,7 @@ int main(int argc, char **argv)
         uint8_t saved_byte = metadata.picture[0];
         metadata.picture[0] = 0U;
         simulate_pending_switch = true;
-        click("Next");
+        click(LV_SYMBOL_NEXT);
         assert(strcmp(selected_path, paths[1]) == 0 && label(lv_screen_active(), "another.mp3") != NULL);
         {
             /* While opening / awaiting cover decode, 96x96 vinyl placeholder is bound with no status text. */
@@ -2370,7 +2442,7 @@ int main(int argc, char **argv)
                    lv_image_get_scale_x(image) == LV_SCALE_NONE);
             assert_no_cover_status_labels();
         }
-        click("Next");
+        click(LV_SYMBOL_NEXT);
         assert(strcmp(selected_path, paths[2]) == 0 && label(lv_screen_active(), "z.mp3") != NULL);
         player_ui_get_diagnostics(&diagnostics);
         assert(diagnostics.image_error == 0U);
@@ -2394,13 +2466,13 @@ int main(int argc, char **argv)
 
             /* Clicking Prev mid-cover-decode cancels cleanly without Cover error. */
             simulate_pending_switch = true;
-            click("Prev");
+            click(LV_SYMBOL_PREV);
             assert(strcmp(selected_path, paths[1]) == 0);
             simulate_pending_switch = false;
             player.command_pending = false;
             player.generation++;
             player.state = PLAYER_PLAYING;
-            prev_target = find_label(lv_screen_active(), "Prev", true);
+            prev_target = find_label(lv_screen_active(), LV_SYMBOL_PREV, true);
             assert(prev_target != NULL);
             lv_obj_get_coords(lv_obj_get_parent(prev_target), &prev_area);
             input.x = (uint16_t)((prev_area.x1 + prev_area.x2) / 2);
@@ -2420,9 +2492,9 @@ int main(int argc, char **argv)
         }
         assert(strcmp(selected_path, paths[0]) == 0);
     }
-    click("Next");
+    click(LV_SYMBOL_NEXT);
     assert(label(lv_screen_active(), "another.mp3") != NULL);
-    click("Prev");
+    click(LV_SYMBOL_PREV);
     assert(strcmp(selected_path, paths[0]) == 0);
     player.state = PLAYER_STOPPED;
     player.completed = true;
@@ -2438,7 +2510,7 @@ int main(int argc, char **argv)
         uint32_t step;
 
         /* Seq: EOF on track 2 (last track) stays STOPPED without wrapping. */
-        click("Next");
+        click(LV_SYMBOL_NEXT);
         assert(strcmp(selected_path, paths[2]) == 0 && player.state == PLAYER_PLAYING);
         player.state = PLAYER_STOPPED;
         player.completed = true;
@@ -2449,15 +2521,15 @@ int main(int argc, char **argv)
         /* Seq -> All: EOF on track 2 wraps to track 0; manual Prev on track 0 wraps to track 2. */
         click("Seq");
         assert(find_label(lv_screen_active(), "All", true) != NULL);
-        click("Play");
+        click(LV_SYMBOL_PLAY);
         assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
         player.state = PLAYER_STOPPED;
         player.completed = true;
         advance(4);
         assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
-        click("Prev");
+        click(LV_SYMBOL_PREV);
         assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
-        click("Next");
+        click(LV_SYMBOL_NEXT);
         assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
 
         /* All -> One: natural EOF on track 0 replays track 0, whereas manual Next advances to track 1. */
@@ -2469,7 +2541,7 @@ int main(int argc, char **argv)
         advance(4);
         assert(player.state == PLAYER_PLAYING && player.generation == gen_before + 1U);
         assert(strcmp(selected_path, paths[0]) == 0);
-        click("Next");
+        click(LV_SYMBOL_NEXT);
         assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
 
         /* One -> Shuf: initial cycle + full 3-EOF reshuffled cycle visit {0, 1, 2} with zero repeats. */
@@ -2510,7 +2582,7 @@ int main(int argc, char **argv)
         assert(find_label(lv_screen_active(), "Seq", true) != NULL);
     }
 
-    click("Stop");
+    click(LV_SYMBOL_STOP);
     assert(label(lv_screen_active(), "Stopped") != NULL);
     click("Library");
     assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
@@ -2535,13 +2607,14 @@ int main(int argc, char **argv)
         assert(find_label(lv_screen_active(), "Lyrics", true) != NULL);
         assert(label(lv_screen_active(), "z.mp3") != NULL);
 
-        click("Stop");
+        click(LV_SYMBOL_STOP);
         click("Library");
         assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
         player.track_path_hash = 0ULL;
         metadata_available = prev_meta_avail;
     }
 
+    artwork_palette_and_mask_check();
     browser_and_queue_check();
     player_ui_get_diagnostics(&diagnostics);
     assert(diagnostics.fault == 0 && diagnostics.frames != 0);
