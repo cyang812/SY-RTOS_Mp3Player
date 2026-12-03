@@ -24,6 +24,8 @@ lv_draw_buf_t *ui_artwork_decode(const TrackMetadata *metadata, uint32_t *error,
 
 void ui_artwork_default_palette(UiArtworkPalette *out);
 void ui_artwork_extract_palette(const lv_draw_buf_t *buf, UiArtworkPalette *out);
+void ui_artwork_lerp_palette(const UiArtworkPalette *from, const UiArtworkPalette *to,
+                             uint32_t t256, UiArtworkPalette *out);
 void ui_artwork_apply_rounded_mask(lv_draw_buf_t *buf, uint32_t radius_px);
 
 #endif

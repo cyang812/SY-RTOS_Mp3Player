@@ -517,6 +517,38 @@ void ui_artwork_extract_palette(const lv_draw_buf_t *buf, UiArtworkPalette *out)
     }
 }
 
+void ui_artwork_lerp_palette(const UiArtworkPalette *from, const UiArtworkPalette *to,
+                             uint32_t t256, UiArtworkPalette *out)
+{
+    uint32_t inv;
+    uint32_t ease;
+    if (out == NULL) {
+        return;
+    }
+    if (from == NULL && to == NULL) {
+        ui_artwork_default_palette(out);
+        return;
+    }
+    if (from == NULL || t256 >= 256U) {
+        *out = *to;
+        return;
+    }
+    if (to == NULL || t256 == 0U) {
+        *out = *from;
+        return;
+    }
+    inv = 256U - t256;
+    ease = 256U - ((inv * inv) >> 8);
+    out->accent = mix_rgb(from->accent, to->accent, ease);
+    out->accent_deep = mix_rgb(from->accent_deep, to->accent_deep, ease);
+    out->accent_glow = mix_rgb(from->accent_glow, to->accent_glow, ease);
+    out->on_accent = ease >= 128U ? to->on_accent : from->on_accent;
+    out->surface_tint = mix_rgb(from->surface_tint, to->surface_tint, ease);
+    out->surface_deep = mix_rgb(from->surface_deep, to->surface_deep, ease);
+    out->border_tint = mix_rgb(from->border_tint, to->border_tint, ease);
+    out->valid = ease >= 128U ? to->valid : from->valid;
+}
+
 void ui_artwork_apply_rounded_mask(lv_draw_buf_t *buf, uint32_t radius_px)
 {
     uint32_t w;

@@ -1358,6 +1358,17 @@ static void artwork_palette_and_mask_check(void)
     ui_artwork_extract_palette(&buf, &gray);
     assert(gray.accent == def.accent && gray.surface_tint == def.surface_tint);
 
+    /* Smooth ease-out palette interpolation covers endpoints and blended midpoints. */
+    {
+        UiArtworkPalette blended;
+        ui_artwork_lerp_palette(&crimson, &ocean, 0U, &blended);
+        assert(blended.accent == crimson.accent && blended.surface_tint == crimson.surface_tint);
+        ui_artwork_lerp_palette(&crimson, &ocean, 256U, &blended);
+        assert(blended.accent == ocean.accent && blended.surface_tint == ocean.surface_tint);
+        ui_artwork_lerp_palette(&crimson, &ocean, 128U, &blended);
+        assert(blended.accent != crimson.accent && blended.accent != ocean.accent);
+    }
+
     /* Anti-aliased rounded mask zeroes outer corners, preserves center alpha, and blends edges. */
     for (i = 0U; i < 32U * 32U; ++i) {
         pixels[i] = 0xFF112233U;
