@@ -12,11 +12,18 @@ typedef struct {
     uint8_t sample_shift;
 } JpegInput;
 
+#define AMBIENT_BACKDROP_MAX_PIXELS (UI_AMBIENT_BACKDROP_W * UI_AMBIENT_BACKDROP_H)
+
 #ifdef __ICCARM__
 #pragma location = ".sdram"
 __no_init
 #endif
 static uint8_t jpeg_workspace[6144];
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+__no_init
+#endif
+static uint8_t ambient_rgb_scratch[AMBIENT_BACKDROP_MAX_PIXELS * 3U];
 static void *png_front_runway;
 static size_t png_scan_reserve;
 static UiArtworkYield active_yield;
@@ -604,4 +611,125 @@ void ui_artwork_apply_rounded_mask(lv_draw_buf_t *buf, uint32_t radius_px)
             }
         }
     }
+}
+
+bool ui_artwork_make_ambient_backdrop(const lv_draw_buf_t *src, uint16_t *dst_rgb565,
+                                      uint32_t dst_w, uint32_t dst_h)
+{
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dy;
+
+    if (src == NULL || src->data == NULL || dst_rgb565 == NULL ||
+        src->header.cf != LV_COLOR_FORMAT_ARGB8888 ||
+        src->header.w == 0U || src->header.h == 0U ||
+        src->header.stride < src->header.w * 4U ||
+        dst_w == 0U || dst_h == 0U ||
+        dst_w > AMBIENT_BACKDROP_MAX_PIXELS ||
+        dst_h > AMBIENT_BACKDROP_MAX_PIXELS ||
+        (uint64_t)dst_w * (uint64_t)dst_h > AMBIENT_BACKDROP_MAX_PIXELS) {
+        return false;
+    }
+
+    src_w = src->header.w;
+    src_h = src->header.h;
+
+    for (dy = 0U; dy < dst_h; ++dy) {
+        uint32_t sy0 = (uint32_t)(((uint64_t)dy * src_h) / dst_h);
+        uint32_t sy1 = (uint32_t)(((uint64_t)(dy + 1U) * src_h) / dst_h);
+        uint32_t dx;
+        if (sy1 <= sy0) {
+            sy1 = sy0 + 1U;
+        }
+        if (sy1 > src_h) {
+            sy1 = src_h;
+        }
+        for (dx = 0U; dx < dst_w; ++dx) {
+            uint32_t sx0 = (uint32_t)(((uint64_t)dx * src_w) / dst_w);
+            uint32_t sx1 = (uint32_t)(((uint64_t)(dx + 1U) * src_w) / dst_w);
+            uint32_t sum_r = 0U;
+            uint32_t sum_g = 0U;
+            uint32_t sum_b = 0U;
+            uint32_t count = 0U;
+            uint32_t sy;
+            uint8_t *out_px;
+            if (sx1 <= sx0) {
+                sx1 = sx0 + 1U;
+            }
+            if (sx1 > src_w) {
+                sx1 = src_w;
+            }
+            for (sy = sy0; sy < sy1; ++sy) {
+                const uint8_t *row = src->data + (size_t)sy * src->header.stride;
+                uint32_t sx;
+                for (sx = sx0; sx < sx1; ++sx) {
+                    /* LVGL ARGB8888 little-endian byte order: B, G, R, A. */
+                    const uint8_t *px = row + (size_t)sx * 4U;
+                    uint32_t a = px[3];
+                    if (a == 255U) {
+                        sum_b += px[0];
+                        sum_g += px[1];
+                        sum_r += px[2];
+                    } else if (a > 0U) {
+                        sum_b += ((uint32_t)px[0] * a) / 255U;
+                        sum_g += ((uint32_t)px[1] * a) / 255U;
+                        sum_r += ((uint32_t)px[2] * a) / 255U;
+                    }
+                    count++;
+                }
+            }
+            out_px = ambient_rgb_scratch + ((size_t)dy * dst_w + dx) * 3U;
+            if (count > 0U) {
+                out_px[0] = (uint8_t)(((sum_r / count) * 72U) >> 8);
+                out_px[1] = (uint8_t)(((sum_g / count) * 72U) >> 8);
+                out_px[2] = (uint8_t)(((sum_b / count) * 72U) >> 8);
+            } else {
+                out_px[0] = 0U;
+                out_px[1] = 0U;
+                out_px[2] = 0U;
+            }
+        }
+    }
+
+    for (dy = 0U; dy < dst_h; ++dy) {
+        uint32_t dx;
+        for (dx = 0U; dx < dst_w; ++dx) {
+            uint32_t acc_r = 0U;
+            uint32_t acc_g = 0U;
+            uint32_t acc_b = 0U;
+            int32_t ky;
+            for (ky = -1; ky <= 1; ++ky) {
+                int32_t ny = (int32_t)dy + ky;
+                int32_t kx;
+                if (ny < 0) {
+                    ny = 0;
+                } else if ((uint32_t)ny >= dst_h) {
+                    ny = (int32_t)(dst_h - 1U);
+                }
+                for (kx = -1; kx <= 1; ++kx) {
+                    int32_t nx = (int32_t)dx + kx;
+                    const uint8_t *tap;
+                    if (nx < 0) {
+                        nx = 0;
+                    } else if ((uint32_t)nx >= dst_w) {
+                        nx = (int32_t)(dst_w - 1U);
+                    }
+                    tap = ambient_rgb_scratch +
+                          ((size_t)(uint32_t)ny * dst_w + (uint32_t)nx) * 3U;
+                    acc_r += tap[0];
+                    acc_g += tap[1];
+                    acc_b += tap[2];
+                }
+            }
+            {
+                uint32_t r = acc_r / 9U;
+                uint32_t g = acc_g / 9U;
+                uint32_t b = acc_b / 9U;
+                dst_rgb565[(size_t)dy * dst_w + dx] =
+                    (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            }
+        }
+    }
+
+    return true;
 }

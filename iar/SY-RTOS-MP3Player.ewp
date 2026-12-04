@@ -260,6 +260,7 @@
     <file><name>$PROJ_DIR$\..\app\player_ui.c</name></file>
     <file><name>$PROJ_DIR$\..\app\ui_gesture.c</name></file>
     <file><name>$PROJ_DIR$\..\app\ui_list_window.c</name></file>
+    <file><name>$PROJ_DIR$\..\app\ui_vis_eq.c</name></file>
     <file>
       <name>$PROJ_DIR$\..\app\ui_artwork.c</name>
       <configuration>
