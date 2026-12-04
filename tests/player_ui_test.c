@@ -2407,8 +2407,10 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
         click_button_obj(find_header_button("Audio"));
         player.state = PLAYER_STOPPED;
         player.completed = true;
-        player_ui_step(50); /* Triggers SLEEP_ACTION_STOP_AND_SLEEP -> starts 300 ms dim */
+        player_ui_step(50); /* Triggers SLEEP_ACTION_STOP_AND_SLEEP -> starts 300 ms dim & hides toast immediately */
         assert(display_backlight_enabled());
+        assert(label(lv_screen_active(), "Sleep: Track") == NULL);
+        assert(!mock_hud_visible);
         advance(3); /* 150 ms into dim */
         assert(display_backlight_enabled());
         assert(mock_layer0_alpha < 255U && mock_layer0_alpha >= 48U);
@@ -2722,6 +2724,12 @@ static void phase2_motion_gestures_hitbox_and_toast_check(const uint8_t *font, s
         player_ui_step(20);
     }
     assert(lv_obj_get_x(cover_img) == 18);
+
+    /* 3b. Stray raw FT5336 GEST_ID with < 48 px movement must NOT spuriously skip tracks. */
+    input.gesture = DISPLAY_GESTURE_MOVE_LEFT;
+    swipe_drag(260U, 90U, 240U, 90U);
+    input.gesture = DISPLAY_GESTURE_NONE;
+    assert(strcmp(selected_path, paths[0]) == 0);
 
     /* 4. Now Playing vertical swipes on upper deck (Down -> Lyrics curtain, Up -> collapse). */
     swipe_drag(240U, 60U, 240U, 120U);
@@ -3169,6 +3177,43 @@ static void phase2_recycled_library_filter_and_rail_check(const uint8_t *font, s
         assert(lv_obj_get_child_count(list_obj) == initial_children);
     }
 
+    /* 6. Unsorted multi-folder All list: az_rail shows "<N> / <M>" proportional toast instead of A..Z letter. */
+    {
+        static const char *const unsorted_multi_folder[8] = {
+            "0:/AlbumA/Mike.mp3",    "0:/AlbumA/Zebra.mp3",
+            "0:/AlbumB/Alpha.mp3",   "0:/AlbumB/Bravo.mp3",
+            "0:/AlbumB/Charlie.mp3", "0:/AlbumB/Delta.mp3",
+            "0:/AlbumB/Echo.mp3",    "0:/AlbumB/Foxtrot.mp3"
+        };
+        int32_t rail_h;
+        int32_t rel_y;
+        uint32_t expected_idx;
+        char expected_pill[24];
+
+        active_stub_paths = unsorted_multi_folder;
+        stub_track_count = 8U;
+        library.count = 8U;
+        library.generation++;
+        advance(2);
+
+        lv_obj_get_coords(rail_obj, &rail_area);
+        rail_h = rail_area.y2 - rail_area.y1 + 1;
+        rel_y = rail_h / 2;
+        expected_idx = (uint32_t)(((uint64_t)(uint32_t)rel_y * 7U) /
+                                  (uint64_t)(uint32_t)(rail_h - 1));
+        (void)snprintf(expected_pill, sizeof expected_pill, "%lu / 8",
+                       (unsigned long)(expected_idx + 1U));
+
+        input.x = (uint16_t)((rail_area.x1 + rail_area.x2) / 2);
+        input.y = (uint16_t)(rail_area.y1 + rel_y);
+        input.pressed = true;
+        advance(2);
+        assert(find_exact_label(lv_screen_active(), expected_pill) != NULL);
+        assert(find_exact_label(lv_screen_active(), "M") == NULL);
+        input.pressed = false;
+        advance(2);
+    }
+
     active_stub_paths = paths;
     stub_track_count = 3U;
     library.count = 3U;
@@ -3581,6 +3626,29 @@ static void phase3_multimode_vis_and_eq_curve_check(const uint8_t *font, size_t 
         input.pressed = false;
         advance(3);
         assert(qspi_write_calls == qspi_before);
+
+        /* Mid-drag backlight OFF must still flush pending EQ curve QSPI flash commit via reset_gesture_state(). */
+        qspi_before = qspi_write_calls;
+        pts = lv_line_get_points(eq_curve_line_obj);
+        input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[8].x);
+        input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[8].y);
+        input.pressed = true;
+        player_ui_step(50);
+        input.y = (uint16_t)(curve_content.y1 + 2);
+        player_ui_step(50);
+        assert(player.custom_eq_bands[2] >= 6);
+        assert(qspi_write_calls == qspi_before);
+        display_set_backlight(false);
+        player_ui_step(50);
+        assert(qspi_write_calls == qspi_before + 1U);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.eq_preset == AUDIO_EQ_CUSTOM);
+        assert(loaded.custom_eq_bands[2] == player.custom_eq_bands[2] &&
+               loaded.custom_eq_bands[2] >= 6);
+        input.pressed = false;
+        display_set_backlight(true);
+        advance(6);
     }
 
     /* Click "Bands" toggle -> 5-band buttons return with updated "80:+..." caption. */

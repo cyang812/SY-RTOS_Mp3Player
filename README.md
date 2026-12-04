@@ -68,7 +68,7 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
   `.m3u8` playlists), and `Favs` (up to 208 favorited tracks keyed by 64-bit
   FNV-1a case-folded path hash) — backed by a 12-slot recycled inertial scroller
   (`LV_OBJ_FLAG_SCROLL_MOMENTUM`), a right-edge `# / A..Z` quick-jump rail, a
-  format filter (`All`/`FLAC`/`MP3`/`WAV`/`M4A`/`APE`), one-tap `Fav`/`Fav*`
+  format filter (`All`/`FLAC`/`MP3`/`WAV`/`AIFF`), one-tap `Fav`/`Fav*`
   buttons (plus 600 ms long-press row favorite), and a `Fav`/`Fav *` header
   toggle on `Now playing`. Starting a track from any tab snapshots that context
   (`All`, folder, playlist, or favorites) as the active playback queue for
@@ -95,7 +95,7 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
     `Mirror` spectrum, 64-point `Scope` oscilloscope, and dual ballistic
     `VU` needle meters.
   - `Audio`: WM8994 5-band hardware EQ (`Flat`/`Bass`/`Vocal`/`Rock`/`Custom`)
-    with toggleable band-step buttons and draggable Catmull-Rom `Curve` editor,
+    with toggleable band-step buttons and draggable monotone cubic Hermite `Curve` editor,
     radial volume/balance arcs, sleep timer, and `HP`/`Spk`/`Both` routing.
   - `Lyrics`: 3-line highlighted `.lrc` view with tap-to-seek and sync nudge.
   Tapping the `96×96` cover on `Now playing` — or enabling `"Sleep: Amb"` for
@@ -306,13 +306,16 @@ display coherency before D-Cache activation:
   (`TEX=1, C=0, B=0, S=1`, XN) for `audio_out` PCM halves and `sd_diskio` bounce.
 - Region `4`: `0xC0000000` (`8 MB` SDRAM) Full Access, Write-Back Write-Allocate
   (`TEX=1, C=1, B=1, S=0`, XN) for the fixed `4,352 KiB` LVGL pool (`0xC0080000..0xC04BFFFF`) and
-  `.sdram` metadata/library/draw storage (`0xC04C0000..0xC07FFFFF`).
+  `.sdram` metadata/library/draw storage (`0xC04C0000..0xC07FFFFF`), including
+  the 32-byte-aligned LTDC Layer 1 HUD overlay buffer (`480×36` RGB565,
+  `33.75 KiB`, flushed via `display_dcache_clean_range()` before
+  `display_hud_show()`).
 - Region `5`: `0xC0000000` (`512 KB`) Full Access, Non-Cacheable
   (`TEX=1, C=0, B=0, S=1`, XN), enabled before Region 4 to override
-  `0xC0000000..0xC007FFFF` for the LTDC double RGB565 framebuffers (`FB0`/`FB1`
-  with VSync shadow-register swap, optional `DISPLAY_RENDER_MODE_DIRECT=1`, and
-  DMA2D hardware fill/blit draw-unit acceleration) plus the LTDC Layer 1 HUD
-  overlay buffer.
+  `0xC0000000..0xC007FFFF` for the LTDC double RGB565 framebuffers (`FB0`/`FB1`,
+  `510 KiB` + `2 KiB` spare, with VSync shadow-register swap, optional
+  `DISPLAY_RENDER_MODE_DIRECT=1`, and DMA2D hardware fill/blit draw-unit
+  acceleration).
 - Region `6`: `0x90000000` (`16 MB` QSPI) Read-Only, Write-Through Cacheable
   (`TEX=0, C=1, B=0, S=0`, XN) for the memory-mapped CJK font asset
   (`0x00000000..0x007BD773`), with the top `8 KiB` (`0x00FFE000..0x00FFFFFF`)

@@ -635,7 +635,10 @@ static void reset_gesture_state(void)
     slider_drag_active = false;
     suppress_click_until_release = false;
     eq_curve_active_band = -1;
-    eq_curve_dirty = false;
+    if (eq_curve_dirty) {
+        persist_dirty_flash = true;
+        eq_curve_dirty = false;
+    }
 }
 
 static void sync_edge_vol_state(const PlayerDiagnostics *player)
@@ -994,6 +997,7 @@ static void start_screen_dim(uint32_t now)
     if (!display_backlight_enabled() || screen_fade_state == SCREEN_FADE_DIMMING) {
         return;
     }
+    hide_toast_immediate();
     screen_fade_state = SCREEN_FADE_DIMMING;
     screen_fade_start_ms = now;
     screen_fade_from_alpha = screen_layer0_alpha;
@@ -1174,6 +1178,7 @@ static bool handle_gesture_long_press(int16_t start_x, int16_t start_y)
 static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
 {
     DisplayTouch raw = {0};
+    DisplayTouch gesture_sample;
     UiGestureOutput gout;
     uint32_t now = lv_tick_get();
     bool allow_edge_vol;
@@ -1218,7 +1223,11 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
     allow_edge_vol = !boot_active &&
                      (active_screen == SCREEN_NOW || active_screen == SCREEN_AMBIENT) &&
                      !slider_drag_active;
-    ui_gesture_update(&gesture_tracker, &raw, now, allow_edge_vol, &gout);
+    /* Mask raw FT5336 GEST_ID until transposed+180-deg sensor axes are bench-verified;
+     * logical-coordinate (dx, dy, dt_ms) tracking drives all UI swipes. */
+    gesture_sample = raw;
+    gesture_sample.gesture = DISPLAY_GESTURE_NONE;
+    ui_gesture_update(&gesture_tracker, &gesture_sample, now, allow_edge_vol, &gout);
 
     if (gout.edge_volume_delta != 0) {
         pending_edge_vol_delta += (int32_t)gout.edge_volume_delta;
@@ -4487,7 +4496,9 @@ static void track_list_scroll_event(lv_event_t *event)
     }
     sy = ui_list_clamp_scroll(list_win.total_items, lv_obj_get_scroll_y(track_list));
     list_win.saved_scroll_y[active_tab] = sy;
+    list_scroll_sync_guard = true;
     sync_list_window(sy, false);
+    list_scroll_sync_guard = false;
 }
 
 static void az_rail_event(lv_event_t *event)
@@ -4499,8 +4510,7 @@ static void az_rail_event(lv_event_t *event)
     int32_t rel_y;
     uint32_t target_idx;
     int32_t target_scroll_y;
-    uint32_t bucket;
-    char pill_buf[4];
+    char pill_buf[24];
 
     (void)event;
     if (view_library_scanning || list_win.total_items == 0U) {
@@ -4535,12 +4545,18 @@ static void az_rail_event(lv_event_t *event)
     list_win.saved_scroll_y[active_tab] = target_scroll_y;
     sync_list_window(target_scroll_y, false);
 
-    bucket = (uint32_t)(((uint64_t)(uint32_t)rel_y * 27U) / (uint64_t)(uint32_t)rail_h);
-    if (bucket > 26U) {
-        bucket = 26U;
+    if (view_az_sorted) {
+        uint32_t bucket = (uint32_t)(((uint64_t)(uint32_t)rel_y * 27U) / (uint64_t)(uint32_t)rail_h);
+        if (bucket > 26U) {
+            bucket = 26U;
+        }
+        pill_buf[0] = (bucket == 0U) ? '#' : (char)('A' + (bucket - 1U));
+        pill_buf[1] = '\0';
+    } else {
+        (void)snprintf(pill_buf, sizeof pill_buf, "%lu / %lu",
+                       (unsigned long)(target_idx + 1U),
+                       (unsigned long)list_win.total_items);
     }
-    pill_buf[0] = (bucket == 0U) ? '#' : (char)('A' + (bucket - 1U));
-    pill_buf[1] = '\0';
     show_toast(pill_buf, -1, 900U);
 }
 
@@ -5919,6 +5935,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     last_applied_curtain = CURTAIN_NONE;
     seek_in_flight = false;
     seek_snap_until_ms = 0U;
+    eq_curve_dirty = false;
     reset_gesture_state();
     toast_pill = NULL;
     toast_label = NULL;
@@ -5951,7 +5968,6 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     drawn_custom_eq_valid = false;
     audio_eq_curve_view = false;
     eq_curve_active_band = -1;
-    eq_curve_dirty = false;
     memset(drawn_eq_curve_bands, 0, sizeof drawn_eq_curve_bands);
     drawn_eq_curve_active_band = -2;
     drawn_eq_curve_valid = false;
