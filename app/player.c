@@ -84,6 +84,7 @@ static TrackMetadata track_metadata[2];
 static size_t input_used;
 static uint32_t stream_rate;
 static TrackStreamInfo probed_stream_info;
+static TrackStreamInfo active_stream_info;
 static TrackCodec active_codec;
 static WavStream wav_decoder;
 static SpectrumSnapshot spectrum_state;
@@ -1156,9 +1157,38 @@ static AudioFormat codec_to_decoder_format(TrackCodec codec)
         return AUDIO_FORMAT_AIFF;
     case TRACK_CODEC_FLAC:
         return AUDIO_FORMAT_FLAC;
+    case TRACK_CODEC_M4A:
+        return AUDIO_FORMAT_M4A;
+    case TRACK_CODEC_APE:
+        return AUDIO_FORMAT_APE;
     default:
         return AUDIO_FORMAT_UNKNOWN;
     }
+}
+
+static bool reset_decoder_for_seek(void)
+{
+    AudioFormat ext_format = codec_to_decoder_format(active_codec);
+    if (active_codec == TRACK_CODEC_WAV) {
+        wav_stream_reset(&wav_decoder);
+        return true;
+    }
+    if (ext_format != AUDIO_FORMAT_UNKNOWN) {
+        if (audio_decoder_prepare_seek(ext_format,
+                                       active_stream_info.source_sample_rate,
+                                       (uint8_t)active_stream_info.channels,
+                                       (uint8_t)active_stream_info.bits_per_sample) != AUDIO_DEC_OK) {
+            record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER,
+                         audio_decoder_last_error());
+            return false;
+        }
+        return true;
+    }
+    if (mp3_reset() != MP3_OK) {
+        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+        return false;
+    }
+    return true;
 }
 
 static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
@@ -1277,7 +1307,8 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
                 lock_shared();
                 diagnostics.codec = active_codec;
                 diagnostics.sample_rate = stream_rate;
-                diagnostics.source_sample_rate = stream_rate;
+                diagnostics.source_sample_rate = active_stream_info.source_sample_rate != 0U ?
+                                                 active_stream_info.source_sample_rate : stream_rate;
                 diagnostics.input_channels = info.input_channels;
                 if (info.bitrate != 0U) {
                     if (diagnostics.min_bitrate == 0U || info.bitrate < diagnostics.min_bitrate) {
@@ -1326,7 +1357,8 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
                     lock_shared();
                     diagnostics.codec = active_codec;
                     diagnostics.sample_rate = stream_rate;
-                    diagnostics.source_sample_rate = stream_rate;
+                    diagnostics.source_sample_rate = active_stream_info.source_sample_rate != 0U ?
+                                                     active_stream_info.source_sample_rate : stream_rate;
                     diagnostics.input_channels = info.input_channels;
                     if (info.bitrate != 0U) {
                         if (diagnostics.min_bitrate == 0U || info.bitrate < diagnostics.min_bitrate) {
@@ -1506,10 +1538,7 @@ static bool perform_seek(PlaybackRuntime *rt, uint32_t initial_target_ms,
         input_used = 0;
         synced_since_seek = false;
         seek_resync_bytes = 0;
-        if (active_codec == TRACK_CODEC_WAV) {
-            wav_stream_reset(&wav_decoder);
-        } else if (mp3_reset() != MP3_OK) {
-            record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+        if (!reset_decoder_for_seek()) {
             return false;
         }
 
@@ -1772,6 +1801,7 @@ static void play_track(void)
             return;
         }
     }
+    active_stream_info = stream_info;
     active_codec = stream_info.codec;
     if (active_codec == TRACK_CODEC_UNSUPPORTED) {
         record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10001);
@@ -1805,10 +1835,7 @@ static void play_track(void)
         input_used = 0;
         synced_since_seek = false;
         seek_resync_bytes = 0;
-        if (active_codec == TRACK_CODEC_WAV) {
-            wav_stream_reset(&wav_decoder);
-        } else if (mp3_reset() != MP3_OK) {
-            record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+        if (!reset_decoder_for_seek()) {
             finish_player();
             return;
         }

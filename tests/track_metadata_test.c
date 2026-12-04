@@ -697,6 +697,237 @@ static void test_wav_riff_list_info_and_id3_chunks(void)
     }
 }
 
+static void test_flac_vorbis_comment_and_picture(void)
+{
+    static const char vendor[] = "test-enc";
+    static const char c0[] = "TITLE=Flac Song";
+    static const char c1[] = "artist=Flac Artist";
+    static const char c2[] = "Album=Flac Album";
+    static const char mime[] = "image/png";
+    uint8_t *p = mp3;
+    uint32_t vc_len;
+    uint32_t pic_len;
+    TrackMetadata meta;
+
+    memset(mp3, 0, 4096U);
+    memcpy(p, "fLaC", 4U);
+    p += 4U;
+
+    /* Block 1: VORBIS_COMMENT (type 4, not last). */
+    vc_len = 4U + (uint32_t)(sizeof vendor - 1U) + 4U +
+             (4U + (uint32_t)(sizeof c0 - 1U)) +
+             (4U + (uint32_t)(sizeof c1 - 1U)) +
+             (4U + (uint32_t)(sizeof c2 - 1U));
+    p[0] = 4U;
+    p[1] = (uint8_t)(vc_len >> 16);
+    p[2] = (uint8_t)(vc_len >> 8);
+    p[3] = (uint8_t)vc_len;
+    p += 4U;
+    p[0] = (uint8_t)(sizeof vendor - 1U);
+    p += 4U;
+    memcpy(p, vendor, sizeof vendor - 1U);
+    p += sizeof vendor - 1U;
+    p[0] = 3U;
+    p += 4U;
+    p[0] = (uint8_t)(sizeof c0 - 1U);
+    p += 4U;
+    memcpy(p, c0, sizeof c0 - 1U);
+    p += sizeof c0 - 1U;
+    p[0] = (uint8_t)(sizeof c1 - 1U);
+    p += 4U;
+    memcpy(p, c1, sizeof c1 - 1U);
+    p += sizeof c1 - 1U;
+    p[0] = (uint8_t)(sizeof c2 - 1U);
+    p += 4U;
+    memcpy(p, c2, sizeof c2 - 1U);
+    p += sizeof c2 - 1U;
+
+    /* Block 2: PICTURE (type 6, last). */
+    pic_len = 4U + 4U + (uint32_t)(sizeof mime - 1U) + 4U + 16U + 4U + (uint32_t)sizeof test_cover_png;
+    p[0] = (uint8_t)(0x80U | 6U);
+    p[1] = (uint8_t)(pic_len >> 16);
+    p[2] = (uint8_t)(pic_len >> 8);
+    p[3] = (uint8_t)pic_len;
+    p += 4U;
+    p[3] = 3U; /* Front cover */
+    p += 4U;
+    p[3] = (uint8_t)(sizeof mime - 1U);
+    p += 4U;
+    memcpy(p, mime, sizeof mime - 1U);
+    p += sizeof mime - 1U;
+    p += 4U; /* desc_len = 0 */
+    p += 16U; /* width/height/depth/colors */
+    p[0] = (uint8_t)((uint32_t)sizeof test_cover_png >> 24);
+    p[1] = (uint8_t)((uint32_t)sizeof test_cover_png >> 16);
+    p[2] = (uint8_t)((uint32_t)sizeof test_cover_png >> 8);
+    p[3] = (uint8_t)(uint32_t)sizeof test_cover_png;
+    p += 4U;
+    memcpy(p, test_cover_png, sizeof test_cover_png);
+    p += sizeof test_cover_png;
+
+    mp3_data = mp3;
+    mp3_bytes = (size_t)(p - mp3);
+    lrc_missing = true;
+    read_error = false;
+    seek_error = false;
+    open_error = false;
+    metadata_load("0:/Music/demo.flac", &meta);
+    lrc_missing = false;
+    assert(strcmp(meta.title, "Flac Song") == 0);
+    assert(strcmp(meta.artist, "Flac Artist") == 0);
+    assert(strcmp(meta.album, "Flac Album") == 0);
+    assert(meta.picture_result == METADATA_READY && meta.picture_format == METADATA_PNG);
+    assert(meta.picture_width == 2U && meta.picture_height == 2U && handles == 0);
+}
+
+static void put_be32_meta(uint8_t *dst, uint32_t value)
+{
+    dst[0] = (uint8_t)(value >> 24);
+    dst[1] = (uint8_t)(value >> 16);
+    dst[2] = (uint8_t)(value >> 8);
+    dst[3] = (uint8_t)value;
+}
+
+static size_t append_mp4_ilst_data(uint8_t *dst, size_t pos, const uint8_t atom[4],
+                                   uint32_t data_type, const void *payload, size_t payload_len)
+{
+    uint32_t data_size = (uint32_t)(16U + payload_len);
+    uint32_t item_size = 8U + data_size;
+    put_be32_meta(dst + pos, item_size);
+    memcpy(dst + pos + 4U, atom, 4U);
+    pos += 8U;
+    put_be32_meta(dst + pos, data_size);
+    memcpy(dst + pos + 4U, "data", 4U);
+    put_be32_meta(dst + pos + 8U, data_type);
+    put_be32_meta(dst + pos + 12U, 0U);
+    memcpy(dst + pos + 16U, payload, payload_len);
+    return pos + data_size;
+}
+
+static void test_m4a_ilst_tags_cover_and_lyrics(void)
+{
+    static const uint8_t a_nam[4] = {0xA9U, 'n', 'a', 'm'};
+    static const uint8_t a_art[4] = {0xA9U, 'A', 'R', 'T'};
+    static const uint8_t a_alb[4] = {0xA9U, 'a', 'l', 'b'};
+    static const uint8_t a_lyr[4] = {0xA9U, 'l', 'y', 'r'};
+    static const uint8_t a_cov[4] = {'c', 'o', 'v', 'r'};
+    static const char lyr[] = "[00:05.00]M4A line\n";
+    size_t pos = 0U;
+    size_t p_moov, p_udta, p_meta, p_ilst;
+    TrackMetadata meta;
+
+    memset(mp3, 0, 4096U);
+    /* ftyp */
+    put_be32_meta(mp3 + pos, 20U);
+    memcpy(mp3 + pos + 4U, "ftypM4A \x00\x00\x00\x00isom", 16U);
+    pos += 20U;
+    /* mdat before moov */
+    put_be32_meta(mp3 + pos, 16U);
+    memcpy(mp3 + pos + 4U, "mdat\x01\x02\x03\x04\x05\x06\x07\x08", 12U);
+    pos += 16U;
+    /* moov -> udta -> meta (FullBox 4-byte ver/flags) -> ilst */
+    p_moov = pos; memcpy(mp3 + pos + 4U, "moov", 4U); pos += 8U;
+    p_udta = pos; memcpy(mp3 + pos + 4U, "udta", 4U); pos += 8U;
+    p_meta = pos; memcpy(mp3 + pos + 4U, "meta", 4U); pos += 8U;
+    put_be32_meta(mp3 + pos, 0U); pos += 4U; /* FullBox ver/flags */
+    p_ilst = pos; memcpy(mp3 + pos + 4U, "ilst", 4U); pos += 8U;
+
+    pos = append_mp4_ilst_data(mp3, pos, a_nam, 1U, "Apple Song", 10U);
+    pos = append_mp4_ilst_data(mp3, pos, a_art, 1U, "\xE5\xB0\x8F\xE6\x9E\x97", 6U);
+    pos = append_mp4_ilst_data(mp3, pos, a_alb, 1U, "ALAC Album", 10U);
+    pos = append_mp4_ilst_data(mp3, pos, a_lyr, 1U, lyr, sizeof lyr - 1U);
+    pos = append_mp4_ilst_data(mp3, pos, a_cov, 14U, test_cover_png, sizeof test_cover_png);
+
+    put_be32_meta(mp3 + p_ilst, (uint32_t)(pos - p_ilst));
+    put_be32_meta(mp3 + p_meta, (uint32_t)(pos - p_meta));
+    put_be32_meta(mp3 + p_udta, (uint32_t)(pos - p_udta));
+    put_be32_meta(mp3 + p_moov, (uint32_t)(pos - p_moov));
+
+    mp3_data = mp3;
+    mp3_bytes = pos;
+    lrc_missing = true;
+    read_error = false;
+    seek_error = false;
+    open_error = false;
+    metadata_load("0:/Music/track.m4a", &meta);
+    lrc_missing = false;
+    assert(strcmp(meta.title, "Apple Song") == 0);
+    assert(strcmp(meta.artist, "\xE5\xB0\x8F\xE6\x9E\x97") == 0);
+    assert(strcmp(meta.album, "ALAC Album") == 0);
+    assert(meta.picture_result == METADATA_READY && meta.picture_format == METADATA_PNG);
+    assert(meta.picture_width == 2U && meta.picture_height == 2U && meta.picture_type == 3U);
+    assert(meta.lyrics_result == LYRICS_OK && meta.lyrics.count == 1U);
+    assert(meta.lyrics.lines[0].milliseconds == 5000U);
+    assert(strcmp(meta.lyrics.text + meta.lyrics.lines[0].offset, "M4A line") == 0);
+    assert(handles == 0);
+}
+
+static size_t append_apev2_item(uint8_t *dst, size_t pos, const char *key,
+                                uint32_t flags, const void *val, size_t val_len)
+{
+    size_t klen = strlen(key);
+    put_le32_meta(dst + pos, (uint32_t)val_len);
+    put_le32_meta(dst + pos + 4U, flags);
+    memcpy(dst + pos + 8U, key, klen + 1U);
+    memcpy(dst + pos + 9U + klen, val, val_len);
+    return pos + 9U + klen + val_len;
+}
+
+static void test_apev2_tags_cover_and_lyrics(void)
+{
+    static const char lyr[] = "[00:12.00]APE line\n";
+    uint8_t cover_val[16 + sizeof test_cover_png];
+    size_t cover_len;
+    size_t pos = 0U;
+    size_t items_start;
+    size_t tag_size;
+    TrackMetadata meta;
+
+    memset(mp3, 0, 4096U);
+    memcpy(mp3, "MAC \x96\x0F", 6U); /* minimal MAC header stub */
+    pos = 64U;
+    items_start = pos;
+
+    pos = append_apev2_item(mp3, pos, "Title", 0U, "Monkey Song", 11U);
+    pos = append_apev2_item(mp3, pos, "ARTIST", 0U, "\xE9\x99\x88\xE5\xA5\x95\xE8\xBF\x85", 9U);
+    pos = append_apev2_item(mp3, pos, "album", 0U, "Lossless LP", 11U);
+    pos = append_apev2_item(mp3, pos, "Lyrics", 0U, lyr, sizeof lyr - 1U);
+
+    memcpy(cover_val, "front.png", 10U); /* includes NUL terminator */
+    memcpy(cover_val + 10U, test_cover_png, sizeof test_cover_png);
+    cover_len = 10U + sizeof test_cover_png;
+    pos = append_apev2_item(mp3, pos, "Cover Art (Front)", 0x02U, cover_val, cover_len);
+
+    tag_size = (pos - items_start) + 32U;
+    memcpy(mp3 + pos, "APETAGEX", 8U);
+    put_le32_meta(mp3 + pos + 8U, 2000U);
+    put_le32_meta(mp3 + pos + 12U, (uint32_t)tag_size);
+    put_le32_meta(mp3 + pos + 16U, 5U);
+    put_le32_meta(mp3 + pos + 20U, 0U);
+    pos += 32U;
+    /* Also append a 128-byte ID3v1 tag after APEv2 to test offset stripping. */
+    memcpy(mp3 + pos, "TAG", 3U);
+    pos += 128U;
+
+    mp3_data = mp3;
+    mp3_bytes = pos;
+    lrc_missing = true;
+    read_error = false;
+    seek_error = false;
+    open_error = false;
+    metadata_load("0:/Music/monkey.ape", &meta);
+    lrc_missing = false;
+    assert(strcmp(meta.title, "Monkey Song") == 0);
+    assert(strcmp(meta.artist, "\xE9\x99\x88\xE5\xA5\x95\xE8\xBF\x85") == 0);
+    assert(strcmp(meta.album, "Lossless LP") == 0);
+    assert(meta.picture_result == METADATA_READY && meta.picture_format == METADATA_PNG);
+    assert(meta.picture_width == 2U && meta.picture_height == 2U && meta.picture_type == 3U);
+    assert(meta.lyrics_result == LYRICS_OK && meta.lyrics.count == 1U);
+    assert(meta.lyrics.lines[0].milliseconds == 12000U);
+    assert(strcmp(meta.lyrics.text + meta.lyrics.lines[0].offset, "APE line") == 0);
+    assert(handles == 0);
+}
+
 int main(int argc, char **argv)
 {
     fixture(sizeof test_cover_png);
@@ -836,6 +1067,9 @@ int main(int argc, char **argv)
     open_error = false;
     test_id3_text_and_uslt();
     test_wav_riff_list_info_and_id3_chunks();
+    test_flac_vorbis_comment_and_picture();
+    test_m4a_ilst_tags_cover_and_lyrics();
+    test_apev2_tags_cover_and_lyrics();
     assert(argc >= 1 && argc <= 3);
     if (argc >= 2) {
         FILE *file = NULL;

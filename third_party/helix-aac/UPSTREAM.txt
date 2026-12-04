@@ -1,0 +1,19 @@
+Source: https://github.com/pschatzmann/codec-helix (src/libhelix-aac)
+Revision: 1c98fa0739f846d08918a292d959003196ff400e
+Original core: RealNetworks Helix fixed-point AAC-LC decoder.
+Terms: LICENSE.txt, RPSL.txt, and the alternative RCSL.txt notices.
+
+Imported: portable C AAC-LC core, public/private headers, lookup tables, and notices.
+Not imported: SBR/HE-AAC modules, platform assembly, Arduino wrappers, dynamic buffers.c.
+
+Integration changes dated 2026-12-03:
+- Renamed colliding private headers (assembly.h -> aac_assembly.h, bitstream.h ->
+  aac_bitstream.h, coder.h -> aac_coder.h, statname.h -> aac_statname.h) so Helix MP3
+  and Helix AAC share one flat include-directory list cleanly in IAR/MSVC/GCC.
+- aac_assembly.h: explicit IAR/scalar integer-only primitives (no FPU/float/asm).
+- aacdec.h: added __ICCARM__ and SY_HELIX_HOST_TEST platform checks.
+- aaccommon.h: replaced Arduino header dependencies with portable PROGMEM/pgm_read_* macros.
+- middleware/helix/helix_aac_memory.c (outside this directory): fixed single-instance
+  static SDRAM storage replacement backed by DecoderSdramScratch (zero C heap).
+
+DSP calculations and lookup tables are unchanged. Retain all original notices.

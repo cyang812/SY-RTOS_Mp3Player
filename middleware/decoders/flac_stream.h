@@ -6,6 +6,7 @@
 #include "audio_decoder.h"
 
 AudioDecoderResult flac_reset(void);
+AudioDecoderResult flac_prepare_seek(uint32_t sample_rate, uint8_t channels, uint8_t bps);
 AudioDecoderResult flac_decode(uint8_t **input, size_t *bytes_left,
                                int16_t *pcm, size_t pcm_capacity_samples,
                                AudioPcmInfo *info);

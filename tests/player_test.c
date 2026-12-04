@@ -226,13 +226,15 @@ static void build_flac_fixture(void)
     p += 16U; /* MD5 zeros */
     for (f = 0U; f < 12U; ++f) {
         size_t start = p;
+        uint8_t crc8;
         uint16_t crc16;
         file_data[p++] = 0xFFU;
         file_data[p++] = 0xF8U;
         file_data[p++] = 0x19U; /* bs=1 (192), sr=9 (44.1 kHz) */
         file_data[p++] = 0x08U; /* mono, 16-bit */
         file_data[p++] = (uint8_t)f;
-        file_data[p++] = test_flac_crc8(file_data + start, p - start);
+        crc8 = test_flac_crc8(file_data + start, p - start);
+        file_data[p++] = crc8;
         file_data[p++] = 0x00U; /* CONSTANT subframe */
         file_data[p++] = 0x12U;
         file_data[p++] = 0x34U;
@@ -248,7 +250,179 @@ static void build_flac_fixture(void)
     mock_stream_info.channels = 1U;
     mock_stream_info.bits_per_sample = 16U;
     mock_stream_info.duration_ms = 52U;
-    mock_stream_info.seekable = false;
+    mock_stream_info.seekable = true;
+}
+
+static void build_seekable_flac_fixture(void)
+{
+    /* 18 frames x 192 samples = 3456 samples (3 full 1152-frame DMA blocks) at 44.1 kHz mono 16-bit */
+    size_t p = 0U;
+    uint32_t f;
+    memset(file_data, 0, sizeof file_data);
+    memcpy(file_data + p, "fLaC", 4U); p += 4U;
+    file_data[p++] = 0x80U;
+    file_data[p++] = 0U; file_data[p++] = 0U; file_data[p++] = 34U;
+    file_data[p++] = 0U; file_data[p++] = 192U;
+    file_data[p++] = 0U; file_data[p++] = 192U;
+    p += 6U;
+    file_data[p++] = 0x0AU;
+    file_data[p++] = 0xC4U;
+    file_data[p++] = 0x40U;
+    file_data[p++] = 0xF0U;
+    file_data[p++] = 0U; file_data[p++] = 0U; file_data[p++] = 0x0DU; file_data[p++] = 0x80U;
+    p += 16U;
+    for (f = 0U; f < 18U; ++f) {
+        size_t start = p;
+        uint8_t crc8;
+        uint16_t crc16;
+        file_data[p++] = 0xFFU;
+        file_data[p++] = 0xF8U;
+        file_data[p++] = 0x19U;
+        file_data[p++] = 0x08U;
+        file_data[p++] = (uint8_t)f;
+        crc8 = test_flac_crc8(file_data + start, p - start);
+        file_data[p++] = crc8;
+        file_data[p++] = 0x00U;
+        file_data[p++] = 0x12U;
+        file_data[p++] = 0x34U;
+        crc16 = test_flac_crc16(file_data + start, p - start);
+        file_data[p++] = (uint8_t)(crc16 >> 8);
+        file_data[p++] = (uint8_t)(crc16 & 0xFFU);
+    }
+    file_length = p;
+    memset(&mock_stream_info, 0, sizeof mock_stream_info);
+    mock_stream_info.codec = TRACK_CODEC_FLAC;
+    mock_stream_info.sample_rate = 44100U;
+    mock_stream_info.source_sample_rate = 44100U;
+    mock_stream_info.channels = 1U;
+    mock_stream_info.bits_per_sample = 16U;
+    mock_stream_info.duration_ms = 78U;
+    mock_stream_info.seekable = true;
+}
+
+static void put_be32_pt(uint8_t *dst, uint32_t v)
+{
+    dst[0] = (uint8_t)(v >> 24);
+    dst[1] = (uint8_t)((v >> 16) & 0xFFU);
+    dst[2] = (uint8_t)((v >> 8) & 0xFFU);
+    dst[3] = (uint8_t)(v & 0xFFU);
+}
+
+static void put_le16_pt(uint8_t *dst, uint16_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)(v >> 8);
+}
+
+static void put_le32_pt(uint8_t *dst, uint32_t v)
+{
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFU);
+    dst[3] = (uint8_t)(v >> 24);
+}
+
+static void build_seekable_m4a_fixture(uint32_t start_pkt)
+{
+    /* 3 ALAC verbatim mono packets x 1152 samples = 3456 samples (78 ms) at 44.1 kHz */
+    uint32_t pkt_idx;
+    size_t p = 0U;
+    memset(file_data, 0, sizeof file_data);
+    memcpy(file_data + p, "SYMC", 4U);
+    file_data[p + 4U] = 2U;  /* M4A_CODEC_ALAC */
+    file_data[p + 5U] = 1U;  /* mono */
+    file_data[p + 6U] = 16U; /* 16-bit */
+    file_data[p + 7U] = 24U; /* alac cookie length */
+    put_be32_pt(file_data + p + 8U, 44100U);
+    put_be32_pt(file_data + p + 12U, 705600U);
+    put_be32_pt(file_data + p + 16U, 1152U); /* frame_length */
+    file_data[p + 20U] = 0U;
+    file_data[p + 21U] = 16U;
+    file_data[p + 22U] = 40U;
+    file_data[p + 23U] = 10U;
+    file_data[p + 24U] = 14U;
+    file_data[p + 25U] = 1U;
+    file_data[p + 27U] = 255U;
+    put_be32_pt(file_data + p + 28U, 16384U);
+    put_be32_pt(file_data + p + 32U, 705600U);
+    put_be32_pt(file_data + p + 36U, 44100U);
+    p += 40U;
+
+    for (pkt_idx = start_pkt; pkt_idx < 3U; ++pkt_idx) {
+        uint8_t *payload;
+        size_t bit_pos = 0U;
+        uint32_t s;
+        size_t payload_len;
+        /* Emit 23-bit SCE verbatim header + 1152x16-bit 0x1234 + 3-bit END (7). */
+        memcpy(file_data + p, "SYM4", 4U);
+        payload = file_data + p + 8U;
+        /* Bits 0..21 are 0, bit 22 = 1 (verbatim) => byte 2 bit 1 (0x02). */
+        payload[2] = 0x02U;
+        bit_pos = 23U;
+        for (s = 0U; s < 1152U; ++s) {
+            uint16_t val = 0x1234U;
+            unsigned int b;
+            for (b = 0U; b < 16U; ++b) {
+                if ((val & (uint16_t)(1U << (15U - b))) != 0U) {
+                    payload[bit_pos >> 3] |= (uint8_t)(1U << (7U - (bit_pos & 7U)));
+                }
+                bit_pos++;
+            }
+        }
+        /* 3-bit ID_END = 7 */
+        for (s = 0U; s < 3U; ++s) {
+            payload[bit_pos >> 3] |= (uint8_t)(1U << (7U - (bit_pos & 7U)));
+            bit_pos++;
+        }
+        payload_len = (bit_pos + 7U) >> 3;
+        put_be32_pt(file_data + p + 4U, (uint32_t)payload_len);
+        p += 8U + payload_len;
+    }
+    file_length = p;
+    memset(&mock_stream_info, 0, sizeof mock_stream_info);
+    mock_stream_info.codec = TRACK_CODEC_M4A;
+    mock_stream_info.sample_rate = 44100U;
+    mock_stream_info.source_sample_rate = 44100U;
+    mock_stream_info.channels = 1U;
+    mock_stream_info.bits_per_sample = 16U;
+    mock_stream_info.bitrate_bps = 705600U;
+    mock_stream_info.duration_ms = 78U;
+    mock_stream_info.seekable = true;
+}
+
+static void build_seekable_ape_fixture(uint32_t start_frame)
+{
+    /* 3 APE v3.99 c1000 stereo frames x 1152 blocks = 3456 samples (78 ms) at 44.1 kHz */
+    uint32_t f;
+    size_t p = 0U;
+    memset(file_data, 0, sizeof file_data);
+    memcpy(file_data + p, "SYAC", 4U);
+    put_le16_pt(file_data + p + 4U, 3990U);
+    put_le16_pt(file_data + p + 6U, 1000U);
+    put_le16_pt(file_data + p + 8U, 2U);
+    put_le16_pt(file_data + p + 10U, 16U);
+    put_le32_pt(file_data + p + 12U, 44100U);
+    put_le32_pt(file_data + p + 16U, 700000U);
+    p += 20U;
+    for (f = start_frame; f < 3U; ++f) {
+        memcpy(file_data + p, "SYAP", 4U);
+        put_le32_pt(file_data + p + 4U, 1152U);
+        put_le32_pt(file_data + p + 8U, 8U);
+        put_le32_pt(file_data + p + 12U, 0U);
+        put_le32_pt(file_data + p + 16U, 0x80000000U);
+        put_le32_pt(file_data + p + 20U, 3U); /* STEREO_SILENCE */
+        p += 24U;
+    }
+    file_length = p;
+    memset(&mock_stream_info, 0, sizeof mock_stream_info);
+    mock_stream_info.codec = TRACK_CODEC_APE;
+    mock_stream_info.sample_rate = 44100U;
+    mock_stream_info.source_sample_rate = 44100U;
+    mock_stream_info.channels = 2U;
+    mock_stream_info.bits_per_sample = 16U;
+    mock_stream_info.bitrate_bps = 700000U;
+    mock_stream_info.duration_ms = 78U;
+    mock_stream_info.seekable = true;
 }
 
 static void build_aiff_fixture(void)
@@ -647,6 +821,12 @@ TrackReadResult track_open(const char *path)
         build_wav_pcm(48000U, 2U, 3500U, 8000U);
     } else if (strcmp(path, "test.flac") == 0) {
         build_flac_fixture();
+    } else if (strcmp(path, "seek.flac") == 0) {
+        build_seekable_flac_fixture();
+    } else if (strcmp(path, "seek.m4a") == 0) {
+        build_seekable_m4a_fixture(0U);
+    } else if (strcmp(path, "seek.ape") == 0) {
+        build_seekable_ape_fixture(0U);
     } else if (strcmp(path, "test.aiff") == 0) {
         build_aiff_fixture();
     } else if (strcmp(path, "pcm24.wav") == 0) {
@@ -762,6 +942,34 @@ TrackReadResult track_seek_ms(uint32_t target_ms, uint32_t *landed_ms)
         file_position = (size_t)(target_frame * (uint64_t)mock_stream_info.block_align);
         *landed_ms = (uint32_t)((target_frame * 1000ULL) /
                                 (uint64_t)mock_stream_info.source_sample_rate);
+    } else if (strcmp(opened_path, "demo.mp3") != 0 &&
+               mock_stream_info.codec == TRACK_CODEC_FLAC) {
+        size_t first_frame = 42U;
+        size_t frame_bytes = file_length > first_frame ? (file_length - first_frame) : 0U;
+        size_t rel = (size_t)(((uint64_t)clamped * frame_bytes) / duration_ms);
+        if (clamped > 0U && clamped < duration_ms && rel + 3U < frame_bytes) {
+            rel += 3U; /* intentionally land mid-frame to exercise FLAC resync */
+        }
+        file_position = first_frame + rel;
+        *landed_ms = clamped;
+    } else if (strcmp(opened_path, "demo.mp3") != 0 &&
+               mock_stream_info.codec == TRACK_CODEC_M4A) {
+        uint32_t pkt_idx = clamped / 26U;
+        if (pkt_idx > 2U) {
+            pkt_idx = 2U;
+        }
+        build_seekable_m4a_fixture(pkt_idx);
+        file_position = 0U;
+        *landed_ms = pkt_idx * 26U;
+    } else if (strcmp(opened_path, "demo.mp3") != 0 &&
+               mock_stream_info.codec == TRACK_CODEC_APE) {
+        uint32_t frame_idx = clamped / 26U;
+        if (frame_idx > 2U) {
+            frame_idx = 2U;
+        }
+        build_seekable_ape_fixture(frame_idx);
+        file_position = 0U;
+        *landed_ms = frame_idx * 26U;
     } else {
         file_position = (size_t)(((uint64_t)clamped * file_length) / duration_ms);
         *landed_ms = clamped;
@@ -944,7 +1152,8 @@ int mp3_last_error(void)
 static int16_t block_label(const int16_t *pcm)
 {
     size_t index;
-    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25) {
+    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
+        control_scenario == 26 || control_scenario == 27) {
         for (index = 0; index < 2304; ++index) {
             if (pcm[index] != 0) {
                 return 1;
@@ -961,7 +1170,8 @@ static int16_t block_label(const int16_t *pcm)
 AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify callback, void *context)
 {
     assert(!mutex_locked && callback != NULL);
-    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25) {
+    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
+        control_scenario == 26 || control_scenario == 27) {
         assert(rate == 32000U || rate == 44100U || rate == 48000U);
     } else {
         assert(rate == 44100U);
@@ -983,7 +1193,8 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
 {
     assert(!mutex_locked && frames == 1152 && !audio_running);
 #ifdef PLAYER_USE_HELIX
-    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25) {
+    if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
+        control_scenario == 26 || control_scenario == 27) {
         halves[0] = block_label(first);
         halves[1] = block_label(second);
     } else {
@@ -1001,6 +1212,14 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
             assert(first[0] == 0x2000 && first[1] == 0x2000 && second[0] == 0);
         } else if (strcmp(opened_path, "pcm24.wav") == 0) {
             assert(first[0] == 0x1234 && first[1] == 0x1234 && second[0] == 0);
+        }
+    } else if (control_scenario == 26) {
+        assert(first[0] == 0x1234 && first[1] == 0x1234);
+    } else if (control_scenario == 27) {
+        if (strcmp(opened_path, "seek.m4a") == 0) {
+            assert(first[0] == 0x1234 && first[1] == 0x1234);
+        } else if (strcmp(opened_path, "seek.ape") == 0) {
+            assert(first[0] == 0 && first[1] == 0);
         }
     } else if (control_scenario != 22 && control_scenario != 23) {
         if (prestart_seek_this_play == 0U) {
@@ -1045,7 +1264,8 @@ AudioOutResult audio_out_start(void)
 {
     assert(!mutex_locked &&
            (halves[0] == 1 || prestart_seek_this_play > 0U ||
-            (control_scenario == 25 && halves[0] != 0)) &&
+            ((control_scenario == 25 || control_scenario == 26) && halves[0] != 0) ||
+            control_scenario == 27) &&
            !audio_running);
     if (fail_start) {
         return AUDIO_OUT_HW_ERROR;
@@ -1652,6 +1872,65 @@ static void execute(void)
                 assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
                 multi_stage = 3U;
             }
+        } else if (control_scenario == 26) {
+            if (multi_stage == 0U && snapshot.state == PLAYER_PLAYING &&
+                snapshot.played_frames >= 1152U && !seek_requested) {
+                assert(snapshot.codec == TRACK_CODEC_FLAC && snapshot.seekable);
+                assert(player_request(PLAYER_COMMAND_SEEK, NULL, 26U) == PLAYER_CONTROL_OK);
+                seek_requested = true;
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.generation == 1U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.codec == TRACK_CODEC_FLAC);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(seek_calls == 1U && reprimes == 1U);
+                /* Second generation: initial boot-resume seek before STREAMINFO is decoded */
+                assert(player_request(PLAYER_COMMAND_PLAY, "seek.flac", 26U) == PLAYER_CONTROL_OK);
+                multi_stage = 2U;
+            } else if (multi_stage == 2U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.codec == TRACK_CODEC_FLAC);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(seek_calls == 2U && prestart_seek_calls == 1U);
+                multi_stage = 3U;
+            }
+        } else if (control_scenario == 27) {
+            if (multi_stage == 0U && snapshot.state == PLAYER_PLAYING &&
+                snapshot.played_frames >= 1152U && !seek_requested) {
+                assert(snapshot.codec == TRACK_CODEC_M4A && snapshot.seekable);
+                assert(player_request(PLAYER_COMMAND_SEEK, NULL, 26U) == PLAYER_CONTROL_OK);
+                seek_requested = true;
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.generation == 1U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.codec == TRACK_CODEC_M4A);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(seek_calls == 1U && reprimes == 1U);
+                seek_requested = false;
+                assert(player_request(PLAYER_COMMAND_PLAY, "seek.ape", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 2U;
+            } else if (multi_stage == 2U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_PLAYING &&
+                       snapshot.played_frames >= 1152U && !seek_requested) {
+                assert(snapshot.codec == TRACK_CODEC_APE && snapshot.seekable);
+                assert(player_request(PLAYER_COMMAND_SEEK, NULL, 26U) == PLAYER_CONTROL_OK);
+                seek_requested = true;
+                multi_stage = 3U;
+            } else if (multi_stage == 3U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.codec == TRACK_CODEC_APE);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(seek_calls == 2U && reprimes == 2U);
+                /* Boot-resume initial seek on APE before playback starts */
+                assert(player_request(PLAYER_COMMAND_PLAY, "seek.ape", 26U) == PLAYER_CONTROL_OK);
+                multi_stage = 4U;
+            } else if (multi_stage == 4U && snapshot.generation == 3U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.completed && snapshot.codec == TRACK_CODEC_APE);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(seek_calls == 3U && prestart_seek_calls == 1U);
+                multi_stage = 5U;
+            }
         }
         if (ready(&tasks[0])) {
             current_task = 0;
@@ -1744,6 +2023,10 @@ static void scenario(const char *name)
         control_scenario = 24;
     } else if (strcmp(name, "multiformat-playback") == 0) {
         control_scenario = 25;
+    } else if (strcmp(name, "flac-seek") == 0) {
+        control_scenario = 26;
+    } else if (strcmp(name, "m4a-ape-playback-seek") == 0) {
+        control_scenario = 27;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -1842,6 +2125,10 @@ static void scenario(const char *name)
         assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_BUSY);
     } else if (control_scenario == 25) {
         assert(player_init("test.flac"));
+    } else if (control_scenario == 26) {
+        assert(player_init("seek.flac"));
+    } else if (control_scenario == 27) {
+        assert(player_init("seek.m4a"));
     } else if (strcmp(name, "unsupported-wav") == 0) {
         assert(player_init("unsupported.wav"));
     } else {
@@ -2030,6 +2317,16 @@ static void scenario(const char *name)
             assert(multi_stage == 3U && diagnostics.completed && diagnostics.generation == 3U);
             assert(diagnostics.codec == TRACK_CODEC_WAV_EXT && diagnostics.sample_rate == 44100U);
             assert(starts == 3U && stops == 3U);
+        } else if (control_scenario == 26) {
+            assert(multi_stage == 3U && diagnostics.completed && diagnostics.generation == 2U);
+            assert(diagnostics.codec == TRACK_CODEC_FLAC && diagnostics.sample_rate == 44100U);
+            assert(seek_calls == 2U && prestart_seek_calls == 1U && reprimes == 1U);
+            assert(starts == 2U && stops == 2U);
+        } else if (control_scenario == 27) {
+            assert(multi_stage == 5U && diagnostics.completed && diagnostics.generation == 3U);
+            assert(diagnostics.codec == TRACK_CODEC_APE && diagnostics.sample_rate == 44100U);
+            assert(seek_calls == 3U && prestart_seek_calls == 1U && reprimes == 2U);
+            assert(starts == 3U && stops == 3U);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -2148,7 +2445,7 @@ int main(int argc, char **argv)
         "seek-active", "seek-paused", "seek-paused-eof", "seek-paused-resume-mid-io",
         "play-start-offset", "play-start-eof", "play-start-supersede",
         "playlist-rescan-clear", "unsupported-wav", "wav-playback", "audio-controls",
-        "usb-card-reader", "multiformat-playback"
+        "usb-card-reader", "multiformat-playback", "flac-seek", "m4a-ape-playback-seek"
 #endif
     };
     size_t index;

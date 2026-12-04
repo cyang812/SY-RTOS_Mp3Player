@@ -4,6 +4,8 @@
 #include "wav_ext_stream.h"
 #include "aiff_stream.h"
 #include "flac_stream.h"
+#include "m4a_stream.h"
+#include "ape_stream.h"
 
 static AudioFormat active_format;
 static int last_error;
@@ -53,8 +55,45 @@ AudioDecoderResult audio_decoder_reset(AudioFormat format)
         result = flac_reset();
         last_error = flac_last_error();
         return result;
+    case AUDIO_FORMAT_M4A:
+        result = m4a_reset();
+        last_error = m4a_last_error();
+        return result;
+    case AUDIO_FORMAT_APE:
+        result = ape_reset();
+        last_error = ape_last_error();
+        return result;
     default:
         active_format = AUDIO_FORMAT_UNKNOWN;
+        last_error = -10001;
+        return AUDIO_DEC_UNSUPPORTED;
+    }
+}
+
+AudioDecoderResult audio_decoder_prepare_seek(AudioFormat format, uint32_t sample_rate,
+                                              uint8_t channels, uint8_t bps)
+{
+    AudioDecoderResult result;
+    active_format = format;
+    last_error = 0;
+    switch (format) {
+    case AUDIO_FORMAT_MP3:
+        result = map_mp3_result(mp3_reset());
+        last_error = mp3_last_error();
+        return result;
+    case AUDIO_FORMAT_FLAC:
+        result = flac_prepare_seek(sample_rate, channels, bps);
+        last_error = flac_last_error();
+        return result;
+    case AUDIO_FORMAT_M4A:
+        result = m4a_reset();
+        last_error = m4a_last_error();
+        return result;
+    case AUDIO_FORMAT_APE:
+        result = ape_reset();
+        last_error = ape_last_error();
+        return result;
+    default:
         last_error = -10001;
         return AUDIO_DEC_UNSUPPORTED;
     }
@@ -94,6 +133,14 @@ AudioDecoderResult audio_decoder_decode(uint8_t **input, size_t *bytes_left,
         result = flac_decode(input, bytes_left, pcm, pcm_capacity_samples, info);
         last_error = flac_last_error();
         return result;
+    case AUDIO_FORMAT_M4A:
+        result = m4a_decode(input, bytes_left, pcm, pcm_capacity_samples, info);
+        last_error = m4a_last_error();
+        return result;
+    case AUDIO_FORMAT_APE:
+        result = ape_decode(input, bytes_left, pcm, pcm_capacity_samples, info);
+        last_error = ape_last_error();
+        return result;
     default:
         last_error = -10001;
         return AUDIO_DEC_UNSUPPORTED;
@@ -122,6 +169,14 @@ AudioDecoderResult audio_decoder_finish(int16_t *pcm, size_t pcm_capacity_sample
     case AUDIO_FORMAT_FLAC:
         result = flac_finish(pcm, pcm_capacity_samples, info);
         last_error = flac_last_error();
+        return result;
+    case AUDIO_FORMAT_M4A:
+        result = m4a_finish(pcm, pcm_capacity_samples, info);
+        last_error = m4a_last_error();
+        return result;
+    case AUDIO_FORMAT_APE:
+        result = ape_finish(pcm, pcm_capacity_samples, info);
+        last_error = ape_last_error();
         return result;
     default:
         last_error = -10001;

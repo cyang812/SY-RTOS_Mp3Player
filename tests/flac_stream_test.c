@@ -366,11 +366,154 @@ static void test_errors(void)
     assert(flac_decode(NULL, NULL, out, PLAYER_PCM_FRAMES * 2U, &info) == AUDIO_DEC_BAD_ARGUMENT);
 }
 
+static size_t write_const_frame(BitWriter *bw, uint8_t *stream, uint32_t frame_num, int16_t value)
+{
+    size_t frame_start = bw->byte_pos;
+    bw_write_bits(bw, 0xFFF8U, 16);
+    bw_write_bits(bw, 0x19U, 8); /* bs=1 (192), sr=9 (44.1k) */
+    bw_write_bits(bw, 0x08U, 8); /* ch=0 (mono), ss=4 (16-bit), res=0 */
+    bw_write_bits(bw, frame_num, 8);
+    bw_write_bits(bw, calc_crc8(stream + frame_start, bw->byte_pos - frame_start), 8);
+    bw_write_bits(bw, 0x00U, 8); /* CONSTANT, no wasted */
+    bw_write_signed(bw, value, 16);
+    bw_align_zero(bw);
+    bw_write_bits(bw, calc_crc16(stream + frame_start, bw->byte_pos - frame_start), 16);
+    return frame_start;
+}
+
+static size_t decode_after_seek(const uint8_t *data, size_t size, size_t step,
+                                uint32_t rate, uint8_t ch, uint8_t bps, bool reset_first,
+                                int16_t *out_pcm, size_t max_frames,
+                                AudioPcmInfo *last_info, AudioDecoderResult *final_res)
+{
+    uint8_t window[256];
+    size_t pos = 0;
+    size_t used = 0;
+    size_t frames_out = 0;
+    int16_t block[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+    AudioPcmInfo info;
+    if (reset_first) {
+        assert(flac_reset() == AUDIO_DEC_OK);
+    }
+    assert(flac_prepare_seek(rate, ch, bps) == AUDIO_DEC_OK);
+    for (;;) {
+        uint8_t *cursor;
+        size_t rem;
+        AudioDecoderResult r;
+        if (used < sizeof window && pos < size) {
+            size_t want = step < (sizeof window - used) ? step : (sizeof window - used);
+            if (want > size - pos) {
+                want = size - pos;
+            }
+            memcpy(window + used, data + pos, want);
+            pos += want;
+            used += want;
+        }
+        cursor = window;
+        rem = used;
+        r = flac_decode(&cursor, &rem, block, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+        if (rem != used) {
+            memmove(window, cursor, rem);
+            used = rem;
+        }
+        if (r == AUDIO_DEC_FRAME_READY) {
+            assert(info.frames == PLAYER_PCM_FRAMES);
+            assert(frames_out + PLAYER_PCM_FRAMES <= max_frames);
+            memcpy(out_pcm + frames_out * 2U, block, sizeof block);
+            frames_out += PLAYER_PCM_FRAMES;
+            *last_info = info;
+            continue;
+        }
+        if (r == AUDIO_DEC_END) {
+            *final_res = AUDIO_DEC_END;
+            return frames_out;
+        }
+        if (r == AUDIO_DEC_NEED_INPUT) {
+            if (pos < size) {
+                continue;
+            }
+            for (;;) {
+                r = flac_finish(block, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+                if (r == AUDIO_DEC_FRAME_READY) {
+                    assert(frames_out + PLAYER_PCM_FRAMES <= max_frames);
+                    memcpy(out_pcm + frames_out * 2U, block, sizeof block);
+                    frames_out += PLAYER_PCM_FRAMES;
+                    *last_info = info;
+                    continue;
+                }
+                *final_res = r;
+                return frames_out;
+            }
+        }
+        *final_res = r;
+        return frames_out;
+    }
+}
+
+static void test_seek_resync_and_boot_resume(void)
+{
+    static uint8_t stream[4096];
+    static uint8_t seek_buf[4096];
+    static int16_t out[PLAYER_PCM_FRAMES * 2U];
+    BitWriter bw;
+    size_t f0, f1, f2, end_pos;
+    size_t i;
+    AudioPcmInfo info;
+    AudioDecoderResult res;
+    size_t total;
+
+    bw_init(&bw, stream, sizeof stream);
+    write_streaminfo(&bw, true, 192U, 44100U, 1U, 16U, 576U);
+    f0 = write_const_frame(&bw, stream, 0U, 1111);
+    f1 = write_const_frame(&bw, stream, 1U, 2222);
+    f2 = write_const_frame(&bw, stream, 2U, 3333);
+    end_pos = bw.byte_pos;
+    assert(f1 > f0 && f2 > f1);
+
+    /* 1. Live seek after initial decode: feed false 0xFF 0xF8 sync bytes + mid-frame tail + frame 2 */
+    total = decode_all(stream, end_pos, 32U, out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_END && total == PLAYER_PCM_FRAMES);
+    {
+        const uint8_t noise[] = {0x12U, 0xFFU, 0xF8U, 0x19U, 0x08U, 0x00U, 0x00U, 0xFFU, 0xF9U, 0xAAU};
+        size_t tail_len = end_pos - f2;
+        memcpy(seek_buf, noise, sizeof noise);
+        memcpy(seek_buf + sizeof noise, stream + f2, tail_len);
+        total = decode_after_seek(seek_buf, sizeof noise + tail_len, 7U,
+                                  44100U, 1U, 16U, false,
+                                  out, PLAYER_PCM_FRAMES, &info, &res);
+        assert(res == AUDIO_DEC_END && total == PLAYER_PCM_FRAMES);
+        assert(info.sample_rate == 44100U && info.input_channels == 1U);
+        for (i = 0; i < 192U; ++i) {
+            assert(out[i * 2U] == 3333 && out[i * 2U + 1U] == 3333);
+        }
+    }
+
+    /* 2. Boot-resume seek before STREAMINFO is ever seen: start mid-frame inside frame 0 -> resync to frame 1 & 2 */
+    total = decode_after_seek(stream + f0 + 3U, end_pos - (f0 + 3U), 11U,
+                              44100U, 1U, 16U, true,
+                              out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_END && total == PLAYER_PCM_FRAMES);
+    assert(info.sample_rate == 44100U && info.input_channels == 1U);
+    for (i = 0; i < 192U; ++i) {
+        assert(out[i * 2U] == 2222 && out[i * 2U + 1U] == 2222);
+    }
+    for (i = 192U; i < 384U; ++i) {
+        assert(out[i * 2U] == 3333 && out[i * 2U + 1U] == 3333);
+    }
+
+    /* 3. Seek into tail of final frame / EOF finishes cleanly with AUDIO_DEC_END */
+    total = decode_after_seek(stream + f2 + 3U, end_pos - (f2 + 3U), 16U,
+                              44100U, 1U, 16U, true,
+                              out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_END && total == 0U);
+}
+
 int main(void)
 {
     test_constant_and_fixed_mono();
     test_lpc_and_midside_stereo();
     test_errors();
-    puts("PASS: FLAC STREAMINFO, CONSTANT, FIXED, LPC, VERBATIM, mid-side, CRC-8/16, and errors");
+    test_seek_resync_and_boot_resume();
+    puts("PASS: FLAC STREAMINFO, CONSTANT, FIXED, LPC, VERBATIM, mid-side, CRC-8/16, seek/resync, and errors");
     return 0;
 }

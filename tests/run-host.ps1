@@ -41,6 +41,15 @@ $core = @('mp3dec.c','mp3tabs.c','real\bitstream.c','real\dct32.c',
           'real\dequant.c','real\dqchan.c','real\huffman.c','real\hufftabs.c',
           'real\imdct.c','real\polyphase.c','real\scalfact.c','real\stproc.c',
           'real\subband.c','real\trigtabs.c') | ForEach-Object { 'third_party\helix\' + $_ }
+$aacCore = @('aacdec.c','aactabs.c','bitstream.c','dct4.c','decelmnt.c',
+             'dequant.c','fft.c','filefmt.c','huffman.c','hufftabs.c',
+             'imdct.c','noiseless.c','pns.c','stproc.c','tns.c',
+             'trigtabs.c') | ForEach-Object { 'third_party\helix-aac\' + $_ }
+$decoderCommon = @('middleware\decoders\audio_decoder.c','middleware\decoders\decoder_sdram.c',
+                   'middleware\decoders\wav_ext_stream.c','middleware\decoders\aiff_stream.c',
+                   'middleware\decoders\flac_stream.c','middleware\decoders\alac_decode.c',
+                   'middleware\decoders\m4a_stream.c','middleware\decoders\ape_stream.c',
+                   'middleware\helix\helix_aac_memory.c') + $aacCore
 if ($Suite -eq 'Decoder') {
     $tests = @(
         @{ Name = 'helix-port'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\helix_port_test.c') },
@@ -50,8 +59,10 @@ if ($Suite -eq 'Decoder') {
         @{ Name = 'audio-format'; Sources = @('tests\audio_format_test.c','middleware\decoders\audio_format.c') },
         @{ Name = 'wav-ext-stream'; Sources = @('tests\wav_ext_stream_test.c','middleware\decoders\wav_ext_stream.c') },
         @{ Name = 'aiff-stream'; Sources = @('tests\aiff_stream_test.c','middleware\decoders\aiff_stream.c') },
-        @{ Name = 'flac-stream'; Sources = @('tests\flac_stream_test.c','middleware\decoders\flac_stream.c') },
-        @{ Name = 'audio-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\audio_decoder_test.c','tests\mp3_fixture.c','middleware\decoders\audio_decoder.c','middleware\decoders\audio_format.c','middleware\mp3_stream.c','middleware\decoders\wav_ext_stream.c','middleware\decoders\aiff_stream.c','middleware\decoders\flac_stream.c','middleware\helix\helix_memory.c') + $core },
+        @{ Name = 'flac-stream'; Sources = @('tests\flac_stream_test.c','middleware\decoders\flac_stream.c','middleware\decoders\decoder_sdram.c') },
+        @{ Name = 'm4a-stream'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\m4a_stream_test.c','middleware\decoders\m4a_stream.c','middleware\decoders\alac_decode.c','middleware\decoders\decoder_sdram.c','middleware\helix\helix_aac_memory.c') + $aacCore },
+        @{ Name = 'ape-stream'; Sources = @('tests\ape_stream_test.c','middleware\decoders\ape_stream.c','middleware\decoders\decoder_sdram.c') },
+        @{ Name = 'audio-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\audio_decoder_test.c','tests\mp3_fixture.c','middleware\decoders\audio_format.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $decoderCommon + $core },
         @{ Name = 'spectrum'; Sources = @('tests\spectrum_test.c','middleware\spectrum.c') }
     )
 } elseif ($Suite -eq 'Dma') {
@@ -64,8 +75,8 @@ if ($Suite -eq 'Decoder') {
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\decoders\audio_decoder.c','middleware\decoders\wav_ext_stream.c','middleware\decoders\aiff_stream.c','middleware\decoders\flac_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c') },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\decoders\audio_decoder.c','middleware\decoders\wav_ext_stream.c','middleware\decoders\aiff_stream.c','middleware\decoders\flac_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
+        @{ Name = 'player'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c') + $decoderCommon },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $decoderCommon + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
@@ -119,7 +130,7 @@ foreach ($test in $tests) {
         $sources = '@"' + $response + '"'
     }
     $exe = Join-Path $build ($test.Name + '.exe')
-    $command = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /std:c11 /utf-8 /W4 /WX /DUNICODE /D_UNICODE {2} /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\middleware\decoders" /I"{3}\middleware\fatfs" /I"{3}\third_party\sy-rtos\kernel" /I"{3}\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src" /I"{3}\third_party\helix\real" /I"{3}\third_party\helix\pub" /I"{3}\third_party\wm8994-port" /I"{3}\third_party\stm32cubef7\Drivers\BSP\Components\Common" {6} {4} /Fe"{5}" && "{5}"' -f $vcvars, $build, $optimization, $root, $sources, $exe, $defines
+    $command = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /std:c11 /utf-8 /W4 /WX /DUNICODE /D_UNICODE {2} /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\middleware\decoders" /I"{3}\middleware\fatfs" /I"{3}\third_party\sy-rtos\kernel" /I"{3}\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src" /I"{3}\third_party\helix\real" /I"{3}\third_party\helix\pub" /I"{3}\third_party\helix-aac" /I"{3}\third_party\wm8994-port" /I"{3}\third_party\stm32cubef7\Drivers\BSP\Components\Common" {6} {4} /Fe"{5}" && "{5}"' -f $vcvars, $build, $optimization, $root, $sources, $exe, $defines
     $log = Join-Path $build ($test.Name + '.log')
     & $env:ComSpec /c $command 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE -ne 0) { throw "$Suite/$($test.Name) failed (exit $LASTEXITCODE)." }

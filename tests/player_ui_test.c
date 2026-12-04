@@ -847,7 +847,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     assert(label(lv_screen_active(), "Now playing") != NULL);
     assert(find_header_button("Library") != NULL);
     assert(label(lv_screen_active(), "Stopped") != NULL);
-    assert(label(lv_screen_active(), "Saved Song") != NULL);
+    assert(label(lv_screen_active(), "another.mp3") != NULL);
     assert(label(lv_screen_active(), "Saved Artist") != NULL);
     assert(label(lv_screen_active(), "01:30") != NULL);
     assert(label(lv_screen_active(), "03:00") != NULL);
@@ -878,17 +878,16 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     assert(label(lv_screen_active(), "01:30") == NULL);
     assert(label(lv_screen_active(), "00:4") != NULL);
 
-    /* Click Play under async MCU Opening window -> preserves "Saved Song"/"Saved Artist" without raw filename flash,
-     * then commits real ID3 title/artist/duration_ms to QSPI as soon as metadata arrives (before Pause/Stop). */
+    /* Click Play under async MCU Opening window -> keeps unified filename with postfix and preserves
+     * "Saved Artist", then commits filename + ID3 artist/duration_ms to QSPI once metadata arrives. */
     simulate_pending_switch = true;
     metadata_available = false;
     click(LV_SYMBOL_PLAY);
     assert(strcmp(selected_path, paths[1]) == 0);
     assert(last_play_start_ms >= 40000U && last_play_start_ms <= 50000U);
     assert(label(lv_screen_active(), "Opening") != NULL);
-    assert(label(lv_screen_active(), "Saved Song") != NULL);
+    assert(label(lv_screen_active(), "another.mp3") != NULL);
     assert(label(lv_screen_active(), "Saved Artist") != NULL);
-    assert(label(lv_screen_active(), "another.mp3") == NULL);
     assert(label(lv_screen_active(), "0:/Album") == NULL);
 
     player.command_pending = false;
@@ -896,9 +895,8 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     player.state = PLAYER_STARTING;
     player_ui_step(16);
     assert(label(lv_screen_active(), "Opening") != NULL);
-    assert(label(lv_screen_active(), "Saved Song") != NULL);
+    assert(label(lv_screen_active(), "another.mp3") != NULL);
     assert(label(lv_screen_active(), "Saved Artist") != NULL);
-    assert(label(lv_screen_active(), "another.mp3") == NULL);
 
     simulate_pending_switch = false;
     player.state = PLAYER_PLAYING;
@@ -915,11 +913,12 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     advance(2);
     assert(qspi_write_calls > qspi_before);
     assert(label(lv_screen_active(), "Playing") != NULL);
-    assert(label(lv_screen_active(), "Resumed ID3 Title") != NULL);
+    assert(label(lv_screen_active(), "another.mp3") != NULL);
+    assert(label(lv_screen_active(), "Resumed ID3 Title") == NULL);
     assert(label(lv_screen_active(), "Resumed ID3 Artist \xC2\xB7 Resumed Album") != NULL);
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     assert(persist_load(&loaded));
-    assert(strcmp(loaded.last_title, "Resumed ID3 Title") == 0);
+    assert(strcmp(loaded.last_title, "another.mp3") == 0);
     assert(strcmp(loaded.last_artist, "Resumed ID3 Artist \xC2\xB7 Resumed Album") == 0);
     assert(loaded.last_duration_ms == 210000U);
 
@@ -1011,7 +1010,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     assert(qspi_write_calls == qspi_before + 1U);
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     assert(persist_load(&loaded));
-    assert(strcmp(loaded.last_title, "Async Next Song") == 0);
+    assert(strcmp(loaded.last_title, "\xE4\xB8\xAD\xE6\x96\x87.mp3") == 0);
     assert(strcmp(loaded.last_artist, "Async Next Artist") == 0);
     assert(loaded.last_duration_ms == 245000U);
 
@@ -1036,7 +1035,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
     assert(qspi_write_calls == qspi_before + 2U);
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     assert(persist_load(&loaded));
-    assert(strcmp(loaded.last_title, "Late ID3 Song") == 0);
+    assert(strcmp(loaded.last_title, "z.mp3") == 0);
     assert(strcmp(loaded.last_artist, "Late ID3 Artist") == 0);
     assert(loaded.last_duration_ms == 195000U);
 
@@ -1074,7 +1073,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
         memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
         assert(persist_load(&loaded));
         assert(loaded.last_track_hash == playlist_path_hash(paths[0]));
-        assert(strcmp(loaded.last_title, "Prio0 Preempt Song") == 0);
+        assert(strcmp(loaded.last_title, "\xE4\xB8\xAD\xE6\x96\x87.mp3") == 0);
         assert(strcmp(loaded.last_artist, "Prio0 Preempt Artist") == 0);
         assert(loaded.last_duration_ms == 205000U);
 
@@ -1111,7 +1110,7 @@ static void boot_resume_and_persistence_check(const uint8_t *font, size_t font_b
         memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
         assert(persist_load(&loaded));
         assert(loaded.last_track_hash == playlist_path_hash(paths[2]));
-        assert(strcmp(loaded.last_title, "Prio0 EOF Song") == 0);
+        assert(strcmp(loaded.last_title, "z.mp3") == 0);
         assert(strcmp(loaded.last_artist, "Prio0 EOF Artist") == 0);
         assert(loaded.last_duration_ms == 172000U);
     }
@@ -1358,15 +1357,30 @@ static void artwork_palette_and_mask_check(void)
     ui_artwork_extract_palette(&buf, &gray);
     assert(gray.accent == def.accent && gray.surface_tint == def.surface_tint);
 
-    /* Smooth ease-out palette interpolation covers endpoints and blended midpoints. */
+    /* Smoothstep S-curve palette interpolation covers endpoints, gentle ramp-in, midpoint, and on_accent blend. */
     {
         UiArtworkPalette blended;
-        ui_artwork_lerp_palette(&crimson, &ocean, 0U, &blended);
-        assert(blended.accent == crimson.accent && blended.surface_tint == crimson.surface_tint);
-        ui_artwork_lerp_palette(&crimson, &ocean, 256U, &blended);
-        assert(blended.accent == ocean.accent && blended.surface_tint == ocean.surface_tint);
-        ui_artwork_lerp_palette(&crimson, &ocean, 128U, &blended);
-        assert(blended.accent != crimson.accent && blended.accent != ocean.accent);
+        UiArtworkPalette early;
+        UiArtworkPalette dark_from = crimson;
+        UiArtworkPalette light_to = ocean;
+        uint32_t dr_full;
+        uint32_t dr_early;
+        dark_from.on_accent = 0xF5F8FCU;
+        light_to.on_accent = 0x071119U;
+        ui_artwork_lerp_palette(&dark_from, &light_to, 0U, &blended);
+        assert(blended.accent == dark_from.accent && blended.surface_tint == dark_from.surface_tint);
+        assert(blended.on_accent == dark_from.on_accent);
+        ui_artwork_lerp_palette(&dark_from, &light_to, 256U, &blended);
+        assert(blended.accent == light_to.accent && blended.surface_tint == light_to.surface_tint);
+        assert(blended.on_accent == light_to.on_accent);
+        ui_artwork_lerp_palette(&dark_from, &light_to, 64U, &early);
+        ui_artwork_lerp_palette(&dark_from, &light_to, 128U, &blended);
+        assert(blended.accent != dark_from.accent && blended.accent != light_to.accent);
+        assert(blended.on_accent != dark_from.on_accent && blended.on_accent != light_to.on_accent);
+        /* Smoothstep at t=25% eases gently (~15.6%), strictly less than linear 25%. */
+        dr_full = ((dark_from.accent >> 16) & 0xFFU) - ((light_to.accent >> 16) & 0xFFU);
+        dr_early = ((dark_from.accent >> 16) & 0xFFU) - ((early.accent >> 16) & 0xFFU);
+        assert(dr_early * 4U < dr_full);
     }
 
     /* Anti-aliased rounded mask zeroes outer corners, preserves center alpha, and blends edges. */
@@ -1664,6 +1678,16 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
     assert(player.codec == TRACK_CODEC_WAV && player.sample_rate == 48000U);
     click_button_obj(find_header_button("Audio"));
     assert(label(lv_screen_active(), "WAV 48.0 kHz") != NULL);
+    player.codec = TRACK_CODEC_M4A;
+    player.sample_rate = 44100U;
+    advance(2);
+    assert(label(lv_screen_active(), "M4A 44.1 kHz") != NULL);
+    player.codec = TRACK_CODEC_APE;
+    advance(2);
+    assert(label(lv_screen_active(), "APE 44.1 kHz") != NULL);
+    player.codec = TRACK_CODEC_WAV;
+    player.sample_rate = 48000U;
+    advance(1);
 
     /* Cold boot (BKPSRAM wiped, QSPI retained) restores Bass EQ & Spk route; Mute starts false. */
     lv_deinit();
@@ -2262,8 +2286,9 @@ int main(int argc, char **argv)
         strcpy_s(metadata.album, sizeof metadata.album, "Golden Best");
         advance(1);
     }
-    /* 1. ID3 Title / Artist · Album rendering & empty-tag filename/folder fallback. */
-    assert(label(lv_screen_active(), "Missing") != NULL);
+    /* 1. Unified filename-with-extension Title + Artist · Album rendering & empty-tag folder fallback. */
+    assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
+    assert(label(lv_screen_active(), "Missing") == NULL);
     assert(label(lv_screen_active(), "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94 \xC2\xB7 Golden Best") != NULL);
     metadata.album[0] = '\0';
     advance(1);
@@ -2276,12 +2301,70 @@ int main(int argc, char **argv)
     metadata.title[0] = '\0';
     metadata.album[0] = '\0';
     {
-        /* Switching from scaled real cover to a no-artwork track restores 1:1 96x96 vinyl placeholder & path fallback. */
+        /* Switching from scaled real cover to a no-artwork track preserves the prior palette during
+         * Opening (no intermediate default-teal flash), then smoothly morphs back to default cyan
+         * monotonically over 600 ms without jumping backwards, and restores the 1:1 96x96 vinyl. */
         MetadataResult saved_result = metadata.picture_result;
         lv_obj_t *image;
         const lv_image_dsc_t *src;
+        lv_obj_t *now_card;
+        lv_color_t surf_settled;
+        lv_color_t surf_opening;
+        lv_color_t surf_step1;
+        lv_color_t surf_mid;
+        lv_color_t surf_end;
+        UiArtworkPalette def_pal;
+        uint32_t settled_hex;
+        uint32_t opening_hex;
+        uint32_t step1_hex;
+        uint32_t mid_hex;
+        uint32_t end_hex;
+
+        ui_artwork_default_palette(&def_pal);
+        advance(20); /* Let current cover palette finish 600 ms morph. */
+        now_card = lv_obj_get_parent(now_cover_image());
+        assert(now_card != NULL);
+        surf_settled = lv_obj_get_style_bg_color(now_card, 0);
+        settled_hex = ((uint32_t)surf_settled.red << 16) |
+                      ((uint32_t)surf_settled.green << 8) |
+                      (uint32_t)surf_settled.blue;
+        assert(settled_hex != def_pal.surface_deep);
+
         metadata.picture_result = METADATA_NONE;
+        simulate_pending_switch = true;
         click(LV_SYMBOL_NEXT);
+        /* While Opening, palette stays on prior track's surface tint instead of snapping to default teal. */
+        surf_opening = lv_obj_get_style_bg_color(now_card, 0);
+        opening_hex = ((uint32_t)surf_opening.red << 16) |
+                      ((uint32_t)surf_opening.green << 8) |
+                      (uint32_t)surf_opening.blue;
+        assert(opening_hex == settled_hex);
+
+        /* Once track opens with no cover, morph starts from settled_hex and advances smoothly. */
+        simulate_pending_switch = false;
+        player.command_pending = false;
+        player.generation++;
+        player.state = PLAYER_PLAYING;
+        player_ui_step(16);
+        surf_step1 = lv_obj_get_style_bg_color(now_card, 0);
+        step1_hex = ((uint32_t)surf_step1.red << 16) |
+                    ((uint32_t)surf_step1.green << 8) |
+                    (uint32_t)surf_step1.blue;
+        /* Frame 0 starts gently at settled_hex (no instant 44% kick jump!). */
+        assert(step1_hex == settled_hex);
+        advance(6); /* ~300 ms midpoint */
+        surf_mid = lv_obj_get_style_bg_color(now_card, 0);
+        mid_hex = ((uint32_t)surf_mid.red << 16) |
+                  ((uint32_t)surf_mid.green << 8) |
+                  (uint32_t)surf_mid.blue;
+        assert(mid_hex != settled_hex && mid_hex != def_pal.surface_deep);
+        advance(12); /* >600 ms settled */
+        surf_end = lv_obj_get_style_bg_color(now_card, 0);
+        end_hex = ((uint32_t)surf_end.red << 16) |
+                  ((uint32_t)surf_end.green << 8) |
+                  (uint32_t)surf_end.blue;
+        assert(end_hex == def_pal.surface_deep);
+
         assert(label(lv_screen_active(), "another.mp3") != NULL);
         assert(label(lv_screen_active(), "0:/Album") != NULL);
         image = now_cover_image();
@@ -2382,14 +2465,15 @@ int main(int argc, char **argv)
         assert(player.state == PLAYER_PAUSED && seek_calls == 1U && last_seek_ms < 2000U);
 
         /* Async hardware seek (command_pending == false && seeking == true) must not snap slider/MM:SS back,
-         * and transient command_pending on same generation must not revert ID3 Title/Artist to path fallback. */
+         * and transient command_pending on same generation must keep unified filename title and ID3 Artist. */
         strcpy_s(metadata.title, sizeof metadata.title, "Missing");
         strcpy_s(metadata.artist, sizeof metadata.artist, "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94");
         strcpy_s(metadata.album, sizeof metadata.album, "Golden Best");
         player_ui_step(16);
         player.command_pending = true;
         player_ui_step(16);
-        assert(label(lv_screen_active(), "Missing") != NULL &&
+        assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL &&
+               label(lv_screen_active(), "Missing") == NULL &&
                label(lv_screen_active(), "\xE5\xB0\x8F\xE6\x9E\x97\xE9\xA6\x99\xE7\xB9\x94") != NULL);
         player.command_pending = false;
         metadata.title[0] = '\0';

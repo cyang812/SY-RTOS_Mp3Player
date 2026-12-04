@@ -26,6 +26,8 @@ typedef struct {
 } AudioPcmInfo;
 
 AudioDecoderResult audio_decoder_reset(AudioFormat format);
+AudioDecoderResult audio_decoder_prepare_seek(AudioFormat format, uint32_t sample_rate,
+                                              uint8_t channels, uint8_t bps);
 AudioDecoderResult audio_decoder_decode(uint8_t **input, size_t *bytes_left,
                                         int16_t *pcm, size_t pcm_capacity_samples,
                                         AudioPcmInfo *info);
