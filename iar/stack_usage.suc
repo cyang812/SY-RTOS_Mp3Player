@@ -25,7 +25,7 @@ call graph root [task] : player_audio_task, player_reader_task, status_report_ta
 call graph root [interrupt] : DMA2_Stream3_IRQHandler, DMA2_Stream4_IRQHandler,
     DMA2_Stream6_IRQHandler, SDMMC1_IRQHandler, SAI2_IRQHandler,
     I2C3_EV_IRQHandler, I2C3_ER_IRQHandler,
-    USART1_IRQHandler, OTG_FS_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
+    USART1_IRQHandler, OTG_FS_IRQHandler, LTDC_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
 call graph root [boot] : SystemInit, __iar_program_start;
 
 /* The application has at most five object ancestors and three class ancestors. */

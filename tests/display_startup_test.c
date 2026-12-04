@@ -7,18 +7,50 @@
 #include "control_bus.h"
 #include "boot_splash.h"
 #include "display.h"
+#include "os.h"
 #include "stm32f7xx_hal.h"
 #include "stm32746g_discovery_qspi.h"
 #include "stm32746g_discovery_sdram.h"
 
 TestCoreControl test_core;
+uint32_t test_primask;
+uint32_t test_ipsr;
+uint32_t test_basepri;
+uint32_t test_faultmask;
 FMC_Bank1_TypeDef test_fmc_bank1;
 LTDC_TypeDef test_ltdc;
+LTDC_Layer_TypeDef test_ltdc_layer[2];
 QUADSPI_TypeDef test_quadspi;
 uint32_t test_bkpsram[1024];
 QSPI_HandleTypeDef QSPIHandle;
 static uint32_t cpsr_reads;
-static bool advance_cpsr_on_read;
+static uint32_t dcache_clean_calls;
+static uintptr_t dcache_clean_last_addr;
+static int32_t dcache_clean_last_size;
+static uint32_t dcache_inv_calls;
+static uint32_t dcache_clean_inv_calls;
+static uint32_t os_event_inits;
+static uint32_t os_event_clears;
+static uint32_t os_event_sets_from_isr;
+static uint32_t os_event_waits;
+static bool simulate_vsync_timeout;
+static bool ltdc_irq_priority_set;
+static uint32_t ltdc_irq_priority;
+static uint32_t ltdc_irq_subpriority;
+static uint32_t ltdc_irq_clears;
+static bool ltdc_irq_enabled;
+static uint32_t ltdc_set_addr_calls;
+static uint32_t ltdc_last_addr;
+static uint32_t ltdc_last_addr_layer;
+static uint32_t ltdc_set_alpha_calls;
+static uint32_t ltdc_last_alpha;
+static uint32_t ltdc_last_alpha_layer;
+static uint32_t ltdc_config_noreload_calls;
+static uint32_t ltdc_last_noreload_layer;
+static LTDC_LayerCfgTypeDef ltdc_last_noreload_cfg;
+static uint32_t ltdc_reload_calls;
+static uint32_t ltdc_last_reload_type;
+static bool ltdc_pending_vsync_reload;
 static bool pwr_clk_enabled;
 static bool backup_access_enabled;
 static bool bkpsram_clk_enabled;
@@ -71,10 +103,76 @@ uint32_t test_display_read_cpsr(const LTDC_TypeDef *instance)
 {
     assert(instance == LTDC);
     cpsr_reads++;
-    if (advance_cpsr_on_read) {
-        test_ltdc.CPSR++;
-    }
     return test_ltdc.CPSR;
+}
+
+void SCB_CleanDCache_by_Addr(uint32_t *addr, int32_t dsize)
+{
+    assert(((uintptr_t)addr & 31U) == 0U && dsize > 0 && (dsize & 31) == 0);
+    dcache_clean_calls++;
+    dcache_clean_last_addr = (uintptr_t)addr;
+    dcache_clean_last_size = dsize;
+}
+
+void SCB_InvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize)
+{
+    assert(((uintptr_t)addr & 31U) == 0U && dsize > 0 && (dsize & 31) == 0);
+    dcache_inv_calls++;
+}
+
+void SCB_CleanInvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize)
+{
+    assert(((uintptr_t)addr & 31U) == 0U && dsize > 0 && (dsize & 31) == 0);
+    dcache_clean_inv_calls++;
+}
+
+OsResult os_event_init(OsEventFlags *events, uint32_t initial)
+{
+    assert(events != NULL && initial == 0U && test_ipsr == 0U);
+    memset(events, 0, sizeof *events);
+    os_event_inits++;
+    return OS_SUCCESS;
+}
+
+OsResult os_event_clear(OsEventFlags *events, uint32_t bits)
+{
+    assert(events != NULL && bits != 0U && test_ipsr == 0U);
+    events->bits &= ~bits;
+    os_event_clears++;
+    return OS_SUCCESS;
+}
+
+OsResult os_event_set_from_isr(OsEventFlags *events, uint32_t bits)
+{
+    assert(events != NULL && bits != 0U && test_ipsr != 0U);
+    events->bits |= bits;
+    os_event_sets_from_isr++;
+    return OS_SUCCESS;
+}
+
+OsResult os_event_wait(OsEventFlags *events, uint32_t bits, OsEventMode mode,
+                       bool clear_on_success, uint32_t timeout_ms, uint32_t *matched)
+{
+    assert(events != NULL && matched != NULL);
+    assert(test_ipsr == 0U && test_primask == 0U && test_basepri == 0U && test_faultmask == 0U);
+    assert(mode == OS_EVENT_ANY && clear_on_success && timeout_ms == 50U);
+    os_event_waits++;
+    if ((events->bits & bits) == 0U && ltdc_pending_vsync_reload) {
+        ltdc_pending_vsync_reload = false;
+        if (!simulate_vsync_timeout) {
+            assert(ltdc_irq_enabled);
+            test_ltdc.ISR |= LTDC_ISR_RRIF;
+            test_ipsr = (uint32_t)LTDC_IRQn + 16U;
+            display_ltdc_irq();
+            test_ipsr = 0U;
+        }
+    }
+    *matched = events->bits & bits;
+    if (*matched == 0U) {
+        return OS_TIMEOUT;
+    }
+    events->bits &= ~*matched;
+    return OS_SUCCESS;
 }
 static MPU_Region_InitTypeDef regions[8];
 static bool mpu_enabled;
@@ -231,8 +329,32 @@ void BSP_SDRAM_MspInit(SDRAM_HandleTypeDef *handle, void *context)
     assert(handle->Instance == FMC_SDRAM_DEVICE && context == NULL);
 }
 
+void HAL_NVIC_SetPriority(IRQn_Type irq, uint32_t priority, uint32_t subpriority)
+{
+    assert(irq == LTDC_IRQn && priority == 8U && subpriority == 0U);
+    ltdc_irq_priority_set = true;
+    ltdc_irq_priority = priority;
+    ltdc_irq_subpriority = subpriority;
+}
+
+void HAL_NVIC_ClearPendingIRQ(IRQn_Type irq)
+{
+    assert(irq == LTDC_IRQn);
+    ltdc_irq_clears++;
+}
+
+void HAL_NVIC_EnableIRQ(IRQn_Type irq)
+{
+    assert(irq == LTDC_IRQn && test_primask != 0U);
+    ltdc_irq_enabled = true;
+}
+
 void HAL_NVIC_DisableIRQ(IRQn_Type irq)
 {
+    if (irq == LTDC_IRQn) {
+        ltdc_irq_enabled = false;
+        return;
+    }
     assert(irq == SDRAM_DMAx_IRQn);
 }
 
@@ -324,9 +446,71 @@ HAL_StatusTypeDef HAL_LTDC_Init(LTDC_HandleTypeDef *handle)
 HAL_StatusTypeDef HAL_LTDC_ConfigLayer(LTDC_HandleTypeDef *handle,
                                      LTDC_LayerCfgTypeDef *layer, uint32_t index)
 {
-    (void)handle;
-    assert(layer->FBStartAdress == 0xC0000000U && index == 0U);
+    assert(handle != NULL && handle->Instance == LTDC && layer != NULL);
+    assert(layer->FBStartAdress == DISPLAY_FB0_ADDR && index == 0U);
+    handle->LayerCfg[index] = *layer;
+    test_ltdc_layer[index].CR |= LTDC_LxCR_LEN;
     return external_bus_stalled ? HAL_TIMEOUT : HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_LTDC_ConfigLayer_NoReload(LTDC_HandleTypeDef *handle,
+                                                LTDC_LayerCfgTypeDef *layer, uint32_t index)
+{
+    assert(handle != NULL && handle->Instance == LTDC && layer != NULL && index < 2U);
+    handle->LayerCfg[index] = *layer;
+    test_ltdc_layer[index].CR |= LTDC_LxCR_LEN;
+    ltdc_config_noreload_calls++;
+    ltdc_last_noreload_layer = index;
+    ltdc_last_noreload_cfg = *layer;
+    return external_bus_stalled ? HAL_TIMEOUT : HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_LTDC_SetAddress_NoReload(LTDC_HandleTypeDef *handle,
+                                               uint32_t address, uint32_t index)
+{
+    assert(handle != NULL && handle->Instance == LTDC && index < 2U);
+    handle->LayerCfg[index].FBStartAdress = address;
+    ltdc_set_addr_calls++;
+    ltdc_last_addr = address;
+    ltdc_last_addr_layer = index;
+    return external_bus_stalled ? HAL_TIMEOUT : HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_LTDC_SetAlpha_NoReload(LTDC_HandleTypeDef *handle,
+                                             uint32_t alpha, uint32_t index)
+{
+    assert(handle != NULL && handle->Instance == LTDC && index < 2U && alpha <= 255U);
+    handle->LayerCfg[index].Alpha = alpha;
+    ltdc_set_alpha_calls++;
+    ltdc_last_alpha = alpha;
+    ltdc_last_alpha_layer = index;
+    return external_bus_stalled ? HAL_TIMEOUT : HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_LTDC_Reload(LTDC_HandleTypeDef *handle, uint32_t reload_type)
+{
+    assert(handle != NULL && handle->Instance == LTDC && IS_LTDC_RELOAD(reload_type));
+    ltdc_reload_calls++;
+    ltdc_last_reload_type = reload_type;
+    __HAL_LTDC_ENABLE_IT(handle, LTDC_IT_RR);
+    handle->Instance->SRCR = reload_type;
+    if (reload_type == LTDC_RELOAD_VERTICAL_BLANKING) {
+        ltdc_pending_vsync_reload = true;
+    }
+    return external_bus_stalled ? HAL_TIMEOUT : HAL_OK;
+}
+
+void HAL_LTDC_IRQHandler(LTDC_HandleTypeDef *handle)
+{
+    assert(handle != NULL && handle->Instance == LTDC && test_ipsr != 0U);
+    if (((handle->Instance->ISR & LTDC_ISR_RRIF) != 0U) &&
+        ((handle->Instance->IER & LTDC_IER_RRIE) != 0U)) {
+        __HAL_LTDC_DISABLE_IT(handle, LTDC_IT_RR);
+        __HAL_LTDC_CLEAR_FLAG(handle, LTDC_FLAG_RR);
+        handle->Instance->ISR &= ~LTDC_ISR_RRIF;
+        handle->State = HAL_LTDC_STATE_READY;
+        HAL_LTDC_ReloadEventCallback(handle);
+    }
 }
 
 static void record_indirect_clock(const QSPI_HandleTypeDef *hqspi)
@@ -612,7 +796,41 @@ static void reset_external_controller(void)
     qspi_mmap_enables = 0U;
     qspi_last_indirect_sck_hz = 0U;
     qspi_max_indirect_sck_hz = 0U;
-    memset((void *)0xC0000000U, 0, DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t));
+    cpsr_reads = 0U;
+    dcache_clean_calls = 0U;
+    dcache_clean_last_addr = 0U;
+    dcache_clean_last_size = 0;
+    dcache_inv_calls = 0U;
+    dcache_clean_inv_calls = 0U;
+    os_event_inits = 0U;
+    os_event_clears = 0U;
+    os_event_sets_from_isr = 0U;
+    os_event_waits = 0U;
+    simulate_vsync_timeout = false;
+    ltdc_irq_priority_set = false;
+    ltdc_irq_priority = 0U;
+    ltdc_irq_subpriority = 0U;
+    ltdc_irq_clears = 0U;
+    ltdc_irq_enabled = false;
+    ltdc_set_addr_calls = 0U;
+    ltdc_last_addr = 0U;
+    ltdc_last_addr_layer = 0U;
+    ltdc_set_alpha_calls = 0U;
+    ltdc_last_alpha = 0U;
+    ltdc_last_alpha_layer = 0U;
+    ltdc_config_noreload_calls = 0U;
+    ltdc_last_noreload_layer = 0U;
+    memset(&ltdc_last_noreload_cfg, 0, sizeof ltdc_last_noreload_cfg);
+    ltdc_reload_calls = 0U;
+    ltdc_last_reload_type = 0U;
+    ltdc_pending_vsync_reload = false;
+    test_primask = 0U;
+    test_ipsr = 0U;
+    test_basepri = 0U;
+    test_faultmask = 0U;
+    memset(&test_ltdc, 0, sizeof test_ltdc);
+    memset(test_ltdc_layer, 0, sizeof test_ltdc_layer);
+    memset((void *)DISPLAY_FB0_ADDR, 0, DISPLAY_FB_BYTES * 2U);
     test_fmc_bank1.BTCR[0] = 0x000030DBU;
     seed_early_board_mpu();
 }
@@ -666,51 +884,44 @@ static void assert_qspi_region(void)
     assert(qspi->IsShareable == MPU_ACCESS_NOT_SHAREABLE);
 }
 
+static uint16_t read_logical_pixel(const uint16_t *fb, uint32_t x, uint32_t y)
+{
+    size_t phys_x = (size_t)(DISPLAY_WIDTH - 1U - x);
+    size_t phys_y = (size_t)(DISPLAY_HEIGHT - 1U - y);
+    return fb[phys_y * DISPLAY_WIDTH + phys_x];
+}
+
 static void check_running_display(void)
 {
     const uint16_t pixels[] = {0x1234, 0x5678};
     const uint16_t rect2x2[] = {0x1111, 0x2222, 0x3333, 0x4444};
-    const uint16_t *fb = (const uint16_t *)0xC0000000U;
-    uint16_t tall_strip[46 * 2];
+    const uint16_t *fb0 = (const uint16_t *)DISPLAY_FB0_ADDR;
+    const uint16_t *fb1 = (const uint16_t *)DISPLAY_FB1_ADDR;
+    DisplayDiagnostics diag;
     DisplayTouch touch;
-    size_t i;
     speculative_read(0x60000000U);
     speculative_read(0x91000000U);
     assert(!external_bus_stalled);
-    test_ltdc.CPSR = 0U;
-    advance_cpsr_on_read = false;
+    test_ltdc.CPSR = 200U;
     cpsr_reads = 0U;
+    /* Frame 1 writes into FB1 (back buffer) and flips active_fb -> 1. */
     assert(display_flush(0, 0, 1, 0, pixels));
-    assert(fb[(DISPLAY_HEIGHT - 1U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U)] == 0x1234U);
-    assert(fb[(DISPLAY_HEIGHT - 1U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 2U)] == 0x5678U);
+    assert(cpsr_reads == 0U && test_ltdc.CPSR == 200U);
+    display_get_diagnostics(&diag);
+    assert(diag.active_fb == 1U);
+    assert(read_logical_pixel(fb1, 0U, 0U) == 0x1234U);
+    assert(read_logical_pixel(fb1, 1U, 0U) == 0x5678U);
+    /* Frame 2 syncs Frame 1 dirty rect into FB0, writes rect2x2 into FB0, and flips -> 0. */
     assert(display_flush(10, 20, 11, 21, rect2x2));
-    assert(fb[(DISPLAY_HEIGHT - 1U - 20U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 10U)] == 0x1111U);
-    assert(fb[(DISPLAY_HEIGHT - 1U - 20U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 11U)] == 0x2222U);
-    assert(fb[(DISPLAY_HEIGHT - 1U - 21U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 10U)] == 0x3333U);
-    assert(fb[(DISPLAY_HEIGHT - 1U - 21U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 11U)] == 0x4444U);
-
-    /* 180-degree rotation maps logical y=42..87 to physical y=184..229 -> LTDC band [190, 241]. */
-    for (i = 0; i < sizeof tall_strip / sizeof tall_strip[0]; ++i) {
-        tall_strip[i] = 0x5AD0U;
-    }
-    /* Scanline inside the old unrotated band [48, 99] must not stall rotated flush. */
-    test_ltdc.CPSR = 60U;
-    advance_cpsr_on_read = true;
-    cpsr_reads = 0U;
-    assert(display_flush(0, 42, 1, 87, tall_strip) && cpsr_reads == 1U);
-
-    /* Active scanline inside physical [12 + 184 - 6, 12 + 229] = [190, 241] waits past 241. */
-    test_ltdc.CPSR = 200U;
-    advance_cpsr_on_read = true;
-    cpsr_reads = 0U;
-    assert(display_flush(0, 42, 1, 87, tall_strip));
-    assert((test_ltdc.CPSR & LTDC_CPSR_CYPOS_Msk) > 241U && cpsr_reads >= 42U);
-
-    /* Bounded guard prevents hang if LTDC CPSR is stalled inside active band. */
-    test_ltdc.CPSR = 200U;
-    advance_cpsr_on_read = false;
-    cpsr_reads = 0U;
-    assert(display_flush(0, 42, 1, 87, tall_strip) && cpsr_reads > 1U);
+    assert(cpsr_reads == 0U);
+    display_get_diagnostics(&diag);
+    assert(diag.active_fb == 0U);
+    assert(read_logical_pixel(fb0, 0U, 0U) == 0x1234U);
+    assert(read_logical_pixel(fb0, 1U, 0U) == 0x5678U);
+    assert(read_logical_pixel(fb0, 10U, 20U) == 0x1111U);
+    assert(read_logical_pixel(fb0, 11U, 20U) == 0x2222U);
+    assert(read_logical_pixel(fb0, 10U, 21U) == 0x3333U);
+    assert(read_logical_pixel(fb0, 11U, 21U) == 0x4444U);
 
     {
         uint32_t reads_before = touch_reads;
@@ -722,6 +933,216 @@ static void check_running_display(void)
                touch.point_count == 1U &&
                touch.weight == 25U &&
                !touch.pressed2);
+    }
+}
+
+static void check_double_buffer_vsync_and_layers(void)
+{
+    uint16_t rect_a[16 * 8];
+    uint16_t rect_b[16 * 8];
+    uint16_t rect_c1[4 * 4];
+    uint16_t rect_c2[4 * 4];
+    uint16_t rect_d[4 * 4];
+    const uint16_t *fb0 = (const uint16_t *)DISPLAY_FB0_ADDR;
+    const uint16_t *fb1 = (const uint16_t *)DISPLAY_FB1_ADDR;
+    const MPU_Region_InitTypeDef *fb0_reg;
+    const MPU_Region_InitTypeDef *fb1_end_reg;
+    DisplayDiagnostics diag;
+    uint16_t *hud;
+    uint32_t x;
+    uint32_t y;
+    size_t i;
+
+    /* Dual-FB init & MPU Region 5 coverage. */
+    assert(DISPLAY_FB0_ADDR == 0xC0000000U);
+    assert(DISPLAY_FB1_ADDR == 0xC003FC00U);
+    assert(DISPLAY_FB_BYTES == 261120U);
+    assert(DISPLAY_FB1_ADDR + DISPLAY_FB_BYTES <= 0xC0080000U);
+    assert(display_framebuffer(0U) == (uint16_t *)DISPLAY_FB0_ADDR);
+    assert(display_framebuffer(1U) == (uint16_t *)DISPLAY_FB1_ADDR);
+    assert(display_framebuffer(2U) == NULL);
+    assert(memcmp(fb0, fb1, DISPLAY_FB_BYTES) == 0);
+    fb0_reg = region_at(DISPLAY_FB0_ADDR);
+    fb1_end_reg = region_at(DISPLAY_FB1_ADDR + DISPLAY_FB_BYTES - 1U);
+    assert(fb0_reg != NULL && fb1_end_reg == fb0_reg);
+    assert(fb0_reg->Number == MPU_REGION_NUMBER5 &&
+           fb0_reg->IsCacheable == MPU_ACCESS_NOT_CACHEABLE);
+    display_get_diagnostics(&diag);
+    assert(diag.active_fb == 0U && diag.layer0_alpha == 255U && !diag.hud_visible &&
+           diag.vsync_waits == 0U && diag.vsync_timeouts == 0U);
+
+    /* Enable task-mode VSYNC sync (mimicking post-os_init() PRIMASK=1 in main.c). */
+    test_primask = 1U;
+    assert(display_enable_task_sync());
+    assert(test_primask == 1U);
+    assert(os_event_inits == 1U && ltdc_irq_priority_set &&
+           ltdc_irq_priority == 8U && ltdc_irq_subpriority == 0U &&
+           ltdc_irq_clears == 1U && ltdc_irq_enabled);
+    /* Idempotent once enabled. */
+    assert(display_enable_task_sync());
+    assert(os_event_inits == 1U);
+    test_primask = 0U;
+
+    /* Prepare distinct patterns for rolling dirty-union sync checks. */
+    for (i = 0U; i < sizeof rect_a / sizeof rect_a[0]; ++i) {
+        rect_a[i] = (uint16_t)(0xA000U | (uint16_t)i);
+        rect_b[i] = (uint16_t)(0xB000U | (uint16_t)i);
+    }
+    for (i = 0U; i < sizeof rect_c1 / sizeof rect_c1[0]; ++i) {
+        rect_c1[i] = (uint16_t)(0xC100U | (uint16_t)i);
+        rect_c2[i] = (uint16_t)(0xC200U | (uint16_t)i);
+        rect_d[i] = (uint16_t)(0xD000U | (uint16_t)i);
+    }
+
+    /* Frame 1: dirty rect A = (0, 0, 15, 7) with is_last = true -> FB1 + VSYNC IRQ flip. */
+    test_ltdc.CPSR = 200U;
+    cpsr_reads = 0U;
+    assert(display_flush_ex(0, 0, 15, 7, rect_a, true));
+    assert(cpsr_reads == 0U && test_ltdc.CPSR == 200U);
+    assert(ltdc_set_addr_calls == 1U && ltdc_last_addr == DISPLAY_FB1_ADDR &&
+           ltdc_last_addr_layer == 0U);
+    assert(ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
+    assert(os_event_waits == 1U && os_event_sets_from_isr == 1U);
+    display_get_diagnostics(&diag);
+    assert(diag.vsync_waits == 1U && diag.vsync_timeouts == 0U && diag.active_fb == 1U);
+    for (y = 0U; y < 8U; ++y) {
+        for (x = 0U; x < 16U; ++x) {
+            assert(read_logical_pixel(fb1, x, y) == rect_a[y * 16U + x]);
+        }
+    }
+
+    /* Frame 2: disjoint rect B = (20, 10, 35, 17) -> FB0 gets synced A AND new B. */
+    assert(display_flush_ex(20, 10, 35, 17, rect_b, true));
+    assert(cpsr_reads == 0U);
+    assert(ltdc_set_addr_calls == 2U && ltdc_last_addr == DISPLAY_FB0_ADDR &&
+           ltdc_last_addr_layer == 0U);
+    assert(ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
+    assert(os_event_waits == 2U && os_event_sets_from_isr == 2U);
+    display_get_diagnostics(&diag);
+    assert(diag.vsync_waits == 2U && diag.vsync_timeouts == 0U && diag.active_fb == 0U);
+    for (y = 0U; y < 8U; ++y) {
+        for (x = 0U; x < 16U; ++x) {
+            assert(read_logical_pixel(fb0, x, y) == rect_a[y * 16U + x]);
+            assert(read_logical_pixel(fb0, 20U + x, 10U + y) == rect_b[y * 16U + x]);
+        }
+    }
+
+    /* Frame 3: multi-rect partial frame (C1 with is_last=false, C2 with is_last=true). */
+    assert(display_flush_ex(2, 3, 5, 6, rect_c1, false));
+    display_get_diagnostics(&diag);
+    assert(diag.active_fb == 0U && diag.vsync_waits == 2U && ltdc_set_addr_calls == 2U);
+    assert(display_flush_ex(40, 20, 43, 23, rect_c2, true));
+    display_get_diagnostics(&diag);
+    assert(diag.active_fb == 1U && diag.vsync_waits == 3U && ltdc_set_addr_calls == 3U);
+    /* Frame 4: disjoint D triggers union(C1, C2) sync from FB1 -> FB0. */
+    assert(display_flush_ex(100, 50, 103, 53, rect_d, true));
+    display_get_diagnostics(&diag);
+    assert(diag.active_fb == 0U && diag.vsync_waits == 4U);
+    for (y = 0U; y < 4U; ++y) {
+        for (x = 0U; x < 4U; ++x) {
+            assert(read_logical_pixel(fb0, 2U + x, 3U + y) == rect_c1[y * 4U + x]);
+            assert(read_logical_pixel(fb0, 40U + x, 20U + y) == rect_c2[y * 4U + x]);
+            assert(read_logical_pixel(fb0, 100U + x, 50U + y) == rect_d[y * 4U + x]);
+        }
+    }
+
+    /* Direct mode present hook. */
+    assert(!display_present_framebuffer(2U));
+    assert(display_present_framebuffer(1U));
+    display_get_diagnostics(&diag);
+    assert(diag.active_fb == 1U && diag.vsync_waits == 5U && ltdc_last_addr == DISPLAY_FB1_ADDR);
+    assert(display_present_framebuffer(0U));
+    display_get_diagnostics(&diag);
+    assert(diag.active_fb == 0U && diag.vsync_waits == 6U && ltdc_last_addr == DISPLAY_FB0_ADDR);
+
+    /* VSYNC timeout safety: os_event_wait returns OS_TIMEOUT without hanging. */
+    simulate_vsync_timeout = true;
+    assert(display_flush_ex(0, 0, 3, 3, rect_d, true));
+    simulate_vsync_timeout = false;
+    display_get_diagnostics(&diag);
+    assert(diag.vsync_waits == 7U && diag.vsync_timeouts == 1U && diag.active_fb == 1U);
+    assert((test_ltdc.IER & LTDC_IT_RR) == 0U);
+    assert((test_ltdc.SRCR & LTDC_SRCR_IMR) != 0U);
+    /* Subsequent flush still works cleanly with VSYNC IRQ. */
+    assert(display_flush_ex(8, 8, 11, 11, rect_c1, true));
+    display_get_diagnostics(&diag);
+    assert(diag.vsync_waits == 8U && diag.vsync_timeouts == 1U && diag.active_fb == 0U);
+    for (y = 0U; y < 4U; ++y) {
+        for (x = 0U; x < 4U; ++x) {
+            assert(read_logical_pixel(fb0, x, y) == rect_d[y * 4U + x]);
+            assert(read_logical_pixel(fb0, 8U + x, 8U + y) == rect_c1[y * 4U + x]);
+        }
+    }
+
+    /* D-Cache range clean rules: Region 5 no-op, D-Cache off no-op, Region 4 aligned clean. */
+    dcache_clean_calls = 0U;
+    display_dcache_clean_range((const void *)DISPLAY_FB0_ADDR, 64U);
+    display_dcache_clean_range((const void *)DISPLAY_FB1_ADDR, DISPLAY_FB_BYTES);
+    assert(dcache_clean_calls == 0U);
+    display_dcache_clean_range((const void *)0xC0100005U, 30U);
+    assert(dcache_clean_calls == 1U && dcache_clean_last_addr == 0xC0100000U &&
+           dcache_clean_last_size == 64);
+    test_core.CCR = 0U;
+    display_dcache_clean_range((const void *)0xC0100000U, 64U);
+    assert(dcache_clean_calls == 1U && dcache_inv_calls == 0U && dcache_clean_inv_calls == 0U);
+    test_core.CCR = SCB_CCR_DC_Msk;
+
+    /* Layer 0 constant alpha fade against black background. */
+    assert(display_set_alpha(48U));
+    assert(ltdc_set_alpha_calls == 1U && ltdc_last_alpha == 48U && ltdc_last_alpha_layer == 0U);
+    assert(ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
+    display_get_diagnostics(&diag);
+    assert(diag.layer0_alpha == 48U);
+    assert(display_set_alpha(255U));
+    display_get_diagnostics(&diag);
+    assert(diag.layer0_alpha == 255U);
+
+    /* Layer 1 HUD lifecycle (180-degree rotated physical window + D-Cache clean). */
+    hud = display_hud_buffer();
+    assert(hud != NULL && ((uintptr_t)hud & 31U) == 0U);
+    dcache_clean_calls = 0U;
+    ltdc_config_noreload_calls = 0U;
+    assert(display_hud_show(8U, 220U));
+    assert(dcache_clean_calls == 1U &&
+           dcache_clean_last_addr == (uintptr_t)hud &&
+           dcache_clean_last_size == (int32_t)(DISPLAY_HUD_WIDTH * DISPLAY_HUD_HEIGHT * 2U));
+    assert(ltdc_config_noreload_calls == 1U && ltdc_last_noreload_layer == 1U);
+    assert(ltdc_last_noreload_cfg.WindowX0 == 0U &&
+           ltdc_last_noreload_cfg.WindowX1 == DISPLAY_WIDTH &&
+           ltdc_last_noreload_cfg.WindowY0 == (DISPLAY_HEIGHT - DISPLAY_HUD_HEIGHT - 8U) &&
+           ltdc_last_noreload_cfg.WindowY1 == (DISPLAY_HEIGHT - 8U) &&
+           ltdc_last_noreload_cfg.PixelFormat == LTDC_PIXEL_FORMAT_RGB565 &&
+           ltdc_last_noreload_cfg.Alpha == 220U &&
+           ltdc_last_noreload_cfg.ImageWidth == DISPLAY_HUD_WIDTH &&
+           ltdc_last_noreload_cfg.ImageHeight == DISPLAY_HUD_HEIGHT &&
+           ltdc_last_noreload_cfg.FBStartAdress == (uint32_t)(uintptr_t)hud);
+    assert(ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
+    assert((test_ltdc_layer[1].CR & LTDC_LxCR_LEN) != 0U);
+    display_get_diagnostics(&diag);
+    assert(diag.hud_visible);
+
+    /* Boundary check: y_pos = 236 fits exactly (236 + 36 == 272 -> WindowY0=0, WindowY1=36). */
+    assert(display_hud_show(236U, 200U));
+    assert(ltdc_last_noreload_cfg.WindowY0 == 0U &&
+           ltdc_last_noreload_cfg.WindowY1 == DISPLAY_HUD_HEIGHT);
+
+    /* Out-of-bounds y_pos rejected without touching LTDC Layer 1. */
+    {
+        uint32_t before = ltdc_config_noreload_calls;
+        assert(!display_hud_show(250U, 220U));
+        assert(!display_hud_show(65520U, 220U));
+        assert(ltdc_config_noreload_calls == before);
+    }
+
+    /* Hide disables Layer 1 via VSYNC reload and clears diagnostics.hud_visible. */
+    {
+        uint32_t reloads_before = ltdc_reload_calls;
+        display_hud_hide();
+        assert((test_ltdc_layer[1].CR & LTDC_LxCR_LEN) == 0U);
+        assert(ltdc_reload_calls == reloads_before + 1U &&
+               ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
+        display_get_diagnostics(&diag);
+        assert(!diag.hud_visible);
     }
 }
 
@@ -878,9 +1299,13 @@ int main(void)
     assert(framebuffer == (void *)0xC0000000U);
     reset_external_controller();
     assert(!display_backlight_enabled());
+    assert(!display_enable_task_sync() && !ltdc_irq_enabled);
+    assert(display_framebuffer(0U) == NULL);
+    assert(!display_set_alpha(128U) && !display_hud_show(8U, 200U));
     display_set_backlight(true);
     assert(!display_backlight_enabled() && backlight_pin_writes == 0U);
     assert(display_init() && !external_bus_stalled && splash_present_before_backlight);
+    check_double_buffer_vsync_and_layers();
     assert(display_backlight_enabled() && backlight_pin_state == GPIO_PIN_SET);
     display_set_backlight(false);
     assert(!display_backlight_enabled() && backlight_pin_state == GPIO_PIN_RESET);

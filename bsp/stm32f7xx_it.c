@@ -3,6 +3,7 @@
 #include "audio_out.h"
 #include "control_bus.h"
 #include "console.h"
+#include "display.h"
 #include "usb_msc_device.h"
 
 void DMA2_Stream3_IRQHandler(void)
@@ -48,4 +49,9 @@ void USART1_IRQHandler(void)
 void OTG_FS_IRQHandler(void)
 {
     usb_msc_device_irq();
+}
+
+void LTDC_IRQHandler(void)
+{
+    display_ltdc_irq();
 }

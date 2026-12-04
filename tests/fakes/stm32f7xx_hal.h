@@ -66,6 +66,7 @@ void test_control_bus_reset(void);
 #ifdef TEST_DISPLAY
 extern FMC_Bank1_TypeDef test_fmc_bank1;
 extern LTDC_TypeDef test_ltdc;
+extern LTDC_Layer_TypeDef test_ltdc_layer[2];
 extern QUADSPI_TypeDef test_quadspi;
 extern uint32_t test_bkpsram[1024];
 void test_display_pwr_clk_enable(void);
@@ -74,6 +75,8 @@ void test_display_bkpsram_clk_enable(void);
 #define FMC_Bank1 (&test_fmc_bank1)
 #undef LTDC
 #define LTDC (&test_ltdc)
+#undef LTDC_LAYER
+#define LTDC_LAYER(__HANDLE__, __LAYER__) (&test_ltdc_layer[(__LAYER__)])
 #undef QUADSPI
 #define QUADSPI (&test_quadspi)
 #undef BKPSRAM_BASE

@@ -7,6 +7,14 @@
 
 #define DISPLAY_WIDTH 480U
 #define DISPLAY_HEIGHT 272U
+#define DISPLAY_FB0_ADDR 0xC0000000U
+#define DISPLAY_FB1_ADDR 0xC003FC00U
+#define DISPLAY_FB_BYTES (DISPLAY_WIDTH * DISPLAY_HEIGHT * 2U)
+#define DISPLAY_HUD_WIDTH 480U
+#define DISPLAY_HUD_HEIGHT 36U
+#ifndef DISPLAY_RENDER_MODE_DIRECT
+#define DISPLAY_RENDER_MODE_DIRECT 0
+#endif
 #define DISPLAY_QSPI_JOURNAL_BASE 0x00FFE000U
 #define DISPLAY_QSPI_JOURNAL_BYTES 0x00002000U
 
@@ -36,12 +44,30 @@ typedef struct {
     uint32_t touch_errors;
     uint32_t qspi_error;
     uint32_t touch_identity;
+    uint32_t dma2d_ops;
+    uint32_t dma2d_errors;
+    uint32_t vsync_waits;
+    uint32_t vsync_timeouts;
+    uint32_t active_fb;
+    uint8_t layer0_alpha;
+    bool hud_visible;
 } DisplayDiagnostics;
 
 bool display_init(void);
+bool display_enable_task_sync(void);
+void display_ltdc_irq(void);
+void display_dcache_clean_range(const void *addr, size_t bytes);
 void display_set_backlight(bool on);
 bool display_backlight_enabled(void);
 bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels);
+bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                      const uint16_t *pixels, bool is_last);
+uint16_t *display_framebuffer(uint32_t index);
+bool display_present_framebuffer(uint32_t index);
+bool display_set_alpha(uint8_t alpha);
+uint16_t *display_hud_buffer(void);
+bool display_hud_show(uint16_t y_pos, uint8_t alpha);
+void display_hud_hide(void);
 bool display_touch(DisplayTouch *touch);
 bool display_decode_touch(const uint8_t packet[5], DisplayTouch *touch);
 bool display_decode_touch_ex(const uint8_t packet[14], DisplayTouch *touch);

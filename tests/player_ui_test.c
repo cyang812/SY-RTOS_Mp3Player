@@ -24,6 +24,10 @@ static TrackMetadata metadata;
 static DisplayTouch input;
 static bool lift_release;
 static uint16_t framebuffer[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+static uint16_t framebuffer_alt[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+static uint16_t mock_hud_buffer[DISPLAY_HUD_WIDTH * DISPLAY_HUD_HEIGHT];
+static uint8_t mock_layer0_alpha = 255U;
+static bool mock_hud_visible;
 static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
 static uint32_t max_flush_rows;
@@ -307,10 +311,12 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     return PLAYER_CONTROL_OK;
 }
 
-bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                      const uint16_t *pixels, bool is_last)
 {
     int32_t y;
     uint32_t rows = (uint32_t)(y2 - y1 + 1);
+    (void)is_last;
     flush_count++;
     if (rows > max_flush_rows) {
         max_flush_rows = rows;
@@ -321,6 +327,61 @@ bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_
         pixels += x2-x1+1;
     }
     return true;
+}
+
+bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+{
+    return display_flush_ex(x1, y1, x2, y2, pixels, true);
+}
+
+uint16_t *display_framebuffer(uint32_t index)
+{
+    return index == 0U ? framebuffer : (index == 1U ? framebuffer_alt : NULL);
+}
+
+bool display_present_framebuffer(uint32_t index)
+{
+    if (index > 1U) {
+        return false;
+    }
+    mock_display_diag.active_fb = index;
+    mock_display_diag.vsync_waits++;
+    return true;
+}
+
+bool display_set_alpha(uint8_t alpha)
+{
+    mock_layer0_alpha = alpha;
+    mock_display_diag.layer0_alpha = alpha;
+    return true;
+}
+
+uint16_t *display_hud_buffer(void)
+{
+    return mock_hud_buffer;
+}
+
+bool display_hud_show(uint16_t y_pos, uint8_t alpha)
+{
+    (void)alpha;
+    if (y_pos > (DISPLAY_HEIGHT - DISPLAY_HUD_HEIGHT)) {
+        return false;
+    }
+    mock_hud_visible = true;
+    mock_display_diag.hud_visible = true;
+    return true;
+}
+
+void display_hud_hide(void)
+{
+    mock_hud_visible = false;
+    mock_display_diag.hud_visible = false;
+}
+
+void display_dcache_clean_range(const void *addr, size_t bytes)
+{
+    (void)addr;
+    (void)bytes;
 }
 
 bool display_touch(DisplayTouch *touch)

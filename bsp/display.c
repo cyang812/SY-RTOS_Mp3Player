@@ -3,11 +3,18 @@
 #include <string.h>
 #include "boot_splash.h"
 #include "control_bus.h"
+#include "os.h"
 #include "stm32f7xx_hal.h"
 #include "stm32746g_discovery_sdram.h"
 #include "stm32746g_discovery_qspi.h"
 #include "rk043fn48h.h"
 
+#define DISPLAY_MPU_REGION5_BASE        0xC0000000U
+#define DISPLAY_MPU_REGION5_END         0xC0080000U
+#define DISPLAY_VSYNC_TIMEOUT_MS        50U
+#define DISP_EVT_VSYNC                  (1U << 0)
+#define DISP_EVT_DMA2D_DONE             (1U << 1)
+#define DISP_EVT_DMA2D_ERR              (1U << 2)
 #define DISPLAY_BKPSRAM_BYTES           4096U
 #define DISPLAY_QSPI_PAGE_BYTES         256U
 #define DISPLAY_QSPI_INDIRECT_PRESCALER 5U
@@ -22,15 +29,40 @@
 #define JEDEC_CMD_SUBSECTOR_ERASE_4K  0x20U
 #define JEDEC_SR_WIP                  0x01U
 
+typedef struct {
+    int32_t x1;
+    int32_t y1;
+    int32_t x2;
+    int32_t y2;
+    bool valid;
+} DirtyRect;
+
 extern QSPI_HandleTypeDef QSPIHandle;
 
 static LTDC_HandleTypeDef lcd;
 static SDRAM_HandleTypeDef sdram;
+static OsEventFlags sync_events;
 static volatile DisplayDiagnostics diagnostics;
 static bool ready;
+static volatile bool task_sync;
 static bool backlight_on;
 static bool font_mapped;
 static bool bkpsram_ready;
+static uint32_t front_fb;
+static uint32_t back_fb;
+static DirtyRect prev_dirty;
+static DirtyRect curr_dirty;
+static bool frame_started;
+static bool hud_visible;
+
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+#pragma data_alignment = 32
+__no_init
+#else
+_Alignas(32)
+#endif
+static uint16_t hud_fb[DISPLAY_HUD_WIDTH * DISPLAY_HUD_HEIGHT];
 
 static void lcd_pins(void)
 {
@@ -192,6 +224,49 @@ static bool memory_init(void)
     return result == HAL_OK || failed(1, result);
 }
 
+static bool in_noncacheable_region5(uintptr_t start, size_t bytes)
+{
+    return start >= (uintptr_t)DISPLAY_MPU_REGION5_BASE &&
+           start < (uintptr_t)DISPLAY_MPU_REGION5_END &&
+           bytes <= (size_t)((uintptr_t)DISPLAY_MPU_REGION5_END - start);
+}
+
+void display_dcache_clean_range(const void *addr, size_t bytes)
+{
+    uintptr_t start;
+    uintptr_t end;
+    uintptr_t aligned_start;
+    uintptr_t aligned_end;
+    if (addr == NULL || bytes == 0U || (SCB->CCR & SCB_CCR_DC_Msk) == 0U) {
+        return;
+    }
+    start = (uintptr_t)addr;
+    if (in_noncacheable_region5(start, bytes)) {
+        return;
+    }
+    aligned_start = start & ~(uintptr_t)31U;
+    end = start + bytes;
+    if (end < start) {
+        return;
+    }
+    aligned_end = (end + 31U) & ~(uintptr_t)31U;
+    if (aligned_end < end) {
+        return;
+    }
+    SCB_CleanDCache_by_Addr((uint32_t *)aligned_start, (int32_t)(aligned_end - aligned_start));
+}
+
+static uint32_t fb_address(uint32_t index)
+{
+    return index == 0U ? DISPLAY_FB0_ADDR : DISPLAY_FB1_ADDR;
+}
+
+static bool valid_sync_context(void)
+{
+    return __get_IPSR() == 0U && __get_PRIMASK() == 0U &&
+           __get_BASEPRI() == 0U && __get_FAULTMASK() == 0U;
+}
+
 static void rotate_framebuffer_180(uint16_t *framebuffer)
 {
     size_t count = (size_t)DISPLAY_WIDTH * DISPLAY_HEIGHT;
@@ -212,10 +287,24 @@ bool display_init(void)
     uint8_t polling = 0;
     uint32_t attempt;
     ready = false;
+    task_sync = false;
     backlight_on = false;
     font_mapped = false;
     bkpsram_ready = false;
-    diagnostics.touch_identity = 0;
+    front_fb = 0U;
+    back_fb = 1U;
+    memset(&prev_dirty, 0, sizeof prev_dirty);
+    memset(&curr_dirty, 0, sizeof curr_dirty);
+    frame_started = false;
+    hud_visible = false;
+    diagnostics.touch_identity = 0U;
+    diagnostics.dma2d_ops = 0U;
+    diagnostics.dma2d_errors = 0U;
+    diagnostics.vsync_waits = 0U;
+    diagnostics.vsync_timeouts = 0U;
+    diagnostics.active_fb = 0U;
+    diagnostics.layer0_alpha = 255U;
+    diagnostics.hud_visible = false;
     memory_policy();
     if (!control_bus_init()) {
         return failed(1, HAL_ERROR);
@@ -253,18 +342,22 @@ bool display_init(void)
     lcd.Init.VSPolarity = LTDC_VSPOLARITY_AL;
     lcd.Init.DEPolarity = LTDC_DEPOLARITY_AL;
     lcd.Init.PCPolarity = LTDC_PCPOLARITY_IPC;
+    lcd.Init.Backcolor.Red = 0U;
+    lcd.Init.Backcolor.Green = 0U;
+    lcd.Init.Backcolor.Blue = 0U;
     lcd_pins();
     result = HAL_LTDC_Init(&lcd);
     if (result != HAL_OK) {
         return failed(2, result);
     }
-    boot_splash_render_screen((uint16_t *)0xC0000000U, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-    rotate_framebuffer_180((uint16_t *)0xC0000000U);
+    boot_splash_render_screen((uint16_t *)DISPLAY_FB0_ADDR, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    rotate_framebuffer_180((uint16_t *)DISPLAY_FB0_ADDR);
+    memcpy((void *)DISPLAY_FB1_ADDR, (const void *)DISPLAY_FB0_ADDR, DISPLAY_FB_BYTES);
     layer.WindowX1 = DISPLAY_WIDTH;
     layer.WindowY1 = DISPLAY_HEIGHT;
     layer.PixelFormat = LTDC_PIXEL_FORMAT_RGB565;
-    layer.FBStartAdress = 0xC0000000U;
-    layer.Alpha = 255;
+    layer.FBStartAdress = DISPLAY_FB0_ADDR;
+    layer.Alpha = 255U;
     layer.BlendingFactor1 = LTDC_BLENDING_FACTOR1_CA;
     layer.BlendingFactor2 = LTDC_BLENDING_FACTOR2_CA;
     layer.ImageWidth = DISPLAY_WIDTH;
@@ -325,54 +418,301 @@ bool display_backlight_enabled(void)
     return ready && backlight_on;
 }
 
-#ifdef TEST_DISPLAY
-uint32_t test_display_read_cpsr(const LTDC_TypeDef *instance);
-#define DISPLAY_READ_CPSR(instance) test_display_read_cpsr(instance)
-#else
-#define DISPLAY_READ_CPSR(instance) ((instance)->CPSR)
-#endif
-
-bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+bool display_enable_task_sync(void)
 {
-    uint16_t *framebuffer = (uint16_t *)0xC0000000U;
-    uint32_t active_top = RK043FN48H_VSYNC + RK043FN48H_VBP;
-    uint32_t phys_y1;
-    uint32_t phys_y2;
-    uint32_t first_line;
-    uint32_t last_line;
-    uint32_t guard = 65536U;
+    OsResult result;
+    uint32_t mask;
+    if (__get_IPSR() != 0U || __get_BASEPRI() != 0U || __get_FAULTMASK() != 0U) {
+        return failed(5U, HAL_ERROR);
+    }
+    if (!ready) {
+        return failed(5U, HAL_ERROR);
+    }
+    if (task_sync) {
+        return true;
+    }
+    result = os_event_init(&sync_events, 0U);
+    if (result != OS_SUCCESS) {
+        return failed(5U, HAL_ERROR);
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+    __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+    HAL_NVIC_SetPriority(LTDC_IRQn, 8U, 0U);
+    HAL_NVIC_ClearPendingIRQ(LTDC_IRQn);
+    HAL_NVIC_EnableIRQ(LTDC_IRQn);
+    task_sync = true;
+    __set_PRIMASK(mask);
+    return true;
+}
+
+void display_ltdc_irq(void)
+{
+    if (ready && lcd.Instance != NULL) {
+        HAL_LTDC_IRQHandler(&lcd);
+    }
+}
+
+void HAL_LTDC_ReloadEventCallback(LTDC_HandleTypeDef *hltdc)
+{
+    if (hltdc == &lcd && task_sync) {
+        (void)os_event_set_from_isr(&sync_events, DISP_EVT_VSYNC);
+    }
+}
+
+static void copy_rect_rgb565(uint16_t *dst_fb, const uint16_t *src_fb,
+                             int32_t x1, int32_t y1, int32_t x2, int32_t y2)
+{
+    size_t row_bytes = (size_t)(x2 - x1 + 1) * sizeof(uint16_t);
+    int32_t y;
+    for (y = y1; y <= y2; ++y) {
+        size_t offset = (size_t)y * DISPLAY_WIDTH + (size_t)x1;
+        memcpy(dst_fb + offset, src_fb + offset, row_bytes);
+    }
+}
+
+static bool trigger_vsync_reload(void)
+{
+    HAL_StatusTypeDef result = HAL_LTDC_Reload(&lcd, LTDC_RELOAD_VERTICAL_BLANKING);
+    if (result != HAL_OK) {
+        return failed(4U, result);
+    }
+    if (!task_sync) {
+        __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+        __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+    }
+    return true;
+}
+
+static bool reload_and_wait_vsync(void)
+{
+    HAL_StatusTypeDef result;
+    if (task_sync && valid_sync_context()) {
+        uint32_t matched = 0U;
+        uint32_t mask;
+        OsResult wait_res;
+        mask = __get_PRIMASK();
+        __disable_irq();
+        __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+        __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+        __set_PRIMASK(mask);
+
+        (void)os_event_clear(&sync_events, DISP_EVT_VSYNC);
+
+        mask = __get_PRIMASK();
+        __disable_irq();
+        result = HAL_LTDC_Reload(&lcd, LTDC_RELOAD_VERTICAL_BLANKING);
+        __set_PRIMASK(mask);
+        if (result != HAL_OK) {
+            return failed(4U, result);
+        }
+        diagnostics.vsync_waits++;
+        wait_res = os_event_wait(&sync_events, DISP_EVT_VSYNC, OS_EVENT_ANY,
+                                 true, DISPLAY_VSYNC_TIMEOUT_MS, &matched);
+        if (wait_res != OS_SUCCESS || (matched & DISP_EVT_VSYNC) == 0U) {
+            mask = __get_PRIMASK();
+            __disable_irq();
+            __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+            __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+            __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&lcd);
+            __set_PRIMASK(mask);
+            diagnostics.vsync_timeouts++;
+        }
+        return true;
+    }
+    result = HAL_LTDC_Reload(&lcd, LTDC_RELOAD_IMMEDIATE);
+    if (result != HAL_OK) {
+        return failed(4U, result);
+    }
+    __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+    __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+    return true;
+}
+
+bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                      const uint16_t *pixels, bool is_last)
+{
+    uint16_t *dst_fb;
+    const uint16_t *src_fb;
+    int32_t phys_x1;
+    int32_t phys_x2;
+    int32_t phys_y1;
+    int32_t phys_y2;
     int32_t row;
     size_t width;
-    size_t phys_x1;
     if (!ready || pixels == NULL || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 ||
         x2 >= (int32_t)DISPLAY_WIDTH || y2 >= (int32_t)DISPLAY_HEIGHT) {
-        return failed(4, HAL_ERROR);
+        return failed(4U, HAL_ERROR);
     }
-    /* 180-degree rotation maps logical y1..y2 to physical (H-1-y2)..(H-1-y1). */
-    phys_y1 = (DISPLAY_HEIGHT - 1U) - (uint32_t)y2;
-    phys_y2 = (DISPLAY_HEIGHT - 1U) - (uint32_t)y1;
-    first_line = active_top + phys_y1 > 6U ? active_top + phys_y1 - 6U : 0U;
-    last_line = active_top + phys_y2;
-    /* Avoid writing rows currently being scanned out by LTDC to prevent horizontal tearing. */
-    while (guard != 0U) {
-        uint32_t line = DISPLAY_READ_CPSR(lcd.Instance) & LTDC_CPSR_CYPOS_Msk;
-        if (line < first_line || line > last_line) {
-            break;
+    dst_fb = (uint16_t *)(uintptr_t)fb_address(back_fb);
+    src_fb = (const uint16_t *)(uintptr_t)fb_address(front_fb);
+    /* 180-degree rotation maps logical rect to physical coordinates so prev_dirty sync stays linear. */
+    phys_x1 = (int32_t)(DISPLAY_WIDTH - 1U) - x2;
+    phys_x2 = (int32_t)(DISPLAY_WIDTH - 1U) - x1;
+    phys_y1 = (int32_t)(DISPLAY_HEIGHT - 1U) - y2;
+    phys_y2 = (int32_t)(DISPLAY_HEIGHT - 1U) - y1;
+    if (!frame_started) {
+        frame_started = true;
+        curr_dirty.valid = false;
+        if (prev_dirty.valid) {
+            copy_rect_rgb565(dst_fb, src_fb,
+                             prev_dirty.x1, prev_dirty.y1,
+                             prev_dirty.x2, prev_dirty.y2);
         }
-        --guard;
     }
     width = (size_t)(x2 - x1 + 1);
-    phys_x1 = (size_t)(DISPLAY_WIDTH - 1U) - (size_t)x2;
     for (row = y2; row >= y1; --row) {
         const uint16_t *src = pixels + (size_t)(row - y1) * width;
         size_t phys_row = (size_t)(DISPLAY_HEIGHT - 1U) - (size_t)row;
-        uint16_t *dst = framebuffer + phys_row * DISPLAY_WIDTH + phys_x1;
+        uint16_t *dst = dst_fb + phys_row * DISPLAY_WIDTH + (size_t)phys_x1;
         size_t col;
         for (col = 0U; col < width; ++col) {
             dst[col] = src[width - 1U - col];
         }
     }
+    if (!curr_dirty.valid) {
+        curr_dirty.x1 = phys_x1;
+        curr_dirty.y1 = phys_y1;
+        curr_dirty.x2 = phys_x2;
+        curr_dirty.y2 = phys_y2;
+        curr_dirty.valid = true;
+    } else {
+        if (phys_x1 < curr_dirty.x1) {
+            curr_dirty.x1 = phys_x1;
+        }
+        if (phys_y1 < curr_dirty.y1) {
+            curr_dirty.y1 = phys_y1;
+        }
+        if (phys_x2 > curr_dirty.x2) {
+            curr_dirty.x2 = phys_x2;
+        }
+        if (phys_y2 > curr_dirty.y2) {
+            curr_dirty.y2 = phys_y2;
+        }
+    }
+    if (is_last) {
+        HAL_StatusTypeDef result = HAL_LTDC_SetAddress_NoReload(&lcd, fb_address(back_fb), 0U);
+        if (result != HAL_OK) {
+            return failed(4U, result);
+        }
+        if (!reload_and_wait_vsync()) {
+            return false;
+        }
+        front_fb = back_fb;
+        back_fb = 1U - front_fb;
+        diagnostics.active_fb = front_fb;
+        prev_dirty = curr_dirty;
+        curr_dirty.valid = false;
+        frame_started = false;
+    }
     return true;
+}
+
+bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+{
+    return display_flush_ex(x1, y1, x2, y2, pixels, true);
+}
+
+uint16_t *display_framebuffer(uint32_t index)
+{
+    if (!ready || index > 1U) {
+        return NULL;
+    }
+    return (uint16_t *)(uintptr_t)fb_address(index);
+}
+
+bool display_present_framebuffer(uint32_t index)
+{
+    HAL_StatusTypeDef result;
+    if (!ready || index > 1U) {
+        return failed(4U, HAL_ERROR);
+    }
+    result = HAL_LTDC_SetAddress_NoReload(&lcd, fb_address(index), 0U);
+    if (result != HAL_OK) {
+        return failed(4U, result);
+    }
+    if (!reload_and_wait_vsync()) {
+        return false;
+    }
+    front_fb = index;
+    back_fb = 1U - front_fb;
+    diagnostics.active_fb = front_fb;
+    prev_dirty.valid = false;
+    curr_dirty.valid = false;
+    frame_started = false;
+    return true;
+}
+
+bool display_set_alpha(uint8_t alpha)
+{
+    HAL_StatusTypeDef result;
+    if (!ready) {
+        return false;
+    }
+    result = HAL_LTDC_SetAlpha_NoReload(&lcd, alpha, 0U);
+    if (result != HAL_OK) {
+        return failed(4U, result);
+    }
+    if (!trigger_vsync_reload()) {
+        return false;
+    }
+    diagnostics.layer0_alpha = alpha;
+    return true;
+}
+
+uint16_t *display_hud_buffer(void)
+{
+    return hud_fb;
+}
+
+bool display_hud_show(uint16_t y_pos, uint8_t alpha)
+{
+    LTDC_LayerCfgTypeDef layer = {0};
+    HAL_StatusTypeDef result;
+    uint32_t phys_y0;
+    uint32_t phys_y1;
+    if (!ready || y_pos > (DISPLAY_HEIGHT - DISPLAY_HUD_HEIGHT)) {
+        return false;
+    }
+    display_dcache_clean_range(hud_fb, sizeof hud_fb);
+    phys_y0 = (DISPLAY_HEIGHT - DISPLAY_HUD_HEIGHT) - (uint32_t)y_pos;
+    phys_y1 = DISPLAY_HEIGHT - (uint32_t)y_pos;
+    layer.WindowX0 = 0U;
+    layer.WindowX1 = DISPLAY_WIDTH;
+    layer.WindowY0 = phys_y0;
+    layer.WindowY1 = phys_y1;
+    layer.PixelFormat = LTDC_PIXEL_FORMAT_RGB565;
+    layer.FBStartAdress = (uint32_t)(uintptr_t)hud_fb;
+    layer.Alpha = alpha;
+    layer.Alpha0 = 0U;
+    layer.BlendingFactor1 = LTDC_BLENDING_FACTOR1_CA;
+    layer.BlendingFactor2 = LTDC_BLENDING_FACTOR2_CA;
+    layer.ImageWidth = DISPLAY_HUD_WIDTH;
+    layer.ImageHeight = DISPLAY_HUD_HEIGHT;
+    result = HAL_LTDC_ConfigLayer_NoReload(&lcd, &layer, 1U);
+    if (result != HAL_OK) {
+        return failed(4U, result);
+    }
+    if (!trigger_vsync_reload()) {
+        return false;
+    }
+    hud_visible = true;
+    diagnostics.hud_visible = true;
+    return true;
+}
+
+void display_hud_hide(void)
+{
+    if (!ready) {
+        return;
+    }
+    __HAL_LTDC_LAYER_DISABLE(&lcd, 1U);
+    if (hud_visible) {
+        (void)trigger_vsync_reload();
+        hud_visible = false;
+        diagnostics.hud_visible = false;
+    }
 }
 
 bool display_touch(DisplayTouch *touch)
