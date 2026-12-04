@@ -33,7 +33,9 @@ static uint32_t os_event_inits;
 static uint32_t os_event_clears;
 static uint32_t os_event_sets_from_isr;
 static uint32_t os_event_waits;
+static uint32_t os_event_early_wakeups;
 static bool simulate_vsync_timeout;
+static bool inject_stale_rrif_after_event_clear;
 static bool ltdc_irq_priority_set;
 static uint32_t ltdc_irq_priority;
 static uint32_t ltdc_irq_subpriority;
@@ -51,6 +53,9 @@ static LTDC_LayerCfgTypeDef ltdc_last_noreload_cfg;
 static uint32_t ltdc_reload_calls;
 static uint32_t ltdc_last_reload_type;
 static bool ltdc_pending_vsync_reload;
+static uint32_t ltdc_rr_flag_clears;
+static bool ltdc_rr_cleared_in_crit;
+static uint32_t ltdc_stale_rrif_on_reload;
 static bool pwr_clk_enabled;
 static bool backup_access_enabled;
 static bool bkpsram_clk_enabled;
@@ -99,6 +104,28 @@ void test_display_bkpsram_clk_enable(void)
     bkpsram_clk_enabled = true;
 }
 
+void test_display_ltdc_clear_flag(LTDC_HandleTypeDef *handle, uint32_t flag)
+{
+    assert(handle != NULL && handle->Instance == LTDC);
+    handle->Instance->ICR = flag;
+    handle->Instance->ISR &= ~flag;
+    if ((flag & LTDC_FLAG_RR) != 0U) {
+        ltdc_rr_flag_clears++;
+        if (test_primask != 0U) {
+            ltdc_rr_cleared_in_crit = true;
+        }
+    }
+}
+
+void test_display_ltdc_reload_immediate(LTDC_HandleTypeDef *handle)
+{
+    assert(handle != NULL && handle->Instance == LTDC);
+    handle->Instance->SRCR |= LTDC_SRCR_IMR;
+    handle->Instance->SRCR &= ~LTDC_SRCR_VBR;
+    handle->Instance->ISR |= LTDC_ISR_RRIF;
+    ltdc_pending_vsync_reload = false;
+}
+
 uint32_t test_display_read_cpsr(const LTDC_TypeDef *instance)
 {
     assert(instance == LTDC);
@@ -139,6 +166,10 @@ OsResult os_event_clear(OsEventFlags *events, uint32_t bits)
     assert(events != NULL && bits != 0U && test_ipsr == 0U);
     events->bits &= ~bits;
     os_event_clears++;
+    ltdc_rr_cleared_in_crit = false;
+    if (inject_stale_rrif_after_event_clear) {
+        test_ltdc.ISR |= LTDC_ISR_RRIF;
+    }
     return OS_SUCCESS;
 }
 
@@ -157,6 +188,9 @@ OsResult os_event_wait(OsEventFlags *events, uint32_t bits, OsEventMode mode,
     assert(test_ipsr == 0U && test_primask == 0U && test_basepri == 0U && test_faultmask == 0U);
     assert(mode == OS_EVENT_ANY && clear_on_success && timeout_ms == 50U);
     os_event_waits++;
+    if ((events->bits & bits) != 0U) {
+        os_event_early_wakeups++;
+    }
     if ((events->bits & bits) == 0U && ltdc_pending_vsync_reload) {
         ltdc_pending_vsync_reload = false;
         if (!simulate_vsync_timeout) {
@@ -457,6 +491,9 @@ HAL_StatusTypeDef HAL_LTDC_ConfigLayer_NoReload(LTDC_HandleTypeDef *handle,
                                                 LTDC_LayerCfgTypeDef *layer, uint32_t index)
 {
     assert(handle != NULL && handle->Instance == LTDC && layer != NULL && index < 2U);
+    assert((handle->Instance->SRCR & LTDC_SRCR_VBR) == 0U);
+    assert((handle->Instance->IER & LTDC_IER_RRIE) == 0U);
+    assert(handle->Lock == HAL_UNLOCKED);
     handle->LayerCfg[index] = *layer;
     test_ltdc_layer[index].CR |= LTDC_LxCR_LEN;
     ltdc_config_noreload_calls++;
@@ -469,6 +506,9 @@ HAL_StatusTypeDef HAL_LTDC_SetAddress_NoReload(LTDC_HandleTypeDef *handle,
                                                uint32_t address, uint32_t index)
 {
     assert(handle != NULL && handle->Instance == LTDC && index < 2U);
+    assert((handle->Instance->SRCR & LTDC_SRCR_VBR) == 0U);
+    assert((handle->Instance->IER & LTDC_IER_RRIE) == 0U);
+    assert(handle->Lock == HAL_UNLOCKED);
     handle->LayerCfg[index].FBStartAdress = address;
     ltdc_set_addr_calls++;
     ltdc_last_addr = address;
@@ -480,6 +520,9 @@ HAL_StatusTypeDef HAL_LTDC_SetAlpha_NoReload(LTDC_HandleTypeDef *handle,
                                              uint32_t alpha, uint32_t index)
 {
     assert(handle != NULL && handle->Instance == LTDC && index < 2U && alpha <= 255U);
+    assert((handle->Instance->SRCR & LTDC_SRCR_VBR) == 0U);
+    assert((handle->Instance->IER & LTDC_IER_RRIE) == 0U);
+    assert(handle->Lock == HAL_UNLOCKED);
     handle->LayerCfg[index].Alpha = alpha;
     ltdc_set_alpha_calls++;
     ltdc_last_alpha = alpha;
@@ -490,12 +533,29 @@ HAL_StatusTypeDef HAL_LTDC_SetAlpha_NoReload(LTDC_HandleTypeDef *handle,
 HAL_StatusTypeDef HAL_LTDC_Reload(LTDC_HandleTypeDef *handle, uint32_t reload_type)
 {
     assert(handle != NULL && handle->Instance == LTDC && IS_LTDC_RELOAD(reload_type));
+    assert(handle->Lock == HAL_UNLOCKED);
     ltdc_reload_calls++;
     ltdc_last_reload_type = reload_type;
-    __HAL_LTDC_ENABLE_IT(handle, LTDC_IT_RR);
-    handle->Instance->SRCR = reload_type;
     if (reload_type == LTDC_RELOAD_VERTICAL_BLANKING) {
+        assert(test_primask != 0U);
+        assert(ltdc_rr_cleared_in_crit);
+        ltdc_rr_cleared_in_crit = false;
+        if ((handle->Instance->ISR & LTDC_ISR_RRIF) != 0U) {
+            ltdc_stale_rrif_on_reload++;
+        }
+        __HAL_LTDC_ENABLE_IT(handle, LTDC_IT_RR);
+        handle->Instance->SRCR = reload_type;
         ltdc_pending_vsync_reload = true;
+        if ((handle->Instance->ISR & LTDC_ISR_RRIF) != 0U && ltdc_irq_enabled) {
+            uint32_t saved_ipsr = test_ipsr;
+            test_ipsr = (uint32_t)LTDC_IRQn + 16U;
+            display_ltdc_irq();
+            test_ipsr = saved_ipsr;
+        }
+    } else {
+        __HAL_LTDC_ENABLE_IT(handle, LTDC_IT_RR);
+        handle->Instance->SRCR = 0U;
+        handle->Instance->ISR |= LTDC_ISR_RRIF;
     }
     return external_bus_stalled ? HAL_TIMEOUT : HAL_OK;
 }
@@ -507,8 +567,9 @@ void HAL_LTDC_IRQHandler(LTDC_HandleTypeDef *handle)
         ((handle->Instance->IER & LTDC_IER_RRIE) != 0U)) {
         __HAL_LTDC_DISABLE_IT(handle, LTDC_IT_RR);
         __HAL_LTDC_CLEAR_FLAG(handle, LTDC_FLAG_RR);
-        handle->Instance->ISR &= ~LTDC_ISR_RRIF;
+        handle->Instance->SRCR &= ~LTDC_SRCR_VBR;
         handle->State = HAL_LTDC_STATE_READY;
+        handle->Lock = HAL_UNLOCKED;
         HAL_LTDC_ReloadEventCallback(handle);
     }
 }
@@ -806,7 +867,9 @@ static void reset_external_controller(void)
     os_event_clears = 0U;
     os_event_sets_from_isr = 0U;
     os_event_waits = 0U;
+    os_event_early_wakeups = 0U;
     simulate_vsync_timeout = false;
+    inject_stale_rrif_after_event_clear = false;
     ltdc_irq_priority_set = false;
     ltdc_irq_priority = 0U;
     ltdc_irq_subpriority = 0U;
@@ -824,6 +887,9 @@ static void reset_external_controller(void)
     ltdc_reload_calls = 0U;
     ltdc_last_reload_type = 0U;
     ltdc_pending_vsync_reload = false;
+    ltdc_rr_flag_clears = 0U;
+    ltdc_rr_cleared_in_crit = false;
+    ltdc_stale_rrif_on_reload = 0U;
     test_primask = 0U;
     test_ipsr = 0U;
     test_basepri = 0U;
@@ -1097,7 +1163,7 @@ static void check_double_buffer_vsync_and_layers(void)
     display_get_diagnostics(&diag);
     assert(diag.layer0_alpha == 255U);
 
-    /* Layer 1 HUD lifecycle (180-degree rotated physical window + D-Cache clean). */
+    /* Layer 1 HUD lifecycle (180-degree rotated physical window + PAxCA blending + D-Cache clean). */
     hud = display_hud_buffer();
     assert(hud != NULL && ((uintptr_t)hud & 31U) == 0U);
     dcache_clean_calls = 0U;
@@ -1113,10 +1179,19 @@ static void check_double_buffer_vsync_and_layers(void)
            ltdc_last_noreload_cfg.WindowY1 == (DISPLAY_HEIGHT - 8U) &&
            ltdc_last_noreload_cfg.PixelFormat == LTDC_PIXEL_FORMAT_RGB565 &&
            ltdc_last_noreload_cfg.Alpha == 220U &&
+           ltdc_last_noreload_cfg.Alpha0 == 0U &&
+           ltdc_last_noreload_cfg.Backcolor.Red == 0U &&
+           ltdc_last_noreload_cfg.Backcolor.Green == 0U &&
+           ltdc_last_noreload_cfg.Backcolor.Blue == 0U &&
+           ltdc_last_noreload_cfg.BlendingFactor1 == LTDC_BLENDING_FACTOR1_PAxCA &&
+           ltdc_last_noreload_cfg.BlendingFactor2 == LTDC_BLENDING_FACTOR2_PAxCA &&
            ltdc_last_noreload_cfg.ImageWidth == DISPLAY_HUD_WIDTH &&
            ltdc_last_noreload_cfg.ImageHeight == DISPLAY_HUD_HEIGHT &&
            ltdc_last_noreload_cfg.FBStartAdress == (uint32_t)(uintptr_t)hud);
     assert(ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
+    assert((test_ltdc.SRCR & LTDC_SRCR_VBR) == 0U &&
+           (test_ltdc.IER & LTDC_IT_RR) == 0U &&
+           (test_ltdc.ISR & LTDC_ISR_RRIF) == 0U);
     assert((test_ltdc_layer[1].CR & LTDC_LxCR_LEN) != 0U);
     display_get_diagnostics(&diag);
     assert(diag.hud_visible);
@@ -1134,15 +1209,96 @@ static void check_double_buffer_vsync_and_layers(void)
         assert(ltdc_config_noreload_calls == before);
     }
 
-    /* Hide disables Layer 1 via VSYNC reload and clears diagnostics.hud_visible. */
+    /* Serialization & stale-RRIF safety: HUD show, alpha fade, and HUD hide before flush. */
     {
-        uint32_t reloads_before = ltdc_reload_calls;
+        uint16_t patch[4 * 4];
+        uint32_t waits_before;
+        uint32_t isrs_before;
+        uint32_t timeouts_before;
+        uint32_t reloads_before;
+        uint32_t fb_before;
+        for (i = 0U; i < sizeof patch / sizeof patch[0]; ++i) {
+            patch[i] = (uint16_t)(0x5500U | (uint16_t)i);
+        }
+        display_get_diagnostics(&diag);
+        waits_before = diag.vsync_waits;
+        timeouts_before = diag.vsync_timeouts;
+        fb_before = diag.active_fb;
+        isrs_before = os_event_sets_from_isr;
+        os_event_early_wakeups = 0U;
+        ltdc_stale_rrif_on_reload = 0U;
+
+        /* Inject stale RRIF after os_event_clear() to verify atomic clear inside critical section. */
+        inject_stale_rrif_after_event_clear = true;
+        assert(display_hud_show(12U, 210U));
+        assert((test_ltdc.SRCR & LTDC_SRCR_VBR) == 0U &&
+               (test_ltdc.IER & LTDC_IT_RR) == 0U &&
+               (test_ltdc.ISR & LTDC_ISR_RRIF) == 0U);
+        assert(display_flush_ex(12, 12, 15, 15, patch, true));
+        assert((test_ltdc.SRCR & LTDC_SRCR_VBR) == 0U &&
+               (test_ltdc.IER & LTDC_IT_RR) == 0U &&
+               (test_ltdc.ISR & LTDC_ISR_RRIF) == 0U);
+        display_get_diagnostics(&diag);
+        assert(diag.active_fb == (1U - fb_before));
+        for (y = 0U; y < 4U; ++y) {
+            for (x = 0U; x < 4U; ++x) {
+                const uint16_t *active = (diag.active_fb == 0U) ? fb0 : fb1;
+                assert(read_logical_pixel(active, 12U + x, 12U + y) == patch[y * 4U + x]);
+            }
+        }
+
+        assert(display_set_alpha(180U));
+        assert((test_ltdc.SRCR & LTDC_SRCR_VBR) == 0U &&
+               (test_ltdc.IER & LTDC_IT_RR) == 0U &&
+               (test_ltdc.ISR & LTDC_ISR_RRIF) == 0U);
+        assert(display_flush_ex(16, 16, 19, 19, patch, true));
+        assert((test_ltdc.SRCR & LTDC_SRCR_VBR) == 0U &&
+               (test_ltdc.IER & LTDC_IT_RR) == 0U &&
+               (test_ltdc.ISR & LTDC_ISR_RRIF) == 0U);
+        assert(ltdc_stale_rrif_on_reload == 0U && os_event_early_wakeups == 0U);
+        display_get_diagnostics(&diag);
+        assert(diag.vsync_waits == waits_before + 4U &&
+               diag.vsync_timeouts == timeouts_before &&
+               os_event_sets_from_isr == isrs_before + 4U &&
+               diag.active_fb == fb_before &&
+               diag.layer0_alpha == 180U);
+        for (y = 0U; y < 4U; ++y) {
+            for (x = 0U; x < 4U; ++x) {
+                const uint16_t *active = (diag.active_fb == 0U) ? fb0 : fb1;
+                assert(read_logical_pixel(active, 16U + x, 16U + y) == patch[y * 4U + x]);
+            }
+        }
+
+        /* With VSYNC stalled, injected stale RRIF must NOT trigger a false early wakeup. */
+        simulate_vsync_timeout = true;
+        assert(display_flush_ex(20, 20, 23, 23, patch, true));
+        simulate_vsync_timeout = false;
+        inject_stale_rrif_after_event_clear = false;
+        display_get_diagnostics(&diag);
+        assert(diag.vsync_waits == waits_before + 5U &&
+               diag.vsync_timeouts == timeouts_before + 1U &&
+               os_event_sets_from_isr == isrs_before + 4U &&
+               ltdc_stale_rrif_on_reload == 0U &&
+               os_event_early_wakeups == 0U);
+        assert((test_ltdc.SRCR & LTDC_SRCR_VBR) == 0U &&
+               (test_ltdc.IER & LTDC_IT_RR) == 0U &&
+               (test_ltdc.ISR & LTDC_ISR_RRIF) == 0U);
+        assert(display_set_alpha(255U));
+
+        /* Hide disables Layer 1 via VSYNC reload and settles cleanly before the next flush. */
+        reloads_before = ltdc_reload_calls;
         display_hud_hide();
         assert((test_ltdc_layer[1].CR & LTDC_LxCR_LEN) == 0U);
+        assert((test_ltdc.SRCR & LTDC_SRCR_VBR) == 0U &&
+               (test_ltdc.IER & LTDC_IT_RR) == 0U &&
+               (test_ltdc.ISR & LTDC_ISR_RRIF) == 0U);
         assert(ltdc_reload_calls == reloads_before + 1U &&
                ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
         display_get_diagnostics(&diag);
         assert(!diag.hud_visible);
+        assert(display_flush_ex(24, 24, 27, 27, patch, true));
+        display_get_diagnostics(&diag);
+        assert(diag.active_fb == fb_before);
     }
 }
 

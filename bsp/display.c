@@ -472,25 +472,12 @@ static void copy_rect_rgb565(uint16_t *dst_fb, const uint16_t *src_fb,
     }
 }
 
-static bool trigger_vsync_reload(void)
-{
-    HAL_StatusTypeDef result = HAL_LTDC_Reload(&lcd, LTDC_RELOAD_VERTICAL_BLANKING);
-    if (result != HAL_OK) {
-        return failed(4U, result);
-    }
-    if (!task_sync) {
-        __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
-        __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
-    }
-    return true;
-}
-
 static bool reload_and_wait_vsync(void)
 {
     HAL_StatusTypeDef result;
+    uint32_t mask;
     if (task_sync && valid_sync_context()) {
         uint32_t matched = 0U;
-        uint32_t mask;
         OsResult wait_res;
         mask = __get_PRIMASK();
         __disable_irq();
@@ -502,7 +489,13 @@ static bool reload_and_wait_vsync(void)
 
         mask = __get_PRIMASK();
         __disable_irq();
+        __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+        __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
         result = HAL_LTDC_Reload(&lcd, LTDC_RELOAD_VERTICAL_BLANKING);
+        if (result != HAL_OK) {
+            __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+            __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+        }
         __set_PRIMASK(mask);
         if (result != HAL_OK) {
             return failed(4U, result);
@@ -516,17 +509,23 @@ static bool reload_and_wait_vsync(void)
             __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
             __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
             __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&lcd);
+            __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
             __set_PRIMASK(mask);
             diagnostics.vsync_timeouts++;
         }
         return true;
     }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+    __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
     result = HAL_LTDC_Reload(&lcd, LTDC_RELOAD_IMMEDIATE);
+    __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+    __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+    __set_PRIMASK(mask);
     if (result != HAL_OK) {
         return failed(4U, result);
     }
-    __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
-    __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
     return true;
 }
 
@@ -654,7 +653,7 @@ bool display_set_alpha(uint8_t alpha)
     if (result != HAL_OK) {
         return failed(4U, result);
     }
-    if (!trigger_vsync_reload()) {
+    if (!reload_and_wait_vsync()) {
         return false;
     }
     diagnostics.layer0_alpha = alpha;
@@ -686,15 +685,18 @@ bool display_hud_show(uint16_t y_pos, uint8_t alpha)
     layer.FBStartAdress = (uint32_t)(uintptr_t)hud_fb;
     layer.Alpha = alpha;
     layer.Alpha0 = 0U;
-    layer.BlendingFactor1 = LTDC_BLENDING_FACTOR1_CA;
-    layer.BlendingFactor2 = LTDC_BLENDING_FACTOR2_CA;
+    layer.Backcolor.Red = 0U;
+    layer.Backcolor.Green = 0U;
+    layer.Backcolor.Blue = 0U;
+    layer.BlendingFactor1 = LTDC_BLENDING_FACTOR1_PAxCA;
+    layer.BlendingFactor2 = LTDC_BLENDING_FACTOR2_PAxCA;
     layer.ImageWidth = DISPLAY_HUD_WIDTH;
     layer.ImageHeight = DISPLAY_HUD_HEIGHT;
     result = HAL_LTDC_ConfigLayer_NoReload(&lcd, &layer, 1U);
     if (result != HAL_OK) {
         return failed(4U, result);
     }
-    if (!trigger_vsync_reload()) {
+    if (!reload_and_wait_vsync()) {
         return false;
     }
     hud_visible = true;
@@ -709,7 +711,7 @@ void display_hud_hide(void)
     }
     __HAL_LTDC_LAYER_DISABLE(&lcd, 1U);
     if (hud_visible) {
-        (void)trigger_vsync_reload();
+        (void)reload_and_wait_vsync();
         hud_visible = false;
         diagnostics.hud_visible = false;
     }

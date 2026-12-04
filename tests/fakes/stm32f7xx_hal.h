@@ -71,12 +71,18 @@ extern QUADSPI_TypeDef test_quadspi;
 extern uint32_t test_bkpsram[1024];
 void test_display_pwr_clk_enable(void);
 void test_display_bkpsram_clk_enable(void);
+void test_display_ltdc_clear_flag(LTDC_HandleTypeDef *handle, uint32_t flag);
+void test_display_ltdc_reload_immediate(LTDC_HandleTypeDef *handle);
 #undef FMC_Bank1
 #define FMC_Bank1 (&test_fmc_bank1)
 #undef LTDC
 #define LTDC (&test_ltdc)
 #undef LTDC_LAYER
 #define LTDC_LAYER(__HANDLE__, __LAYER__) (&test_ltdc_layer[(__LAYER__)])
+#undef __HAL_LTDC_CLEAR_FLAG
+#define __HAL_LTDC_CLEAR_FLAG(__HANDLE__, __FLAG__) test_display_ltdc_clear_flag((__HANDLE__), (__FLAG__))
+#undef __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG
+#define __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(__HANDLE__) test_display_ltdc_reload_immediate((__HANDLE__))
 #undef QUADSPI
 #define QUADSPI (&test_quadspi)
 #undef BKPSRAM_BASE
