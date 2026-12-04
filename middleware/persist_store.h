@@ -21,7 +21,8 @@ typedef enum {
 typedef enum {
     PERSIST_SCREEN_TIMEOUT_60S = 0,
     PERSIST_SCREEN_TIMEOUT_30S = 1,
-    PERSIST_SCREEN_TIMEOUT_OFF = 2
+    PERSIST_SCREEN_TIMEOUT_OFF = 2,
+    PERSIST_SCREEN_TIMEOUT_AMBIENT = 3
 } PersistScreenTimeout;
 
 typedef struct {

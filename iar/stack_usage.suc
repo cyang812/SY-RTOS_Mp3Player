@@ -110,6 +110,7 @@ possible calls anim_timer [lv_anim.o] :
     lv_anim_path_ease_out;
 possible calls anim_completed_handler [lv_anim.o] :
     toast_hide_anim_ready [player_ui.o],
+    ambient_controls_hide_anim_ready [player_ui.o],
     lv_bar_anim_completed [lv_bar.o],
     scroll_end_cb [lv_obj_scroll.o],
     indev_scroll_throw_anim_completed_cb [lv_indev.o],

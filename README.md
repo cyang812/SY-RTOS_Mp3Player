@@ -66,11 +66,14 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
 - `Music library` provides four top tabs — `All` (flat sorted tracks), `Folders`
   (zero-I/O hierarchical directory tree with `Up` navigation), `Lists` (`.m3u` /
   `.m3u8` playlists), and `Favs` (up to 208 favorited tracks keyed by 64-bit
-  FNV-1a case-folded path hash) — with one-tap `Fav`/`Fav*` buttons on track rows
-  and a `Fav`/`Fav *` header toggle on `Now playing`. Starting a track from any
-  tab snapshots that context (`All`, folder, playlist, or favorites) as the
-  active playback queue for `Prev`, `Next`, `Seq` sequential, `All` repeat-all,
-  `One` repeat-one, and `Shuf` non-repeating Fisher-Yates shuffle.
+  FNV-1a case-folded path hash) — backed by a 12-slot recycled inertial scroller
+  (`LV_OBJ_FLAG_SCROLL_MOMENTUM`), a right-edge `# / A..Z` quick-jump rail, a
+  format filter (`All`/`FLAC`/`MP3`/`WAV`/`M4A`/`APE`), one-tap `Fav`/`Fav*`
+  buttons (plus 600 ms long-press row favorite), and a `Fav`/`Fav *` header
+  toggle on `Now playing`. Starting a track from any tab snapshots that context
+  (`All`, folder, playlist, or favorites) as the active playback queue for
+  `Prev`, `Next`, `Seq` sequential, `All` repeat-all, `One` repeat-one, and
+  `Shuf` non-repeating Fisher-Yates shuffle.
 - Non-volatile hybrid persistence (`4 KiB` word-aligned `BKPSRAM` at `0x40024000`
   for `5 s` live playback checkpoints across MCU resets plus wear-leveled JEDEC
   QSPI subsectors at `0x00FFE000` and `0x00FFF000` committed on Favorite toggle,
@@ -79,27 +82,46 @@ diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
   the card, boot pre-loads it onto `Now playing` (`Stopped` at the saved
   `MM:SS / MM:SS` timestamp, seeking before unmuting WM8994 when `Play` is
   tapped; `Stop` resets the saved position to `00:00`, while fresh boot or a
-  changed card opens `Music library`). Touch controls on `Now playing` also
-  provide volume `0-100`, a one-tap `Mute`/`Muted` toggle, an interactive touch
-  seek bar (`MM:SS` elapsed / `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR or RIFF
-  headers with drag preview and in-place release seek), and three mutually
-  exclusive upper-deck curtains (`Vis` 12-band fixed-point spectrum + stereo VU
-  visualizer, `Audio` WM8994 5-band hardware EQ `Flat`/`Bass`/`Vocal`/`Rock` +
-  `HP`/`Spk`/`Both` output routing, and `Lyrics` 3-line highlighted `.lrc`
-  view). EQ preset, output route, and LCD auto-sleep timeout (`60s` default,
-  `30s`, or `Off`) persist in `PersistRecord` alongside volume and favorites.
+  changed card opens `Music library`). Touch controls on `Now playing` provide
+  volume `0-100`, a one-tap `Mute`/`Muted` toggle, an interactive touch seek bar
+  (`MM:SS` elapsed / `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR or RIFF headers
+  with drag preview and in-place release seek), radial cover progress arc,
+  LVGL-rotated fallback vinyl, album-tinted ambient backdrop with cover
+  cross-fade, gesture navigation (upper-deck horizontal swipe Next/Prev,
+  vertical swipe curtain cycling/collapse, and right-edge vertical volume drag
+  with LTDC Layer 1 HUD strip and toast pills), and three mutually exclusive
+  upper-deck curtains:
+  - `Vis`: tap to cycle 4 fixed-point modes — 12-band peak-hold `Bars`,
+    `Mirror` spectrum, 64-point `Scope` oscilloscope, and dual ballistic
+    `VU` needle meters.
+  - `Audio`: WM8994 5-band hardware EQ (`Flat`/`Bass`/`Vocal`/`Rock`/`Custom`)
+    with toggleable band-step buttons and draggable Catmull-Rom `Curve` editor,
+    radial volume/balance arcs, sleep timer, and `HP`/`Spk`/`Both` routing.
+  - `Lyrics`: 3-line highlighted `.lrc` view with tap-to-seek and sync nudge.
+  Tapping the `96×96` cover on `Now playing` — or enabling `"Sleep: Amb"` for
+  30 s idle auto-entry while playing — opens full-screen **Ambient Desk Mode**
+  (`480×272`, hiding the header) with a stretched ambient backdrop, `200×200`
+  cover (or lazily allocated `180×180` spinning vinyl in `LV_MEM`, freed before
+  any artwork decode) + `208×208` progress ring, oversized title/artist, codec
+  pill, synced current/next lyrics, a full-width `3 px` bottom progress bar,
+  swipe Next/Prev/Up-to-exit, and a `3000 ms` auto-hiding `Prev / Play-Pause /
+  Next / Exit` overlay on tap. EQ preset/custom bands, balance, output route,
+  and LCD auto-sleep mode (`60s` default, `30s`, `Off`, or `Amb`) persist in
+  `PersistRecord` alongside volume and favorites.
 - The onboard blue User push-button (`PI11`) provides eyes-free playback and
   screen control: a short press toggles `Play`/`Pause`/`Resume` (including pocket
   control while the screen backlight is off), a double press advances to `Next`,
-  and a long press (`>= 600 ms`) toggles the `PK3` LCD backlight on/off. When
-  the backlight sleeps (via idle timeout, long press, or `Off`), the first touch
-  wakes the panel and swallows that press through finger release so waking never
+  and a long press (`>= 600 ms`) toggles the `PK3` LCD backlight on/off. Auto-sleep
+  uses a `300 ms` LTDC Layer 0 alpha dim-out (`255 -> 48`) before turning off the
+  backlight (`180 ms` fade-in on wake); touching mid-dim cancels sleep, and
+  waking from sleep swallows that touch through finger release so waking never
   triggers an unintended UI click or slider jump.
 - Two additional `Music library` header actions open `Stats` and `USB`:
   `Stats` displays live `4 Hz` codec/sample-rate, `refill` latency (`µs`),
   `ring` low-water bytes, underruns, `SD`/`QSPI`/`I2C`/`UART`/fault counters,
-  and all six stack high-water marks (`audio`, `reader`, `status`, `ui`, `idle`,
-  `msp`) on screen alongside `"Sleep: 60s/30s/Off"` and instant `"Off"` controls.
+  live graphics telemetry (`GFX: avg/max ms | DMA2D | VSYNC`), and all six stack
+  high-water marks (`audio`, `reader`, `status`, `ui`, `idle`, `msp`) on screen
+  alongside `"Sleep: 60s/30s/Off/Amb"` and instant `"Off"` controls.
   `USB` (available while stopped or in error state) exposes the microSD card on
   `CN13` (`USB_OTG_FS` `PA11`/`PA12`, `vbus_sensing_enable = DISABLE` so `PA9`
   `USART1_TX` ST-LINK VCP stays live) as a standard USB 2.0 Mass Storage Device
@@ -283,11 +305,14 @@ display coherency before D-Cache activation:
 - Region `3`: `0x2004C000` (`16 KB` SRAM2 `.dma`) Full Access, Non-Cacheable
   (`TEX=1, C=0, B=0, S=1`, XN) for `audio_out` PCM halves and `sd_diskio` bounce.
 - Region `4`: `0xC0000000` (`8 MB` SDRAM) Full Access, Write-Back Write-Allocate
-  (`TEX=1, C=1, B=1, S=0`, XN) for the fixed 4.5 MiB LVGL pool (`0xC0080000..0xC04FFFFF`) and
-  `.sdram` metadata/library/draw storage (`0xC0500000..0xC07FFFFF`).
+  (`TEX=1, C=1, B=1, S=0`, XN) for the fixed `4,352 KiB` LVGL pool (`0xC0080000..0xC04BFFFF`) and
+  `.sdram` metadata/library/draw storage (`0xC04C0000..0xC07FFFFF`).
 - Region `5`: `0xC0000000` (`512 KB`) Full Access, Non-Cacheable
   (`TEX=1, C=0, B=0, S=1`, XN), enabled before Region 4 to override
-  `0xC0000000..0xC007FFFF` for the LTDC RGB565 framebuffer.
+  `0xC0000000..0xC007FFFF` for the LTDC double RGB565 framebuffers (`FB0`/`FB1`
+  with VSync shadow-register swap, optional `DISPLAY_RENDER_MODE_DIRECT=1`, and
+  DMA2D hardware fill/blit draw-unit acceleration) plus the LTDC Layer 1 HUD
+  overlay buffer.
 - Region `6`: `0x90000000` (`16 MB` QSPI) Read-Only, Write-Through Cacheable
   (`TEX=0, C=1, B=0, S=0`, XN) for the memory-mapped CJK font asset
   (`0x00000000..0x007BD773`), with the top `8 KiB` (`0x00FFE000..0x00FFFFFF`)

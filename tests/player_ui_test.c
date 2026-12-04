@@ -2232,8 +2232,8 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     advance(6);
     assert(label(lv_screen_active(), "refill 2000us") != NULL);
 
-    /* Cycle "Sleep: 60s" -> "Sleep: 30s" -> "Sleep: Off" -> "Sleep: 60s" -> "Sleep: 30s" with simulated
-     * QSPI erase/write latency and verify render max_frame_ms/avg_frame_ms exclude persistence flash stalls. */
+    /* Cycle "Sleep: 60s" -> "Sleep: 30s" -> "Sleep: Off" -> "Sleep: Amb" -> "Sleep: 60s" -> "Sleep: 30s"
+     * with simulated QSPI erase/write latency and verify render max_frame_ms/avg_frame_ms exclude flash stalls. */
     {
         PlayerUiDiagnostics diag_before;
         PlayerUiDiagnostics diag_after;
@@ -2247,6 +2247,8 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
         click_button_obj(find_header_button("Sleep: 30s"));
         assert(find_header_button("Sleep: Off") != NULL);
         click_button_obj(find_header_button("Sleep: Off"));
+        assert(find_header_button("Sleep: Amb") != NULL);
+        click_button_obj(find_header_button("Sleep: Amb"));
         assert(find_header_button("Sleep: 60s") != NULL);
         click_button_obj(find_header_button("Sleep: 60s"));
         assert(find_header_button("Sleep: 30s") != NULL);
@@ -2513,6 +2515,8 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     advance(1250);
     assert(display_backlight_enabled());
     click_button_obj(find_header_button("Sleep: Off"));
+    assert(find_header_button("Sleep: Amb") != NULL);
+    click_button_obj(find_header_button("Sleep: Amb"));
     assert(find_header_button("Sleep: 60s") != NULL);
     click_button_obj(find_header_button("Back"));
 
@@ -3821,6 +3825,386 @@ static void phase3_vinyl_crossfade_backdrop_and_arc_check(const uint8_t *font, s
     assert(lv_image_get_rotation(cover_img) > 0 && lv_image_get_rotation(cover_img) < 3600);
 }
 
+static lv_obj_t *find_header_bar(void)
+{
+    lv_obj_t *root = lv_screen_active();
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(root); ++i) {
+        lv_obj_t *child = lv_obj_get_child(root, (int32_t)i);
+        if (lv_obj_get_x(child) == 0 && lv_obj_get_y(child) == 0 &&
+            lv_obj_get_width(child) == (int32_t)DISPLAY_WIDTH &&
+            lv_obj_get_height(child) == 38) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_visible_ambient_view(void)
+{
+    lv_obj_t *root = lv_screen_active();
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(root); ++i) {
+        lv_obj_t *child = lv_obj_get_child(root, (int32_t)i);
+        if (lv_obj_is_visible(child) &&
+            lv_obj_get_x(child) == 0 && lv_obj_get_y(child) == 0 &&
+            lv_obj_get_width(child) == (int32_t)DISPLAY_WIDTH &&
+            lv_obj_get_height(child) == (int32_t)DISPLAY_HEIGHT &&
+            label(child, "SY-RTOS") == NULL) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_ambient_cover_img(lv_obj_t *ambient_view)
+{
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(ambient_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(ambient_view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_image_class) &&
+            lv_obj_get_width(child) != (int32_t)DISPLAY_WIDTH) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_ambient_backdrop_img(lv_obj_t *ambient_view)
+{
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(ambient_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(ambient_view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_image_class) &&
+            lv_obj_get_width(child) == (int32_t)DISPLAY_WIDTH &&
+            lv_obj_get_height(child) == (int32_t)DISPLAY_HEIGHT) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_ambient_arc(lv_obj_t *ambient_view)
+{
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(ambient_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(ambient_view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_arc_class)) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_ambient_bar(lv_obj_t *ambient_view)
+{
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(ambient_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(ambient_view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_bar_class)) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static size_t lv_mem_used_bytes(void)
+{
+    lv_mem_monitor_t mon;
+    memset(&mon, 0, sizeof mon);
+    lv_mem_monitor(&mon);
+    return mon.total_size - mon.free_size;
+}
+
+static void phase3_ambient_desk_mode_check(const uint8_t *font, size_t font_bytes)
+{
+    lv_obj_t *hdr;
+    lv_obj_t *cover_img;
+    lv_obj_t *amb_view;
+    lv_obj_t *amb_cover;
+    lv_obj_t *amb_backdrop;
+    lv_obj_t *amb_arc;
+    lv_obj_t *amb_bar;
+    const lv_image_dsc_t *vinyl_dsc;
+    PlayerUiDiagnostics ui_diag;
+    PersistState loaded;
+    size_t mem_now_no_art;
+    size_t mem_amb_vinyl;
+    size_t mem_amb_cover;
+    size_t mem_after_exit;
+    uint32_t i;
+    int32_t rot_paused;
+    lv_area_t cover_area;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 50U;
+    player.codec = TRACK_CODEC_FLAC;
+    player.duration_ms = 200000U;
+    player.sample_rate = 48000U;
+    player.consumed_frames = 100ULL * 48000ULL;
+    player.seekable = true;
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    library.status = LIBRARY_READY;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    strcpy_s(metadata.artist, sizeof metadata.artist, "Desk Artist");
+    strcpy_s(metadata.album, sizeof metadata.album, "Showcase");
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_OK;
+    metadata.lyrics.count = 2U;
+    metadata.lyrics.lines[0].milliseconds = 0U;
+    metadata.lyrics.lines[0].offset = 0U;
+    metadata.lyrics.lines[1].milliseconds = 150000U;
+    metadata.lyrics.lines[1].offset = 20U;
+    strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "Ambient line one");
+    strcpy_s(metadata.lyrics.text + 20, sizeof metadata.lyrics.text - 20, "Ambient line two");
+    metadata_available = true;
+    mock_backlight_on = true;
+    simulate_pending_switch = false;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING);
+
+    hdr = find_header_bar();
+    cover_img = now_cover_image();
+    assert(hdr != NULL && lv_obj_is_visible(hdr));
+    assert(cover_img != NULL && lv_obj_is_visible(cover_img));
+    assert(find_visible_ambient_view() == NULL);
+    mem_now_no_art = lv_mem_used_bytes();
+
+    /* Swiping horizontally across cover changes track and must NOT enter Ambient mode. */
+    lv_obj_get_coords(cover_img, &cover_area);
+    swipe_drag((uint16_t)(cover_area.x2 - 10), (uint16_t)((cover_area.y1 + cover_area.y2) / 2),
+               (uint16_t)(cover_area.x1 + 10), (uint16_t)((cover_area.y1 + cover_area.y2) / 2));
+    advance(5);
+    assert(lv_obj_is_visible(hdr));
+    assert(find_visible_ambient_view() == NULL);
+    assert(strcmp(selected_path, paths[1]) == 0);
+
+    /* 1. Tapping cover (96x96) on Now Playing enters SCREEN_AMBIENT with 180x180 spinning vinyl. */
+    player.codec = TRACK_CODEC_FLAC;
+    player.duration_ms = 200000U;
+    player.sample_rate = 48000U;
+    player.source_sample_rate = 48000U;
+    player.consumed_frames = 100ULL * 48000ULL;
+    player_ui_step(20);
+    tap_button_immediate(cover_img);
+    advance(6);
+    assert(!lv_obj_is_visible(hdr));
+    amb_view = find_visible_ambient_view();
+    assert(amb_view != NULL);
+    amb_cover = find_ambient_cover_img(amb_view);
+    amb_backdrop = find_ambient_backdrop_img(amb_view);
+    amb_arc = find_ambient_arc(amb_view);
+    amb_bar = find_ambient_bar(amb_view);
+    assert(amb_cover != NULL && lv_obj_is_visible(amb_cover));
+    assert(amb_backdrop != NULL && !lv_obj_is_visible(amb_backdrop));
+    assert(amb_arc != NULL && lv_obj_is_visible(amb_arc));
+    assert(lv_obj_get_x(amb_arc) == 16 && lv_obj_get_y(amb_arc) == 32 &&
+           lv_obj_get_width(amb_arc) == 208 && lv_obj_get_height(amb_arc) == 208);
+    assert(amb_bar != NULL && lv_obj_is_visible(amb_bar));
+    assert(lv_obj_get_x(amb_bar) == 0 && lv_obj_get_y(amb_bar) == 269 &&
+           lv_obj_get_width(amb_bar) == (int32_t)DISPLAY_WIDTH && lv_obj_get_height(amb_bar) == 3);
+    assert(lv_arc_get_value(amb_arc) >= 495 && lv_arc_get_value(amb_arc) <= 505);
+    assert(lv_bar_get_value(amb_bar) >= 495 && lv_bar_get_value(amb_bar) <= 505);
+
+    vinyl_dsc = (const lv_image_dsc_t *)lv_image_get_src(amb_cover);
+    assert(vinyl_dsc != NULL && vinyl_dsc->data != NULL &&
+           vinyl_dsc->header.w == 180U && vinyl_dsc->header.h == 180U);
+    mem_amb_vinyl = lv_mem_used_bytes();
+    assert(mem_amb_vinyl >= mem_now_no_art + 60000U);
+
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(amb_cover) > 0 && lv_image_get_rotation(amb_cover) < 3600);
+    assert(label(amb_view, "another.mp3") != NULL);
+    assert(label(amb_view, "Desk Artist") != NULL);
+    assert(label(amb_view, "FLAC") != NULL && label(amb_view, "48.0 kHz") != NULL);
+    assert(label(amb_view, "Ambient line one") != NULL);
+    assert(label(amb_view, "Ambient line two") != NULL);
+
+    /* 2. Auto-hiding overlay controls: hidden initially -> tap reveals Prev/Pause/Next/Exit -> hides after 3000 ms. */
+    assert(find_label(amb_view, "Exit", true) == NULL);
+    input.x = 320U;
+    input.y = 120U;
+    input.pressed = true;
+    player_ui_step(50);
+    input.pressed = false;
+    advance(4); /* 200 ms fade-in */
+    {
+        lv_obj_t *exit_lbl = find_label(amb_view, "Exit", true);
+        lv_obj_t *controls_bar;
+        assert(exit_lbl != NULL);
+        assert(find_label(amb_view, LV_SYMBOL_PREV, true) != NULL);
+        assert(find_label(amb_view, LV_SYMBOL_PAUSE, true) != NULL);
+        assert(find_label(amb_view, LV_SYMBOL_NEXT, true) != NULL);
+        controls_bar = lv_obj_get_parent(lv_obj_get_parent(exit_lbl));
+        assert(lv_obj_get_y(controls_bar) == 216 && lv_obj_get_height(controls_bar) == 40);
+    }
+
+    /* Pause/Play inside overlay works and pauses/resumes vinyl spin. */
+    click(LV_SYMBOL_PAUSE);
+    assert(player.state == PLAYER_PAUSED);
+    rot_paused = lv_image_get_rotation(amb_cover);
+    for (i = 0U; i < 10U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(amb_cover) == rot_paused);
+    click(LV_SYMBOL_PLAY);
+    assert(player.state == PLAYER_PLAYING);
+
+    /* Advance 3300 ms untouched -> overlay pills auto-hide cleanly. */
+    advance(66);
+    assert(find_label(amb_view, "Exit", true) == NULL);
+
+    /* Right-edge vertical drag in Ambient adjusts volume cleanly without revealing controls overlay. */
+    {
+        uint32_t vol_before = player.volume;
+        swipe_drag(456U, 170U, 456U, 130U);
+        advance(2);
+        assert(player.volume > vol_before);
+        assert(find_label(amb_view, "Exit", true) == NULL);
+    }
+
+    /* 3. Switching from Ambient spinning vinyl to a large 640x640 (~740 KiB) embedded PNG cover
+     *    frees ambient_vinyl_buf before decode so LODEPNG_MAX_ALLOC stays unobstructed, yields
+     *    image_error == 0, binds 200x200 cover with rotation == 0, and activates backdrop. */
+    metadata.picture_result = METADATA_READY;
+    metadata.picture_format = METADATA_PNG;
+    metadata.picture_width = 640;
+    metadata.picture_height = 640;
+    metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+        metadata.picture, sizeof metadata.picture, 640, 640);
+    if (metadata.picture_bytes < 740000U) {
+        memset(metadata.picture + metadata.picture_bytes, 0,
+               740000U - metadata.picture_bytes);
+        metadata.picture_bytes = 740000U;
+    }
+    swipe_drag(340U, 130U, 180U, 130U); /* Swipe Left -> Next track while staying in Ambient */
+    for (i = 0U; i < 25U; ++i) {
+        player_ui_step(20);
+        if (lv_image_get_src(amb_cover) != vinyl_dsc &&
+            lv_obj_get_width(amb_cover) == 200) {
+            break;
+        }
+    }
+    advance(6);
+    player_ui_get_diagnostics(&ui_diag);
+    assert(ui_diag.image_error == 0U);
+    assert(find_visible_ambient_view() == amb_view);
+    assert(lv_obj_get_x(amb_cover) == 20 && lv_obj_get_y(amb_cover) == 36 &&
+           lv_obj_get_width(amb_cover) == 200 && lv_obj_get_height(amb_cover) == 200);
+    assert(lv_image_get_rotation(amb_cover) == 0);
+    assert(lv_obj_is_visible(amb_backdrop));
+    assert(lv_obj_get_style_image_opa(amb_backdrop, 0) == 180);
+    assert(lv_image_get_scale_x(amb_backdrop) ==
+           (int32_t)((DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W));
+    assert(lv_image_get_scale_y(amb_backdrop) ==
+           (int32_t)((DISPLAY_HEIGHT * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H));
+    /* Also verify 128x128 cover leaves strictly less LV_MEM used than the 180x180 vinyl buffer. */
+    metadata.picture_width = 128;
+    metadata.picture_height = 128;
+    metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+        metadata.picture, sizeof metadata.picture, 128, 128);
+    swipe_drag(180U, 130U, 340U, 130U); /* Swipe Right -> Prev track */
+    for (i = 0U; i < 25U; ++i) {
+        player_ui_step(20);
+        if (lv_obj_get_width(amb_cover) == 200) {
+            break;
+        }
+    }
+    advance(6);
+    player_ui_get_diagnostics(&ui_diag);
+    assert(ui_diag.image_error == 0U);
+    mem_amb_cover = lv_mem_used_bytes();
+    assert(mem_amb_cover < mem_amb_vinyl);
+
+    /* Switching to a corrupt PNG track while in SCREEN_AMBIENT falls back cleanly to 180x180 vinyl. */
+    metadata.picture_result = METADATA_READY;
+    metadata.picture_format = METADATA_PNG;
+    metadata.picture_bytes = 8U;
+    memset(metadata.picture, 0xFF, 8U);
+    swipe_drag(340U, 130U, 180U, 130U); /* Swipe Left -> Next track */
+    advance(10);
+    assert(find_visible_ambient_view() == amb_view);
+    assert(!lv_obj_is_visible(amb_backdrop));
+    assert(lv_obj_get_width(amb_cover) == 180 && lv_obj_get_height(amb_cover) == 180);
+    metadata.picture_result = METADATA_NONE;
+
+    /* 4. Tap ambient_view then click "Exit" -> returns to SCREEN_NOW, restores header_bar, frees vinyl buf. */
+    input.x = 320U;
+    input.y = 120U;
+    input.pressed = true;
+    player_ui_step(50);
+    input.pressed = false;
+    advance(4);
+    assert(find_label(amb_view, "Exit", true) != NULL);
+    click("Exit");
+    advance(6);
+    assert(lv_obj_is_visible(hdr));
+    assert(find_visible_ambient_view() == NULL);
+    assert(label(lv_screen_active(), "Now playing") != NULL);
+    mem_after_exit = lv_mem_used_bytes();
+    assert(mem_after_exit < mem_amb_vinyl - 50000U);
+
+    /* Re-enter via cover tap and exit via Swipe Up. */
+    tap_button_immediate(now_cover_image());
+    advance(6);
+    assert(find_visible_ambient_view() == amb_view && !lv_obj_is_visible(hdr));
+    swipe_drag(240U, 190U, 240U, 90U);
+    advance(6);
+    assert(lv_obj_is_visible(hdr) && find_visible_ambient_view() == NULL);
+    assert(label(lv_screen_active(), "Now playing") != NULL);
+
+    /* 5. Select "Sleep: Amb" in Stats, return to Now playing while playing, advance 30,500 ms ->
+     *    enters SCREEN_AMBIENT automatically with backlight ON and alpha == 255. */
+    click("Library");
+    advance(4);
+    click_button_obj(find_header_button("Stats"));
+    advance(4);
+    click_button_obj(find_header_button("Sleep: 60s"));
+    click_button_obj(find_header_button("Sleep: 30s"));
+    click_button_obj(find_header_button("Sleep: Off"));
+    assert(find_header_button("Sleep: Amb") != NULL);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded) &&
+           loaded.screen_timeout_mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_AMBIENT);
+    click_button_obj(find_header_button("Back"));
+    advance(4);
+    click("Now");
+    advance(4);
+    assert(player.state == PLAYER_PLAYING && lv_obj_is_visible(hdr));
+
+    /* Anchor activity and advance 30,500 ms untouched -> enters SCREEN_AMBIENT with backlight ON. */
+    input.x = 2U;
+    input.y = 2U;
+    input.pressed = true;
+    player_ui_step(50);
+    input.pressed = false;
+    advance(610); /* 30,500 ms */
+    assert(display_backlight_enabled());
+    assert(mock_layer0_alpha == 255U);
+    assert(!lv_obj_is_visible(hdr));
+    assert(find_visible_ambient_view() == amb_view);
+
+    /* Staying in Ambient Desk Mode past another 35,000 ms keeps backlight ON. */
+    advance(700);
+    assert(display_backlight_enabled());
+    assert(mock_layer0_alpha == 255U);
+    assert(find_visible_ambient_view() == amb_view);
+}
+
 static void write_bmp(const char *path)
 {
     FILE *file = NULL;
@@ -4505,6 +4889,8 @@ int main(int argc, char **argv)
     phase3_multimode_vis_and_eq_curve_check(font, font_bytes);
     lv_deinit();
     phase3_vinyl_crossfade_backdrop_and_arc_check(font, font_bytes);
+    lv_deinit();
+    phase3_ambient_desk_mode_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);
