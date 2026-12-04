@@ -17,10 +17,11 @@
 #include "font_pack.h"
 #include "ui_artwork.h"
 #include "ui_gesture.h"
+#include "ui_list_window.h"
 #include "audio_eq.h"
 #include "sleep_timer.h"
 
-#define PAGE_TRACKS 8U
+#define LIST_PAGE_STEP_ROWS 3U
 #define LYRIC_NUDGE_STEP_MS 500
 #define LYRIC_NUDGE_MAX_MS 10000
 #define CUSTOM_EQ_STEP_DB 3
@@ -152,6 +153,19 @@ typedef struct {
     uint64_t track_hash;
 } RowItem;
 
+typedef struct {
+    lv_obj_t *entry;
+    lv_obj_t *title_label;
+    lv_obj_t *sub_label;
+    lv_obj_t *badge;
+    lv_obj_t *chevron;
+    lv_obj_t *rail;
+    lv_obj_t *fav_btn;
+    RowItem item;
+    bool active;
+    uint32_t bound_row_idx;
+} ListRowSlot;
+
 static lv_obj_t *header_bar;
 static lv_obj_t *library_view, *now_view, *stats_view, *usb_view, *boot_view;
 static lv_obj_t *navigation, *lyrics_toggle, *screen_title;
@@ -166,7 +180,8 @@ static lv_obj_t *stack_val_labels[STATS_STACK_ROWS];
 static lv_obj_t *usb_exit_hdr_button, *usb_exit_body_button;
 static lv_obj_t *usb_state_label, *usb_media_label, *usb_io_label, *usb_hint_label;
 static lv_obj_t *boot_pulse, *boot_vinyl, *boot_bar;
-static lv_obj_t *library_status, *track_list, *lib_dock, *page_text, *rescan, *previous_page, *next_page;
+static lv_obj_t *library_status, *track_list, *list_spacer, *az_rail, *lib_dock;
+static lv_obj_t *filter_button, *page_text, *rescan, *previous_page, *next_page;
 static lv_obj_t *hero_card, *hero_rim, *cover_glow, *hero_codec_badge, *deck_card, *deck_rim, *status_dot;
 static lv_obj_t *track_title, *track_artist, *lyric_preview, *cover;
 static lv_obj_t *lyrics_curtain, *lyric_highlight, *lyric_rail;
@@ -208,8 +223,15 @@ static PlayerUiDiagnostics diagnostics;
 static char last_library_warning[160];
 static char notice[80];
 static uint32_t notice_until;
-static uint32_t page;
-static RowItem row_items[PAGE_TRACKS];
+static ListRowSlot list_slots[UI_LIST_POOL_SLOTS];
+static UiListWindow list_win;
+static uint32_t view_sub_count;
+static uint32_t view_track_count;
+static uint8_t view_first_chars[LIBRARY_MAX_TRACKS];
+static bool view_az_sorted;
+static bool view_library_scanning;
+static bool list_scroll_sync_guard;
+static uint64_t pending_long_press_fav_hash;
 static uint32_t last_library_generation = UINT32_MAX;
 static LibraryStatus last_library_status = LIBRARY_IDLE;
 static uint32_t last_library_count = UINT32_MAX;
@@ -515,6 +537,7 @@ static void reset_gesture_state(void)
     ui_gesture_reset(&gesture_tracker);
     pending_gesture_event = UI_GESTURE_NONE;
     pending_edge_vol_delta = 0;
+    pending_long_press_fav_hash = 0ULL;
     edge_vol_active = false;
     edge_vol_target = 0;
     edge_vol_settle_deadline_ms = 0U;
@@ -886,9 +909,29 @@ static bool gesture_event_consumed(UiGestureEvent event, int16_t start_x, int16_
 
 static bool handle_gesture_long_press(int16_t start_x, int16_t start_y)
 {
-    /* Hook reserved for Task 7 library track-row long-press favorite toggle. */
-    (void)start_x;
-    (void)start_y;
+    lv_area_t list_area;
+    uint32_t i;
+    if (boot_active || active_screen != SCREEN_LIBRARY || track_list == NULL) {
+        return false;
+    }
+    lv_obj_get_content_coords(track_list, &list_area);
+    if (start_x < list_area.x1 || start_x > list_area.x2 ||
+        start_y < list_area.y1 || start_y > list_area.y2) {
+        return false;
+    }
+    for (i = 0U; i < UI_LIST_POOL_SLOTS; ++i) {
+        lv_area_t row_area;
+        if (!list_slots[i].active || list_slots[i].item.kind != ROW_KIND_TRACK ||
+            list_slots[i].item.track_hash == 0ULL || list_slots[i].entry == NULL) {
+            continue;
+        }
+        lv_obj_get_coords(list_slots[i].entry, &row_area);
+        if (start_x >= row_area.x1 && start_x <= row_area.x2 &&
+            start_y >= row_area.y1 && start_y <= row_area.y2) {
+            pending_long_press_fav_hash = list_slots[i].item.track_hash;
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1320,6 +1363,12 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
     }
     if (track_list != NULL) {
         lv_obj_set_style_bg_color(track_list, lv_color_hex(active_palette.accent), LV_PART_SCROLLBAR);
+    }
+    if (az_rail != NULL) {
+        lv_obj_set_style_border_color(az_rail, lv_color_hex(active_palette.border_tint), 0);
+    }
+    if (filter_button != NULL) {
+        set_button_accent(filter_button, list_win.filter != UI_FORMAT_FILTER_ALL);
     }
     if (mode_button != NULL) {
         set_button_accent(mode_button, play_mode != PLAY_MODE_SEQUENTIAL);
@@ -2267,6 +2316,11 @@ static void show_screen(ActiveScreen screen)
     bool animate = initialized && !boot_active && (screen != prev_screen);
     lv_obj_t *target;
 
+    if (prev_screen == SCREEN_LIBRARY && screen != SCREEN_LIBRARY && track_list != NULL) {
+        list_win.saved_scroll_y[active_tab] =
+            ui_list_clamp_scroll(list_win.total_items, lv_obj_get_scroll_y(track_list));
+    }
+
     active_screen = screen;
 
     lv_anim_delete(library_view, NULL);
@@ -2497,9 +2551,8 @@ static void start_queue_slot(uint32_t slot)
     }
 }
 
-static void container_row_event(lv_event_t *event)
+static void handle_container_item_click(const RowItem *item)
 {
-    const RowItem *item = lv_event_get_user_data(event);
     PlayerLibrary library;
     if (item == NULL) {
         return;
@@ -2511,7 +2564,7 @@ static void container_row_event(lv_event_t *event)
                            &scratch_subfolder, 1U, NULL, NULL, 0U);
         if (item->item_index < total_subs && scratch_subfolder.path[0] != '\0') {
             copy_utf8_clean(current_folder, sizeof current_folder, scratch_subfolder.path);
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
             rebuild_library(&library);
         }
     } else if (item->kind == ROW_KIND_PLAYLIST) {
@@ -2520,15 +2573,14 @@ static void container_row_event(lv_event_t *event)
             opened_playlist = (int32_t)item->item_index;
             copy_utf8_clean(opened_playlist_name, sizeof opened_playlist_name, info.name);
             opened_playlist_hash = info.path_hash;
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
             rebuild_library(&library);
         }
     }
 }
 
-static void track_event(lv_event_t *event)
+static void handle_track_item_click(const RowItem *item)
 {
-    const RowItem *item = lv_event_get_user_data(event);
     uint32_t track_index;
     uint32_t queue_offset;
     if (item == NULL || item->kind != ROW_KIND_TRACK) {
@@ -2539,7 +2591,26 @@ static void track_event(lv_event_t *event)
     if (!start_track_core(track_index, 0U)) {
         return;
     }
-    if (active_tab == BROWSER_TAB_FOLDERS) {
+    if (list_win.filter != UI_FORMAT_FILTER_ALL) {
+        uint32_t count = view_track_count <= LIBRARY_MAX_TRACKS ? view_track_count : LIBRARY_MAX_TRACKS;
+        if (count > 0U) {
+            memcpy(active_queue, view_tracks, count * sizeof active_queue[0]);
+        }
+        active_queue_count = count;
+        if (active_tab == BROWSER_TAB_FOLDERS) {
+            active_queue_kind = PERSIST_QUEUE_FOLDER;
+            active_queue_hash = playlist_path_hash(current_folder);
+        } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
+            active_queue_kind = PERSIST_QUEUE_PLAYLIST;
+            active_queue_hash = opened_playlist_hash;
+        } else if (active_tab == BROWSER_TAB_FAVS) {
+            active_queue_kind = PERSIST_QUEUE_FAVORITES;
+            active_queue_hash = 0ULL;
+        } else {
+            active_queue_kind = PERSIST_QUEUE_ALL;
+            active_queue_hash = 0ULL;
+        }
+    } else if (active_tab == BROWSER_TAB_FOLDERS) {
         uint32_t count = 0U;
         player_list_folder(current_folder, NULL, 0U, NULL, 0U,
                            active_queue, &count, LIBRARY_MAX_TRACKS);
@@ -2582,6 +2653,19 @@ static void track_event(lv_event_t *event)
     }
 }
 
+static void list_row_event(lv_event_t *event)
+{
+    const ListRowSlot *slot = lv_event_get_user_data(event);
+    if (slot == NULL || !slot->active) {
+        return;
+    }
+    if (slot->item.kind == ROW_KIND_TRACK) {
+        handle_track_item_click(&slot->item);
+    } else {
+        handle_container_item_click(&slot->item);
+    }
+}
+
 static void toggle_favorite_by_hash(uint64_t track_hash)
 {
     PlayerDiagnostics player;
@@ -2616,9 +2700,9 @@ static void header_fav_event(lv_event_t *event)
 
 static void row_fav_event(lv_event_t *event)
 {
-    const RowItem *item = lv_event_get_user_data(event);
-    if (item != NULL && item->kind == ROW_KIND_TRACK) {
-        toggle_favorite_by_hash(item->track_hash);
+    const ListRowSlot *slot = lv_event_get_user_data(event);
+    if (slot != NULL && slot->active && slot->item.kind == ROW_KIND_TRACK) {
+        toggle_favorite_by_hash(slot->item.track_hash);
     }
 }
 
@@ -2634,21 +2718,24 @@ static void tab_event(lv_event_t *event)
     } else if (target == tab_favs) {
         next_tab = BROWSER_TAB_FAVS;
     }
+    if (track_list != NULL) {
+        list_win.saved_scroll_y[active_tab] =
+            ui_list_clamp_scroll(list_win.total_items, lv_obj_get_scroll_y(track_list));
+    }
     if (next_tab == active_tab) {
         if (active_tab == BROWSER_TAB_FOLDERS && strcmp(current_folder, "0:") != 0) {
             copy_utf8_clean(current_folder, sizeof current_folder, "0:");
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
         } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
             opened_playlist = -1;
             opened_playlist_name[0] = '\0';
             opened_playlist_hash = 0ULL;
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
         } else {
             return;
         }
     } else {
         active_tab = next_tab;
-        page = 0U;
     }
     update_tab_accents();
     player_get_library(&library);
@@ -2663,16 +2750,31 @@ static void up_event(lv_event_t *event)
     if (active_tab == BROWSER_TAB_FOLDERS) {
         if (playlist_parent_folder(current_folder, scratch_path, sizeof scratch_path)) {
             copy_utf8_clean(current_folder, sizeof current_folder, scratch_path);
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
             rebuild_library(&library);
         }
     } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
         opened_playlist = -1;
         opened_playlist_name[0] = '\0';
         opened_playlist_hash = 0ULL;
-        page = 0U;
+        list_win.saved_scroll_y[active_tab] = 0;
         rebuild_library(&library);
     }
+}
+
+static void filter_event(lv_event_t *event)
+{
+    PlayerLibrary library;
+    char toast_buf[24];
+    (void)event;
+    list_win.filter = (UiFormatFilter)(((unsigned int)list_win.filter + 1U) %
+                                       (unsigned int)UI_FORMAT_FILTER_COUNT);
+    list_win.saved_scroll_y[active_tab] = 0;
+    player_get_library(&library);
+    rebuild_library(&library);
+    (void)snprintf(toast_buf, sizeof toast_buf, "Filter: %s",
+                   ui_list_filter_caption(list_win.filter));
+    show_toast(toast_buf, -1, TOAST_DEFAULT_MS);
 }
 
 static const char *mode_toast_text(PlayMode mode)
@@ -2973,55 +3075,99 @@ static void track_format_badge(const char *filename, const char **tag,
     *txt_hex = 0x7EDCE8U;
 }
 
-static void add_container_row(uint32_t row, RowKind kind, uint32_t item_index,
-                              const char *prefix, const char *name, uint32_t count)
+static uint8_t name_az_initial(const char *name)
 {
-    lv_obj_t *entry;
-    lv_obj_t *entry_label;
-    lv_obj_t *rail;
-    lv_obj_t *chevron;
-    int32_t row_y = (int32_t)(row * 54U);
-    row_items[row].kind = kind;
-    row_items[row].item_index = item_index;
-    row_items[row].queue_offset = 0U;
-    row_items[row].track_hash = 0ULL;
-    (void)snprintf(scratch_caption, sizeof scratch_caption, "[%s] %s  (%lu)",
-                   prefix, name, (unsigned long)count);
-    entry = button(track_list, 0, row_y, 446, 48, "",
-                   container_row_event, &row_items[row]);
-    lv_obj_set_style_radius(entry, 10, 0);
-    lv_obj_set_style_bg_color(entry, lv_color_hex(UI_INDIGO_BG), LV_STATE_DEFAULT);
-    lv_obj_set_style_border_color(entry, lv_color_hex(UI_INDIGO_BORDER), LV_STATE_DEFAULT);
-    lv_obj_set_style_pad_all(entry, 0, 0);
-
-    entry_label = lv_obj_get_child(entry, 0);
-    lv_obj_set_size(entry_label, 398, LV_SIZE_CONTENT);
-    lv_obj_set_style_text_font(entry_label, list_text_font, 0);
-    lv_obj_set_style_text_color(entry_label, lv_color_hex(UI_TEXT_PRIMARY), 0);
-    lv_obj_set_style_anim_duration(entry_label, lv_anim_speed(62), 0);
-    lv_obj_align(entry_label, LV_ALIGN_LEFT_MID, 14, 0);
-    lv_label_set_long_mode(entry_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_label_set_text(entry_label, scratch_caption);
-
-    chevron = lv_label_create(entry);
-    lv_obj_set_style_text_font(chevron, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(chevron, lv_color_hex(UI_INDIGO_ACCENT), 0);
-    lv_label_set_text(chevron, LV_SYMBOL_RIGHT);
-    lv_obj_align(chevron, LV_ALIGN_RIGHT_MID, -12, 0);
-
-    rail = lv_obj_create(entry);
-    lv_obj_set_pos(rail, 3, 10);
-    lv_obj_set_size(rail, 3, 28);
-    lv_obj_set_style_radius(rail, 2, 0);
-    lv_obj_set_style_bg_color(rail, lv_color_hex(UI_INDIGO_ACCENT), 0);
-    lv_obj_set_style_bg_opa(rail, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(rail, 0, 0);
-    lv_obj_set_style_pad_all(rail, 0, 0);
-    lv_obj_remove_flag(rail, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE);
+    unsigned char ch;
+    if (name == NULL || name[0] == '\0') {
+        return 0U;
+    }
+    ch = (unsigned char)name[0];
+    if (ch >= 'a' && ch <= 'z') {
+        return (uint8_t)(ch - ('a' - 'A'));
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+        return (uint8_t)ch;
+    }
+    return 0U;
 }
 
-static void add_track_row(uint32_t row, uint32_t track_index, uint32_t queue_offset)
+static uint32_t az_bucket_of(uint8_t initial)
+{
+    if (initial >= (uint8_t)'A' && initial <= (uint8_t)'Z') {
+        return (uint32_t)(initial - (uint8_t)'A') + 1U;
+    }
+    return 0U;
+}
+
+static uint32_t filter_view_tracks(uint32_t count)
+{
+    uint32_t read_idx;
+    uint32_t write_idx = 0U;
+    if (count > LIBRARY_MAX_TRACKS) {
+        count = LIBRARY_MAX_TRACKS;
+    }
+    if (list_win.filter == UI_FORMAT_FILTER_ALL) {
+        return count;
+    }
+    for (read_idx = 0U; read_idx < count; ++read_idx) {
+        uint16_t track_idx = view_tracks[read_idx];
+        if (player_library_path(track_idx, scratch_path, sizeof scratch_path) &&
+            ui_list_format_matches(list_win.filter, scratch_path)) {
+            view_tracks[write_idx++] = track_idx;
+        }
+    }
+    return write_idx;
+}
+
+static void hide_list_slot(ListRowSlot *slot)
+{
+    slot->active = false;
+    slot->item.track_hash = 0ULL;
+    lv_obj_add_flag(slot->entry, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(slot->fav_btn, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void bind_container_slot(ListRowSlot *slot, uint32_t row_idx, RowKind kind,
+                                uint32_t item_index, const char *prefix,
+                                const char *name, uint32_t count)
+{
+    int32_t row_y = (int32_t)(row_idx * UI_LIST_ROW_PITCH);
+    slot->item.kind = kind;
+    slot->item.item_index = item_index;
+    slot->item.queue_offset = 0U;
+    slot->item.track_hash = 0ULL;
+    slot->active = true;
+    slot->bound_row_idx = row_idx;
+
+    (void)snprintf(scratch_caption, sizeof scratch_caption, "[%s] %s  (%lu)",
+                   prefix, name, (unsigned long)count);
+
+    lv_obj_remove_flag(slot->entry, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(slot->entry, 0, row_y);
+    lv_obj_set_size(slot->entry, 422, (int32_t)UI_LIST_ROW_HEIGHT);
+    lv_obj_set_style_bg_color(slot->entry, lv_color_hex(UI_INDIGO_BG), LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(slot->entry, lv_color_hex(UI_INDIGO_BORDER), LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(slot->entry, LV_OPA_COVER, LV_STATE_DEFAULT);
+
+    lv_obj_set_size(slot->title_label, 374, LV_SIZE_CONTENT);
+    lv_obj_set_style_text_color(slot->title_label, lv_color_hex(UI_TEXT_PRIMARY), LV_STATE_DEFAULT);
+    lv_obj_align(slot->title_label, LV_ALIGN_LEFT_MID, 14, 0);
+    set_text(slot->title_label, scratch_caption);
+
+    if (slot->sub_label != NULL) {
+        lv_obj_add_flag(slot->sub_label, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_add_flag(slot->badge, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(slot->chevron, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(slot->rail, 3, 10);
+    lv_obj_set_size(slot->rail, 3, 28);
+    lv_obj_set_style_bg_color(slot->rail, lv_color_hex(UI_INDIGO_ACCENT), 0);
+    lv_obj_remove_flag(slot->rail, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(slot->fav_btn, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void bind_track_slot(ListRowSlot *slot, uint32_t row_idx,
+                            uint32_t track_index, uint32_t queue_offset)
 {
     char *separator;
     const char *filename;
@@ -3034,12 +3180,10 @@ static void add_track_row(uint32_t row, uint32_t track_index, uint32_t queue_off
     bool is_fav;
     bool is_current;
     bool has_cjk;
-    int32_t row_y = (int32_t)(row * 54U);
-    lv_obj_t *entry;
-    lv_obj_t *entry_label;
-    lv_obj_t *badge;
-    lv_obj_t *fav_btn;
+    int32_t row_y = (int32_t)(row_idx * UI_LIST_ROW_PITCH);
+
     if (!player_library_path(track_index, scratch_path, sizeof scratch_path)) {
+        hide_list_slot(slot);
         return;
     }
     hash = playlist_path_hash(scratch_path);
@@ -3053,128 +3197,225 @@ static void add_track_row(uint32_t row, uint32_t track_index, uint32_t queue_off
     }
     folder = separator != NULL ? scratch_path : "SD";
     track_format_badge(filename, &fmt_tag, &fmt_bg, &fmt_bd, &fmt_txt);
-    row_items[row].kind = ROW_KIND_TRACK;
-    row_items[row].item_index = track_index;
-    row_items[row].queue_offset = queue_offset;
-    row_items[row].track_hash = hash;
 
-    entry = button(track_list, 0, row_y, 390, 48, "",
-                   track_event, &row_items[row]);
-    lv_obj_set_style_radius(entry, 10, 0);
-    lv_obj_set_style_pad_all(entry, 0, 0);
-    lv_obj_set_style_bg_color(entry,
+    slot->item.kind = ROW_KIND_TRACK;
+    slot->item.item_index = track_index;
+    slot->item.queue_offset = queue_offset;
+    slot->item.track_hash = hash;
+    slot->active = true;
+    slot->bound_row_idx = row_idx;
+
+    lv_obj_remove_flag(slot->entry, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(slot->entry, 0, row_y);
+    lv_obj_set_size(slot->entry, 368, (int32_t)UI_LIST_ROW_HEIGHT);
+    lv_obj_set_style_bg_color(slot->entry,
                               lv_color_hex(is_current ? active_palette.surface_tint : UI_CARD_TOP),
                               LV_STATE_DEFAULT);
-    lv_obj_set_style_border_color(entry,
+    lv_obj_set_style_border_color(slot->entry,
                                   lv_color_hex(is_current ? active_palette.accent : UI_BTN_BORDER),
                                   LV_STATE_DEFAULT);
-    lv_obj_set_style_border_opa(entry, is_current ? 210 : 160, LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(slot->entry, is_current ? 210 : 160, LV_STATE_DEFAULT);
 
-    entry_label = lv_obj_get_child(entry, 0);
-    lv_obj_set_size(entry_label, 314, LV_SIZE_CONTENT);
-    lv_obj_set_style_text_font(entry_label, list_text_font, 0);
-    lv_obj_set_style_text_color(entry_label,
+    lv_obj_set_size(slot->title_label, 294, LV_SIZE_CONTENT);
+    lv_obj_set_style_text_color(slot->title_label,
                                 lv_color_hex(is_current ? active_palette.accent_glow : UI_TEXT_PRIMARY),
                                 LV_STATE_DEFAULT);
-    lv_obj_set_style_anim_duration(entry_label, lv_anim_speed(62), 0);
-    lv_label_set_long_mode(entry_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    if (has_cjk) {
-        lv_obj_align(entry_label, LV_ALIGN_LEFT_MID, 14, 0);
-        lv_label_set_text(entry_label, filename);
+    if (has_cjk || slot->sub_label == NULL) {
+        lv_obj_align(slot->title_label, LV_ALIGN_LEFT_MID, 14, 0);
+        set_text(slot->title_label, filename);
     } else {
-        lv_obj_t *sub_label;
-        lv_obj_align(entry_label, LV_ALIGN_TOP_LEFT, 14, 5);
-        lv_label_set_text(entry_label, filename);
-
+        lv_obj_align(slot->title_label, LV_ALIGN_TOP_LEFT, 14, 5);
+        set_text(slot->title_label, filename);
         (void)snprintf(scratch_caption, sizeof scratch_caption,
                        LV_SYMBOL_DIRECTORY "  %s", folder);
-        sub_label = lv_label_create(entry);
-        lv_obj_set_pos(sub_label, 14, 27);
-        lv_obj_set_size(sub_label, 314, 16);
-        lv_obj_set_style_text_font(sub_label, &lv_font_montserrat_12, 0);
-        lv_obj_set_style_text_color(sub_label,
+        lv_obj_remove_flag(slot->sub_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_text_color(slot->sub_label,
                                     lv_color_hex(is_current ? UI_TEXT_SECONDARY : UI_TEXT_MUTED),
                                     0);
-        lv_label_set_long_mode(sub_label, LV_LABEL_LONG_CLIP);
-        lv_label_set_text(sub_label, scratch_caption);
+        set_text(slot->sub_label, scratch_caption);
     }
 
-    badge = lv_label_create(entry);
-    lv_obj_set_pos(badge, 334, 14);
-    lv_obj_set_size(badge, 46, 20);
-    lv_obj_set_style_text_font(badge, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_align(badge, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(badge, lv_color_hex(fmt_txt), 0);
-    lv_obj_set_style_bg_color(badge, lv_color_hex(fmt_bg), 0);
-    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(badge, 1, 0);
-    lv_obj_set_style_border_color(badge, lv_color_hex(fmt_bd), 0);
-    lv_obj_set_style_radius(badge, 10, 0);
-    lv_obj_set_style_pad_top(badge, 2, 0);
-    lv_label_set_text(badge, fmt_tag);
+    lv_obj_remove_flag(slot->badge, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_text_color(slot->badge, lv_color_hex(fmt_txt), 0);
+    lv_obj_set_style_bg_color(slot->badge, lv_color_hex(fmt_bg), 0);
+    lv_obj_set_style_border_color(slot->badge, lv_color_hex(fmt_bd), 0);
+    set_text(slot->badge, fmt_tag);
 
+    lv_obj_add_flag(slot->chevron, LV_OBJ_FLAG_HIDDEN);
     if (is_current) {
-        lv_obj_t *rail = lv_obj_create(entry);
-        lv_obj_set_pos(rail, 3, 9);
-        lv_obj_set_size(rail, 3, 30);
-        lv_obj_set_style_radius(rail, 2, 0);
-        lv_obj_set_style_bg_color(rail, lv_color_hex(active_palette.accent), 0);
-        lv_obj_set_style_bg_opa(rail, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(rail, 0, 0);
-        lv_obj_set_style_pad_all(rail, 0, 0);
-        lv_obj_remove_flag(rail, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(slot->rail, 3, 9);
+        lv_obj_set_size(slot->rail, 3, 30);
+        lv_obj_set_style_bg_color(slot->rail, lv_color_hex(active_palette.accent), 0);
+        lv_obj_remove_flag(slot->rail, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(slot->rail, LV_OBJ_FLAG_HIDDEN);
     }
 
-    fav_btn = button(track_list, 396, row_y, 50, 48,
-                     is_fav ? "Fav*" : "Fav", row_fav_event, &row_items[row]);
-    style_glass_button(fav_btn, &lv_font_montserrat_12, 10);
-    lv_obj_set_style_pad_hor(fav_btn, 2, 0);
-    set_button_warm(fav_btn, is_fav);
+    lv_obj_remove_flag(slot->fav_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(slot->fav_btn, 374, row_y);
+    set_button_text(slot->fav_btn, is_fav ? "Fav*" : "Fav");
+    set_button_warm(slot->fav_btn, is_fav);
 }
 
-static uint32_t current_view_total_items(const PlayerLibrary *library)
+static void bind_row_item_to_slot(ListRowSlot *slot, uint32_t row_idx)
 {
-    if (library->status == LIBRARY_SCANNING) {
-        return 0U;
-    }
     if (active_tab == BROWSER_TAB_FOLDERS) {
-        uint32_t subs = 0U;
-        uint32_t tracks = 0U;
-        player_list_folder(current_folder, &subs, 0U, NULL, 0U, NULL, &tracks, 0U);
-        return subs + tracks;
-    }
-    if (active_tab == BROWSER_TAB_PLAYLISTS) {
-        if (opened_playlist < 0) {
-            return player_playlist_count();
+        if (row_idx < view_sub_count) {
+            player_list_folder(current_folder, NULL, row_idx, &scratch_subfolder, 1U,
+                               NULL, NULL, 0U);
+            bind_container_slot(slot, row_idx, ROW_KIND_FOLDER, row_idx, "Folder",
+                                scratch_subfolder.name, scratch_subfolder.track_count);
+        } else {
+            uint32_t offset = row_idx - view_sub_count;
+            if (offset < view_track_count) {
+                bind_track_slot(slot, row_idx, view_tracks[offset], offset);
+            } else {
+                hide_list_slot(slot);
+            }
         }
-        return player_playlist_tracks((uint32_t)opened_playlist, view_tracks, LIBRARY_MAX_TRACKS);
+    } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist < 0) {
+        PlaylistInfo info;
+        if (player_playlist_info(row_idx, &info)) {
+            bind_container_slot(slot, row_idx, ROW_KIND_PLAYLIST, row_idx, "List",
+                                info.name, info.count);
+        } else {
+            hide_list_slot(slot);
+        }
+    } else {
+        if (row_idx < view_track_count) {
+            bind_track_slot(slot, row_idx, view_tracks[row_idx], row_idx);
+        } else {
+            hide_list_slot(slot);
+        }
     }
-    if (active_tab == BROWSER_TAB_FAVS) {
-        return collect_favorite_tracks(view_tracks, LIBRARY_MAX_TRACKS);
+}
+
+static void sync_list_window(int32_t scroll_y, bool force_rebind)
+{
+    uint32_t total = view_library_scanning ? 0U : list_win.total_items;
+    uint32_t i;
+    bool slot_used[UI_LIST_POOL_SLOTS];
+    int32_t max_scroll;
+    char pos_buf[32];
+
+    ui_list_compute_window(&list_win, total, scroll_y);
+    memset(slot_used, 0, sizeof slot_used);
+
+    for (i = 0U; i < list_win.visible_count; ++i) {
+        uint32_t row_idx = list_win.first_item + i;
+        uint32_t slot_idx = row_idx % UI_LIST_POOL_SLOTS;
+        ListRowSlot *slot = &list_slots[slot_idx];
+        slot_used[slot_idx] = true;
+        if (!force_rebind && slot->active && slot->bound_row_idx == row_idx) {
+            continue;
+        }
+        bind_row_item_to_slot(slot, row_idx);
     }
-    return library->count;
+
+    for (i = 0U; i < UI_LIST_POOL_SLOTS; ++i) {
+        if (!slot_used[i] && (force_rebind || list_slots[i].active)) {
+            hide_list_slot(&list_slots[i]);
+        }
+    }
+
+    if (total == 0U) {
+        (void)snprintf(pos_buf, sizeof pos_buf, "0 / 0");
+    } else {
+        uint32_t vis_first = (uint32_t)list_win.scroll_y / UI_LIST_ROW_PITCH;
+        uint32_t vis_last = (uint32_t)(list_win.scroll_y + (int32_t)UI_LIST_VIEWPORT_H - 1) /
+                            UI_LIST_ROW_PITCH;
+        if (vis_last >= total) {
+            vis_last = total - 1U;
+        }
+        if (vis_first > vis_last) {
+            vis_first = vis_last;
+        }
+        (void)snprintf(pos_buf, sizeof pos_buf, "%lu-%lu / %lu",
+                       (unsigned long)(vis_first + 1U),
+                       (unsigned long)(vis_last + 1U),
+                       (unsigned long)total);
+    }
+    set_text(page_text, pos_buf);
+
+    max_scroll = ui_list_content_height(total) - (int32_t)UI_LIST_VIEWPORT_H;
+    enabled(previous_page, !view_library_scanning && list_win.scroll_y > 0);
+    enabled(next_page, !view_library_scanning && list_win.scroll_y < max_scroll);
+    lv_obj_update_layout(track_list);
+}
+
+static void populate_az_index(uint32_t total_items)
+{
+    uint32_t idx;
+    uint32_t prev_bucket = 0U;
+    uint32_t limit = total_items <= LIBRARY_MAX_TRACKS ? total_items : LIBRARY_MAX_TRACKS;
+
+    view_az_sorted = false;
+    if (view_library_scanning || limit == 0U ||
+        active_tab == BROWSER_TAB_FAVS ||
+        (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0)) {
+        return;
+    }
+
+    view_az_sorted = true;
+    for (idx = 0U; idx < limit; ++idx) {
+        uint8_t init = 0U;
+        uint32_t bucket;
+        if (active_tab == BROWSER_TAB_FOLDERS) {
+            if (idx < view_sub_count) {
+                player_list_folder(current_folder, NULL, idx, &scratch_subfolder, 1U,
+                                   NULL, NULL, 0U);
+                init = name_az_initial(scratch_subfolder.name);
+            } else {
+                uint32_t offset = idx - view_sub_count;
+                if (offset < view_track_count &&
+                    player_library_path(view_tracks[offset], scratch_path, sizeof scratch_path)) {
+                    const char *sep = strrchr(scratch_path, '/');
+                    init = name_az_initial(sep != NULL ? sep + 1 : scratch_path);
+                }
+            }
+        } else if (active_tab == BROWSER_TAB_PLAYLISTS) {
+            PlaylistInfo info;
+            if (player_playlist_info(idx, &info)) {
+                init = name_az_initial(info.name);
+            }
+        } else if (idx < view_track_count &&
+                   player_library_path(view_tracks[idx], scratch_path, sizeof scratch_path)) {
+            const char *sep = strrchr(scratch_path, '/');
+            init = name_az_initial(sep != NULL ? sep + 1 : scratch_path);
+        }
+        view_first_chars[idx] = init;
+        bucket = az_bucket_of(init);
+        if (bucket < prev_bucket) {
+            view_az_sorted = false;
+        }
+        prev_bucket = bucket;
+    }
+    if (total_items > LIBRARY_MAX_TRACKS) {
+        view_az_sorted = false;
+    }
 }
 
 static void rebuild_library(const PlayerLibrary *library)
 {
-    uint32_t row;
+    uint32_t i;
     uint32_t total_items = 0U;
     uint32_t sub_count = 0U;
     uint32_t direct_count = 0U;
     uint32_t playlist_count = 0U;
     bool can_go_up = false;
+    int32_t target_y;
     const char *font_prefix = diagnostics.font_result != FONT_PACK_OK ? "CJK font missing | " : "";
     const char *scan_suffix = library->status == LIBRARY_SCANNING ? " | scanning..." :
                               library->status == LIBRARY_LIMIT ? " | library limit reached" :
                               library->status == LIBRARY_ERROR ? " | SD scan error" :
                               library->status == LIBRARY_EMPTY ? " | no MP3 files" : "";
-    char page_buf[48];
 
-    lv_obj_clean(track_list);
+    view_library_scanning = (library->status == LIBRARY_SCANNING);
+    view_sub_count = 0U;
+    view_track_count = 0U;
 
     if (active_tab == BROWSER_TAB_FOLDERS) {
-        if (library->status != LIBRARY_SCANNING) {
+        if (!view_library_scanning) {
             player_list_folder(current_folder, &sub_count, 0U, NULL, 0U,
                                view_tracks, &direct_count, LIBRARY_MAX_TRACKS);
             if (sub_count == 0U && direct_count == 0U && strcmp(current_folder, "0:") != 0) {
@@ -3182,9 +3423,9 @@ static void rebuild_library(const PlayerLibrary *library)
                 player_list_folder(current_folder, &sub_count, 0U, NULL, 0U,
                                    view_tracks, &direct_count, LIBRARY_MAX_TRACKS);
             }
-            if (direct_count > LIBRARY_MAX_TRACKS) {
-                direct_count = LIBRARY_MAX_TRACKS;
-            }
+            direct_count = filter_view_tracks(direct_count);
+            view_sub_count = sub_count;
+            view_track_count = direct_count;
             total_items = sub_count + direct_count;
             can_go_up = playlist_parent_folder(current_folder, scratch_path, sizeof scratch_path);
         }
@@ -3192,16 +3433,19 @@ static void rebuild_library(const PlayerLibrary *library)
                        font_prefix, current_folder,
                        (unsigned long)sub_count, (unsigned long)direct_count, scan_suffix);
     } else if (active_tab == BROWSER_TAB_PLAYLISTS) {
-        if (library->status != LIBRARY_SCANNING) {
+        if (!view_library_scanning) {
             playlist_count = player_playlist_count();
             if (opened_playlist >= 0) {
                 PlaylistInfo info;
                 if ((uint32_t)opened_playlist < playlist_count &&
                     player_playlist_info((uint32_t)opened_playlist, &info)) {
+                    uint32_t raw_count;
                     copy_utf8_clean(opened_playlist_name, sizeof opened_playlist_name, info.name);
                     opened_playlist_hash = info.path_hash;
-                    total_items = player_playlist_tracks((uint32_t)opened_playlist,
-                                                         view_tracks, LIBRARY_MAX_TRACKS);
+                    raw_count = player_playlist_tracks((uint32_t)opened_playlist,
+                                                       view_tracks, LIBRARY_MAX_TRACKS);
+                    view_track_count = filter_view_tracks(raw_count);
+                    total_items = view_track_count;
                     can_go_up = true;
                 } else {
                     opened_playlist = -1;
@@ -3210,6 +3454,7 @@ static void rebuild_library(const PlayerLibrary *library)
                 }
             }
             if (opened_playlist < 0) {
+                view_sub_count = playlist_count;
                 total_items = playlist_count;
             }
         }
@@ -3222,85 +3467,141 @@ static void rebuild_library(const PlayerLibrary *library)
                            font_prefix, (unsigned long)playlist_count, scan_suffix);
         }
     } else if (active_tab == BROWSER_TAB_FAVS) {
-        if (library->status != LIBRARY_SCANNING) {
-            total_items = collect_favorite_tracks(view_tracks, LIBRARY_MAX_TRACKS);
+        if (!view_library_scanning) {
+            uint32_t raw_count = collect_favorite_tracks(view_tracks, LIBRARY_MAX_TRACKS);
+            view_track_count = filter_view_tracks(raw_count);
+            total_items = view_track_count;
         }
         (void)snprintf(status_scratch, sizeof status_scratch, "%sFavorites | %lu tracks%s",
                        font_prefix, (unsigned long)total_items, scan_suffix);
     } else {
-        if (library->status != LIBRARY_SCANNING) {
-            total_items = library->count;
+        if (!view_library_scanning) {
+            uint32_t limit = library->count <= LIBRARY_MAX_TRACKS ? library->count : LIBRARY_MAX_TRACKS;
+            for (i = 0U; i < limit; ++i) {
+                view_tracks[i] = (uint16_t)i;
+            }
+            view_track_count = filter_view_tracks(limit);
+            total_items = view_track_count;
         }
-        (void)snprintf(status_scratch, sizeof status_scratch, "%s%lu tracks%s",
-                       font_prefix, (unsigned long)library->count, scan_suffix);
+        if (list_win.filter == UI_FORMAT_FILTER_ALL) {
+            (void)snprintf(status_scratch, sizeof status_scratch, "%s%lu tracks%s",
+                           font_prefix, (unsigned long)library->count, scan_suffix);
+        } else {
+            (void)snprintf(status_scratch, sizeof status_scratch, "%s%lu %s tracks%s",
+                           font_prefix, (unsigned long)total_items,
+                           ui_list_filter_caption(list_win.filter), scan_suffix);
+        }
     }
 
     set_text(library_status, status_scratch);
+    list_win.total_items = total_items;
+    populate_az_index(total_items);
 
-    if (total_items == 0U) {
-        page = 0U;
-    } else if (page >= total_items) {
-        page = ((total_items - 1U) / PAGE_TRACKS) * PAGE_TRACKS;
+    list_scroll_sync_guard = true;
+    lv_anim_delete(track_list, NULL);
+    for (i = 0U; i < UI_LIST_POOL_SLOTS; ++i) {
+        hide_list_slot(&list_slots[i]);
+    }
+    lv_obj_set_height(list_spacer, ui_list_content_height(total_items));
+    lv_obj_update_layout(track_list);
+
+    target_y = view_library_scanning ?
+               0 : ui_list_clamp_scroll(total_items, list_win.saved_scroll_y[active_tab]);
+    list_win.saved_scroll_y[active_tab] = target_y;
+    lv_obj_scroll_to_y(track_list, target_y, LV_ANIM_OFF);
+    list_scroll_sync_guard = false;
+
+    sync_list_window(target_y, true);
+    enabled(up_button, can_go_up && !view_library_scanning);
+    enabled(filter_button, !view_library_scanning);
+    set_button_text(filter_button, ui_list_filter_caption(list_win.filter));
+    set_button_accent(filter_button, list_win.filter != UI_FORMAT_FILTER_ALL);
+}
+
+static void track_list_scroll_event(lv_event_t *event)
+{
+    int32_t sy;
+    (void)event;
+    if (list_scroll_sync_guard) {
+        return;
+    }
+    sy = ui_list_clamp_scroll(list_win.total_items, lv_obj_get_scroll_y(track_list));
+    list_win.saved_scroll_y[active_tab] = sy;
+    sync_list_window(sy, false);
+}
+
+static void az_rail_event(lv_event_t *event)
+{
+    lv_indev_t *indev;
+    lv_point_t pt;
+    lv_area_t area;
+    int32_t rail_h;
+    int32_t rel_y;
+    uint32_t target_idx;
+    int32_t target_scroll_y;
+    uint32_t bucket;
+    char pill_buf[4];
+
+    (void)event;
+    if (view_library_scanning || list_win.total_items == 0U) {
+        return;
+    }
+    indev = lv_indev_active();
+    if (indev == NULL) {
+        return;
+    }
+    lv_indev_get_point(indev, &pt);
+    lv_obj_get_coords(az_rail, &area);
+    rail_h = area.y2 - area.y1 + 1;
+    if (rail_h <= 0) {
+        return;
+    }
+    rel_y = pt.y - area.y1;
+    if (rel_y < 0) {
+        rel_y = 0;
+    } else if (rel_y >= rail_h) {
+        rel_y = rail_h - 1;
     }
 
-    if (library->status != LIBRARY_SCANNING) {
-        for (row = 0U; row < PAGE_TRACKS && page + row < total_items; ++row) {
-            uint32_t idx = page + row;
-            if (active_tab == BROWSER_TAB_FOLDERS) {
-                if (idx < sub_count) {
-                    player_list_folder(current_folder, NULL, idx, &scratch_subfolder, 1U,
-                                       NULL, NULL, 0U);
-                    add_container_row(row, ROW_KIND_FOLDER, idx, "Folder",
-                                      scratch_subfolder.name, scratch_subfolder.track_count);
-                } else {
-                    uint32_t offset = idx - sub_count;
-                    add_track_row(row, view_tracks[offset], offset);
-                }
-            } else if (active_tab == BROWSER_TAB_PLAYLISTS) {
-                if (opened_playlist < 0) {
-                    PlaylistInfo info;
-                    if (player_playlist_info(idx, &info)) {
-                        add_container_row(row, ROW_KIND_PLAYLIST, idx, "List",
-                                          info.name, info.count);
-                    }
-                } else {
-                    add_track_row(row, view_tracks[idx], idx);
-                }
-            } else if (active_tab == BROWSER_TAB_FAVS) {
-                add_track_row(row, view_tracks[idx], idx);
-            } else {
-                add_track_row(row, idx, idx);
-            }
-        }
-    }
+    target_idx = ui_list_az_jump_index(rel_y, rail_h, list_win.total_items,
+                                       view_az_sorted ? view_first_chars : NULL);
+    target_scroll_y = ui_list_clamp_scroll(list_win.total_items,
+                                           (int32_t)(target_idx * UI_LIST_ROW_PITCH));
 
-    (void)snprintf(page_buf, sizeof page_buf, "%lu / %lu",
-                   (unsigned long)(page / PAGE_TRACKS + 1U),
-                   (unsigned long)(total_items == 0U ? 1U :
-                                   (total_items + PAGE_TRACKS - 1U) / PAGE_TRACKS));
-    set_text(page_text, page_buf);
-    enabled(up_button, can_go_up && library->status != LIBRARY_SCANNING);
-    enabled(previous_page, page != 0U && library->status != LIBRARY_SCANNING);
-    enabled(next_page, page + PAGE_TRACKS < total_items && library->status != LIBRARY_SCANNING);
-    lv_obj_scroll_to_y(track_list, 0, LV_ANIM_OFF);
+    list_scroll_sync_guard = true;
+    lv_anim_delete(track_list, NULL);
+    lv_obj_scroll_to_y(track_list, target_scroll_y, LV_ANIM_OFF);
+    list_scroll_sync_guard = false;
+    list_win.saved_scroll_y[active_tab] = target_scroll_y;
+    sync_list_window(target_scroll_y, false);
+
+    bucket = (uint32_t)(((uint64_t)(uint32_t)rel_y * 27U) / (uint64_t)(uint32_t)rail_h);
+    if (bucket > 26U) {
+        bucket = 26U;
+    }
+    pill_buf[0] = (bucket == 0U) ? '#' : (char)('A' + (bucket - 1U));
+    pill_buf[1] = '\0';
+    show_toast(pill_buf, -1, 900U);
 }
 
 static void page_event(lv_event_t *event)
 {
-    PlayerLibrary library;
-    uint32_t total;
-    player_get_library(&library);
-    total = current_view_total_items(&library);
-    if (lv_event_get_target(event) == previous_page) {
-        if (page >= PAGE_TRACKS) page -= PAGE_TRACKS;
-    } else if (page + PAGE_TRACKS < total) {
-        page += PAGE_TRACKS;
+    int32_t step = (int32_t)(LIST_PAGE_STEP_ROWS * UI_LIST_ROW_PITCH);
+    int32_t cur_y;
+    int32_t next_y;
+    if (view_library_scanning || list_win.total_items == 0U) {
+        return;
     }
-    rebuild_library(&library);
+    cur_y = lv_obj_get_scroll_y(track_list);
+    next_y = (lv_event_get_target(event) == previous_page) ? (cur_y - step) : (cur_y + step);
+    next_y = ui_list_clamp_scroll(list_win.total_items, next_y);
+    list_win.saved_scroll_y[active_tab] = next_y;
+    lv_obj_scroll_to_y(track_list, next_y, LV_ANIM_ON);
 }
 
 static void reset_selection_for_rescan(void)
 {
+    uint32_t tab_i;
     selected = -1;
     preloaded_resume = false;
     preserve_resumed_meta = false;
@@ -3309,7 +3610,17 @@ static void reset_selection_for_rescan(void)
     track_qspi_deadline = 0U;
     resume_position_ms = 0U;
     resume_duration_ms = 0U;
-    page = 0U;
+    for (tab_i = 0U; tab_i < 4U; ++tab_i) {
+        list_win.saved_scroll_y[tab_i] = 0;
+    }
+    list_win.scroll_y = 0;
+    if (track_list != NULL) {
+        list_scroll_sync_guard = true;
+        lv_anim_delete(track_list, NULL);
+        lv_obj_scroll_to_y(track_list, 0, LV_ANIM_OFF);
+        list_scroll_sync_guard = false;
+        sync_list_window(0, false);
+    }
     current_path[0] = '\0';
     current_track_hash = 0ULL;
     active_queue_count = 0U;
@@ -4252,6 +4563,17 @@ static void update(void)
 
     if (library.generation != last_library_generation || library.status != last_library_status ||
         (library.status != LIBRARY_SCANNING && library.count != last_library_count)) {
+        if (library.status == LIBRARY_SCANNING ||
+            (last_library_generation != UINT32_MAX && library.generation != last_library_generation)) {
+            uint32_t tab_i;
+            for (tab_i = 0U; tab_i < 4U; ++tab_i) {
+                list_win.saved_scroll_y[tab_i] = 0;
+            }
+            list_win.scroll_y = 0;
+            if (track_list != NULL) {
+                lv_anim_delete(track_list, NULL);
+            }
+        }
         if (boot_restored && library.status != LIBRARY_SCANNING &&
             active_queue_count == 0U && selected < 0 &&
             active_queue_kind == PERSIST_QUEUE_ALL) {
@@ -4520,7 +4842,15 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     cover_pixels = NULL;
     notice[0] = '\0';
     notice_until = 0U;
-    page = 0U;
+    memset(list_slots, 0, sizeof list_slots);
+    ui_list_window_init(&list_win);
+    view_sub_count = 0U;
+    view_track_count = 0U;
+    memset(view_first_chars, 0, sizeof view_first_chars);
+    view_az_sorted = false;
+    view_library_scanning = false;
+    list_scroll_sync_guard = false;
+    pending_long_press_fav_hash = 0ULL;
     last_library_generation = UINT32_MAX;
     last_library_status = LIBRARY_IDLE;
     last_library_count = UINT32_MAX;
@@ -4652,6 +4982,9 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     stats_gfx_label = NULL;
     usb_view = NULL;
     track_list = NULL;
+    list_spacer = NULL;
+    az_rail = NULL;
+    filter_button = NULL;
     lyric_preview = NULL;
     seek_slider = NULL;
     volume_slider = NULL;
@@ -4971,8 +5304,9 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
 
     track_list = lv_obj_create(library_view);
     lv_obj_set_pos(track_list, 8, 23);
-    lv_obj_set_size(track_list, 464, 168);
-    lv_obj_set_style_pad_all(track_list, 4, 0);
+    lv_obj_set_size(track_list, 438, 168);
+    lv_obj_set_style_pad_hor(track_list, 4, 0);
+    lv_obj_set_style_pad_ver(track_list, 3, 0);
     lv_obj_set_style_radius(track_list, 12, 0);
     lv_obj_set_style_bg_color(track_list, lv_color_hex(UI_CARD_BOT), 0);
     lv_obj_set_style_bg_opa(track_list, LV_OPA_COVER, 0);
@@ -4982,6 +5316,103 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_radius(track_list, 2, LV_PART_SCROLLBAR);
     lv_obj_set_style_bg_opa(track_list, 160, LV_PART_SCROLLBAR);
     lv_obj_set_scroll_dir(track_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(track_list, LV_SCROLLBAR_MODE_ACTIVE);
+    lv_obj_add_flag(track_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    lv_obj_add_event_cb(track_list, track_list_scroll_event, LV_EVENT_SCROLL, NULL);
+
+    list_spacer = lv_obj_create(track_list);
+    lv_obj_set_pos(list_spacer, 0, 0);
+    lv_obj_set_size(list_spacer, 428, (int32_t)UI_LIST_VIEWPORT_H);
+    lv_obj_set_style_pad_all(list_spacer, 0, 0);
+    lv_obj_set_style_border_width(list_spacer, 0, 0);
+    lv_obj_set_style_radius(list_spacer, 0, 0);
+    lv_obj_set_style_bg_opa(list_spacer, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(list_spacer, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(list_spacer, LV_OBJ_FLAG_SCROLLABLE);
+
+    {
+        uint32_t s;
+        bool has_cjk = (diagnostics.font_result == FONT_PACK_OK);
+        for (s = 0U; s < UI_LIST_POOL_SLOTS; ++s) {
+            ListRowSlot *slot = &list_slots[s];
+            slot->entry = button(track_list, 0, 0, 368, (int32_t)UI_LIST_ROW_HEIGHT, "",
+                                 list_row_event, slot);
+            lv_obj_set_style_radius(slot->entry, 10, 0);
+            lv_obj_set_style_pad_all(slot->entry, 0, 0);
+
+            slot->title_label = lv_obj_get_child(slot->entry, 0);
+            lv_obj_set_size(slot->title_label, 294, LV_SIZE_CONTENT);
+            lv_obj_set_style_text_font(slot->title_label, list_text_font, 0);
+            lv_obj_set_style_text_color(slot->title_label, lv_color_hex(UI_TEXT_PRIMARY), 0);
+            lv_obj_set_style_anim_duration(slot->title_label, lv_anim_speed(62), 0);
+            lv_label_set_long_mode(slot->title_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
+
+            if (!has_cjk) {
+                slot->sub_label = lv_label_create(slot->entry);
+                lv_obj_set_pos(slot->sub_label, 14, 27);
+                lv_obj_set_size(slot->sub_label, 294, 16);
+                lv_obj_set_style_text_font(slot->sub_label, &lv_font_montserrat_12, 0);
+                lv_obj_set_style_text_color(slot->sub_label, lv_color_hex(UI_TEXT_MUTED), 0);
+                lv_label_set_long_mode(slot->sub_label, LV_LABEL_LONG_CLIP);
+                lv_label_set_text(slot->sub_label, "");
+            } else {
+                slot->sub_label = NULL;
+            }
+
+            slot->badge = lv_label_create(slot->entry);
+            lv_obj_set_pos(slot->badge, 314, 14);
+            lv_obj_set_size(slot->badge, 46, 20);
+            lv_obj_set_style_text_font(slot->badge, &lv_font_montserrat_12, 0);
+            lv_obj_set_style_text_align(slot->badge, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_bg_opa(slot->badge, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(slot->badge, 1, 0);
+            lv_obj_set_style_radius(slot->badge, 10, 0);
+            lv_obj_set_style_pad_top(slot->badge, 2, 0);
+            lv_label_set_text(slot->badge, "");
+
+            slot->chevron = lv_label_create(slot->entry);
+            lv_obj_set_style_text_font(slot->chevron, &lv_font_montserrat_14, 0);
+            lv_obj_set_style_text_color(slot->chevron, lv_color_hex(UI_INDIGO_ACCENT), 0);
+            lv_label_set_text(slot->chevron, LV_SYMBOL_RIGHT);
+            lv_obj_align(slot->chevron, LV_ALIGN_RIGHT_MID, -12, 0);
+
+            slot->rail = lv_obj_create(slot->entry);
+            lv_obj_set_pos(slot->rail, 3, 9);
+            lv_obj_set_size(slot->rail, 3, 30);
+            lv_obj_set_style_radius(slot->rail, 2, 0);
+            lv_obj_set_style_bg_opa(slot->rail, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(slot->rail, 0, 0);
+            lv_obj_set_style_pad_all(slot->rail, 0, 0);
+            lv_obj_remove_flag(slot->rail, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(slot->rail, LV_OBJ_FLAG_SCROLLABLE);
+
+            slot->fav_btn = button(track_list, 374, 0, 48, (int32_t)UI_LIST_ROW_HEIGHT,
+                                   "Fav", row_fav_event, slot);
+            style_glass_button(slot->fav_btn, &lv_font_montserrat_12, 10);
+            lv_obj_set_style_pad_hor(slot->fav_btn, 2, 0);
+
+            hide_list_slot(slot);
+        }
+    }
+
+    az_rail = lv_obj_create(library_view);
+    lv_obj_set_pos(az_rail, 448, 23);
+    lv_obj_set_size(az_rail, 24, 168);
+    style_glass_panel(az_rail, UI_CARD_TOP, UI_CARD_BOT, UI_BORDER_SUBTLE, 10);
+    lv_obj_add_flag(az_rail, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(az_rail, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_add_event_cb(az_rail, az_rail_event, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(az_rail, az_rail_event, LV_EVENT_PRESSING, NULL);
+    {
+        lv_obj_t *rail_lbl = lv_label_create(az_rail);
+        lv_obj_set_style_text_font(rail_lbl, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(rail_lbl, lv_color_hex(UI_TEXT_MUTED), 0);
+        lv_obj_set_style_text_align(rail_lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_line_space(rail_lbl, 6, 0);
+        lv_label_set_text(rail_lbl, "#\nA\nE\nI\nM\nQ\nU\nZ");
+        lv_obj_center(rail_lbl);
+        lv_obj_remove_flag(rail_lbl, LV_OBJ_FLAG_CLICKABLE);
+    }
 
     lib_dock = lv_obj_create(library_view);
     lv_obj_set_pos(lib_dock, 8, 195);
@@ -4989,18 +5420,23 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     style_glass_panel(lib_dock, UI_CARD_TOP, UI_CARD_BOT, UI_BORDER_SUBTLE, 10);
     lv_obj_remove_flag(lib_dock, LV_OBJ_FLAG_CLICKABLE);
 
-    up_button = button(library_view, 14, 199, 62, 26, LV_SYMBOL_UP " Up", up_event, NULL);
-    rescan = button(library_view, 82, 199, 88, 26, LV_SYMBOL_REFRESH " Rescan", rescan_event, NULL);
-    previous_page = button(library_view, 224, 199, 78, 26, LV_SYMBOL_LEFT " Back", page_event, NULL);
-    page_text = label(library_view, 306, 204, 72, 18, "", &lv_font_montserrat_14);
+    up_button = button(library_view, 14, 199, 58, 26, LV_SYMBOL_UP " Up", up_event, NULL);
+    rescan = button(library_view, 76, 199, 82, 26, LV_SYMBOL_REFRESH " Rescan", rescan_event, NULL);
+    filter_button = button(library_view, 162, 199, 88, 26, "All", filter_event, NULL);
+    page_text = label(library_view, 254, 204, 90, 18, "0 / 0", &lv_font_montserrat_12);
     lv_obj_set_style_text_color(page_text, lv_color_hex(UI_TEXT_SECONDARY), 0);
     lv_obj_set_style_text_align(page_text, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(page_text, LV_LABEL_LONG_CLIP);
-    next_page = button(library_view, 384, 199, 78, 26, "More " LV_SYMBOL_RIGHT, page_event, NULL);
+    previous_page = button(library_view, 348, 199, 52, 26, LV_SYMBOL_LEFT, page_event, NULL);
+    next_page = button(library_view, 404, 199, 58, 26, LV_SYMBOL_RIGHT, page_event, NULL);
     style_glass_button(up_button, &lv_font_montserrat_12, 13);
     style_glass_button(rescan, &lv_font_montserrat_12, 13);
+    style_glass_button(filter_button, &lv_font_montserrat_12, 13);
     style_glass_button(previous_page, &lv_font_montserrat_12, 13);
     style_glass_button(next_page, &lv_font_montserrat_12, 13);
+    lv_obj_set_style_pad_hor(up_button, 2, 0);
+    lv_obj_set_style_pad_hor(rescan, 2, 0);
+    lv_obj_set_style_pad_hor(filter_button, 2, 0);
 
     boot_splash_render_vinyl(default_cover_pixels, BOOT_SPLASH_COVER_SIZE, 45U, true);
     memset(&default_cover_descriptor, 0, sizeof default_cover_descriptor);
@@ -5546,8 +5982,17 @@ static void process_pending_gestures(void)
     if (boot_active) {
         pending_gesture_event = UI_GESTURE_NONE;
         pending_edge_vol_delta = 0;
+        pending_long_press_fav_hash = 0ULL;
         edge_vol_active = false;
         return;
+    }
+
+    if (pending_long_press_fav_hash != 0ULL) {
+        uint64_t hash = pending_long_press_fav_hash;
+        pending_long_press_fav_hash = 0ULL;
+        if (active_screen == SCREEN_LIBRARY) {
+            toggle_favorite_by_hash(hash);
+        }
     }
 
     if (pending_edge_vol_delta != 0) {

@@ -102,12 +102,20 @@ static size_t fatal_output_len;
 static const char *const paths[] = {
     "0:/Music/\xE4\xB8\xAD\xE6\x96\x87.mp3", "0:/Album/another.mp3", "0:/z.mp3", "0:/SFX/chime.wav"
 };
+static const char *const *active_stub_paths = paths;
+static uint32_t rescan_calls;
+
+static const char *stub_track_path(uint32_t index)
+{
+    assert(active_stub_paths != NULL && index < stub_track_count);
+    return active_stub_paths[index];
+}
 
 static uint32_t selected_track_index(void)
 {
     uint32_t i;
     for (i = 0U; i < stub_track_count; ++i) {
-        if (strcmp(selected_path, paths[i]) == 0) {
+        if (strcmp(selected_path, stub_track_path(i)) == 0) {
             return i;
         }
     }
@@ -127,7 +135,7 @@ static void build_stub_library_index(LibraryIndex *idx)
     idx->status = library.status;
     idx->count = library.count <= stub_track_count ? library.count : stub_track_count;
     for (i = 0U; i < idx->count; ++i) {
-        strcpy_s(idx->paths[i], sizeof idx->paths[i], paths[i]);
+        strcpy_s(idx->paths[i], sizeof idx->paths[i], stub_track_path(i));
     }
 }
 
@@ -139,15 +147,23 @@ void player_get_spectrum(SpectrumSnapshot *snapshot)
 }
 void player_get_library(PlayerLibrary *snapshot) { *snapshot = library; }
 const TrackMetadata *player_get_metadata(void) { return metadata_available ? &metadata : NULL; }
-PlayerControlResult player_scan_library(void) { return PLAYER_CONTROL_OK; }
+PlayerControlResult player_scan_library(void)
+{
+    rescan_calls++;
+    return PLAYER_CONTROL_OK;
+}
 
 bool player_library_path(uint32_t index, char *path, size_t capacity)
 {
-    if (library.status == LIBRARY_SCANNING || index >= library.count || index >= stub_track_count ||
-        strlen(paths[index]) >= capacity) {
+    const char *src;
+    if (library.status == LIBRARY_SCANNING || index >= library.count || index >= stub_track_count) {
         return false;
     }
-    memcpy(path, paths[index], strlen(paths[index]) + 1);
+    src = stub_track_path(index);
+    if (strlen(src) >= capacity) {
+        return false;
+    }
+    memcpy(path, src, strlen(src) + 1U);
     return true;
 }
 
@@ -2782,6 +2798,300 @@ static void phase2_motion_gestures_hitbox_and_toast_check(const uint8_t *font, s
     assert(display_backlight_enabled());
 }
 
+static lv_obj_t *find_child_button_exact(lv_obj_t *parent, const char *exact_text)
+{
+    uint32_t i;
+    if (parent == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(parent); ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_button_class) &&
+            lv_obj_get_child_count(child) > 0U) {
+            lv_obj_t *cap = lv_obj_get_child(child, 0);
+            if (lv_obj_check_type(cap, &lv_label_class) &&
+                strcmp(lv_label_get_text(cap), exact_text) == 0) {
+                return child;
+            }
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_scrollable_child(lv_obj_t *parent)
+{
+    uint32_t i;
+    if (parent == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(parent); ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_obj_class) &&
+            lv_obj_has_flag(child, LV_OBJ_FLAG_SCROLLABLE)) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_az_rail_child(lv_obj_t *lib_view)
+{
+    uint32_t i;
+    if (lib_view == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(lib_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(lib_view, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_has_flag(child, LV_OBJ_FLAG_CLICKABLE) &&
+            !lv_obj_check_type(child, &lv_button_class) &&
+            lv_obj_get_width(child) == 24 && lv_obj_get_height(child) == 168) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static void phase2_recycled_library_filter_and_rail_check(const uint8_t *font, size_t font_bytes)
+{
+    static const char *const twenty_tracks[20] = {
+        "0:/Music/Alpha_00.mp3",  "0:/Music/Bravo_01.mp3",  "0:/Music/Charlie_02.mp3",
+        "0:/Music/Delta_03.mp3",  "0:/Music/Echo_04.mp3",   "0:/Music/Foxtrot_05.mp3",
+        "0:/Music/Golf_06.mp3",   "0:/Music/Hotel_07.mp3",  "0:/Music/India_08.mp3",
+        "0:/Music/Juliet_09.mp3", "0:/Music/Kilo_10.mp3",   "0:/Music/Lima_11.mp3",
+        "0:/Music/Mike_12.mp3",   "0:/Music/November_13.mp3","0:/Music/Oscar_14.mp3",
+        "0:/Music/Papa_15.mp3",   "0:/Music/Quebec_16.mp3", "0:/Music/Romeo_17.mp3",
+        "0:/Music/Sierra_18.mp3", "0:/Music/Tango_19.mp3"
+    };
+    lv_obj_t *up_btn;
+    lv_obj_t *lib_view;
+    lv_obj_t *list_obj;
+    lv_obj_t *rail_obj;
+    lv_obj_t *filter_btn;
+    lv_obj_t *prev_btn;
+    lv_obj_t *next_btn;
+    lv_obj_t *rescan_btn;
+    lv_obj_t *dock_objs[9];
+    lv_area_t rail_area;
+    int32_t saved_scroll;
+    uint32_t initial_children;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    active_stub_paths = paths;
+    stub_track_count = 4U;
+    library.status = LIBRARY_READY;
+    library.count = 4U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    metadata_available = true;
+    mock_backlight_on = true;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+
+    up_btn = lv_obj_get_parent(find_label(lv_screen_active(), "Up", true));
+    assert(up_btn != NULL);
+    lib_view = lv_obj_get_parent(up_btn);
+    list_obj = find_scrollable_child(lib_view);
+    rail_obj = find_az_rail_child(lib_view);
+    filter_btn = find_child_button_exact(lib_view, "All");
+    rescan_btn = lv_obj_get_parent(find_label(lv_screen_active(), "Rescan", true));
+    prev_btn = find_child_button_exact(lib_view, LV_SYMBOL_LEFT);
+    next_btn = find_child_button_exact(lib_view, LV_SYMBOL_RIGHT);
+    assert(list_obj != NULL && rail_obj != NULL && filter_btn != NULL);
+    assert(rescan_btn != NULL && prev_btn != NULL && next_btn != NULL);
+
+    /* Geometry: library_status, track_list, az_rail, and lib_dock controls are inside & disjoint. */
+    dock_objs[0] = label(lib_view, "4 tracks");
+    dock_objs[1] = list_obj;
+    dock_objs[2] = rail_obj;
+    dock_objs[3] = up_btn;
+    dock_objs[4] = rescan_btn;
+    dock_objs[5] = filter_btn;
+    dock_objs[6] = label(lib_view, " / 4");
+    dock_objs[7] = prev_btn;
+    dock_objs[8] = next_btn;
+    assert_areas_inside_and_disjoint(dock_objs, 9U);
+
+    /* 1. Format filter cycle: All -> FLAC (0 tracks) -> MP3 (3 tracks) -> WAV (chime.wav only) -> AIFF (0) -> All. */
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "FLAC") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: FLAC") != NULL);
+    assert(label(lib_view, "0 / 0") != NULL);
+    assert(lv_obj_get_scroll_y(list_obj) == 0);
+    assert(find_label(list_obj, ".mp3", true) == NULL);
+    assert(find_label(list_obj, "chime.wav", true) == NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "MP3") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: MP3") != NULL);
+    assert(find_label(list_obj, "another.mp3", true) != NULL);
+    assert(find_label(list_obj, "chime.wav", true) == NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "WAV") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: WAV") != NULL);
+    assert(find_label(list_obj, "chime.wav", true) != NULL);
+    assert(find_label(list_obj, "another.mp3", true) == NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "AIFF") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: AIFF") != NULL);
+    assert(label(lib_view, "0 / 0") != NULL);
+    assert(find_label(list_obj, "chime.wav", true) == NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "All") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: All") != NULL);
+    assert(find_label(list_obj, "another.mp3", true) != NULL);
+
+    /* 2. Long-press (>= 600 ms) on a track row toggles Favorite + toast without starting playback. */
+    {
+        lv_obj_t *row_lbl = find_label(list_obj, "another.mp3", true);
+        lv_obj_t *row_btn = row_lbl != NULL ? lv_obj_get_parent(row_lbl) : NULL;
+        lv_obj_t *fav_btn;
+        lv_area_t row_area;
+        assert(row_btn != NULL);
+        lv_obj_get_coords(row_btn, &row_area);
+        input.x = (uint16_t)((row_area.x1 + row_area.x2) / 2);
+        input.y = (uint16_t)((row_area.y1 + row_area.y2) / 2);
+        input.pressed = true;
+        advance(14); /* 700 ms >= 600 ms long press */
+        assert(label(lv_screen_active(), "Added to Favs") != NULL);
+        input.pressed = false;
+        advance(3);
+        assert(player.state == PLAYER_STOPPED);
+        assert(find_header_button("All") != NULL); /* Stayed on Library; did NOT play! */
+        fav_btn = find_row_fav_button("another.mp3");
+        assert(fav_btn != NULL && strcmp(lv_label_get_text(lv_obj_get_child(fav_btn, 0)), "Fav*") == 0);
+
+        /* Second long-press removes favorite cleanly. */
+        input.pressed = true;
+        advance(14);
+        assert(label(lv_screen_active(), "Removed from Favs") != NULL);
+        input.pressed = false;
+        advance(3);
+        assert(player.state == PLAYER_STOPPED);
+        fav_btn = find_row_fav_button("another.mp3");
+        assert(fav_btn != NULL && strcmp(lv_label_get_text(lv_obj_get_child(fav_btn, 0)), "Fav") == 0);
+    }
+
+    /* 3. 20-track recycled pool: fixed 12-slot widget count, scroll to bottom, tap 18th track (index 17),
+     *    and verify scroll offset persists across Now playing -> Library round-trip. */
+    active_stub_paths = twenty_tracks;
+    stub_track_count = 20U;
+    library.count = 20U;
+    library.generation++;
+    advance(2);
+
+    initial_children = lv_obj_get_child_count(list_obj);
+    assert(initial_children == 1U + 2U * 12U); /* list_spacer + 12 entry buttons + 12 fav buttons */
+    assert(find_label(list_obj, "Alpha_00.mp3", true) != NULL);
+    assert(find_label(list_obj, "Romeo_17.mp3", true) == NULL);
+
+    /* Scroll to bottom (20 items: 19*54 + 48 - 160 = 914) -> slots recycle without creating widgets. */
+    lv_obj_scroll_to_y(list_obj, 914, LV_ANIM_OFF);
+    advance(2);
+    assert(lv_obj_get_child_count(list_obj) == initial_children);
+    assert(lv_obj_get_scroll_y(list_obj) == 914);
+    assert(find_label(list_obj, "Alpha_00.mp3", true) == NULL);
+    assert(find_label(list_obj, "Romeo_17.mp3", true) != NULL);
+    assert(find_label(list_obj, "Tango_19.mp3", true) != NULL);
+
+    /* Tap 18th track ("Romeo_17.mp3") -> plays index 17 (not a stale recycled binding!). */
+    click("Romeo_17.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING);
+    assert(strcmp(selected_path, twenty_tracks[17]) == 0);
+
+    /* Return to Library -> restores saved scroll offset (914) with Romeo_17.mp3 still visible! */
+    click_button_obj(find_header_button("Library"));
+    advance(5);
+    saved_scroll = lv_obj_get_scroll_y(list_obj);
+    assert(saved_scroll == 914);
+    assert(find_label(list_obj, "Romeo_17.mp3", true) != NULL);
+
+    /* 4. Dragging az_rail jumps track_list scroll position to matching letter ('M' -> Mike_12.mp3) and flashes pill. */
+    lv_obj_get_coords(rail_obj, &rail_area);
+    input.x = (uint16_t)((rail_area.x1 + rail_area.x2) / 2);
+    input.y = (uint16_t)(rail_area.y1 + 2);
+    input.pressed = true;
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 0);
+    assert(find_label(list_obj, "Alpha_00.mp3", true) != NULL);
+
+    /* Drag vertically down to middle of az_rail (bucket 13 = 'M' -> track 12, y = 12 * 54 = 648). */
+    input.y = (uint16_t)(rail_area.y1 + (rail_area.y2 - rail_area.y1 + 1) / 2);
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+    assert(find_label(list_obj, "Mike_12.mp3", true) != NULL);
+    assert(find_exact_label(lv_screen_active(), "M") != NULL);
+
+    /* Drag past last present letter ('Z' when tracks end at 'T') -> clamps to bottom (914) showing Tango_19.mp3. */
+    input.y = (uint16_t)(rail_area.y2 - 1);
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 914);
+    assert(find_label(list_obj, "Tango_19.mp3", true) != NULL);
+    assert(label(lib_view, "17-20 / 20") != NULL);
+
+    /* Drag back to 'M' (648) before release. */
+    input.y = (uint16_t)(rail_area.y1 + (rail_area.y2 - rail_area.y1 + 1) / 2);
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+    input.pressed = false;
+    advance(2);
+
+    /* 4b. Per-tab scroll persistence across All -> Folders -> All and 1-tap < / > dock scroll buttons. */
+    click_button_obj(find_header_button("Folders"));
+    assert(lv_obj_get_scroll_y(list_obj) == 0);
+    click_button_obj(find_header_button("All"));
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+    assert(find_label(list_obj, "Mike_12.mp3", true) != NULL);
+
+    click_button_obj(prev_btn);
+    advance(12);
+    assert(lv_obj_get_scroll_y(list_obj) == 9 * 54);
+    click_button_obj(next_btn);
+    advance(12);
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+
+    /* 5. Mid-scroll rescan reset: stop playback, click Rescan while scrolled at y=648, simulate scan -> scroll resets to 0. */
+    click_button_obj(find_header_button("Now"));
+    advance(5);
+    click(LV_SYMBOL_STOP);
+    click_button_obj(find_header_button("Library"));
+    advance(5);
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+
+    {
+        uint32_t scans_before = rescan_calls;
+        click_button_obj(rescan_btn);
+        assert(rescan_calls == scans_before + 1U);
+        library.status = LIBRARY_SCANNING;
+        advance(2);
+        assert(lv_obj_get_scroll_y(list_obj) == 0);
+        assert(find_label(list_obj, "Mike_12.mp3", true) == NULL);
+
+        library.status = LIBRARY_READY;
+        library.generation++;
+        advance(2);
+        assert(lv_obj_get_scroll_y(list_obj) == 0);
+        assert(find_label(list_obj, "Alpha_00.mp3", true) != NULL);
+        assert(lv_obj_get_child_count(list_obj) == initial_children);
+    }
+
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    library.count = 3U;
+}
+
 static void write_bmp(const char *path)
 {
     FILE *file = NULL;
@@ -3460,6 +3770,8 @@ int main(int argc, char **argv)
     milestone_2c_gestures_sleep_stats_and_usb_check(font, font_bytes);
     lv_deinit();
     phase2_motion_gestures_hitbox_and_toast_check(font, font_bytes);
+    lv_deinit();
+    phase2_recycled_library_filter_and_rail_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);
