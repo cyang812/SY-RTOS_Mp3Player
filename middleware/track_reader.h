@@ -20,7 +20,9 @@ typedef enum {
     TRACK_CODEC_UNSUPPORTED = 2,
     TRACK_CODEC_WAV_EXT = 3,
     TRACK_CODEC_AIFF = 4,
-    TRACK_CODEC_FLAC = 5
+    TRACK_CODEC_FLAC = 5,
+    TRACK_CODEC_M4A = 6,
+    TRACK_CODEC_APE = 7
 } TrackCodec;
 
 typedef struct {
@@ -32,6 +34,8 @@ typedef struct {
     uint16_t channels;           /* 1 or 2 for WAV (0 if unknown before MP3 decode) */
     uint16_t bits_per_sample;    /* 16 for WAV */
     uint16_t block_align;
+    uint16_t max_block_size;     /* FLAC STREAMINFO max block size (0 if N/A) */
+    uint64_t total_samples;      /* FLAC STREAMINFO total samples (0 if unknown/N/A) */
     bool seekable;
 } TrackStreamInfo;
 

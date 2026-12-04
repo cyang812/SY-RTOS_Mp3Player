@@ -520,7 +520,6 @@ void ui_artwork_extract_palette(const lv_draw_buf_t *buf, UiArtworkPalette *out)
 void ui_artwork_lerp_palette(const UiArtworkPalette *from, const UiArtworkPalette *to,
                              uint32_t t256, UiArtworkPalette *out)
 {
-    uint32_t inv;
     uint32_t ease;
     if (out == NULL) {
         return;
@@ -537,12 +536,12 @@ void ui_artwork_lerp_palette(const UiArtworkPalette *from, const UiArtworkPalett
         *out = *from;
         return;
     }
-    inv = 256U - t256;
-    ease = 256U - ((inv * inv) >> 8);
+    /* Fixed-point cubic smoothstep: 3*t^2 - 2*t^3 on [0..256]. */
+    ease = (t256 * t256 * (768U - 2U * t256) + 32768U) >> 16;
     out->accent = mix_rgb(from->accent, to->accent, ease);
     out->accent_deep = mix_rgb(from->accent_deep, to->accent_deep, ease);
     out->accent_glow = mix_rgb(from->accent_glow, to->accent_glow, ease);
-    out->on_accent = ease >= 128U ? to->on_accent : from->on_accent;
+    out->on_accent = mix_rgb(from->on_accent, to->on_accent, ease);
     out->surface_tint = mix_rgb(from->surface_tint, to->surface_tint, ease);
     out->surface_deep = mix_rgb(from->surface_deep, to->surface_deep, ease);
     out->border_tint = mix_rgb(from->border_tint, to->border_tint, ease);

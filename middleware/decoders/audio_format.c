@@ -52,6 +52,12 @@ AudioFormat audio_format_from_path(const char *path)
     if (extension_equals(extension, ".flac")) {
         return AUDIO_FORMAT_FLAC;
     }
+    if (extension_equals(extension, ".m4a")) {
+        return AUDIO_FORMAT_M4A;
+    }
+    if (extension_equals(extension, ".ape")) {
+        return AUDIO_FORMAT_APE;
+    }
     return AUDIO_FORMAT_UNKNOWN;
 }
 
@@ -71,6 +77,10 @@ const char *audio_format_name(AudioFormat format)
         return "AIFF";
     case AUDIO_FORMAT_FLAC:
         return "FLAC";
+    case AUDIO_FORMAT_M4A:
+        return "M4A";
+    case AUDIO_FORMAT_APE:
+        return "APE";
     default:
         return "UNKNOWN";
     }

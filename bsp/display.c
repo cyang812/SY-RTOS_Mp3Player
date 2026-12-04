@@ -192,6 +192,17 @@ static bool memory_init(void)
     return result == HAL_OK || failed(1, result);
 }
 
+static void rotate_framebuffer_180(uint16_t *framebuffer)
+{
+    size_t count = (size_t)DISPLAY_WIDTH * DISPLAY_HEIGHT;
+    size_t i;
+    for (i = 0U; i < count / 2U; ++i) {
+        uint16_t tmp = framebuffer[i];
+        framebuffer[i] = framebuffer[count - 1U - i];
+        framebuffer[count - 1U - i] = tmp;
+    }
+}
+
 bool display_init(void)
 {
     RCC_PeriphCLKInitTypeDef clocks = {0};
@@ -248,6 +259,7 @@ bool display_init(void)
         return failed(2, result);
     }
     boot_splash_render_screen((uint16_t *)0xC0000000U, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    rotate_framebuffer_180((uint16_t *)0xC0000000U);
     layer.WindowX1 = DISPLAY_WIDTH;
     layer.WindowY1 = DISPLAY_HEIGHT;
     layer.PixelFormat = LTDC_PIXEL_FORMAT_RGB565;
@@ -324,17 +336,23 @@ bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_
 {
     uint16_t *framebuffer = (uint16_t *)0xC0000000U;
     uint32_t active_top = RK043FN48H_VSYNC + RK043FN48H_VBP;
+    uint32_t phys_y1;
+    uint32_t phys_y2;
     uint32_t first_line;
     uint32_t last_line;
     uint32_t guard = 65536U;
     int32_t row;
     size_t width;
+    size_t phys_x1;
     if (!ready || pixels == NULL || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 ||
         x2 >= (int32_t)DISPLAY_WIDTH || y2 >= (int32_t)DISPLAY_HEIGHT) {
         return failed(4, HAL_ERROR);
     }
-    first_line = active_top + (uint32_t)y1 > 6U ? active_top + (uint32_t)y1 - 6U : 0U;
-    last_line = active_top + (uint32_t)y2;
+    /* 180-degree rotation maps logical y1..y2 to physical (H-1-y2)..(H-1-y1). */
+    phys_y1 = (DISPLAY_HEIGHT - 1U) - (uint32_t)y2;
+    phys_y2 = (DISPLAY_HEIGHT - 1U) - (uint32_t)y1;
+    first_line = active_top + phys_y1 > 6U ? active_top + phys_y1 - 6U : 0U;
+    last_line = active_top + phys_y2;
     /* Avoid writing rows currently being scanned out by LTDC to prevent horizontal tearing. */
     while (guard != 0U) {
         uint32_t line = DISPLAY_READ_CPSR(lcd.Instance) & LTDC_CPSR_CYPOS_Msk;
@@ -344,9 +362,15 @@ bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_
         --guard;
     }
     width = (size_t)(x2 - x1 + 1);
-    for (row = y1; row <= y2; ++row) {
-        memcpy(framebuffer + (size_t)row * DISPLAY_WIDTH + (size_t)x1, pixels, width * sizeof *pixels);
-        pixels += width;
+    phys_x1 = (size_t)(DISPLAY_WIDTH - 1U) - (size_t)x2;
+    for (row = y2; row >= y1; --row) {
+        const uint16_t *src = pixels + (size_t)(row - y1) * width;
+        size_t phys_row = (size_t)(DISPLAY_HEIGHT - 1U) - (size_t)row;
+        uint16_t *dst = framebuffer + phys_row * DISPLAY_WIDTH + phys_x1;
+        size_t col;
+        for (col = 0U; col < width; ++col) {
+            dst[col] = src[width - 1U - col];
+        }
     }
     return true;
 }

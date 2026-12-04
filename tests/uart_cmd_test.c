@@ -311,6 +311,16 @@ static void test_playback_and_audio_commands(void)
     assert(strcmp(tx_buf, "[cmd] err stop reason=busy\r\n") == 0);
 
     reset_env();
+    fake_player.codec = TRACK_CODEC_M4A;
+    uart_cmd_process_line("status");
+    assert(strstr(tx_buf, "codec=m4a") != NULL);
+
+    reset_env();
+    fake_player.codec = TRACK_CODEC_APE;
+    uart_cmd_process_line("status");
+    assert(strstr(tx_buf, "codec=ape") != NULL);
+
+    reset_env();
     uart_cmd_process_line("bogus");
     assert(strcmp(tx_buf, "[cmd] err bogus reason=unknown_cmd\r\n") == 0);
 }

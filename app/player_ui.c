@@ -39,7 +39,7 @@
 #define VIS_PEAK_HOLD 6U
 #define VIS_PEAK_DECAY 2U
 #define NOW_VINYL_STEP_MS 60U
-#define PALETTE_MORPH_MS 200U
+#define PALETTE_MORPH_MS 600U
 #define COVER_CORNER_RADIUS_PX 9U
 
 #define UI_BG_BASE          0x070B12U
@@ -725,7 +725,7 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
         lv_obj_set_style_bg_color(deck_rim, lv_color_hex(active_palette.accent_glow), 0);
     }
     if (cover_glow != NULL) {
-        uint32_t frame_bg = cover_pixels != NULL ? active_palette.surface_deep : 0x101B27U;
+        uint32_t frame_bg = cover_pixels != NULL ? active_palette.surface_tint : 0x101B27U;
         lv_obj_set_style_bg_color(cover_glow, lv_color_hex(frame_bg), 0);
         lv_obj_set_style_border_color(cover_glow, lv_color_hex(active_palette.accent), 0);
         lv_obj_set_style_shadow_color(cover_glow, lv_color_hex(active_palette.accent), 0);
@@ -856,11 +856,6 @@ static void transition_dynamic_palette(const UiArtworkPalette *target)
     palette_target = dst;
     palette_anim_start_ms = lv_tick_get();
     palette_anim_active = true;
-    {
-        UiArtworkPalette kick;
-        ui_artwork_lerp_palette(&palette_from, &palette_target, 64U, &kick);
-        apply_dynamic_palette(&kick);
-    }
 }
 
 static void step_palette_animation(void)
@@ -1213,6 +1208,10 @@ static const char *codec_badge(TrackCodec codec)
         return "AIFF";
     case TRACK_CODEC_FLAC:
         return "FLAC";
+    case TRACK_CODEC_M4A:
+        return "M4A";
+    case TRACK_CODEC_APE:
+        return "APE";
     default:
         return "MP3";
     }
@@ -1598,7 +1597,7 @@ static bool can_step_next(void)
            (removed_queue_slot < active_queue_count);
 }
 
-static void bind_default_cover(void)
+static void bind_default_cover(bool update_palette)
 {
     lv_image_set_src(cover, &default_cover_descriptor);
     lv_obj_set_size(cover, BOOT_SPLASH_COVER_SIZE, BOOT_SPLASH_COVER_SIZE);
@@ -1606,10 +1605,12 @@ static void bind_default_cover(void)
     lv_image_set_scale(cover, LV_SCALE_NONE);
     lv_obj_set_style_radius(cover, 9, 0);
     lv_obj_set_style_clip_corner(cover, true, 0);
-    transition_dynamic_palette(NULL);
+    if (update_palette) {
+        transition_dynamic_palette(NULL);
+    }
 }
 
-static void clear_visuals(void)
+static void clear_visuals(bool preserve_palette)
 {
     if (decoding_cover) {
         cancel_cover_decode = true;
@@ -1620,7 +1621,7 @@ static void clear_visuals(void)
         lv_draw_buf_destroy(cover_pixels);
         cover_pixels = NULL;
     }
-    bind_default_cover();
+    bind_default_cover(!preserve_palette);
     visuals = NULL;
     lyrics_generation = UINT32_MAX;
     lyric_offset_ms = 0;
@@ -1786,7 +1787,7 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
         const char *filename;
         size_t folder_bytes;
 
-        clear_visuals();
+        clear_visuals(true);
         preserve_resumed_meta = was_preloaded_same &&
                                 (persist_state.last_title[0] != '\0' ||
                                  persist_state.last_artist[0] != '\0');
@@ -1834,7 +1835,7 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
 static void sync_external_track(uint32_t index, const char *path, uint64_t hash)
 {
     uint32_t slot;
-    clear_visuals();
+    clear_visuals(true);
     preserve_resumed_meta = false;
     persisted_meta_generation = UINT32_MAX;
     selected = (int32_t)index;
@@ -2291,6 +2292,20 @@ static void track_format_badge(const char *filename, const char **tag,
             *txt_hex = UI_GOLD_TEXT;
             return;
         }
+        if (ext_equals_ci(dot, ".m4a")) {
+            *tag = "M4A";
+            *bg_hex = 0x112038U;
+            *bd_hex = 0x3B73B8U;
+            *txt_hex = 0x93C5FDU;
+            return;
+        }
+        if (ext_equals_ci(dot, ".ape")) {
+            *tag = "APE";
+            *bg_hex = 0x2B1620U;
+            *bd_hex = 0xA64B6CU;
+            *txt_hex = 0xFDA4AFU;
+            return;
+        }
     }
     *tag = "MP3";
     *bg_hex = 0x102433U;
@@ -2643,7 +2658,7 @@ static void reset_selection_for_rescan(void)
     active_queue_kind = PERSIST_QUEUE_ALL;
     active_queue_hash = 0ULL;
     active_queue_revision++;
-    clear_visuals();
+    clear_visuals(false);
     refresh_header_fav_button();
     set_text(track_title, "Select a track");
     set_text(track_artist, "");
@@ -3163,8 +3178,7 @@ static void restore_boot_state(const PlayerLibrary *library)
         memcpy(scratch_path, current_path, folder_bytes);
         scratch_path[folder_bytes] = '\0';
 
-        set_text(track_title, persist_state.last_title[0] != '\0' ?
-                              persist_state.last_title : filename);
+        set_text(track_title, filename);
         set_text(track_artist, persist_state.last_artist[0] != '\0' ?
                                persist_state.last_artist : scratch_path);
         show_now(true);
@@ -3428,11 +3442,8 @@ static void bind_cover(uint32_t generation, const TrackMetadata *metadata)
         lv_obj_set_style_radius(cover, 0, 0);
         lv_obj_set_style_clip_corner(cover, false, 0);
         transition_dynamic_palette(&extracted);
-        if (cover_glow != NULL) {
-            lv_obj_set_style_bg_color(cover_glow, lv_color_hex(extracted.surface_tint), 0);
-        }
     } else {
-        bind_default_cover();
+        bind_default_cover(true);
     }
 }
 
@@ -3652,16 +3663,11 @@ static void update(void)
             }
 
             if (holding_resumed_meta) {
-                set_text(track_title, persist_state.last_title[0] != '\0' ?
-                                      persist_state.last_title : filename);
+                set_text(track_title, filename);
                 set_text(track_artist, persist_state.last_artist[0] != '\0' ?
                                        persist_state.last_artist : scratch_path);
             } else {
-                if (selected >= 0 && active_meta != NULL && active_meta->title[0] != '\0') {
-                    chosen_title = active_meta->title;
-                } else {
-                    chosen_title = filename;
-                }
+                chosen_title = filename;
                 set_text(track_title, chosen_title);
 
                 if (selected >= 0 && active_meta != NULL &&
@@ -3726,6 +3732,7 @@ static void update(void)
                 diagnostics.image_error = 0;
                 if (metadata->picture_result != METADATA_READY) {
                     cover_generation = player.generation;
+                    transition_dynamic_palette(NULL);
                 }
             }
             if (player.generation != cover_generation &&
@@ -3735,6 +3742,11 @@ static void update(void)
                 (int32_t)(lv_tick_get() - cover_ready_at) >= 0) {
                 should_decode_cover = true;
             }
+        } else if (selected >= 0 && !pending_switch && !player.command_pending &&
+                   player.state == PLAYER_ERROR && cover_pixels == NULL &&
+                   cover_generation != player.generation) {
+            cover_generation = player.generation;
+            transition_dynamic_palette(NULL);
         }
     }
 
@@ -4295,7 +4307,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
 
     cover = lv_image_create(now_view);
     lv_obj_set_pos(cover, 18, 11);
-    bind_default_cover();
+    bind_default_cover(false);
     {
         bool has_cjk = diagnostics.font_result == FONT_PACK_OK;
         track_title = label(now_view, 126, has_cjk ? 10 : 15, 336, has_cjk ? 32 : 28,
