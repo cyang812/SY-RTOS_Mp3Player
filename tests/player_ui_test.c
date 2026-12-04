@@ -55,6 +55,12 @@ static uint32_t last_play_start_ms;
 static SpectrumSnapshot mock_spectrum;
 static uint32_t eq_calls;
 static AudioEqPreset last_eq_preset;
+static uint32_t eq_band_calls;
+static uint32_t eq_band_calls_per[5];
+static uint32_t last_eq_band;
+static int8_t last_eq_band_gain;
+static uint32_t balance_calls;
+static int8_t last_balance_val;
 static uint32_t route_calls;
 static AudioOutputRoute last_output_route;
 static uint32_t mute_calls;
@@ -290,10 +296,16 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         uint32_t band = (value >> 8U) & 0xFFU;
         int32_t gain = (int32_t)(value & 0xFFU) - 12;
         assert(path == NULL && band < 5U && gain >= -12 && gain <= 12);
+        eq_band_calls++;
+        eq_band_calls_per[band]++;
+        last_eq_band = band;
+        last_eq_band_gain = (int8_t)gain;
         player.custom_eq_bands[band] = (int8_t)gain;
     } else if (command == PLAYER_COMMAND_BALANCE) {
         int32_t bal = (int32_t)value - 12;
         assert(path == NULL && bal >= -12 && bal <= 12);
+        balance_calls++;
+        last_balance_val = (int8_t)bal;
         player.stereo_balance = (int8_t)bal;
     } else if (command == PLAYER_COMMAND_ROUTE) {
         assert(path == NULL && value <= (uint32_t)AUDIO_ROUTE_BOTH);
@@ -3092,6 +3104,392 @@ static void phase2_recycled_library_filter_and_rail_check(const uint8_t *font, s
     library.count = 3U;
 }
 
+static void tap_point(uint16_t x, uint16_t y)
+{
+    input.x = x;
+    input.y = y;
+    input.pressed = true;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+}
+
+static lv_obj_t *find_visible_line_with_count(lv_obj_t *parent, uint32_t point_count, uint32_t skip)
+{
+    uint32_t i;
+    uint32_t seen = 0U;
+    if (parent == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(parent); ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_line_class) &&
+            lv_line_get_point_count(child) == point_count) {
+            if (seen == skip) {
+                return child;
+            }
+            seen++;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_visible_arc_by_range(lv_obj_t *parent, int32_t min_v, int32_t max_v, uint32_t skip)
+{
+    uint32_t i;
+    uint32_t seen = 0U;
+    if (parent == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(parent); ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_arc_class) &&
+            lv_arc_get_min_value(child) == min_v && lv_arc_get_max_value(child) == max_v) {
+            if (seen == skip) {
+                return child;
+            }
+            seen++;
+        }
+    }
+    return NULL;
+}
+
+static void assert_curtain_children_disjoint(lv_obj_t *curtain)
+{
+    lv_obj_t *visible[32];
+    size_t count = 0U;
+    uint32_t i;
+    assert(curtain != NULL && lv_obj_is_visible(curtain));
+    for (i = 0U; i < lv_obj_get_child_count(curtain); ++i) {
+        lv_obj_t *child = lv_obj_get_child(curtain, (int32_t)i);
+        if (lv_obj_is_visible(child)) {
+            assert(count < 32U);
+            visible[count++] = child;
+        }
+    }
+    assert(count > 0U);
+    assert_areas_inside_and_disjoint(visible, count);
+}
+
+static void phase3_multimode_vis_and_eq_curve_check(const uint8_t *font, size_t font_bytes)
+{
+    static const int8_t sine_quarter[16] = {
+          0,  31,  59,  76,  80,  76,  59,  31,
+          0, -31, -59, -76, -80, -76, -59, -31
+    };
+    lv_obj_t *vis_badge;
+    lv_obj_t *vis_curtain_obj;
+    lv_obj_t *wave_line;
+    lv_obj_t *vu_arc_l;
+    lv_obj_t *vu_arc_r;
+    lv_obj_t *vu_needle_l;
+    lv_obj_t *vu_needle_r;
+    lv_obj_t *audio_curtain_obj;
+    lv_obj_t *vol_arc_obj;
+    lv_obj_t *bal_arc_obj;
+    lv_obj_t *eq_curve_obj = NULL;
+    lv_obj_t *eq_curve_line_obj;
+    lv_area_t vis_area;
+    lv_area_t curve_content;
+    uint32_t i;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 55U;
+    player.eq_preset = AUDIO_EQ_FLAT;
+    player.output_route = AUDIO_ROUTE_HEADPHONE;
+    player.muted = false;
+    eq_calls = 0U;
+    eq_band_calls = 0U;
+    memset(eq_band_calls_per, 0, sizeof eq_band_calls_per);
+    last_eq_band = UINT32_MAX;
+    last_eq_band_gain = 0;
+    balance_calls = 0U;
+    last_balance_val = 0;
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    library.status = LIBRARY_READY;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    metadata_available = true;
+    mock_backlight_on = true;
+
+    memset(&mock_spectrum, 0, sizeof mock_spectrum);
+    for (i = 0U; i < SPECTRUM_BANDS; ++i) {
+        mock_spectrum.bands[i] = (uint8_t)(40U + i * 4U);
+    }
+    mock_spectrum.vu_left = 80U;
+    mock_spectrum.vu_right = 40U;
+    for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+        mock_spectrum.wave[i] = sine_quarter[i % 16U];
+    }
+    mock_spectrum.sequence = 1U;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING);
+
+    /* 1. Multi-mode Vis curtain: Bars -> Mirror -> Scope -> VU -> Bars. */
+    click_button_obj(find_header_button("Vis"));
+    advance(5);
+    assert(!lv_obj_is_visible(now_cover_image()));
+
+    vis_badge = find_exact_label(lv_screen_active(), "Bars");
+    assert(vis_badge != NULL);
+    vis_curtain_obj = lv_obj_get_parent(vis_badge);
+    assert(vis_curtain_obj != NULL && lv_obj_is_visible(vis_curtain_obj));
+    lv_obj_get_coords(vis_curtain_obj, &vis_area);
+
+    /* Tap 1 inside vis_curtain -> Mirror mode (symmetrical bars around local y=44). */
+    tap_point((uint16_t)((vis_area.x1 + vis_area.x2) / 2),
+              (uint16_t)((vis_area.y1 + vis_area.y2) / 2));
+    assert(find_exact_label(lv_screen_active(), "Mirror") != NULL);
+    assert(find_exact_label(lv_screen_active(), "Bars") == NULL);
+    {
+        int32_t axis_y = vis_area.y1 + 1 + 44;
+        uint32_t mirrored_bars = 0U;
+        for (i = 0U; i < lv_obj_get_child_count(vis_curtain_obj); ++i) {
+            lv_obj_t *child = lv_obj_get_child(vis_curtain_obj, (int32_t)i);
+            if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_obj_class)) {
+                int32_t w = lv_obj_get_width(child);
+                int32_t h = lv_obj_get_height(child);
+                if (w >= 16 && w <= 36 && h > 2) {
+                    lv_area_t ba;
+                    lv_obj_get_coords(child, &ba);
+                    assert(ba.y1 < axis_y && ba.y2 > axis_y);
+                    assert(abs(((ba.y1 + ba.y2) / 2) - axis_y) <= 1);
+                    mirrored_bars++;
+                }
+            }
+        }
+        assert(mirrored_bars == SPECTRUM_BANDS);
+    }
+
+    /* Tap 2 inside vis_curtain -> Scope mode (64-pt lv_line rendering non-flat oscilloscope pixels). */
+    tap_point((uint16_t)((vis_area.x1 + vis_area.x2) / 2),
+              (uint16_t)((vis_area.y1 + vis_area.y2) / 2));
+    assert(find_exact_label(lv_screen_active(), "Scope") != NULL);
+    wave_line = find_visible_line_with_count(vis_curtain_obj, SPECTRUM_WAVE_SAMPLES, 0U);
+    assert(wave_line != NULL);
+    {
+        static uint16_t scope_sine_fb[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+        const lv_point_precise_t *pts = lv_line_get_points(wave_line);
+        int32_t min_y = 1000;
+        int32_t max_y = -1000;
+        uint32_t above_diff = 0U;
+        uint32_t below_diff = 0U;
+        int32_t x;
+        int32_t y;
+        assert(pts != NULL);
+        for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+            if ((int32_t)pts[i].y < min_y) min_y = (int32_t)pts[i].y;
+            if ((int32_t)pts[i].y > max_y) max_y = (int32_t)pts[i].y;
+        }
+        assert(min_y < 40 && max_y > 68);
+        /* Compare live sine framebuffer against flat-silence framebuffer strictly above & below center. */
+        memcpy(scope_sine_fb, framebuffer, sizeof scope_sine_fb);
+        memset(mock_spectrum.wave, 0, sizeof mock_spectrum.wave);
+        advance(2);
+        for (y = vis_area.y1 + 16; y <= vis_area.y1 + 48; ++y) {
+            for (x = vis_area.x1 + 16; x <= vis_area.x2 - 16; ++x) {
+                size_t idx = (size_t)y * DISPLAY_WIDTH + (size_t)x;
+                if (scope_sine_fb[idx] != framebuffer[idx]) {
+                    above_diff++;
+                }
+            }
+        }
+        for (y = vis_area.y1 + 60; y <= vis_area.y1 + 92; ++y) {
+            for (x = vis_area.x1 + 16; x <= vis_area.x2 - 16; ++x) {
+                size_t idx = (size_t)y * DISPLAY_WIDTH + (size_t)x;
+                if (scope_sine_fb[idx] != framebuffer[idx]) {
+                    below_diff++;
+                }
+            }
+        }
+        assert(above_diff >= 30U && below_diff >= 30U);
+        for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+            mock_spectrum.wave[i] = sine_quarter[i % 16U];
+        }
+        advance(2);
+    }
+
+    /* Tap 3 inside vis_curtain -> VU mode (dual 220..320 arcs + stereo ballistic needles). */
+    tap_point((uint16_t)((vis_area.x1 + vis_area.x2) / 2),
+              (uint16_t)((vis_area.y1 + vis_area.y2) / 2));
+    assert(find_exact_label(lv_screen_active(), "VU") != NULL);
+    assert(find_visible_line_with_count(vis_curtain_obj, SPECTRUM_WAVE_SAMPLES, 0U) == NULL);
+    advance(6);
+    vu_arc_l = find_visible_arc_by_range(vis_curtain_obj, 0, 100, 0U);
+    vu_arc_r = find_visible_arc_by_range(vis_curtain_obj, 0, 100, 1U);
+    vu_needle_l = find_visible_line_with_count(vis_curtain_obj, 2U, 0U);
+    vu_needle_r = find_visible_line_with_count(vis_curtain_obj, 2U, 1U);
+    assert(vu_arc_l != NULL && vu_arc_r != NULL);
+    assert(vu_needle_l != NULL && vu_needle_r != NULL);
+    assert((int32_t)lv_arc_get_bg_angle_start(vu_arc_l) == 220 &&
+           (int32_t)lv_arc_get_bg_angle_end(vu_arc_l) == 320);
+    assert((int32_t)lv_arc_get_bg_angle_start(vu_arc_r) == 220 &&
+           (int32_t)lv_arc_get_bg_angle_end(vu_arc_r) == 320);
+    {
+        const lv_point_precise_t *nl = lv_line_get_points(vu_needle_l);
+        const lv_point_precise_t *nr = lv_line_get_points(vu_needle_r);
+        int32_t old_lx = (int32_t)nl[1].x;
+        int32_t old_rx = (int32_t)nr[1].x;
+        int32_t old_la = lv_arc_get_value(vu_arc_l);
+        int32_t old_ra = lv_arc_get_value(vu_arc_r);
+        assert((int32_t)nl[0].x == 118 && (int32_t)nl[0].y == 94);
+        assert((int32_t)nr[0].x == 346 && (int32_t)nr[0].y == 94);
+        assert(old_la > old_ra);
+        assert(old_lx > 118 && old_rx < 346);
+
+        /* Flip stereo VU targets (L=15, R=95) and verify ballistic arcs & needles respond. */
+        mock_spectrum.vu_left = 15U;
+        mock_spectrum.vu_right = 95U;
+        advance(12);
+        nl = lv_line_get_points(vu_needle_l);
+        nr = lv_line_get_points(vu_needle_r);
+        assert(lv_arc_get_value(vu_arc_l) < old_la);
+        assert(lv_arc_get_value(vu_arc_r) > old_ra);
+        assert((int32_t)nl[1].x < old_lx && (int32_t)nl[1].x < 118);
+        assert((int32_t)nr[1].x > old_rx && (int32_t)nr[1].x > 346);
+    }
+
+    /* Tap 4 inside vis_curtain -> wraps back to Bars. */
+    tap_point((uint16_t)((vis_area.x1 + vis_area.x2) / 2),
+              (uint16_t)((vis_area.y1 + vis_area.y2) / 2));
+    assert(find_exact_label(lv_screen_active(), "Bars") != NULL);
+    assert(find_visible_arc_by_range(vis_curtain_obj, 0, 100, 0U) == NULL);
+
+    /* Tapping header "Vis" button closes vis_curtain cleanly and restores hero_card. */
+    click_button_obj(find_header_button("Vis"));
+    advance(5);
+    assert(!lv_obj_is_visible(vis_curtain_obj));
+    assert(lv_obj_is_visible(now_cover_image()));
+
+    /* Swiping up while vis_curtain is open also closes vis_curtain cleanly. */
+    click_button_obj(find_header_button("Vis"));
+    advance(5);
+    assert(lv_obj_is_visible(vis_curtain_obj));
+    swipe_drag(240U, 120U, 240U, 60U);
+    advance(5);
+    assert(!lv_obj_is_visible(vis_curtain_obj));
+    assert(lv_obj_is_visible(now_cover_image()));
+
+    /* 2. Audio curtain: radial vol_arc + symmetrical bal_arc + interactive 5-band EQ Curve. */
+    click_button_obj(find_header_button("Audio"));
+    advance(5);
+    audio_curtain_obj = lv_obj_get_parent(lv_obj_get_parent(find_label(lv_screen_active(), "Flat", true)));
+    assert(audio_curtain_obj != NULL && lv_obj_is_visible(audio_curtain_obj));
+    assert_curtain_children_disjoint(audio_curtain_obj);
+
+    vol_arc_obj = find_visible_arc_by_range(audio_curtain_obj, 0, 100, 0U);
+    bal_arc_obj = find_visible_arc_by_range(audio_curtain_obj, -12, 12, 0U);
+    assert(vol_arc_obj != NULL && lv_arc_get_value(vol_arc_obj) == 55);
+    assert(bal_arc_obj != NULL && lv_arc_get_mode(bal_arc_obj) == LV_ARC_MODE_SYMMETRICAL);
+    assert(lv_arc_get_value(bal_arc_obj) == 0);
+    assert(find_label(audio_curtain_obj, "80:+0", true) != NULL);
+
+    /* Step balance Right (+2 dB) and verify bal_arc updates live. */
+    click_button_obj(find_child_button_exact(audio_curtain_obj, "R"));
+    assert(balance_calls == 1U && last_balance_val == 2);
+    assert(player.stereo_balance == 2 && lv_arc_get_value(bal_arc_obj) == 2);
+
+    /* Switch to "Curve" view: hides 5-band buttons, shows eq_curve_panel (304x36), zero overlap. */
+    click_button_obj(find_child_button_exact(audio_curtain_obj, "Curve"));
+    advance(2);
+    assert(find_child_button_exact(audio_curtain_obj, "Bands") != NULL);
+    assert(find_label(audio_curtain_obj, "80:", true) == NULL);
+    assert_curtain_children_disjoint(audio_curtain_obj);
+    for (i = 0U; i < lv_obj_get_child_count(audio_curtain_obj); ++i) {
+        lv_obj_t *child = lv_obj_get_child(audio_curtain_obj, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_get_width(child) == 304 && lv_obj_get_height(child) == 36) {
+            eq_curve_obj = child;
+            break;
+        }
+    }
+    assert(eq_curve_obj != NULL);
+    eq_curve_line_obj = find_visible_line_with_count(eq_curve_obj, 17U, 0U);
+    assert(eq_curve_line_obj != NULL);
+    assert(find_visible_line_with_count(eq_curve_obj, 2U, 0U) != NULL);
+
+    /* Click "Rock" preset -> spline reflects Rock (+4, +1, -2, +2, +4). */
+    click_button_obj(find_child_button_exact(audio_curtain_obj, "Rock"));
+    advance(2);
+    assert(player.eq_preset == AUDIO_EQ_ROCK);
+    {
+        const lv_point_precise_t *pts = lv_line_get_points(eq_curve_line_obj);
+        assert(pts != NULL);
+        assert(pts[0].y < pts[8].y && pts[16].y < pts[8].y);
+        assert(pts[0].y < 17 && pts[8].y > 17);
+
+        /* Drag node 0 (80 Hz) upward across upper-deck swipe threshold -> boosts band 0 (+6..+12 dB),
+         * switches preset to Cust, and does NOT collapse audio_curtain via Swipe Up! */
+        lv_obj_get_content_coords(eq_curve_obj, &curve_content);
+        eq_band_calls = 0U;
+        memset(eq_band_calls_per, 0, sizeof eq_band_calls_per);
+        input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[0].x);
+        input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[0].y);
+        input.pressed = true;
+        player_ui_step(50);
+        input.y = (uint16_t)(curve_content.y1 + 5);
+        player_ui_step(50);
+        input.y = (uint16_t)(curve_content.y1 - 30); /* >40 px total upward drag */
+        player_ui_step(50);
+        input.pressed = false;
+        advance(3);
+    }
+    assert(lv_obj_is_visible(audio_curtain_obj) && lv_obj_is_visible(eq_curve_obj));
+    assert(eq_band_calls_per[0] > 0U);
+    assert(last_eq_band == 0U && last_eq_band_gain >= 6 && last_eq_band_gain <= 12);
+    assert(player.custom_eq_bands[0] >= 6 && player.custom_eq_bands[0] <= 12);
+    assert(player.eq_preset == AUDIO_EQ_CUSTOM);
+
+    /* Drag node 4 (12 kHz, x >= 444 right-edge zone) downward -> cuts band 4, does NOT trigger edge volume! */
+    {
+        uint32_t vol_before_node4 = player.volume;
+        const lv_point_precise_t *pts = lv_line_get_points(eq_curve_line_obj);
+        lv_obj_get_content_coords(eq_curve_obj, &curve_content);
+        input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[16].x);
+        input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[16].y);
+        input.pressed = true;
+        player_ui_step(50);
+        input.y = (uint16_t)(curve_content.y1 + 29);
+        player_ui_step(50);
+        input.y = (uint16_t)(curve_content.y1 + 32);
+        player_ui_step(50);
+        input.pressed = false;
+        advance(3);
+        assert(player.volume == vol_before_node4);
+        assert(player.custom_eq_bands[4] <= -6);
+        assert(lv_obj_is_visible(audio_curtain_obj));
+    }
+
+    /* Click "Bands" toggle -> 5-band buttons return with updated "80:+..." caption. */
+    click_button_obj(find_child_button_exact(audio_curtain_obj, "Bands"));
+    advance(2);
+    assert(!lv_obj_is_visible(eq_curve_obj));
+    assert(find_child_button_exact(audio_curtain_obj, "Curve") != NULL);
+    assert(find_label(audio_curtain_obj, "80:+", true) != NULL);
+    {
+        char expected[16];
+        (void)snprintf(expected, sizeof expected, "80:+%ld", (long)player.custom_eq_bands[0]);
+        assert(find_label(audio_curtain_obj, expected, true) != NULL);
+    }
+
+    click_button_obj(find_header_button("Audio"));
+    advance(5);
+    assert(lv_obj_is_visible(now_cover_image()));
+}
+
 static void write_bmp(const char *path)
 {
     FILE *file = NULL;
@@ -3772,6 +4170,8 @@ int main(int argc, char **argv)
     phase2_motion_gestures_hitbox_and_toast_check(font, font_bytes);
     lv_deinit();
     phase2_recycled_library_filter_and_rail_check(font, font_bytes);
+    lv_deinit();
+    phase3_multimode_vis_and_eq_curve_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);
