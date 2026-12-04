@@ -64,6 +64,7 @@
           <state>$PROJ_DIR$\..\middleware\decoders</state>
           <state>$PROJ_DIR$\..\third_party\helix\pub</state>
           <state>$PROJ_DIR$\..\third_party\helix\real</state>
+          <state>$PROJ_DIR$\..\third_party\helix-aac</state>
           <state>$PROJ_DIR$\..\third_party\wm8994-port</state>
           <state>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\BSP\Components\Common</state>
           <state>$PROJ_DIR$\..\middleware\fatfs</state>
@@ -185,6 +186,23 @@
     <file><name>$PROJ_DIR$\..\third_party\helix\real\stproc.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix\real\subband.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix\real\trigtabs.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\helix\helix_aac_memory.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aacdec.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aactabs.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_bitstream.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\dct4.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\decelmnt.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_dequant.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\fft.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\filefmt.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_huffman.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_hufftabs.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_imdct.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\noiseless.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\pns.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_stproc.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\tns.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_trigtabs.c</name></file>
   </group>
   <group>
     <name>Decoders</name>
@@ -202,9 +220,13 @@
     </configuration>
     <file><name>$PROJ_DIR$\..\middleware\decoders\audio_format.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\decoders\audio_decoder.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\decoder_sdram.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\decoders\wav_ext_stream.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\decoders\aiff_stream.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\decoders\flac_stream.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\alac_decode.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\m4a_stream.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\ape_stream.c</name></file>
   </group>
   <group>
     <name>Codec</name>

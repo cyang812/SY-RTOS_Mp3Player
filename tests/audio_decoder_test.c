@@ -87,10 +87,53 @@ int main(void)
     assert(audio_decoder_decode(&cursor, &rem, pcm, PLAYER_PCM_FRAMES * 2U, &info) == AUDIO_DEC_CORRUPT);
     assert(audio_decoder_last_error() == -40002);
 
+    /* Dispatch to M4A (config + seek prepare + error propagation) */
+    {
+        uint8_t m4a[40];
+        memset(m4a, 0, sizeof m4a);
+        memcpy(m4a, "BAD!", 4);
+        assert(audio_decoder_reset(AUDIO_FORMAT_M4A) == AUDIO_DEC_OK);
+        cursor = m4a;
+        rem = 40U;
+        assert(audio_decoder_decode(&cursor, &rem, pcm, PLAYER_PCM_FRAMES * 2U, &info) == AUDIO_DEC_CORRUPT);
+        assert(audio_decoder_last_error() < 0);
+        assert(audio_decoder_prepare_seek(AUDIO_FORMAT_M4A, 44100U, 2U, 16U) == AUDIO_DEC_OK);
+    }
+
+    /* Dispatch to APE (SYAC + SYAP silence frame + finish + seek prepare) */
+    {
+        uint8_t ape[44];
+        memset(ape, 0, sizeof ape);
+        memcpy(ape, "SYAC", 4);
+        put_le16(ape + 4, 3990U);
+        put_le16(ape + 6, 1000U);
+        put_le16(ape + 8, 2U);
+        put_le16(ape + 10, 16U);
+        put_le32(ape + 12, 44100U);
+        put_le32(ape + 16, 700000U);
+        memcpy(ape + 20, "SYAP", 4);
+        put_le32(ape + 24, 16U); /* 16 blocks */
+        put_le32(ape + 28, 8U);  /* 8 aligned payload bytes */
+        put_le32(ape + 32, 0U);  /* skip 0 */
+        /* CRC=0x80000000 (HAS_FLAGS), flags=3 (STEREO_SILENCE) in LE32 */
+        put_le32(ape + 36, 0x80000000U);
+        put_le32(ape + 40, 3U);
+        assert(audio_decoder_reset(AUDIO_FORMAT_APE) == AUDIO_DEC_OK);
+        cursor = ape;
+        rem = sizeof ape;
+        assert(audio_decoder_decode(&cursor, &rem, pcm, PLAYER_PCM_FRAMES * 2U, &info) == AUDIO_DEC_NEED_INPUT);
+        assert(rem == 0U);
+        assert(audio_decoder_finish(pcm, PLAYER_PCM_FRAMES * 2U, &info) == AUDIO_DEC_FRAME_READY);
+        assert(info.sample_rate == 44100U && info.frames == 16U && info.input_channels == 2U);
+        assert(pcm[0] == 0 && pcm[1] == 0);
+        assert(audio_decoder_finish(pcm, PLAYER_PCM_FRAMES * 2U, &info) == AUDIO_DEC_END);
+        assert(audio_decoder_prepare_seek(AUDIO_FORMAT_APE, 44100U, 2U, 16U) == AUDIO_DEC_OK);
+    }
+
     /* Dispatch to MP3 (Helix reset + finish) */
     assert(audio_decoder_reset(AUDIO_FORMAT_MP3) == AUDIO_DEC_OK);
     assert(audio_decoder_finish(pcm, PLAYER_PCM_FRAMES * 2U, &info) == AUDIO_DEC_END);
 
-    puts("PASS: audio_decoder dispatch across WAV, AIFF, FLAC, and MP3");
+    puts("PASS: audio_decoder dispatch across WAV, AIFF, FLAC, M4A, APE, and MP3");
     return 0;
 }

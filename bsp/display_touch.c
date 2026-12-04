@@ -29,8 +29,9 @@ bool display_decode_touch(const uint8_t packet[5], DisplayTouch *touch)
     if (raw_y >= DISPLAY_WIDTH || raw_x >= DISPLAY_HEIGHT) {
         return false;
     }
-    touch->x = raw_y;
-    touch->y = raw_x;
+    /* Match the 180-degree display rotation so touch aligns with rendered pixels. */
+    touch->x = (uint16_t)((DISPLAY_WIDTH - 1U) - raw_y);
+    touch->y = (uint16_t)((DISPLAY_HEIGHT - 1U) - raw_x);
     touch->pressed = true;
     return true;
 }

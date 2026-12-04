@@ -210,6 +210,10 @@ static const char *codec_name(TrackCodec codec)
         return "aiff";
     case TRACK_CODEC_FLAC:
         return "flac";
+    case TRACK_CODEC_M4A:
+        return "m4a";
+    case TRACK_CODEC_APE:
+        return "ape";
     case TRACK_CODEC_UNSUPPORTED:
         return "unsupported";
     default:

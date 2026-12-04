@@ -989,6 +989,86 @@ static MetadataResult flac_picture_block(FIL *file, uint32_t offset, uint32_t le
     return image_dimensions(metadata);
 }
 
+static MetadataResult flac_vorbis_comment_block(FIL *file, uint32_t offset, uint32_t bytes,
+                                                TrackMetadata *metadata)
+{
+    uint8_t len_buf[4];
+    uint8_t entry[513];
+    uint32_t end = offset + bytes;
+    uint32_t pos = offset;
+    uint32_t vendor_len;
+    uint32_t comment_count;
+    uint32_t i;
+    MetadataResult result;
+
+    if (bytes < 8U) {
+        return METADATA_READY;
+    }
+    result = read_at(file, pos, len_buf, 4U, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    vendor_len = little32(len_buf);
+    pos += 4U;
+    if (vendor_len > end - pos || end - pos - vendor_len < 4U) {
+        return METADATA_READY;
+    }
+    pos += vendor_len;
+    result = read_at(file, pos, len_buf, 4U, metadata);
+    if (result != METADATA_READY) {
+        return result;
+    }
+    comment_count = little32(len_buf);
+    pos += 4U;
+    if (comment_count > 64U) {
+        comment_count = 64U;
+    }
+    for (i = 0U; i < comment_count && end - pos >= 4U; ++i) {
+        uint32_t entry_len;
+        uint32_t read_len;
+        uint32_t eq;
+        char *target = NULL;
+
+        result = read_at(file, pos, len_buf, 4U, metadata);
+        if (result != METADATA_READY) {
+            return result;
+        }
+        entry_len = little32(len_buf);
+        pos += 4U;
+        if (entry_len > end - pos) {
+            break;
+        }
+        read_len = entry_len < (sizeof entry - 1U) ? entry_len : (uint32_t)(sizeof entry - 1U);
+        if (read_len > 0U) {
+            result = read_at(file, pos, entry + 1U, read_len, metadata);
+            if (result != METADATA_READY) {
+                return result;
+            }
+            eq = 0U;
+            while (eq < read_len && entry[1U + eq] != (uint8_t)'=') {
+                eq++;
+            }
+            if (eq > 0U && eq + 1U < read_len) {
+                if (mime_equals_ci(entry + 1U, eq, "title")) {
+                    target = metadata->title;
+                } else if (mime_equals_ci(entry + 1U, eq, "artist")) {
+                    target = metadata->artist;
+                } else if (mime_equals_ci(entry + 1U, eq, "album")) {
+                    target = metadata->album;
+                }
+                if (target != NULL && target[0] == '\0') {
+                    uint32_t val_len = read_len - eq - 1U;
+                    memmove(entry + 1U, entry + 1U + eq + 1U, val_len);
+                    entry[0] = text_utf8_valid((const char *)(entry + 1U), val_len) ? 3U : 0U;
+                    decode_id3_text(entry, 1U + val_len, target, METADATA_TEXT_CAPACITY);
+                }
+            }
+        }
+        pos += entry_len;
+    }
+    return METADATA_READY;
+}
+
 static void flac_metadata(FIL *file, TrackMetadata *metadata)
 {
     uint32_t size = (uint32_t)f_size(file);
@@ -1014,12 +1094,18 @@ static void flac_metadata(FIL *file, TrackMetadata *metadata)
             }
             break;
         }
-        if (block_type == 6U) {
+        if (block_type == 4U) {
+            result = flac_vorbis_comment_block(file, pos, block_len, metadata);
+            if (result == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+                break;
+            }
+        } else if (block_type == 6U) {
             result = flac_picture_block(file, pos, block_len, metadata);
             if (result != METADATA_READY || metadata->picture_result != METADATA_READY) {
                 metadata->picture_result = result;
             }
-            if (result == METADATA_IO || (result == METADATA_READY && metadata->picture_type == 3U)) {
+            if (result == METADATA_IO) {
                 break;
             }
         }
@@ -1077,6 +1163,607 @@ static void aiff_metadata(FIL *file, TrackMetadata *metadata)
     }
 }
 
+static MetadataResult m4a_read_box(FIL *file, uint32_t cursor, uint32_t end,
+                                   uint8_t type[4], uint32_t *payload_pos,
+                                   uint32_t *payload_len, uint32_t *next_pos,
+                                   bool *valid, TrackMetadata *metadata)
+{
+    uint8_t hdr[8];
+    uint32_t size32;
+    MetadataResult res;
+
+    *valid = false;
+    if (cursor > end || end - cursor < 8U) {
+        return METADATA_READY;
+    }
+    res = read_at(file, cursor, hdr, sizeof hdr, metadata);
+    if (res != METADATA_READY) {
+        return res;
+    }
+    size32 = big32(hdr);
+    memcpy(type, hdr + 4U, 4U);
+    if (size32 == 0U) {
+        *payload_pos = cursor + 8U;
+        *payload_len = end - *payload_pos;
+        *next_pos = end;
+        *valid = true;
+        return METADATA_READY;
+    }
+    if (size32 == 1U) {
+        uint8_t ext[8];
+        uint64_t size64;
+        if (end - cursor < 16U) {
+            return METADATA_READY;
+        }
+        res = read_at(file, cursor + 8U, ext, sizeof ext, metadata);
+        if (res != METADATA_READY) {
+            return res;
+        }
+        size64 = ((uint64_t)big32(ext) << 32) | (uint64_t)big32(ext + 4U);
+        if (size64 < 16ULL || size64 > (uint64_t)(end - cursor)) {
+            return METADATA_READY;
+        }
+        *payload_pos = cursor + 16U;
+        *payload_len = (uint32_t)(size64 - 16ULL);
+        *next_pos = cursor + (uint32_t)size64;
+        *valid = true;
+        return METADATA_READY;
+    }
+    if (size32 < 8U || size32 > end - cursor) {
+        return METADATA_READY;
+    }
+    *payload_pos = cursor + 8U;
+    *payload_len = size32 - 8U;
+    *next_pos = cursor + size32;
+    *valid = true;
+    return METADATA_READY;
+}
+
+static MetadataResult m4a_ilst_text(FIL *file, uint32_t item_pos, uint32_t item_len,
+                                    char *target, size_t capacity,
+                                    TrackMetadata *metadata)
+{
+    uint32_t cur = item_pos;
+    uint32_t end = item_pos + item_len;
+
+    if (target[0] != '\0') {
+        return METADATA_READY;
+    }
+    while (cur < end) {
+        uint8_t dtype[4];
+        uint32_t dpos = 0U, dlen = 0U, dnext = 0U;
+        bool dok = false;
+        MetadataResult res = m4a_read_box(file, cur, end, dtype, &dpos, &dlen, &dnext, &dok, metadata);
+        if (res != METADATA_READY) {
+            return res;
+        }
+        if (!dok) {
+            break;
+        }
+        if (memcmp(dtype, "data", 4) == 0 && dlen > 8U) {
+            uint8_t dhdr[8];
+            uint32_t type_ind;
+            uint32_t text_len;
+            uint8_t raw[513];
+
+            res = read_at(file, dpos, dhdr, sizeof dhdr, metadata);
+            if (res != METADATA_READY) {
+                return res;
+            }
+            type_ind = big32(dhdr) & 0x00FFFFFFU;
+            if (type_ind == 1U || type_ind == 0U) {
+                text_len = dlen - 8U;
+                if (text_len > sizeof raw - 1U) {
+                    text_len = (uint32_t)(sizeof raw - 1U);
+                }
+                res = read_at(file, dpos + 8U, raw + 1U, text_len, metadata);
+                if (res != METADATA_READY) {
+                    return res;
+                }
+                raw[0] = text_utf8_valid((const char *)(raw + 1U), text_len) ? 3U : 0U;
+                decode_id3_text(raw, 1U + text_len, target, capacity);
+                return METADATA_READY;
+            }
+        }
+        cur = dnext;
+    }
+    return METADATA_READY;
+}
+
+static MetadataResult m4a_ilst_lyrics(FIL *file, uint32_t item_pos, uint32_t item_len,
+                                      TrackMetadata *metadata)
+{
+    uint32_t cur = item_pos;
+    uint32_t end = item_pos + item_len;
+
+    if (metadata->lyrics_result != LYRICS_EMPTY) {
+        return METADATA_READY;
+    }
+    while (cur < end) {
+        uint8_t dtype[4];
+        uint32_t dpos = 0U, dlen = 0U, dnext = 0U;
+        bool dok = false;
+        MetadataResult res = m4a_read_box(file, cur, end, dtype, &dpos, &dlen, &dnext, &dok, metadata);
+        if (res != METADATA_READY) {
+            return res;
+        }
+        if (!dok) {
+            break;
+        }
+        if (memcmp(dtype, "data", 4) == 0 && dlen > 8U) {
+            uint8_t dhdr[8];
+            uint32_t type_ind;
+            uint32_t text_len;
+
+            res = read_at(file, dpos, dhdr, sizeof dhdr, metadata);
+            if (res != METADATA_READY) {
+                return res;
+            }
+            type_ind = big32(dhdr) & 0x00FFFFFFU;
+            if (type_ind == 1U || type_ind == 0U) {
+                text_len = dlen - 8U;
+                if (text_len > LYRICS_MAX_BYTES) {
+                    metadata->lyrics_result = LYRICS_LIMIT;
+                } else {
+                    res = read_at(file, dpos + 8U, (uint8_t *)lyrics_input, text_len, metadata);
+                    if (res != METADATA_READY) {
+                        metadata->lyrics_result = res == METADATA_IO ? LYRICS_IO : LYRICS_INVALID;
+                        return res;
+                    }
+                    metadata->lyrics_result = lyrics_parse(lyrics_input, text_len, &metadata->lyrics);
+                }
+                return METADATA_READY;
+            }
+        }
+        cur = dnext;
+    }
+    return METADATA_READY;
+}
+
+static MetadataResult m4a_ilst_cover(FIL *file, uint32_t item_pos, uint32_t item_len,
+                                     TrackMetadata *metadata)
+{
+    uint32_t cur = item_pos;
+    uint32_t end = item_pos + item_len;
+
+    while (cur < end) {
+        uint8_t dtype[4];
+        uint32_t dpos = 0U, dlen = 0U, dnext = 0U;
+        bool dok = false;
+        MetadataResult res = m4a_read_box(file, cur, end, dtype, &dpos, &dlen, &dnext, &dok, metadata);
+        if (res != METADATA_READY) {
+            return res;
+        }
+        if (!dok) {
+            break;
+        }
+        if (memcmp(dtype, "data", 4) == 0 && dlen > 8U) {
+            uint8_t dhdr[8];
+            uint32_t type_ind;
+            uint32_t img_len = dlen - 8U;
+
+            res = read_at(file, dpos, dhdr, sizeof dhdr, metadata);
+            if (res != METADATA_READY) {
+                return res;
+            }
+            type_ind = big32(dhdr) & 0x00FFFFFFU;
+            if (type_ind != 13U && type_ind != 14U && type_ind != 0U) {
+                if (metadata->picture_result != METADATA_READY) {
+                    metadata->picture_result = METADATA_UNSUPPORTED;
+                }
+                cur = dnext;
+                continue;
+            }
+            if (img_len > sizeof metadata->picture) {
+                if (metadata->picture_result != METADATA_READY) {
+                    metadata->picture_result = METADATA_LIMIT;
+                }
+                cur = dnext;
+                continue;
+            }
+            res = read_at(file, dpos + 8U, metadata->picture, img_len, metadata);
+            if (res != METADATA_READY) {
+                return res;
+            }
+            metadata->picture_bytes = img_len;
+            metadata->picture_type = 3U;
+            res = image_dimensions(metadata);
+            if (res == METADATA_READY) {
+                metadata->picture_result = METADATA_READY;
+                return METADATA_READY;
+            }
+            if (metadata->picture_result != METADATA_READY) {
+                metadata->picture_result = res;
+            }
+        }
+        cur = dnext;
+    }
+    return METADATA_READY;
+}
+
+static void m4a_parse_ilst(FIL *file, uint32_t ilst_pos, uint32_t ilst_len,
+                           TrackMetadata *metadata)
+{
+    uint32_t cur = ilst_pos;
+    uint32_t end = ilst_pos + ilst_len;
+
+    while (cur < end) {
+        uint8_t itype[4];
+        uint32_t ipos = 0U, ilen = 0U, inext = 0U;
+        bool iok = false;
+        MetadataResult res = m4a_read_box(file, cur, end, itype, &ipos, &ilen, &inext, &iok, metadata);
+        if (res != METADATA_READY) {
+            if (res == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+            }
+            return;
+        }
+        if (!iok) {
+            break;
+        }
+        if (itype[0] == 0xA9U && memcmp(itype + 1U, "nam", 3) == 0) {
+            res = m4a_ilst_text(file, ipos, ilen, metadata->title, METADATA_TEXT_CAPACITY, metadata);
+        } else if (itype[0] == 0xA9U && memcmp(itype + 1U, "ART", 3) == 0) {
+            res = m4a_ilst_text(file, ipos, ilen, metadata->artist, METADATA_TEXT_CAPACITY, metadata);
+        } else if (itype[0] == 0xA9U && memcmp(itype + 1U, "alb", 3) == 0) {
+            res = m4a_ilst_text(file, ipos, ilen, metadata->album, METADATA_TEXT_CAPACITY, metadata);
+        } else if (itype[0] == 0xA9U && memcmp(itype + 1U, "lyr", 3) == 0) {
+            res = m4a_ilst_lyrics(file, ipos, ilen, metadata);
+        } else if (memcmp(itype, "covr", 4) == 0 && metadata->picture_result != METADATA_READY) {
+            res = m4a_ilst_cover(file, ipos, ilen, metadata);
+        }
+        if (res == METADATA_IO) {
+            metadata->picture_result = METADATA_IO;
+            return;
+        }
+        cur = inext;
+    }
+}
+
+static void m4a_metadata(FIL *file, TrackMetadata *metadata)
+{
+    uint32_t file_bytes = (uint32_t)f_size(file);
+    uint32_t cur = 0U;
+
+    while (cur < file_bytes) {
+        uint8_t top_type[4];
+        uint32_t top_pos = 0U, top_len = 0U, top_next = 0U;
+        bool top_ok = false;
+        MetadataResult res = m4a_read_box(file, cur, file_bytes, top_type,
+                                          &top_pos, &top_len, &top_next, &top_ok, metadata);
+        if (res != METADATA_READY) {
+            if (res == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+            }
+            break;
+        }
+        if (!top_ok) {
+            break;
+        }
+        if (memcmp(top_type, "moov", 4) == 0) {
+            uint32_t mcur = top_pos;
+            uint32_t mend = top_pos + top_len;
+            while (mcur < mend) {
+                uint8_t mtype[4];
+                uint32_t mpos = 0U, mlen = 0U, mnext = 0U;
+                bool mok = false;
+                res = m4a_read_box(file, mcur, mend, mtype, &mpos, &mlen, &mnext, &mok, metadata);
+                if (res != METADATA_READY) {
+                    if (res == METADATA_IO) {
+                        metadata->picture_result = METADATA_IO;
+                    }
+                    break;
+                }
+                if (!mok) {
+                    break;
+                }
+                if (memcmp(mtype, "udta", 4) == 0) {
+                    uint32_t ucur = mpos;
+                    uint32_t uend = mpos + mlen;
+                    while (ucur < uend) {
+                        uint8_t utype[4];
+                        uint32_t upos = 0U, ulen = 0U, unext = 0U;
+                        bool uok = false;
+                        res = m4a_read_box(file, ucur, uend, utype, &upos, &ulen, &unext, &uok, metadata);
+                        if (res != METADATA_READY) {
+                            if (res == METADATA_IO) {
+                                metadata->picture_result = METADATA_IO;
+                            }
+                            break;
+                        }
+                        if (!uok) {
+                            break;
+                        }
+                        if (memcmp(utype, "meta", 4) == 0 && ulen >= 8U) {
+                            uint8_t peek[8];
+                            uint32_t icur = upos;
+                            uint32_t iend = upos + ulen;
+                            res = read_at(file, upos, peek, sizeof peek, metadata);
+                            if (res != METADATA_READY) {
+                                if (res == METADATA_IO) {
+                                    metadata->picture_result = METADATA_IO;
+                                }
+                                break;
+                            }
+                            if (memcmp(peek + 4U, "hdlr", 4) != 0 &&
+                                memcmp(peek + 4U, "ilst", 4) != 0 &&
+                                ulen >= 12U) {
+                                icur += 4U; /* FullBox version/flags */
+                            }
+                            while (icur < iend) {
+                                uint8_t xtype[4];
+                                uint32_t xpos = 0U, xlen = 0U, xnext = 0U;
+                                bool xok = false;
+                                res = m4a_read_box(file, icur, iend, xtype, &xpos, &xlen, &xnext, &xok, metadata);
+                                if (res != METADATA_READY) {
+                                    if (res == METADATA_IO) {
+                                        metadata->picture_result = METADATA_IO;
+                                    }
+                                    break;
+                                }
+                                if (!xok) {
+                                    break;
+                                }
+                                if (memcmp(xtype, "ilst", 4) == 0) {
+                                    m4a_parse_ilst(file, xpos, xlen, metadata);
+                                    break;
+                                }
+                                icur = xnext;
+                            }
+                        }
+                        ucur = unext;
+                    }
+                }
+                mcur = mnext;
+            }
+            break;
+        }
+        cur = top_next;
+    }
+    if (metadata->picture_result != METADATA_READY) {
+        metadata->picture_bytes = 0;
+        metadata->picture_format = METADATA_NO_IMAGE;
+        metadata->picture_width = 0;
+        metadata->picture_height = 0;
+    }
+}
+
+static void apev2_copy_text(FIL *file, uint32_t val_pos, uint32_t val_len,
+                            char *target, size_t capacity, TrackMetadata *metadata)
+{
+    uint8_t raw[513];
+    uint32_t n;
+    uint32_t i;
+    MetadataResult res;
+
+    if (target[0] != '\0' || val_len == 0U) {
+        return;
+    }
+    n = val_len > (sizeof raw - 1U) ? (uint32_t)(sizeof raw - 1U) : val_len;
+    res = read_at(file, val_pos, raw + 1U, n, metadata);
+    if (res != METADATA_READY) {
+        if (res == METADATA_IO) {
+            metadata->picture_result = METADATA_IO;
+        }
+        return;
+    }
+    /* APEv2 multi-value strings use NUL separators; keep the first value. */
+    for (i = 0U; i < n; ++i) {
+        if (raw[1U + i] == 0U) {
+            n = i;
+            break;
+        }
+    }
+    if (n == 0U) {
+        return;
+    }
+    raw[0] = text_utf8_valid((const char *)(raw + 1U), n) ? 3U : 0U;
+    decode_id3_text(raw, 1U + n, target, capacity);
+}
+
+static void apev2_cover(FIL *file, uint32_t val_pos, uint32_t val_len,
+                        uint8_t pic_type, TrackMetadata *metadata)
+{
+    uint8_t head[256];
+    uint32_t scan_len;
+    uint32_t nul_idx;
+    uint32_t img_pos;
+    uint32_t img_len;
+    MetadataResult res;
+
+    if (metadata->picture_result == METADATA_READY && metadata->picture_type == 3U) {
+        return;
+    }
+    if (val_len <= 2U) {
+        return;
+    }
+    scan_len = val_len < sizeof head ? val_len : (uint32_t)sizeof head;
+    res = read_at(file, val_pos, head, scan_len, metadata);
+    if (res != METADATA_READY) {
+        if (res == METADATA_IO) {
+            metadata->picture_result = METADATA_IO;
+        }
+        return;
+    }
+    nul_idx = scan_len;
+    for (uint32_t i = 0U; i < scan_len; ++i) {
+        if (head[i] == 0U) {
+            nul_idx = i;
+            break;
+        }
+    }
+    if (nul_idx >= scan_len || nul_idx + 1U >= val_len) {
+        return;
+    }
+    img_pos = val_pos + nul_idx + 1U;
+    img_len = val_len - (nul_idx + 1U);
+    if (img_len > sizeof metadata->picture) {
+        if (metadata->picture_result != METADATA_READY) {
+            metadata->picture_result = METADATA_LIMIT;
+        }
+        return;
+    }
+    res = read_at(file, img_pos, metadata->picture, img_len, metadata);
+    if (res != METADATA_READY) {
+        if (res == METADATA_IO) {
+            metadata->picture_result = METADATA_IO;
+        }
+        return;
+    }
+    metadata->picture_bytes = img_len;
+    metadata->picture_type = pic_type;
+    res = image_dimensions(metadata);
+    if (res == METADATA_READY) {
+        metadata->picture_result = METADATA_READY;
+    } else if (metadata->picture_result != METADATA_READY) {
+        metadata->picture_bytes = 0;
+        metadata->picture_format = METADATA_NO_IMAGE;
+        metadata->picture_width = 0;
+        metadata->picture_height = 0;
+        metadata->picture_result = res;
+    }
+}
+
+static void apev2_metadata(FIL *file, TrackMetadata *metadata)
+{
+    uint32_t file_bytes = (uint32_t)f_size(file);
+    uint32_t end = file_bytes;
+    uint8_t footer[32];
+    uint32_t version;
+    uint32_t tag_size;
+    uint32_t item_count;
+    uint32_t footer_pos;
+    uint32_t cur;
+    uint32_t i;
+    MetadataResult res;
+
+    if (end >= 128U) {
+        uint8_t id3v1[3];
+        res = read_at(file, end - 128U, id3v1, sizeof id3v1, metadata);
+        if (res != METADATA_READY) {
+            if (res == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+            }
+            return;
+        }
+        if (memcmp(id3v1, "TAG", 3) == 0) {
+            end -= 128U;
+        }
+    }
+    if (end < 32U) {
+        return;
+    }
+    footer_pos = end - 32U;
+    res = read_at(file, footer_pos, footer, sizeof footer, metadata);
+    if (res != METADATA_READY) {
+        if (res == METADATA_IO) {
+            metadata->picture_result = METADATA_IO;
+        }
+        return;
+    }
+    if (memcmp(footer, "APETAGEX", 8) != 0) {
+        return;
+    }
+    version = little32(footer + 8U);
+    tag_size = little32(footer + 12U);
+    item_count = little32(footer + 16U);
+    if ((version != 1000U && version != 2000U) ||
+        tag_size < 32U || tag_size > end) {
+        return;
+    }
+
+    cur = end - tag_size;
+    for (i = 0U; i < item_count && cur + 9U <= footer_pos; ++i) {
+        uint8_t ihdr[8];
+        uint8_t key[256];
+        uint32_t val_len;
+        uint32_t flags;
+        uint32_t item_type;
+        uint32_t key_scan;
+        uint32_t key_len = 0U;
+        uint32_t val_pos;
+        bool found_nul = false;
+
+        res = read_at(file, cur, ihdr, sizeof ihdr, metadata);
+        if (res != METADATA_READY) {
+            if (res == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+            }
+            return;
+        }
+        val_len = little32(ihdr);
+        flags = little32(ihdr + 4U);
+        item_type = (flags >> 1U) & 3U;
+        cur += 8U;
+
+        key_scan = (footer_pos - cur) < sizeof key ? (footer_pos - cur) : (uint32_t)sizeof key;
+        res = read_at(file, cur, key, key_scan, metadata);
+        if (res != METADATA_READY) {
+            if (res == METADATA_IO) {
+                metadata->picture_result = METADATA_IO;
+            }
+            return;
+        }
+        while (key_len < key_scan) {
+            if (key[key_len] == 0U) {
+                found_nul = true;
+                break;
+            }
+            key_len++;
+        }
+        if (!found_nul) {
+            break;
+        }
+        val_pos = cur + key_len + 1U;
+        if (val_len > footer_pos - val_pos) {
+            break;
+        }
+
+        if (item_type == 0U) {
+            if (mime_equals_ci(key, key_len, "title")) {
+                apev2_copy_text(file, val_pos, val_len, metadata->title,
+                                METADATA_TEXT_CAPACITY, metadata);
+            } else if (mime_equals_ci(key, key_len, "artist")) {
+                apev2_copy_text(file, val_pos, val_len, metadata->artist,
+                                METADATA_TEXT_CAPACITY, metadata);
+            } else if (mime_equals_ci(key, key_len, "album")) {
+                apev2_copy_text(file, val_pos, val_len, metadata->album,
+                                METADATA_TEXT_CAPACITY, metadata);
+            } else if (metadata->lyrics_result == LYRICS_EMPTY &&
+                       (mime_equals_ci(key, key_len, "lyrics") ||
+                        mime_equals_ci(key, key_len, "unsynced lyrics"))) {
+                if (val_len > LYRICS_MAX_BYTES) {
+                    metadata->lyrics_result = LYRICS_LIMIT;
+                } else {
+                    res = read_at(file, val_pos, (uint8_t *)lyrics_input, val_len, metadata);
+                    if (res == METADATA_READY) {
+                        metadata->lyrics_result = lyrics_parse(lyrics_input, val_len,
+                                                               &metadata->lyrics);
+                    } else {
+                        metadata->lyrics_result = res == METADATA_IO ? LYRICS_IO : LYRICS_INVALID;
+                    }
+                }
+            }
+        } else if (item_type == 1U) {
+            if (mime_equals_ci(key, key_len, "cover art (front)")) {
+                apev2_cover(file, val_pos, val_len, 3U, metadata);
+            } else if (mime_equals_ci(key, key_len, "cover art (other)") ||
+                       mime_equals_ci(key, key_len, "cover art")) {
+                apev2_cover(file, val_pos, val_len, 0U, metadata);
+            }
+        }
+
+        cur = val_pos + val_len;
+    }
+
+    if (metadata->picture_result != METADATA_READY) {
+        metadata->picture_bytes = 0;
+        metadata->picture_format = METADATA_NO_IMAGE;
+        metadata->picture_width = 0;
+        metadata->picture_height = 0;
+    }
+}
+
 static void inspect_track_container(FIL *file, TrackMetadata *metadata)
 {
     uint8_t probe[12];
@@ -1103,8 +1790,13 @@ static void inspect_track_container(FIL *file, TrackMetadata *metadata)
         aiff_metadata(file, metadata);
     } else if (probe_bytes >= 4U && memcmp(probe, "fLaC", 4) == 0) {
         flac_metadata(file, metadata);
+    } else if (probe_bytes >= 8U && memcmp(probe + 4U, "ftyp", 4) == 0) {
+        m4a_metadata(file, metadata);
+    } else if (probe_bytes >= 4U && memcmp(probe, "MAC ", 4) == 0) {
+        apev2_metadata(file, metadata);
     } else if (probe_bytes >= 3U && memcmp(probe, "ID3", 3) == 0) {
         id3_frames_at(file, 0U, file_bytes, metadata);
+        apev2_metadata(file, metadata);
     }
 }
 
