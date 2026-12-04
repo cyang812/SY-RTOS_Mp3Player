@@ -1174,6 +1174,10 @@ static bool reset_decoder_for_seek(void)
         return true;
     }
     if (ext_format != AUDIO_FORMAT_UNKNOWN) {
+        if (ext_format == AUDIO_FORMAT_FLAC) {
+            audio_decoder_set_flac_bounds(active_stream_info.total_samples,
+                                          active_stream_info.max_block_size);
+        }
         if (audio_decoder_prepare_seek(ext_format,
                                        active_stream_info.source_sample_rate,
                                        (uint8_t)active_stream_info.channels,
@@ -1345,12 +1349,17 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
                 }
                 value = audio_decoder_finish(pcm, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
                 if (value == AUDIO_DEC_FRAME_READY) {
-                    if (info.frames != PLAYER_PCM_FRAMES ||
+                    if (info.frames == 0U || info.frames > PLAYER_PCM_FRAMES ||
                         (info.input_channels != 1U && info.input_channels != 2U) ||
                         !valid_output_rate(info.sample_rate) ||
                         (stream_rate != 0U && stream_rate != info.sample_rate)) {
                         record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10003);
                         return PCM_FAILED;
+                    }
+                    if (info.frames < PLAYER_PCM_FRAMES) {
+                        memset(pcm + (size_t)info.frames * PLAYER_PCM_CHANNELS, 0,
+                               (size_t)(PLAYER_PCM_FRAMES - info.frames) *
+                               PLAYER_PCM_CHANNELS * sizeof *pcm);
                     }
                     stream_rate = info.sample_rate;
                     synced_since_seek = true;

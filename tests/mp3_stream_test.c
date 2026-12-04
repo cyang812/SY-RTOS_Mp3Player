@@ -300,6 +300,31 @@ static void resync_bound_and_trailing_tag(void)
     left = sizeof tag;
     assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_FRAME_SKIPPED);
     assert(left == 0 && info.frames == 0);
+    /* Proprietary trailing bytes appended after ID3v1 "TAG" (>4096 B, with false sync) are skipped cleanly */
+    memset(data, 0x33, sizeof data);
+    data[20] = 0xFFU;
+    data[21] = 0xF3U;
+    data[22] = 0xDAU;
+    data[23] = 0x4AU;
+    input = data;
+    left = sizeof data;
+    assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_FRAME_SKIPPED);
+    assert(left == 0 && info.frames == 0);
+
+    /* Trailing APEv2 tag ("APETAGEX") after decoded frames skips remaining trailing metadata */
+    assert(mp3_reset() == MP3_OK);
+    length = mp3_fixture(data, sizeof data, 44100, 2, 128, true, 0);
+    input = data;
+    left = length;
+    assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_FRAME_READY);
+    memset(data, 0x44, 512U);
+    memcpy(data, "APETAGEX", 8U);
+    data[40] = 0xFFU;
+    data[41] = 0xE2U;
+    input = data;
+    left = 512U;
+    assert(mp3_decode(&input, &left, pcm, 2304, &info) == MP3_FRAME_SKIPPED);
+    assert(left == 0 && info.frames == 0);
 
     assert(mp3_reset() == MP3_OK);
     memset(data, 0x55, sizeof data);

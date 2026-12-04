@@ -105,6 +105,7 @@ static TCHAR native_path[PLAYER_PATH_CAPACITY];
 static uint32_t track_file_size;
 static uint32_t audio_offset;
 static uint32_t audio_bytes;
+static uint32_t mp3_audio_end;
 static bool stream_probed;
 static bool cbr_needs_tag_check;
 static uint32_t probe_used;
@@ -197,12 +198,47 @@ static uint32_t resolve_mpeg_source_rate(uint32_t ver_bits, uint32_t sr_idx)
     return 0U;
 }
 
+static FRESULT ape_strip_trailing_tags(uint32_t file_size, uint32_t min_offset, uint32_t *out_end);
+
+static uint32_t strip_trailing_tags_in_buf(const uint8_t *buf, uint32_t len)
+{
+    uint32_t end = len;
+    unsigned int pass;
+
+    for (pass = 0U; pass < 4U; ++pass) {
+        uint32_t prev = end;
+        if (end >= 128U && memcmp(buf + end - 128U, "TAG", 3) == 0) {
+            end -= 128U;
+            if (end >= 227U && memcmp(buf + end - 227U, "TAG+", 4) == 0) {
+                end -= 227U;
+            }
+        }
+        if (end >= 32U && memcmp(buf + end - 32U, "APETAGEX", 8) == 0) {
+            uint32_t ver = read_le32(buf + end - 24U);
+            uint32_t tag_size = read_le32(buf + end - 20U);
+            uint32_t flags = read_le32(buf + end - 12U);
+            if ((ver == 1000U || ver == 2000U) && tag_size >= 32U && tag_size <= end) {
+                uint32_t total = tag_size;
+                if ((flags & (1UL << 31)) != 0U && total <= end - 32U) {
+                    total += 32U;
+                }
+                end -= total;
+            }
+        }
+        if (end == prev) {
+            break;
+        }
+    }
+    return end;
+}
+
 static void reset_stream_state(void)
 {
     is_wav = false;
     track_file_size = 0;
     audio_offset = 0;
     audio_bytes = 0;
+    mp3_audio_end = 0;
     stream_probed = true;
     cbr_needs_tag_check = false;
     probe_used = 0;
@@ -248,6 +284,7 @@ static void parse_probe_buffer(void)
     memset(&stream_info, 0, sizeof stream_info);
     has_toc = false;
     xing_bytes = 0;
+    mp3_audio_end = 0;
     cbr_needs_tag_check = false;
     cbr_sample_rate = 0;
     cbr_bitrate_bps = 0;
@@ -329,9 +366,10 @@ static void parse_probe_buffer(void)
             if ((flags & 0x02U) != 0U && cursor + 4U <= probe_used) {
                 uint32_t hdr_bytes = read_be32(probe_buf + cursor);
                 cursor += 4U;
-                if (hdr_bytes > 0U && hdr_bytes <= audio_bytes) {
+                if (hdr_bytes >= frame_size && hdr_bytes <= audio_bytes - pos) {
                     xing_bytes = hdr_bytes;
                     audio_bytes = hdr_bytes;
+                    mp3_audio_end = audio_offset + pos + hdr_bytes;
                 }
             }
             if ((flags & 0x04U) != 0U && cursor + XING_TOC_ENTRIES <= probe_used) {
@@ -351,6 +389,19 @@ static void parse_probe_buffer(void)
                 if (!stream_info.seekable) {
                     has_toc = false;
                 }
+                if (mp3_audio_end == 0U && track_file_size > audio_offset) {
+                    uint32_t raw_bytes = track_file_size - audio_offset;
+                    if (raw_bytes <= probe_used) {
+                        uint32_t trimmed = strip_trailing_tags_in_buf(probe_buf, raw_bytes);
+                        audio_bytes = trimmed;
+                        if (xing_bytes > trimmed) {
+                            xing_bytes = trimmed;
+                        }
+                        mp3_audio_end = audio_offset + trimmed;
+                    } else {
+                        cbr_needs_tag_check = true;
+                    }
+                }
                 return;
             }
             has_toc = false;
@@ -359,8 +410,18 @@ static void parse_probe_buffer(void)
             uint32_t vbri_bytes = read_be32(probe_buf + vbri_off + 10U);
             uint32_t total_frames = read_be32(probe_buf + vbri_off + 14U);
 
-            if (vbri_bytes > 0U && vbri_bytes <= audio_bytes) {
+            if (vbri_bytes >= frame_size && vbri_bytes <= audio_bytes - pos) {
                 audio_bytes = vbri_bytes;
+                mp3_audio_end = audio_offset + pos + vbri_bytes;
+            } else if (track_file_size > audio_offset) {
+                uint32_t raw_bytes = track_file_size - audio_offset;
+                if (raw_bytes <= probe_used) {
+                    uint32_t trimmed = strip_trailing_tags_in_buf(probe_buf, raw_bytes);
+                    audio_bytes = trimmed;
+                    mp3_audio_end = audio_offset + trimmed;
+                } else {
+                    cbr_needs_tag_check = true;
+                }
             }
             stream_info.duration_ms = (uint32_t)(
                 ((uint64_t)total_frames * (uint64_t)samples_per_frame * 1000ULL) / src_rate);
@@ -378,14 +439,16 @@ static void parse_probe_buffer(void)
         cbr_frame_pos = pos;
         cbr_frame_size = frame_size;
         cbr_channels = (uint16_t)channels;
-        if (track_file_size >= audio_offset + 128U) {
+        if (track_file_size > audio_offset) {
             uint32_t raw_bytes = track_file_size - audio_offset;
             if (raw_bytes <= probe_used) {
-                if (memcmp(probe_buf + raw_bytes - 128U, "TAG", 3) == 0) {
-                    audio_bytes = raw_bytes - 128U;
-                }
-            } else {
+                uint32_t trimmed = strip_trailing_tags_in_buf(probe_buf, raw_bytes);
+                audio_bytes = trimmed;
+                mp3_audio_end = audio_offset + trimmed;
+            } else if (raw_bytes >= 32U) {
                 cbr_needs_tag_check = true;
+            } else {
+                mp3_audio_end = track_file_size;
             }
         }
         finalize_cbr_duration();
@@ -436,36 +499,27 @@ static FRESULT ensure_stream_probed(void)
     }
 
     if (cbr_needs_tag_check) {
-        uint8_t tag[3];
-        uint32_t tag_used = 0;
-        FSIZE_t tag_pos = (FSIZE_t)(track_file_size - 128U);
-        result = f_lseek(&file, tag_pos);
+        uint32_t end = track_file_size;
+        result = ape_strip_trailing_tags(track_file_size, audio_offset, &end);
         if (result != FR_OK) {
             (void)f_lseek(&file, saved);
             return result;
         }
-        if (f_tell(&file) != tag_pos) {
-            (void)f_lseek(&file, saved);
-            return FR_INT_ERR;
-        }
-        while (tag_used < sizeof tag) {
-            UINT got = 0;
-            result = f_read(&file, tag + tag_used,
-                            (UINT)(sizeof tag - tag_used), &got);
-            if (result != FR_OK) {
-                (void)f_lseek(&file, saved);
-                return result;
+        mp3_audio_end = end;
+        audio_bytes = end > audio_offset ? (end - audio_offset) : 0U;
+        if (cbr_bitrate_bps != 0U) {
+            finalize_cbr_duration();
+        } else {
+            if (xing_bytes > audio_bytes) {
+                xing_bytes = audio_bytes;
             }
-            if (got == 0U) {
-                (void)f_lseek(&file, saved);
-                return FR_INT_ERR;
+            if (stream_info.duration_ms > 0U && audio_bytes > 0U) {
+                stream_info.bitrate_bps = (uint32_t)(
+                    ((uint64_t)audio_bytes * 8000ULL) / stream_info.duration_ms);
             }
-            tag_used += (uint32_t)got;
+            stream_info.seekable =
+                (stream_info.duration_ms > 0U && audio_bytes > 0U);
         }
-        if (memcmp(tag, "TAG", 3) == 0) {
-            audio_bytes = raw_bytes - 128U;
-        }
-        finalize_cbr_duration();
         cbr_needs_tag_check = false;
     }
 
@@ -1029,6 +1083,8 @@ static TrackReadResult open_flac_container(uint32_t file_size)
                 stream_info.source_sample_rate = rate;
                 stream_info.channels = channels;
                 stream_info.bits_per_sample = bits;
+                stream_info.max_block_size = max_block;
+                stream_info.total_samples = total_samples;
                 stream_info.duration_ms = total_samples > 0U ?
                     (uint32_t)((total_samples * 1000ULL) / (uint64_t)rate) : 0U;
                 stream_info.bitrate_bps = stream_info.duration_ms > 0U ?
@@ -2153,34 +2209,100 @@ static FRESULT ape_strip_trailing_tags(uint32_t file_size, uint32_t min_offset, 
     uint32_t end = file_size;
     uint8_t buf[32];
     FRESULT res;
+    unsigned int pass;
 
-    if (end >= min_offset + 128U) {
-        res = read_exact_at(end - 128U, buf, 3U);
-        if (res != FR_OK) {
-            return res;
-        }
-        if (memcmp(buf, "TAG", 3) == 0) {
-            end -= 128U;
-        }
-    }
-    if (end >= min_offset + 32U) {
-        res = read_exact_at(end - 32U, buf, 32U);
-        if (res != FR_OK) {
-            return res;
-        }
-        if (memcmp(buf, "APETAGEX", 8) == 0) {
-            uint32_t ver = read_le32(buf + 8U);
-            uint32_t tag_size = read_le32(buf + 12U);
-            uint32_t flags = read_le32(buf + 20U);
-            if ((ver == 1000U || ver == 2000U) && tag_size >= 32U && tag_size <= end) {
-                uint32_t total = tag_size;
-                if ((flags & (1UL << 31)) != 0U && total <= end - 32U) {
-                    total += 32U;
-                }
-                if (end - total >= min_offset) {
-                    end -= total;
+    for (pass = 0U; pass < 4U; ++pass) {
+        uint32_t prev = end;
+        if (end >= min_offset + 128U) {
+            res = read_exact_at(end - 128U, buf, 3U);
+            if (res != FR_OK) {
+                return res;
+            }
+            if (memcmp(buf, "TAG", 3) == 0) {
+                end -= 128U;
+                if (end >= min_offset + 227U) {
+                    res = read_exact_at(end - 227U, buf, 4U);
+                    if (res != FR_OK) {
+                        return res;
+                    }
+                    if (memcmp(buf, "TAG+", 4) == 0) {
+                        end -= 227U;
+                    }
                 }
             }
+        }
+        if (end >= min_offset + 32U) {
+            res = read_exact_at(end - 32U, buf, 32U);
+            if (res != FR_OK) {
+                return res;
+            }
+            if (memcmp(buf, "APETAGEX", 8) == 0) {
+                uint32_t ver = read_le32(buf + 8U);
+                uint32_t tag_size = read_le32(buf + 12U);
+                uint32_t flags = read_le32(buf + 20U);
+                if ((ver == 1000U || ver == 2000U) && tag_size >= 32U && tag_size <= end) {
+                    uint32_t total = tag_size;
+                    if ((flags & (1UL << 31)) != 0U && total <= end - 32U) {
+                        total += 32U;
+                    }
+                    if (end - total >= min_offset) {
+                        end -= total;
+                    }
+                }
+            }
+        }
+        if (end >= min_offset + 15U) {
+            res = read_exact_at(end - 15U, buf, 15U);
+            if (res != FR_OK) {
+                return res;
+            }
+            if (memcmp(buf + 6U, "LYRICS200", 9) == 0) {
+                uint32_t lyr_size = 0U;
+                bool valid_digits = true;
+                unsigned int d;
+                for (d = 0U; d < 6U; ++d) {
+                    if (buf[d] < '0' || buf[d] > '9') {
+                        valid_digits = false;
+                        break;
+                    }
+                    lyr_size = lyr_size * 10U + (uint32_t)(buf[d] - '0');
+                }
+                if (valid_digits && lyr_size >= 11U && lyr_size <= end - min_offset - 15U) {
+                    uint32_t total = lyr_size + 15U;
+                    res = read_exact_at(end - total, buf, 11U);
+                    if (res != FR_OK) {
+                        return res;
+                    }
+                    if (memcmp(buf, "LYRICSBEGIN", 11) == 0) {
+                        end -= total;
+                    }
+                }
+            }
+        }
+        if (end >= min_offset + 20U) {
+            res = read_exact_at(end - 10U, buf, 10U);
+            if (res != FR_OK) {
+                return res;
+            }
+            if (memcmp(buf, "3DI", 3) == 0 && buf[3] == 4U && buf[4] == 0U &&
+                (buf[5] & 0x10U) != 0U &&
+                buf[6] < 0x80U && buf[7] < 0x80U && buf[8] < 0x80U && buf[9] < 0x80U) {
+                uint32_t body = ((uint32_t)buf[6] << 21) | ((uint32_t)buf[7] << 14) |
+                                ((uint32_t)buf[8] << 7) | (uint32_t)buf[9];
+                if (body <= end - min_offset - 20U) {
+                    uint32_t total = body + 20U;
+                    res = read_exact_at(end - total, buf, 3U);
+                    if (res != FR_OK) {
+                        return res;
+                    }
+                    if (memcmp(buf, "ID3", 3) == 0) {
+                        end -= total;
+                    }
+                }
+            }
+        }
+        if (end == prev) {
+            break;
         }
     }
     *out_end = end;
@@ -2814,15 +2936,15 @@ TrackReadResult track_read(uint8_t *dst, size_t capacity, size_t *count)
     }
     pos_before = f_tell(&file);
     request_len = (UINT)capacity;
-    if (is_wav) {
-        uint32_t data_end = audio_offset + audio_bytes;
-        uint32_t remain_wav;
+    if (is_wav || mp3_audio_end != 0U) {
+        uint32_t data_end = is_wav ? (audio_offset + audio_bytes) : mp3_audio_end;
+        uint32_t remain_data;
         if (pos_before >= (FSIZE_t)data_end) {
             return TRACK_EOF;
         }
-        remain_wav = data_end - (uint32_t)pos_before;
-        if (request_len > (UINT)remain_wav) {
-            request_len = (UINT)remain_wav;
+        remain_data = data_end - (uint32_t)pos_before;
+        if (request_len > (UINT)remain_data) {
+            request_len = (UINT)remain_data;
         }
     }
     result = f_read(&file, dst, request_len, &got);
@@ -2851,6 +2973,13 @@ TrackReadResult track_read(uint8_t *dst, size_t capacity, size_t *count)
                 }
             }
         }
+    }
+    if (!is_wav && mp3_audio_end != 0U &&
+        pos_before + (FSIZE_t)got > (FSIZE_t)mp3_audio_end) {
+        if (pos_before >= (FSIZE_t)mp3_audio_end) {
+            return TRACK_EOF;
+        }
+        got = (UINT)(mp3_audio_end - (uint32_t)pos_before);
     }
     *count = got;
     return TRACK_OK;
@@ -3041,7 +3170,7 @@ TrackReadResult track_seek_ms(uint32_t target_ms, uint32_t *landed_ms)
         byte_offset = audio_offset + (uint32_t)rel;
     }
 
-    audio_end = audio_offset + audio_bytes;
+    audio_end = mp3_audio_end != 0U ? mp3_audio_end : (audio_offset + audio_bytes);
     if (byte_offset < audio_offset) {
         byte_offset = audio_offset;
     } else if (byte_offset > audio_end) {

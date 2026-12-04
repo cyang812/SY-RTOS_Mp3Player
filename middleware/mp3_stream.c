@@ -204,6 +204,11 @@ Mp3Result mp3_decode(uint8_t **input, size_t *bytes_left, int16_t *pcm,
     if (*bytes_left < 4) {
         return failure(MP3_NEED_INPUT, ERR_MP3_INDATA_UNDERFLOW);
     }
+    if (decoded_frames != 0 && trailing_tag_seen) {
+        *input += *bytes_left;
+        *bytes_left = 0;
+        return MP3_FRAME_SKIPPED;
+    }
     if (decoded_frames != 0 && !trailing_tag_seen &&
         memcmp(*input, "TAG", 3) == 0) {
         if (*bytes_left < 128) {
@@ -211,6 +216,13 @@ Mp3Result mp3_decode(uint8_t **input, size_t *bytes_left, int16_t *pcm,
         }
         *input += 128;
         *bytes_left -= 128;
+        trailing_tag_seen = true;
+        return MP3_FRAME_SKIPPED;
+    }
+    if (decoded_frames != 0 && !trailing_tag_seen &&
+        *bytes_left >= 8 && memcmp(*input, "APETAGEX", 8) == 0) {
+        *input += *bytes_left;
+        *bytes_left = 0;
         trailing_tag_seen = true;
         return MP3_FRAME_SKIPPED;
     }

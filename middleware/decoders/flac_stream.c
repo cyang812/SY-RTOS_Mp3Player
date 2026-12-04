@@ -18,7 +18,8 @@ typedef enum {
     FLAC_STATE_STREAMINFO,
     FLAC_STATE_META_SKIP,
     FLAC_STATE_RESYNC,
-    FLAC_STATE_FRAMES
+    FLAC_STATE_FRAMES,
+    FLAC_STATE_DONE
 } FlacState;
 
 typedef struct {
@@ -39,6 +40,8 @@ static size_t streaminfo_used;
 static uint32_t stream_sample_rate;
 static uint8_t stream_channels;
 static uint8_t stream_bps;
+static uint16_t stream_max_block_size;
+static uint64_t stream_total_samples;
 static size_t stream_frame_fill_target;
 static uint32_t current_bitrate;
 static uint32_t resync_discarded;
@@ -338,6 +341,11 @@ static AudioDecoderResult parse_streaminfo(void)
     uint8_t ch = (uint8_t)(((streaminfo_buf[12] >> 1) & 0x07U) + 1U);
     uint8_t bps = (uint8_t)((((streaminfo_buf[12] & 0x01U) << 4) |
                              (streaminfo_buf[13] >> 4)) + 1U);
+    uint64_t total_samples = ((uint64_t)(streaminfo_buf[13] & 0x0FU) << 32) |
+                             ((uint64_t)streaminfo_buf[14] << 24) |
+                             ((uint64_t)streaminfo_buf[15] << 16) |
+                             ((uint64_t)streaminfo_buf[16] << 8) |
+                             (uint64_t)streaminfo_buf[17];
 
     if (min_bs < 16U || max_bs < min_bs) {
         return fail(AUDIO_DEC_CORRUPT, FLAC_ERR_CORRUPT);
@@ -351,6 +359,8 @@ static AudioDecoderResult parse_streaminfo(void)
     stream_sample_rate = rate;
     stream_channels = ch;
     stream_bps = bps;
+    stream_max_block_size = max_bs;
+    stream_total_samples = total_samples;
     if (max_bs >= 2048U) {
         size_t target = (max_frame_size > 0U && max_frame_size <= 24576U) ?
                         (size_t)max_frame_size : 16384U;
@@ -643,7 +653,6 @@ static int try_decode_frame(size_t *consumed_out)
     if (!br_read_utf8(&br, blocking_strategy != 0U, &frame_or_sample_num)) {
         return br.byte_pos >= br.size ? 0 : -1;
     }
-    (void)frame_or_sample_num;
 
     /* Block size */
     if (bs_code == 1U) {
@@ -795,6 +804,19 @@ static int try_decode_frame(size_t *consumed_out)
         uint64_t br_calc = (uint64_t)(*consumed_out) * 8U * stream_sample_rate / block_size;
         current_bitrate = br_calc > UINT32_MAX ? UINT32_MAX : (uint32_t)(br_calc == 0U ? 1U : br_calc);
     }
+    /* Stop cleanly at STREAMINFO total_samples so trailing non-FLAC blobs do not trigger -40002. */
+    if (stream_total_samples > 0ULL) {
+        uint64_t frame_end = 0ULL;
+        if (blocking_strategy != 0U) {
+            frame_end = frame_or_sample_num + (uint64_t)block_size;
+        } else if (stream_max_block_size > 0U) {
+            frame_end = frame_or_sample_num * (uint64_t)stream_max_block_size +
+                        (uint64_t)block_size;
+        }
+        if (frame_end >= stream_total_samples) {
+            state = FLAC_STATE_DONE;
+        }
+    }
     return 1;
 }
 
@@ -830,6 +852,8 @@ AudioDecoderResult flac_reset(void)
     stream_sample_rate = 0;
     stream_channels = 0;
     stream_bps = 0;
+    stream_max_block_size = 0U;
+    stream_total_samples = 0ULL;
     stream_frame_fill_target = 0U;
     current_bitrate = 0;
     resync_discarded = 0U;
@@ -838,6 +862,16 @@ AudioDecoderResult flac_reset(void)
     pcm_head = 0;
     pcm_count = 0;
     return AUDIO_DEC_OK;
+}
+
+void flac_set_stream_bounds(uint64_t total_samples, uint16_t max_block_size)
+{
+    if (total_samples > 0ULL) {
+        stream_total_samples = total_samples;
+    }
+    if (max_block_size >= 16U && max_block_size <= FLAC_MAX_BLOCK_SIZE) {
+        stream_max_block_size = max_block_size;
+    }
 }
 
 AudioDecoderResult flac_prepare_seek(uint32_t sample_rate, uint8_t channels, uint8_t bps)
@@ -879,6 +913,16 @@ AudioDecoderResult flac_decode(uint8_t **input, size_t *bytes_left,
         if (pcm_count >= PLAYER_PCM_FRAMES) {
             emit_queued_frame(pcm, info);
             return AUDIO_DEC_FRAME_READY;
+        }
+        if (state == FLAC_STATE_DONE) {
+            *input += *bytes_left;
+            *bytes_left = 0U;
+            frame_used = 0U;
+            if (pcm_count > 0U) {
+                emit_queued_frame(pcm, info);
+                return AUDIO_DEC_FRAME_READY;
+            }
+            return AUDIO_DEC_END;
         }
         if (state == FLAC_STATE_MAGIC) {
             if (*bytes_left < 4U) {
@@ -1014,11 +1058,15 @@ AudioDecoderResult flac_decode(uint8_t **input, size_t *bytes_left,
                     size_t consumed = 0U;
                     int res = try_decode_frame(&consumed);
                     if (res == 1) {
-                        if (consumed < frame_used) {
-                            memmove(frame_buf, frame_buf + consumed, frame_used - consumed);
+                        if (state == FLAC_STATE_DONE) {
+                            frame_used = 0U;
+                        } else {
+                            if (consumed < frame_used) {
+                                memmove(frame_buf, frame_buf + consumed, frame_used - consumed);
+                            }
+                            frame_used -= consumed;
+                            state = FLAC_STATE_FRAMES;
                         }
-                        frame_used -= consumed;
-                        state = FLAC_STATE_FRAMES;
                         continue;
                     }
                     if (res == 0) {
@@ -1059,10 +1107,14 @@ AudioDecoderResult flac_decode(uint8_t **input, size_t *bytes_left,
             size_t consumed = 0;
             int res = try_decode_frame(&consumed);
             if (res == 1) {
-                if (consumed < frame_used) {
-                    memmove(frame_buf, frame_buf + consumed, frame_used - consumed);
+                if (state == FLAC_STATE_DONE) {
+                    frame_used = 0U;
+                } else {
+                    if (consumed < frame_used) {
+                        memmove(frame_buf, frame_buf + consumed, frame_used - consumed);
+                    }
+                    frame_used -= consumed;
                 }
-                frame_used -= consumed;
                 continue;
             }
             if (res == 0) {
@@ -1114,11 +1166,15 @@ AudioDecoderResult flac_finish(int16_t *pcm, size_t pcm_capacity_samples,
             size_t consumed = 0U;
             int res = try_decode_frame(&consumed);
             if (res == 1) {
-                if (consumed < frame_used) {
-                    memmove(frame_buf, frame_buf + consumed, frame_used - consumed);
+                if (state == FLAC_STATE_DONE) {
+                    frame_used = 0U;
+                } else {
+                    if (consumed < frame_used) {
+                        memmove(frame_buf, frame_buf + consumed, frame_used - consumed);
+                    }
+                    frame_used -= consumed;
+                    state = FLAC_STATE_FRAMES;
                 }
-                frame_used -= consumed;
-                state = FLAC_STATE_FRAMES;
                 break;
             }
             memmove(frame_buf, frame_buf + 1U, frame_used - 1U);
@@ -1137,6 +1193,10 @@ AudioDecoderResult flac_finish(int16_t *pcm, size_t pcm_capacity_samples,
         size_t consumed = 0;
         int res = try_decode_frame(&consumed);
         if (res == 1) {
+            if (state == FLAC_STATE_DONE) {
+                frame_used = 0U;
+                break;
+            }
             if (consumed < frame_used) {
                 memmove(frame_buf, frame_buf + consumed, frame_used - consumed);
             }
@@ -1154,6 +1214,10 @@ AudioDecoderResult flac_finish(int16_t *pcm, size_t pcm_capacity_samples,
     if (pcm_count > 0U) {
         emit_queued_frame(pcm, info);
         return AUDIO_DEC_FRAME_READY;
+    }
+    if (state == FLAC_STATE_DONE) {
+        frame_used = 0U;
+        return AUDIO_DEC_END;
     }
     if (state != FLAC_STATE_FRAMES || frame_used != 0U) {
         return fail(AUDIO_DEC_TRUNCATED, FLAC_ERR_TRUNCATED);

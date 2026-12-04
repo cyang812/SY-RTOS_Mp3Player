@@ -1340,6 +1340,106 @@ static void ape_container_stream_seek_and_reject(void)
     assert(track_close() == TRACK_OK);
 }
 
+static void mp3_read_stops_before_trailing_tags_and_blobs(void)
+{
+    static uint8_t data[24000];
+    static uint8_t chunk[2048];
+    const uint8_t id3[] = {'I', 'D', '3', 4, 0, 0, 0, 0, 0, 0};
+    const uint8_t hdr[] = {0xFFU, 0xFBU, 0xE0U, 0x00U};
+    TrackStreamInfo info;
+    size_t count = 0U;
+    size_t total_read = 0U;
+    uint32_t landed = 0U;
+
+    /* 1. Xing/Info MP3 with 128-byte ID3v1 "TAG" + 8000-byte proprietary blob after audio_bytes */
+    memset(data, 0x55, sizeof data);
+    memcpy(data, id3, sizeof id3);
+    memcpy(data + 10U, hdr, sizeof hdr);
+    memset(data + 14U, 0, 120U);
+    memcpy(data + 46U, "Info", 4U);
+    write_be32(data + 50U, 0x03U);
+    write_be32(data + 54U, 100U);
+    write_be32(data + 58U, 10000U);
+    /* Place ID3v1 TAG + false sync word 0xFF 0xF3 right after audio end (10 + 10000) */
+    memcpy(data + 10010U, "TAG", 3U);
+    data[10200U] = 0xFFU;
+    data[10201U] = 0xF3U;
+    data[10202U] = 0xDAU;
+    data[10203U] = 0x4AU;
+
+    fixture(data, 18138U);
+    assert(track_open("xing_trailing_blob.mp3") == TRACK_OK);
+    for (;;) {
+        TrackReadResult r = track_read(chunk, sizeof chunk, &count);
+        if (r == TRACK_EOF) {
+            break;
+        }
+        assert(r == TRACK_OK && count > 0U);
+        total_read += count;
+    }
+    assert(total_read == 10000U);
+    assert(track_seek_ms(99999U, &landed) == TRACK_OK);
+    assert(track_read(chunk, sizeof chunk, &count) == TRACK_EOF);
+    assert(track_close() == TRACK_OK);
+
+    /* 2. CBR MP3 (no Xing/VBRI) with trailing APEv2 + ID3v1 "TAG": both excluded from duration and reads */
+    memset(data, 0x22, sizeof data);
+    memcpy(data, id3, sizeof id3);
+    memcpy(data + 10U, "\xFF\xFB\x90\x00", 4U); /* 44100 Hz 128 kbps CBR */
+    /* Audio: 16000 bytes [10..16010), APEv2: 64 bytes (32B header + 32B footer) [16010..16074), ID3v1: 128 bytes [16074..16202) */
+    memset(data + 16010U, 0, 64U);
+    memcpy(data + 16010U, "APETAGEX", 8U);
+    write_le32(data + 16018U, 2000U);
+    write_le32(data + 16022U, 32U);
+    write_le32(data + 16030U, (1UL << 31) | (1UL << 29));
+    memcpy(data + 16042U, "APETAGEX", 8U);
+    write_le32(data + 16050U, 2000U);
+    write_le32(data + 16054U, 32U);
+    write_le32(data + 16062U, (1UL << 31));
+    memset(data + 16074U, 0, 128U);
+    memcpy(data + 16074U, "TAG", 3U);
+
+    fixture(data, 16202U);
+    assert(track_open("cbr_ape_id3v1.mp3") == TRACK_OK);
+    track_get_stream_info(&info);
+    assert(info.codec == TRACK_CODEC_MP3 && info.sample_rate == 44100U && info.duration_ms == 1000U);
+    total_read = 0U;
+    for (;;) {
+        TrackReadResult r = track_read(chunk, sizeof chunk, &count);
+        if (r == TRACK_EOF) {
+            break;
+        }
+        assert(r == TRACK_OK && count > 0U);
+        total_read += count;
+    }
+    assert(total_read == 16000U);
+    assert(track_close() == TRACK_OK);
+
+    /* 3. Small Xing/Info MP3 (< STREAM_PROBE_BYTES) followed by trailing blob clamps first read */
+    memset(data, 0x33, 2000U);
+    memcpy(data, hdr, sizeof hdr);
+    memset(data + 4U, 0, 120U);
+    memcpy(data + 36U, "Info", 4U);
+    write_be32(data + 40U, 0x03U);
+    write_be32(data + 44U, 1U);
+    write_be32(data + 48U, 1044U);
+    memcpy(data + 1044U, "TAG", 3U);
+
+    fixture(data, 1600U);
+    assert(track_open("small_xing_trailing.mp3") == TRACK_OK);
+    total_read = 0U;
+    for (;;) {
+        TrackReadResult r = track_read(chunk, sizeof chunk, &count);
+        if (r == TRACK_EOF) {
+            break;
+        }
+        assert(r == TRACK_OK && count > 0U);
+        total_read += count;
+    }
+    assert(total_read == 1044U);
+    assert(track_close() == TRACK_OK);
+}
+
 int main(void)
 {
     large_artwork_is_skipped_not_buffered();
@@ -1349,6 +1449,7 @@ int main(void)
     xing_info_header_duration_and_nonlinear_toc_seek();
     vbri_header_duration_and_linear_seek();
     cbr_duration_excludes_id3v1_tag_and_seeks_linearly();
+    mp3_read_stops_before_trailing_tags_and_blobs();
     unseekable_and_closed_streams_fail_safely();
     riff_wave_pcm_extensible_padding_eof_clamp_and_seek();
     mpeg1_32khz_and_mpeg2_22khz_probe_and_seek();

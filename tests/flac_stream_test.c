@@ -508,12 +508,88 @@ static void test_seek_resync_and_boot_resume(void)
     assert(res == AUDIO_DEC_END && total == 0U);
 }
 
+static void test_trailing_blob_after_total_samples(void)
+{
+    static uint8_t stream[4096];
+    static int16_t out[PLAYER_PCM_FRAMES * 2U];
+    BitWriter bw;
+    size_t f0, f1, audio_end, i;
+    AudioPcmInfo info;
+    AudioDecoderResult res;
+    size_t total;
+
+    /* 2 frames: 192 + 100 = 292 samples (partial final block), followed by 2048 B non-FLAC blob */
+    bw_init(&bw, stream, sizeof stream);
+    write_streaminfo(&bw, true, 192U, 44100U, 1U, 16U, 292U);
+    f0 = write_const_frame(&bw, stream, 0U, 1234);
+    f1 = bw.byte_pos;
+    bw_write_bits(&bw, 0xFFF8U, 16);
+    bw_write_bits(&bw, 0x69U, 8); /* bs=6 (8-bit custom), sr=9 (44.1k) */
+    bw_write_bits(&bw, 0x08U, 8); /* ch=0 (mono), ss=4 (16-bit), res=0 */
+    bw_write_bits(&bw, 1U, 8);    /* frame_num = 1 */
+    bw_write_bits(&bw, 99U, 8);   /* block_size = 99 + 1 = 100 */
+    bw_write_bits(&bw, calc_crc8(stream + f1, bw.byte_pos - f1), 8);
+    bw_write_bits(&bw, 0x00U, 8); /* CONSTANT */
+    bw_write_signed(&bw, 4321, 16);
+    bw_align_zero(&bw);
+    bw_write_bits(&bw, calc_crc16(stream + f1, bw.byte_pos - f1), 16);
+    audio_end = bw.byte_pos;
+    assert(f1 > f0 && audio_end + 2048U <= sizeof stream);
+
+    /* Append proprietary non-FLAC trailing blob (matching real SD FLAC files) */
+    memset(stream + audio_end, 0x5AU, 2048U);
+    stream[audio_end + 0U] = 0xFDU;
+    stream[audio_end + 1U] = 0x0EU;
+    stream[audio_end + 2U] = 0x15U;
+    stream[audio_end + 3U] = 0xFAU;
+
+    /* 1. Sequential decode must finish cleanly at total_samples and ignore trailing blob */
+    total = decode_all(stream, audio_end + 2048U, 37U, out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_END && total == PLAYER_PCM_FRAMES);
+    for (i = 0U; i < 192U; ++i) {
+        assert(out[i * 2U] == 1234 && out[i * 2U + 1U] == 1234);
+    }
+    for (i = 192U; i < 292U; ++i) {
+        assert(out[i * 2U] == 4321 && out[i * 2U + 1U] == 4321);
+    }
+    for (i = 292U; i < PLAYER_PCM_FRAMES; ++i) {
+        assert(out[i * 2U] == 0 && out[i * 2U + 1U] == 0);
+    }
+
+    /* 2. Mid-track seek landing on final frame followed by trailing blob also finishes cleanly */
+    total = decode_after_seek(stream + f1, (audio_end + 2048U) - f1, 29U,
+                              44100U, 1U, 16U, false,
+                              out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_END && total == PLAYER_PCM_FRAMES);
+    for (i = 0U; i < 100U; ++i) {
+        assert(out[i * 2U] == 4321 && out[i * 2U + 1U] == 4321);
+    }
+
+    /* 2b. Boot-resume seek before STREAMINFO (with bounds from track_reader) ignores trailing blob */
+    assert(flac_reset() == AUDIO_DEC_OK);
+    flac_set_stream_bounds(292U, 192U);
+    total = decode_after_seek(stream + f1, (audio_end + 2048U) - f1, 29U,
+                              44100U, 1U, 16U, false,
+                              out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_END && total == PLAYER_PCM_FRAMES);
+    for (i = 0U; i < 100U; ++i) {
+        assert(out[i * 2U] == 4321 && out[i * 2U + 1U] == 4321);
+    }
+
+    /* 3. Corrupt garbage BEFORE total_samples is reached must still fail with AUDIO_DEC_CORRUPT */
+    stream[f1] = 0xFDU;
+    stream[f1 + 1U] = 0x0EU;
+    decode_all(stream, audio_end, 37U, out, PLAYER_PCM_FRAMES, &info, &res);
+    assert(res == AUDIO_DEC_CORRUPT && flac_last_error() == -40002);
+}
+
 int main(void)
 {
     test_constant_and_fixed_mono();
     test_lpc_and_midside_stereo();
     test_errors();
     test_seek_resync_and_boot_resume();
+    test_trailing_blob_after_total_samples();
     puts("PASS: FLAC STREAMINFO, CONSTANT, FIXED, LPC, VERBATIM, mid-side, CRC-8/16, seek/resync, and errors");
     return 0;
 }

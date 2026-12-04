@@ -70,6 +70,11 @@ AudioDecoderResult audio_decoder_reset(AudioFormat format)
     }
 }
 
+void audio_decoder_set_flac_bounds(uint64_t total_samples, uint16_t max_block_size)
+{
+    flac_set_stream_bounds(total_samples, max_block_size);
+}
+
 AudioDecoderResult audio_decoder_prepare_seek(AudioFormat format, uint32_t sample_rate,
                                               uint8_t channels, uint8_t bps)
 {

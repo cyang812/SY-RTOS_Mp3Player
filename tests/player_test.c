@@ -324,7 +324,7 @@ static void put_le32_pt(uint8_t *dst, uint32_t v)
 
 static void build_seekable_m4a_fixture(uint32_t start_pkt)
 {
-    /* 3 ALAC verbatim mono packets x 1152 samples = 3456 samples (78 ms) at 44.1 kHz */
+    /* 3 ALAC verbatim mono packets x 1024 samples = 3072 samples (not a multiple of 1152 -> partial finish tail) */
     uint32_t pkt_idx;
     size_t p = 0U;
     memset(file_data, 0, sizeof file_data);
@@ -335,7 +335,7 @@ static void build_seekable_m4a_fixture(uint32_t start_pkt)
     file_data[p + 7U] = 24U; /* alac cookie length */
     put_be32_pt(file_data + p + 8U, 44100U);
     put_be32_pt(file_data + p + 12U, 705600U);
-    put_be32_pt(file_data + p + 16U, 1152U); /* frame_length */
+    put_be32_pt(file_data + p + 16U, 1024U); /* frame_length */
     file_data[p + 20U] = 0U;
     file_data[p + 21U] = 16U;
     file_data[p + 22U] = 40U;
@@ -353,13 +353,13 @@ static void build_seekable_m4a_fixture(uint32_t start_pkt)
         size_t bit_pos = 0U;
         uint32_t s;
         size_t payload_len;
-        /* Emit 23-bit SCE verbatim header + 1152x16-bit 0x1234 + 3-bit END (7). */
+        /* Emit 23-bit SCE verbatim header + 1024x16-bit 0x1234 + 3-bit END (7). */
         memcpy(file_data + p, "SYM4", 4U);
         payload = file_data + p + 8U;
         /* Bits 0..21 are 0, bit 22 = 1 (verbatim) => byte 2 bit 1 (0x02). */
         payload[2] = 0x02U;
         bit_pos = 23U;
-        for (s = 0U; s < 1152U; ++s) {
+        for (s = 0U; s < 1024U; ++s) {
             uint16_t val = 0x1234U;
             unsigned int b;
             for (b = 0U; b < 16U; ++b) {
@@ -386,13 +386,13 @@ static void build_seekable_m4a_fixture(uint32_t start_pkt)
     mock_stream_info.channels = 1U;
     mock_stream_info.bits_per_sample = 16U;
     mock_stream_info.bitrate_bps = 705600U;
-    mock_stream_info.duration_ms = 78U;
+    mock_stream_info.duration_ms = 69U;
     mock_stream_info.seekable = true;
 }
 
 static void build_seekable_ape_fixture(uint32_t start_frame)
 {
-    /* 3 APE v3.99 c1000 stereo frames x 1152 blocks = 3456 samples (78 ms) at 44.1 kHz */
+    /* 2x1152 + final 500 blocks = 2804 samples (exercises partial final block in ape_finish) */
     uint32_t f;
     size_t p = 0U;
     memset(file_data, 0, sizeof file_data);
@@ -405,8 +405,9 @@ static void build_seekable_ape_fixture(uint32_t start_frame)
     put_le32_pt(file_data + p + 16U, 700000U);
     p += 20U;
     for (f = start_frame; f < 3U; ++f) {
+        uint32_t nblocks = (f == 2U) ? 500U : 1152U;
         memcpy(file_data + p, "SYAP", 4U);
-        put_le32_pt(file_data + p + 4U, 1152U);
+        put_le32_pt(file_data + p + 4U, nblocks);
         put_le32_pt(file_data + p + 8U, 8U);
         put_le32_pt(file_data + p + 12U, 0U);
         put_le32_pt(file_data + p + 16U, 0x80000000U);
@@ -421,7 +422,7 @@ static void build_seekable_ape_fixture(uint32_t start_frame)
     mock_stream_info.channels = 2U;
     mock_stream_info.bits_per_sample = 16U;
     mock_stream_info.bitrate_bps = 700000U;
-    mock_stream_info.duration_ms = 78U;
+    mock_stream_info.duration_ms = 63U;
     mock_stream_info.seekable = true;
 }
 
