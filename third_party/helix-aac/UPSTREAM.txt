@@ -8,8 +8,11 @@ Not imported: SBR/HE-AAC modules, platform assembly, Arduino wrappers, dynamic b
 
 Integration changes dated 2026-12-03:
 - Renamed colliding private headers (assembly.h -> aac_assembly.h, bitstream.h ->
-  aac_bitstream.h, coder.h -> aac_coder.h, statname.h -> aac_statname.h) so Helix MP3
-  and Helix AAC share one flat include-directory list cleanly in IAR/MSVC/GCC.
+  aac_bitstream.h, coder.h -> aac_coder.h, statname.h -> aac_statname.h) and colliding
+  source basenames (bitstream/dequant/huffman/hufftabs/imdct/stproc/trigtabs.c -> aac_*.c)
+  so Helix MP3 and Helix AAC share one flat include/object space cleanly in IAR/MSVC/GCC.
+- Guarded GCC-only #pragma GCC diagnostic directives with #if defined(__GNUC__) for IAR/MSVC
+  strict warning-as-error builds, and const-qualified fft.c R4Core wtab.
 - aac_assembly.h: explicit IAR/scalar integer-only primitives (no FPU/float/asm).
 - aacdec.h: added __ICCARM__ and SY_HELIX_HOST_TEST platform checks.
 - aaccommon.h: replaced Arduino header dependencies with portable PROGMEM/pgm_read_* macros.

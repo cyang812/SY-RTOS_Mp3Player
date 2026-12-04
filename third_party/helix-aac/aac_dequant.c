@@ -111,11 +111,15 @@ static const int pow43[48] PROGMEM = {
  */
  
 //fb
+#if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnarrowing"
+#endif
 static const int poly43lo[5] PROGMEM = { 0x29a0bda9, 0xb02e4828, 0x5957aa1b, 0x236c498d, 0xff581859 };
 static const int poly43hi[5] PROGMEM = { 0x10852163, 0xd333f6a4, 0x46e9408b, 0x27c2cef0, 0xfef577b4 };
+#if defined(__GNUC__)
 #pragma GCC diagnostic pop
+#endif
 
 /* pow2exp[i] = pow(2, i*4/3) exponent */
 static const int pow2exp[8] PROGMEM = { 14, 13, 11, 10, 9, 7, 6, 5 };

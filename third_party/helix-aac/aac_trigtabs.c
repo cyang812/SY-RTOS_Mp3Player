@@ -45,8 +45,10 @@
 
 #include "aac_coder.h"
 
+#if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnarrowing"
+#endif
 
 const int cos4sin4tabOffset[NUM_IMDCT_SIZES] PROGMEM = {0, 128};
 
@@ -1001,4 +1003,6 @@ void InitKBDWindow(int nmdct)
 	return;
 }
 */
+#if defined(__GNUC__)
 #pragma GCC diagnostic pop
+#endif

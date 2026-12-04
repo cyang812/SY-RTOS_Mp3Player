@@ -49,8 +49,10 @@
 #define FBITS_LPC_COEFS	20
 
 //fb
+#if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnarrowing"
+#endif
 
 /* inverse quantization tables for TNS filter coefficients, format = Q31
  * see bottom of file for table generation
@@ -66,7 +68,9 @@ static const int invQuant4[16] PROGMEM = {
 	0x7f7437ad, 0x7b1d1a49, 0x7294b5f2, 0x66256db2, 0x563ba8aa, 0x4362210e, 0x2e3d2abb, 0x17851aad,
 };
 
+#if defined(__GNUC__)
 #pragma GCC diagnostic pop
+#endif
 
 /**************************************************************************************
  * Function:    DecodeLPCCoefs

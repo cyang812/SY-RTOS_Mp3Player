@@ -41,10 +41,10 @@ $core = @('mp3dec.c','mp3tabs.c','real\bitstream.c','real\dct32.c',
           'real\dequant.c','real\dqchan.c','real\huffman.c','real\hufftabs.c',
           'real\imdct.c','real\polyphase.c','real\scalfact.c','real\stproc.c',
           'real\subband.c','real\trigtabs.c') | ForEach-Object { 'third_party\helix\' + $_ }
-$aacCore = @('aacdec.c','aactabs.c','bitstream.c','dct4.c','decelmnt.c',
-             'dequant.c','fft.c','filefmt.c','huffman.c','hufftabs.c',
-             'imdct.c','noiseless.c','pns.c','stproc.c','tns.c',
-             'trigtabs.c') | ForEach-Object { 'third_party\helix-aac\' + $_ }
+$aacCore = @('aacdec.c','aactabs.c','aac_bitstream.c','dct4.c','decelmnt.c',
+             'aac_dequant.c','fft.c','filefmt.c','aac_huffman.c','aac_hufftabs.c',
+             'aac_imdct.c','noiseless.c','pns.c','aac_stproc.c','tns.c',
+             'aac_trigtabs.c') | ForEach-Object { 'third_party\helix-aac\' + $_ }
 $decoderCommon = @('middleware\decoders\audio_decoder.c','middleware\decoders\decoder_sdram.c',
                    'middleware\decoders\wav_ext_stream.c','middleware\decoders\aiff_stream.c',
                    'middleware\decoders\flac_stream.c','middleware\decoders\alac_decode.c',

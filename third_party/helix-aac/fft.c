@@ -259,12 +259,13 @@ static const int nfftlog2Tab[NUM_FFT_SIZES] PROGMEM = {6, 9};
  *              gbOut = gbIn - 1 (short block) or gbIn - 2 (long block)
  *              uses 3-mul, 3-add butterflies instead of 4-mul, 2-add
  **************************************************************************************/
- /* __attribute__ ((section (".data"))) */ static void R4Core(int *x, int bg, int gp, int *wtab)
+ /* __attribute__ ((section (".data"))) */ static void R4Core(int *x, int bg, int gp, const int *wtab)
 {
 	int ar, ai, br, bi, cr, ci, dr, di, tr, ti;
 	int wd, ws, wi;
 	int i, j, step;
-	int *xptr, *wptr;
+	int *xptr;
+	const int *wptr;
 
 	for (; bg != 0; gp <<= 2, bg >>= 2) {
 
@@ -384,10 +385,10 @@ void R4FFT(int tabidx, int *x)
 	if (order & 0x1) {
 		/* long block: order = 9, nfft = 512 */
 		R8FirstPass(x, nfft >> 3);						/* gain 1 int bit,  lose 2 GB */
-		R4Core(x, nfft >> 5, 8, (int *)twidTabOdd);		/* gain 6 int bits, lose 2 GB */
+		R4Core(x, nfft >> 5, 8, twidTabOdd);			/* gain 6 int bits, lose 2 GB */
 	} else {
 		/* short block: order = 6, nfft = 64 */
 		R4FirstPass(x, nfft >> 2);						/* gain 0 int bits, lose 2 GB */
-		R4Core(x, nfft >> 4, 4, (int *)twidTabEven);	/* gain 4 int bits, lose 1 GB */
+		R4Core(x, nfft >> 4, 4, twidTabEven);			/* gain 4 int bits, lose 1 GB */
 	}
 }

@@ -81,13 +81,17 @@ static void StereoProcessGroup(int *coefL, int *coefR, const /*short*/ int *sfbT
 							  unsigned char *cbRight, short *sfRight, int *gbCurrent)
 {
 //fb
+#if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wnarrowing"
+#endif
 static const int pow14[2][4] PROGMEM = {
 	{ 0xc0000000, 0xb3e407d7, 0xa57d8666, 0x945d819b }, 
 	{ 0x40000000, 0x4c1bf829, 0x5a82799a, 0x6ba27e65 }
 };
+#if defined(__GNUC__)
 #pragma GCC diagnostic pop
+#endif
 
 	int sfb, width, cbIdx, sf, cl, cr, scalef, scalei;
 	int gbMaskL, gbMaskR;

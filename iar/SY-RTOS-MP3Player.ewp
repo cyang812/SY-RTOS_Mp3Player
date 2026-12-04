@@ -189,20 +189,20 @@
     <file><name>$PROJ_DIR$\..\middleware\helix\helix_aac_memory.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\aacdec.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\aactabs.c</name></file>
-    <file><name>$PROJ_DIR$\..\third_party\helix-aac\bitstream.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_bitstream.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\dct4.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\decelmnt.c</name></file>
-    <file><name>$PROJ_DIR$\..\third_party\helix-aac\dequant.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_dequant.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\fft.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\filefmt.c</name></file>
-    <file><name>$PROJ_DIR$\..\third_party\helix-aac\huffman.c</name></file>
-    <file><name>$PROJ_DIR$\..\third_party\helix-aac\hufftabs.c</name></file>
-    <file><name>$PROJ_DIR$\..\third_party\helix-aac\imdct.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_huffman.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_hufftabs.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_imdct.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\noiseless.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\pns.c</name></file>
-    <file><name>$PROJ_DIR$\..\third_party\helix-aac\stproc.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_stproc.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix-aac\tns.c</name></file>
-    <file><name>$PROJ_DIR$\..\third_party\helix-aac\trigtabs.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\helix-aac\aac_trigtabs.c</name></file>
   </group>
   <group>
     <name>Decoders</name>
