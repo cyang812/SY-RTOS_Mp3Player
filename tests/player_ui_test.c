@@ -27,6 +27,8 @@ static uint16_t framebuffer[DISPLAY_WIDTH * DISPLAY_HEIGHT];
 static uint16_t framebuffer_alt[DISPLAY_WIDTH * DISPLAY_HEIGHT];
 static uint16_t mock_hud_buffer[DISPLAY_HUD_WIDTH * DISPLAY_HUD_HEIGHT];
 static uint8_t mock_layer0_alpha = 255U;
+static uint32_t mock_alpha_writes;
+static uint32_t mock_flush_is_last_count;
 static bool mock_hud_visible;
 static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
@@ -316,7 +318,6 @@ bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
 {
     int32_t y;
     uint32_t rows = (uint32_t)(y2 - y1 + 1);
-    (void)is_last;
     flush_count++;
     if (rows > max_flush_rows) {
         max_flush_rows = rows;
@@ -326,12 +327,122 @@ bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
         memcpy(framebuffer + (size_t)y * DISPLAY_WIDTH + x1, pixels, (size_t)(x2-x1+1) * 2);
         pixels += x2-x1+1;
     }
+    if (is_last) {
+        mock_flush_is_last_count++;
+        mock_display_diag.vsync_waits++;
+    }
     return true;
 }
 
 bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
 {
     return display_flush_ex(x1, y1, x2, y2, pixels, true);
+}
+
+static uint16_t stub_pack_rgb565(uint8_t r8, uint8_t g8, uint8_t b8)
+{
+    return (uint16_t)((((uint16_t)r8 & 0xF8U) << 8U) |
+                      (((uint16_t)g8 & 0xFCU) << 3U) |
+                      ((uint16_t)b8 >> 3U));
+}
+
+static void stub_unpack_rgb565(uint16_t px, uint8_t *r8, uint8_t *g8, uint8_t *b8)
+{
+    uint32_t r5 = (px >> 11U) & 0x1FU;
+    uint32_t g6 = (px >> 5U) & 0x3FU;
+    uint32_t b5 = px & 0x1FU;
+    *r8 = (uint8_t)((r5 << 3U) | (r5 >> 2U));
+    *g8 = (uint8_t)((g6 << 2U) | (g6 >> 4U));
+    *b8 = (uint8_t)((b5 << 3U) | (b5 >> 2U));
+}
+
+static uint16_t stub_blend_rgb888_over_rgb565(uint8_t fg_r, uint8_t fg_g, uint8_t fg_b,
+                                              uint8_t alpha, uint16_t bg_px)
+{
+    uint8_t bg_r;
+    uint8_t bg_g;
+    uint8_t bg_b;
+    uint32_t inv_a;
+    if (alpha == 0U) {
+        return bg_px;
+    }
+    if (alpha >= 253U) {
+        return stub_pack_rgb565(fg_r, fg_g, fg_b);
+    }
+    stub_unpack_rgb565(bg_px, &bg_r, &bg_g, &bg_b);
+    inv_a = 255U - alpha;
+    return stub_pack_rgb565(
+        (uint8_t)(((uint32_t)fg_r * alpha + (uint32_t)bg_r * inv_a + 127U) / 255U),
+        (uint8_t)(((uint32_t)fg_g * alpha + (uint32_t)bg_g * inv_a + 127U) / 255U),
+        (uint8_t)(((uint32_t)fg_b * alpha + (uint32_t)bg_b * inv_a + 127U) / 255U));
+}
+
+bool display_dma2d_fill_rgb565(uint16_t *dst, uint32_t dst_stride_px,
+                               uint32_t width, uint32_t height,
+                               uint32_t argb8888_color, uint8_t opa)
+{
+    uint32_t y;
+    uint32_t x;
+    uint8_t fg_r = (uint8_t)((argb8888_color >> 16U) & 0xFFU);
+    uint8_t fg_g = (uint8_t)((argb8888_color >> 8U) & 0xFFU);
+    uint8_t fg_b = (uint8_t)(argb8888_color & 0xFFU);
+    if (dst == NULL || width == 0U || height == 0U || dst_stride_px < width) {
+        return false;
+    }
+    for (y = 0U; y < height; ++y) {
+        uint16_t *row = dst + (size_t)y * dst_stride_px;
+        for (x = 0U; x < width; ++x) {
+            row[x] = stub_blend_rgb888_over_rgb565(fg_r, fg_g, fg_b, opa, row[x]);
+        }
+    }
+    mock_display_diag.dma2d_ops++;
+    return true;
+}
+
+bool display_dma2d_blit_to_rgb565(uint16_t *dst, uint32_t dst_stride_px,
+                                  const void *src, uint32_t src_stride_px,
+                                  uint32_t src_format,
+                                  uint32_t width, uint32_t height, uint8_t opa)
+{
+    uint32_t y;
+    uint32_t x;
+    if (dst == NULL || src == NULL || width == 0U || height == 0U ||
+        dst_stride_px < width || src_stride_px < width) {
+        return false;
+    }
+    if (src_format != DISPLAY_DMA2D_FMT_RGB565 && src_format != DISPLAY_DMA2D_FMT_ARGB8888) {
+        return false;
+    }
+    for (y = 0U; y < height; ++y) {
+        uint16_t *dst_row = dst + (size_t)y * dst_stride_px;
+        if (src_format == DISPLAY_DMA2D_FMT_RGB565) {
+            const uint16_t *src_row = (const uint16_t *)src + (size_t)y * src_stride_px;
+            for (x = 0U; x < width; ++x) {
+                if (opa >= 253U) {
+                    dst_row[x] = src_row[x];
+                } else {
+                    uint8_t r8;
+                    uint8_t g8;
+                    uint8_t b8;
+                    stub_unpack_rgb565(src_row[x], &r8, &g8, &b8);
+                    dst_row[x] = stub_blend_rgb888_over_rgb565(r8, g8, b8, opa, dst_row[x]);
+                }
+            }
+        } else {
+            const uint32_t *src_row = (const uint32_t *)src + (size_t)y * src_stride_px;
+            for (x = 0U; x < width; ++x) {
+                uint32_t argb = src_row[x];
+                uint8_t pa = (uint8_t)((argb >> 24U) & 0xFFU);
+                uint8_t r8 = (uint8_t)((argb >> 16U) & 0xFFU);
+                uint8_t g8 = (uint8_t)((argb >> 8U) & 0xFFU);
+                uint8_t b8 = (uint8_t)(argb & 0xFFU);
+                uint8_t eff_a = (opa >= 253U) ? pa : (uint8_t)(((uint32_t)pa * opa + 127U) / 255U);
+                dst_row[x] = stub_blend_rgb888_over_rgb565(r8, g8, b8, eff_a, dst_row[x]);
+            }
+        }
+    }
+    mock_display_diag.dma2d_ops++;
+    return true;
 }
 
 uint16_t *display_framebuffer(uint32_t index)
@@ -352,7 +463,9 @@ bool display_present_framebuffer(uint32_t index)
 bool display_set_alpha(uint8_t alpha)
 {
     mock_layer0_alpha = alpha;
+    mock_alpha_writes++;
     mock_display_diag.layer0_alpha = alpha;
+    mock_display_diag.vsync_waits++;
     return true;
 }
 
@@ -1941,6 +2054,9 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     assert(label(lv_screen_active(), "QSPI:2") != NULL);
     assert(label(lv_screen_active(), "I2C:3") != NULL);
     assert(label(lv_screen_active(), "UART:4") != NULL);
+    assert(label(lv_screen_active(), "GFX: avg ") != NULL);
+    assert(label(lv_screen_active(), "DMA2D:") != NULL);
+    assert(label(lv_screen_active(), "VSYNC:") != NULL);
     assert(find_exact_label(lv_screen_active(), "audio") != NULL);
     assert(find_exact_label(lv_screen_active(), "reader") != NULL);
     assert(find_exact_label(lv_screen_active(), "status") != NULL);
@@ -1952,17 +2068,32 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     assert(label(lv_screen_active(), "768/4096") != NULL);
     {
         lv_obj_t *stats_body = lv_obj_get_parent(find_exact_label(lv_screen_active(), "audio"));
-        lv_obj_t *all_stats_objs[24];
+        lv_obj_t *all_stats_objs[25];
         uint32_t cnt = lv_obj_get_child_count(stats_body);
         uint32_t idx;
-        assert(cnt == 20U);
+        assert(cnt == 21U);
         for (idx = 0U; idx < 4U; ++idx) {
             all_stats_objs[idx] = stats_hdr[idx];
         }
         for (idx = 0U; idx < cnt; ++idx) {
             all_stats_objs[4U + idx] = lv_obj_get_child(stats_body, (int32_t)idx);
         }
-        assert_areas_inside_and_disjoint(all_stats_objs, 24U);
+        assert_areas_inside_and_disjoint(all_stats_objs, 25U);
+    }
+
+    /* Verify render diagnostics populate frames, vsync_waits, dma2d_ops, and bounded frame timing. */
+    {
+        PlayerUiDiagnostics ui_diag;
+        os_tick_step_on_read = 3U;
+        advance(64);
+        os_tick_step_on_read = 0U;
+        player_ui_get_diagnostics(&ui_diag);
+        assert(ui_diag.frames > 0U);
+        assert(ui_diag.vsync_waits > 0U);
+        assert(ui_diag.dma2d_ops > 0U);
+        assert(mock_flush_is_last_count > 0U);
+        assert(ui_diag.max_frame_ms >= 3U);
+        assert(ui_diag.avg_frame_ms >= 3U && ui_diag.avg_frame_ms <= ui_diag.max_frame_ms);
     }
 
     /* Verify 250 ms live telemetry refresh updates refill_us dynamically. */
@@ -1998,7 +2129,7 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     click_button_obj(find_header_button("Back"));
     assert(find_header_button("All") != NULL && find_header_button("Stats") != NULL);
 
-    /* 3. Idle Auto-Sleep & Wake-on-Touch Consumption (#10, Review Focus #1). */
+    /* 3. Idle Auto-Sleep (300 ms LTDC dim-before-sleep), Mid-Dim Touch Cancel & Wake Fade-In (#10, Review Focus #3). */
     click("Now");
     assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Now playing") != NULL);
     stop_lbl = find_label(lv_screen_active(), LV_SYMBOL_STOP, true);
@@ -2006,24 +2137,108 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     stop_btn = lv_obj_get_parent(stop_lbl);
     lv_obj_get_coords(stop_btn, &stop_area);
 
-    /* Advance > 30,000 ms (610 * 50 ms = 30,500 ms) with no touch -> auto-sleeps! */
-    advance(610);
-    assert(!display_backlight_enabled());
-    assert(player.state == PLAYER_PLAYING);
+    /* Anchor last_activity_ms cleanly and verify no redundant alpha writes during steady state. */
+    {
+        uint32_t alpha_writes_before;
+        input.x = 2U;
+        input.y = 2U;
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        assert(display_backlight_enabled() && mock_layer0_alpha == 255U);
 
-    /* Touch directly on "Stop" while asleep -> wakes screen AND swallows touch ("Stop" NOT clicked)! */
-    input.x = (uint16_t)((stop_area.x1 + stop_area.x2) / 2);
-    input.y = (uint16_t)((stop_area.y1 + stop_area.y2) / 2);
-    input.pressed = true;
-    advance(3);
-    assert(display_backlight_enabled());
-    assert(player.state == PLAYER_PLAYING);
-    input.pressed = false;
-    advance(3);
-    assert(display_backlight_enabled());
-    assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
+        alpha_writes_before = mock_alpha_writes;
+        advance(4);
+        assert(mock_alpha_writes == alpha_writes_before);
 
-    /* Tap "Stop" a second time while awake -> now stops! */
+        /* Re-anchor t = 0 and advance 30,150 ms (midway through the 300 ms fade-out). */
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        advance(603);
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha < 255U && mock_layer0_alpha >= 48U);
+        assert(player.state == PLAYER_PLAYING);
+
+        /* Touch mid-dim cancels dimming immediately, restores alpha = 255, and keeps backlight ON past 500 ms. */
+        input.x = (uint16_t)((stop_area.x1 + stop_area.x2) / 2);
+        input.y = (uint16_t)((stop_area.y1 + stop_area.y2) / 2);
+        input.pressed = true;
+        player_ui_step(50);
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+        assert(player.state == PLAYER_PLAYING);
+        input.pressed = false;
+        player_ui_step(50);
+        advance(10); /* +500 ms */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+        assert(player.state == PLAYER_PLAYING);
+
+        /* Let 30,350 ms total elapse untouched (500 ms already elapsed + 597 * 50 ms = 30,350 ms) -> dim completes to 48 and backlight turns OFF. */
+        advance(597);
+        assert(mock_layer0_alpha == 48U);
+        assert(!display_backlight_enabled());
+        assert(player.state == PLAYER_PLAYING);
+
+        /* Touch directly on "Stop" while asleep -> wakes screen, swallows touch until lift, and ramps alpha 48 -> 255 over 180 ms. */
+        input.x = (uint16_t)((stop_area.x1 + stop_area.x2) / 2);
+        input.y = (uint16_t)((stop_area.y1 + stop_area.y2) / 2);
+        input.pressed = true;
+        player_ui_step(50); /* Wake at t=0 */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 48U);
+        assert(player.state == PLAYER_PLAYING);
+        player_ui_step(50); /* t=50 ms: midway through 180 ms fade-in */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha > 48U && mock_layer0_alpha < 255U);
+        assert(player.state == PLAYER_PLAYING);
+        input.pressed = false;
+        player_ui_step(50); /* t=100 ms: lift clears swallow, fade continues */
+        assert(mock_layer0_alpha > 48U && mock_layer0_alpha < 255U);
+        assert(player.state == PLAYER_PLAYING);
+        advance(2); /* t=200 ms >= 180 ms: fully bright */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+        assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
+
+        alpha_writes_before = mock_alpha_writes;
+        advance(3);
+        assert(mock_alpha_writes == alpha_writes_before);
+
+        /* Sleep-timer SLEEP_ACTION_STOP_AND_SLEEP also dims smoothly over 300 ms before backlight OFF. */
+        click_button_obj(find_header_button("Audio"));
+        click("Timer: Off");   /* 15m */
+        click("Timer: 15:00"); /* 30m */
+        click("Timer: 30:00"); /* 45m */
+        click("Timer: 45:00"); /* 60m */
+        click("Timer: 60:00"); /* Track */
+        assert(find_label(lv_screen_active(), "Timer: Track", true) != NULL);
+        click_button_obj(find_header_button("Audio"));
+        player.state = PLAYER_STOPPED;
+        player.completed = true;
+        player_ui_step(50); /* Triggers SLEEP_ACTION_STOP_AND_SLEEP -> starts 300 ms dim */
+        assert(display_backlight_enabled());
+        advance(3); /* 150 ms into dim */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha < 255U && mock_layer0_alpha >= 48U);
+        advance(4); /* 350 ms >= 300 ms -> backlight OFF at alpha 48 */
+        assert(mock_layer0_alpha == 48U);
+        assert(!display_backlight_enabled());
+        /* Wake cleanly and let 180 ms fade-in complete before continuing. */
+        input.x = 2U;
+        input.y = 2U;
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        advance(5);
+        assert(display_backlight_enabled() && mock_layer0_alpha == 255U);
+        player.completed = false;
+        click(LV_SYMBOL_PLAY);
+        assert(player.state == PLAYER_PLAYING);
+    }
+
+    /* Tap "Stop" while awake -> stops! */
     click(LV_SYMBOL_STOP);
     assert(player.state == PLAYER_STOPPED && label(lv_screen_active(), "Stopped") != NULL);
 

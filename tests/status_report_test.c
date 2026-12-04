@@ -266,6 +266,10 @@ void player_ui_get_diagnostics(PlayerUiDiagnostics *out)
 {
     memset(out, 0, sizeof *out);
     out->frames = 42;
+    out->avg_frame_ms = 4U;
+    out->max_frame_ms = 9U;
+    out->dma2d_ops = 128U;
+    out->vsync_waits = 60U;
     if (phase == 1) {
         out->fault = 2;
         out->assert_file = "fixture-ui.c";
@@ -394,6 +398,7 @@ static void reporter_check(bool fail_output)
     assert(strstr(captured, "[ui] gen=7 pending=0") != NULL);
     assert(strstr(captured, "pending=0 completed=1") != NULL);
     assert(strstr(captured, "frames=42 fault=0") != NULL);
+    assert(strstr(captured, "frame_ms=4/9 dma2d=128 vsync=60") != NULL);
     assert(strstr(captured, "lib_tracks=3 lib_err=0") != NULL);
     assert(strstr(captured,
         "[stack] audio=512/16384 reader=2048/16384 status=1536/16384 "

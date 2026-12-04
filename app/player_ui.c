@@ -13,6 +13,7 @@
 #include "console.h"
 #include "boot_splash.h"
 #include "display.h"
+#include "display_dma2d.h"
 #include "font_pack.h"
 #include "ui_artwork.h"
 #include "audio_eq.h"
@@ -41,6 +42,10 @@
 #define NOW_VINYL_STEP_MS 60U
 #define PALETTE_MORPH_MS 600U
 #define COVER_CORNER_RADIUS_PX 9U
+#define SCREEN_DIM_OUT_MS 300U
+#define SCREEN_FADE_IN_MS 180U
+#define SCREEN_ALPHA_FULL 255U
+#define SCREEN_ALPHA_DIM  48U
 
 #define UI_BG_BASE          0x070B12U
 #define UI_BG_OBSIDIAN      0x090F17U
@@ -108,6 +113,12 @@ typedef enum {
     ROW_KIND_PLAYLIST
 } RowKind;
 
+typedef enum {
+    SCREEN_FADE_IDLE = 0,
+    SCREEN_FADE_DIMMING,
+    SCREEN_FADE_WAKING
+} ScreenFadeState;
+
 typedef struct {
     RowKind kind;
     uint32_t item_index;
@@ -122,7 +133,7 @@ static lv_obj_t *vis_button, *audio_button, *mute_button;
 static lv_obj_t *tab_all, *tab_folders, *tab_playlists, *tab_favs, *fav_button, *up_button;
 static lv_obj_t *stats_button, *usb_button;
 static lv_obj_t *stats_sleep_button, *stats_off_button, *stats_back_button;
-static lv_obj_t *stats_audio_label, *stats_bus_label;
+static lv_obj_t *stats_audio_label, *stats_bus_label, *stats_gfx_label;
 static lv_obj_t *stack_name_labels[STATS_STACK_ROWS];
 static lv_obj_t *stack_bars[STATS_STACK_ROWS];
 static lv_obj_t *stack_val_labels[STATS_STACK_ROWS];
@@ -268,6 +279,12 @@ static char current_path[PLAYER_PATH_CAPACITY];
 static ActiveScreen active_screen;
 static uint32_t last_activity_ms;
 static bool swallow_wake_touch;
+static ScreenFadeState screen_fade_state;
+static uint32_t screen_fade_start_ms;
+static uint8_t screen_fade_from_alpha;
+static uint8_t screen_layer0_alpha;
+static uint64_t frame_ms_sum;
+static uint32_t frame_ms_samples;
 static bool btn_raw_prev;
 static bool btn_debounced;
 static uint32_t btn_edge_ms;
@@ -295,6 +312,7 @@ _Alignas(LV_DRAW_BUF_ALIGN)
 #endif
 static uint16_t boot_vinyl_pixels[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
 
+#if !DISPLAY_RENDER_MODE_DIRECT
 #ifdef __ICCARM__
 #pragma location = ".sdram"
 #pragma data_alignment = 32
@@ -303,6 +321,7 @@ __no_init
 _Alignas(LV_DRAW_BUF_ALIGN)
 #endif
 static uint16_t draw_pixels[DISPLAY_WIDTH * 56U];
+#endif
 
 static void library_log(lv_log_level_t level, const char *message)
 {
@@ -446,32 +465,131 @@ static const void *dot_glyph_bitmap(lv_font_glyph_dsc_t *descriptor, lv_draw_buf
     return buffer;
 }
 
+static void set_layer0_alpha(uint8_t alpha)
+{
+    if (alpha != screen_layer0_alpha) {
+        if (display_set_alpha(alpha)) {
+            screen_layer0_alpha = alpha;
+        }
+    }
+}
+
+static void start_screen_dim(uint32_t now)
+{
+    if (!display_backlight_enabled() || screen_fade_state == SCREEN_FADE_DIMMING) {
+        return;
+    }
+    screen_fade_state = SCREEN_FADE_DIMMING;
+    screen_fade_start_ms = now;
+    screen_fade_from_alpha = screen_layer0_alpha;
+}
+
+static void cancel_screen_dim(void)
+{
+    if (screen_fade_state == SCREEN_FADE_DIMMING) {
+        screen_fade_state = SCREEN_FADE_IDLE;
+        set_layer0_alpha(SCREEN_ALPHA_FULL);
+    }
+}
+
+static void wake_screen_fade(uint32_t now, bool swallow_touch)
+{
+    set_layer0_alpha(SCREEN_ALPHA_DIM);
+    display_set_backlight(true);
+    screen_fade_state = SCREEN_FADE_WAKING;
+    screen_fade_start_ms = now;
+    screen_fade_from_alpha = screen_layer0_alpha;
+    last_activity_ms = now;
+    swallow_wake_touch = swallow_touch;
+}
+
+static void step_screen_fade(uint32_t now)
+{
+    if (!display_backlight_enabled()) {
+        screen_fade_state = SCREEN_FADE_IDLE;
+        return;
+    }
+
+    if (screen_fade_state == SCREEN_FADE_DIMMING) {
+        uint32_t elapsed = now - screen_fade_start_ms;
+        if (elapsed >= SCREEN_DIM_OUT_MS) {
+            set_layer0_alpha(SCREEN_ALPHA_DIM);
+            display_set_backlight(false);
+            swallow_wake_touch = false;
+            screen_fade_state = SCREEN_FADE_IDLE;
+        } else {
+            uint32_t span = screen_fade_from_alpha > SCREEN_ALPHA_DIM
+                                ? (uint32_t)(screen_fade_from_alpha - SCREEN_ALPHA_DIM)
+                                : 0U;
+            uint8_t next_alpha = (uint8_t)(screen_fade_from_alpha -
+                                           (span * elapsed) / SCREEN_DIM_OUT_MS);
+            set_layer0_alpha(next_alpha);
+        }
+        return;
+    }
+
+    if (screen_fade_state == SCREEN_FADE_WAKING) {
+        uint32_t elapsed = now - screen_fade_start_ms;
+        if (elapsed >= SCREEN_FADE_IN_MS) {
+            set_layer0_alpha(SCREEN_ALPHA_FULL);
+            screen_fade_state = SCREEN_FADE_IDLE;
+        } else {
+            uint32_t span = SCREEN_ALPHA_FULL > screen_fade_from_alpha
+                                ? (uint32_t)(SCREEN_ALPHA_FULL - screen_fade_from_alpha)
+                                : 0U;
+            uint8_t next_alpha = (uint8_t)(screen_fade_from_alpha +
+                                           (span * elapsed) / SCREEN_FADE_IN_MS);
+            set_layer0_alpha(next_alpha);
+        }
+        return;
+    }
+
+    /* Handle external backlight wake (e.g. UART screen on) after dim-to-sleep. */
+    if (screen_layer0_alpha < SCREEN_ALPHA_FULL) {
+        screen_fade_state = SCREEN_FADE_WAKING;
+        screen_fade_start_ms = now;
+        screen_fade_from_alpha = screen_layer0_alpha;
+        last_activity_ms = now;
+    }
+}
+
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
 {
-    if (!display_flush(area->x1, area->y1, area->x2, area->y2, (const uint16_t *)pixels)) {
+    bool is_last = lv_display_flush_is_last(display);
+#if DISPLAY_RENDER_MODE_DIRECT
+    (void)area;
+    if (is_last) {
+        uint32_t fb_index = ((const uint16_t *)pixels == display_framebuffer(1U)) ? 1U : 0U;
+        if (!display_present_framebuffer(fb_index)) {
+            diagnostics.fault = 1;
+        }
+    }
+#else
+    if (!display_flush_ex(area->x1, area->y1, area->x2, area->y2,
+                          (const uint16_t *)pixels, is_last)) {
         diagnostics.fault = 1;
     }
+#endif
     lv_display_flush_ready(display);
 }
 
 static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
 {
     DisplayTouch raw = {0};
+    uint32_t now = lv_tick_get();
     (void)device;
     if (!display_touch(&raw)) {
         diagnostics.fault = 2;
     }
     if (!display_backlight_enabled()) {
         if (raw.pressed) {
-            display_set_backlight(true);
-            last_activity_ms = lv_tick_get();
-            swallow_wake_touch = true;
+            wake_screen_fade(now, true);
         }
         data->state = LV_INDEV_STATE_RELEASED;
         return;
     }
     if (swallow_wake_touch) {
-        last_activity_ms = lv_tick_get();
+        last_activity_ms = now;
         if (!raw.pressed) {
             swallow_wake_touch = false;
         }
@@ -480,7 +598,13 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
     }
     /* Release packets have no coordinates; LVGL retains the last valid point. */
     if (raw.pressed) {
-        last_activity_ms = lv_tick_get();
+        last_activity_ms = now;
+        if (screen_fade_state == SCREEN_FADE_DIMMING) {
+            cancel_screen_dim();
+            swallow_wake_touch = true;
+            data->state = LV_INDEV_STATE_RELEASED;
+            return;
+        }
         data->point.x = raw.x;
         data->point.y = raw.y;
     }
@@ -2700,6 +2824,7 @@ static void stats_sleep_event(lv_event_t *event)
 static void stats_off_event(lv_event_t *event)
 {
     (void)event;
+    screen_fade_state = SCREEN_FADE_IDLE;
     display_set_backlight(false);
     swallow_wake_touch = false;
 }
@@ -2764,6 +2889,8 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
     set_text(stats_audio_label, status_scratch);
 
     display_get_diagnostics(&disp);
+    diagnostics.dma2d_ops = disp.dma2d_ops;
+    diagnostics.vsync_waits = disp.vsync_waits;
     control_bus_get_diagnostics(&bus);
     console_get_diagnostics(&con);
     (void)snprintf(status_scratch, sizeof status_scratch,
@@ -2775,6 +2902,14 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
                    (unsigned long)con.failures,
                    fault);
     set_text(stats_bus_label, status_scratch);
+
+    (void)snprintf(status_scratch, sizeof status_scratch,
+                   "GFX: avg %lums max %lums | DMA2D:%lu VSYNC:%lu",
+                   (unsigned long)diagnostics.avg_frame_ms,
+                   (unsigned long)diagnostics.max_frame_ms,
+                   (unsigned long)disp.dma2d_ops,
+                   (unsigned long)disp.vsync_waits);
+    set_text(stats_gfx_label, status_scratch);
 
     count = os_stack_count();
     for (i = 0U; i < count; ++i) {
@@ -2917,6 +3052,7 @@ static void handle_button_short_press(uint32_t now)
         return;
     }
     if (display_backlight_enabled()) {
+        cancel_screen_dim();
         last_activity_ms = now;
     }
     toggle_play_pause_action(&player);
@@ -2933,6 +3069,7 @@ static void handle_button_double_press(uint32_t now)
         return;
     }
     if (display_backlight_enabled()) {
+        cancel_screen_dim();
         last_activity_ms = now;
     }
     step_next_track();
@@ -2979,10 +3116,12 @@ static void poll_user_button(void)
         btn_long_handled = true;
         btn_pending_single = false;
         btn_second_in_window = false;
-        display_set_backlight(next_on);
-        swallow_wake_touch = false;
         if (next_on) {
-            last_activity_ms = now;
+            wake_screen_fade(now, false);
+        } else {
+            screen_fade_state = SCREEN_FADE_IDLE;
+            display_set_backlight(false);
+            swallow_wake_touch = false;
         }
     }
 
@@ -3599,7 +3738,7 @@ static void update(void)
             persist_dirty_bkp = true;
             persist_dirty_flash = true;
             refresh_sleep_timer_button();
-            display_set_backlight(false);
+            start_screen_dim(lv_tick_get());
             return;
         }
         if (play_mode == PLAY_MODE_REPEAT_ONE) {
@@ -3785,14 +3924,17 @@ static void update(void)
     }
     if (boot_active || player.usb_msc.active) {
         last_activity_ms = lv_tick_get();
+        cancel_screen_dim();
     } else {
+        uint32_t now_ms = lv_tick_get();
         uint32_t timeout_ms = screen_timeout_ms(persist_state.screen_timeout_mode);
         if (timeout_ms != 0U && display_backlight_enabled() &&
-            (uint32_t)(lv_tick_get() - last_activity_ms) >= timeout_ms) {
-            display_set_backlight(false);
-            swallow_wake_touch = false;
+            screen_fade_state != SCREEN_FADE_DIMMING &&
+            (uint32_t)(now_ms - last_activity_ms) >= timeout_ms) {
+            start_screen_dim(now_ms);
         }
     }
+    step_screen_fade(lv_tick_get());
 
     if (!preloaded_resume && !pending_switch && !player.command_pending && selected >= 0) {
         title_drawn_generation = player.generation;
@@ -3897,6 +4039,12 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     active_screen = SCREEN_LIBRARY;
     last_activity_ms = 0U;
     swallow_wake_touch = false;
+    screen_fade_state = SCREEN_FADE_IDLE;
+    screen_fade_start_ms = 0U;
+    screen_fade_from_alpha = SCREEN_ALPHA_FULL;
+    screen_layer0_alpha = SCREEN_ALPHA_FULL;
+    frame_ms_sum = 0ULL;
+    frame_ms_samples = 0U;
     btn_raw_prev = false;
     btn_debounced = false;
     btn_edge_ms = 0U;
@@ -3927,6 +4075,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     now_view = NULL;
     library_view = NULL;
     stats_view = NULL;
+    stats_gfx_label = NULL;
     usb_view = NULL;
     track_list = NULL;
     lyric_preview = NULL;
@@ -3961,12 +4110,27 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     has_persisted_state = persist_load(&persist_state);
     play_mode = (PlayMode)persist_state.play_mode;
     display_set_backlight(true);
+    (void)display_set_alpha(SCREEN_ALPHA_FULL);
 
     lv_init();
+    display_dma2d_register_draw_unit();
     lv_log_register_print_cb(library_log);
     display = lv_display_create(DISPLAY_WIDTH, DISPLAY_HEIGHT);
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
+#if DISPLAY_RENDER_MODE_DIRECT
+    {
+        uint16_t *fb0 = display_framebuffer(0U);
+        uint16_t *fb1 = display_framebuffer(1U);
+        if (fb0 == NULL || fb1 == NULL) {
+            diagnostics.fault = 1;
+            lv_deinit();
+            return false;
+        }
+        lv_display_set_buffers(display, fb0, fb1, DISPLAY_FB_BYTES, LV_DISPLAY_RENDER_MODE_DIRECT);
+    }
+#else
     lv_display_set_buffers(display, draw_pixels, NULL, sizeof draw_pixels, LV_DISPLAY_RENDER_MODE_PARTIAL);
+#endif
     lv_display_set_flush_cb(display, flush);
     input = lv_indev_create();
     lv_indev_set_type(input, LV_INDEV_TYPE_POINTER);
@@ -4138,15 +4302,26 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         lv_obj_set_style_pad_top(stats_bus_label, 4, 0);
         lv_label_set_long_mode(stats_bus_label, LV_LABEL_LONG_CLIP);
 
+        stats_gfx_label = label(stats_view, 10, 66, 460, 24, "", &lv_font_montserrat_14);
+        lv_obj_set_style_text_color(stats_gfx_label, lv_color_hex(UI_INDIGO_ACCENT), 0);
+        lv_obj_set_style_bg_color(stats_gfx_label, lv_color_hex(UI_CARD_TOP), 0);
+        lv_obj_set_style_bg_opa(stats_gfx_label, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(stats_gfx_label, 1, 0);
+        lv_obj_set_style_border_color(stats_gfx_label, lv_color_hex(UI_BORDER_SUBTLE), 0);
+        lv_obj_set_style_radius(stats_gfx_label, 8, 0);
+        lv_obj_set_style_pad_left(stats_gfx_label, 10, 0);
+        lv_obj_set_style_pad_top(stats_gfx_label, 3, 0);
+        lv_label_set_long_mode(stats_gfx_label, LV_LABEL_LONG_CLIP);
+
         for (i = 0U; i < STATS_STACK_ROWS; ++i) {
-            int32_t row_y = 70 + (int32_t)i * 26;
-            stack_name_labels[i] = label(stats_view, 14, row_y, 66, 20,
+            int32_t row_y = 94 + (int32_t)i * 22;
+            stack_name_labels[i] = label(stats_view, 14, row_y, 66, 18,
                                          stack_titles[i], &lv_font_montserrat_14);
             lv_obj_set_style_text_color(stack_name_labels[i], lv_color_hex(UI_TEXT_PRIMARY), 0);
             lv_label_set_long_mode(stack_name_labels[i], LV_LABEL_LONG_CLIP);
 
             stack_bars[i] = lv_bar_create(stats_view);
-            lv_obj_set_pos(stack_bars[i], 84, row_y + 5);
+            lv_obj_set_pos(stack_bars[i], 84, row_y + 4);
             lv_obj_set_size(stack_bars[i], 226, 10);
             lv_bar_set_range(stack_bars[i], 0, 100);
             lv_bar_set_value(stack_bars[i], 0, LV_ANIM_OFF);
@@ -4158,7 +4333,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
             lv_obj_set_style_bg_grad_color(stack_bars[i], lv_color_hex(UI_EMERALD_LIGHT), LV_PART_INDICATOR);
             lv_obj_set_style_bg_grad_dir(stack_bars[i], LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
 
-            stack_val_labels[i] = label(stats_view, 316, row_y, 150, 20, "--/--",
+            stack_val_labels[i] = label(stats_view, 316, row_y, 150, 18, "--/--",
                                         &lv_font_montserrat_14);
             lv_obj_set_style_text_color(stack_val_labels[i], lv_color_hex(UI_TEXT_SECONDARY), 0);
             lv_obj_set_style_text_align(stack_val_labels[i], LV_TEXT_ALIGN_RIGHT, 0);
@@ -4744,11 +4919,19 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     initialized = true;
     update();
     flush_pending_persistence();
+    {
+        DisplayDiagnostics disp;
+        display_get_diagnostics(&disp);
+        diagnostics.dma2d_ops = disp.dma2d_ops;
+        diagnostics.vsync_waits = disp.vsync_waits;
+    }
     return true;
 }
 
 void player_ui_step(uint32_t elapsed_ms)
 {
+    uint32_t frame_ms;
+    DisplayDiagnostics disp;
     assert(initialized);
     last_step_ms = os_time_ms();
     lv_tick_inc(elapsed_ms);
@@ -4768,11 +4951,25 @@ void player_ui_step(uint32_t elapsed_ms)
             (void)player_request(PLAYER_COMMAND_STOP, NULL, 0U);
             persist_dirty_bkp = true;
             persist_dirty_flash = true;
-            display_set_backlight(false);
+            start_screen_dim(lv_tick_get());
         }
     }
     update();
     flush_pending_persistence();
+    frame_ms = os_time_ms() - last_step_ms;
+    if (frame_ms > diagnostics.max_frame_ms) {
+        diagnostics.max_frame_ms = frame_ms;
+    }
+    if (frame_ms_samples >= 64U) {
+        frame_ms_sum = 0ULL;
+        frame_ms_samples = 0U;
+    }
+    frame_ms_sum += frame_ms;
+    frame_ms_samples++;
+    diagnostics.avg_frame_ms = (uint32_t)(frame_ms_sum / frame_ms_samples);
+    display_get_diagnostics(&disp);
+    diagnostics.dma2d_ops = disp.dma2d_ops;
+    diagnostics.vsync_waits = disp.vsync_waits;
     diagnostics.frames++;
 }
 
@@ -4790,11 +4987,18 @@ void player_ui_task(void *argument)
     previous = os_time_ms();
     for (;;) {
         uint32_t now = os_time_ms();
+        uint32_t vsync_before = diagnostics.vsync_waits;
         uint32_t frame_ms;
+        uint32_t delay_ms;
         player_ui_step(now - previous);
         previous = last_step_ms;
         frame_ms = os_time_ms() - last_step_ms;
-        os_delay_ms(frame_ms < 16U ? 16U - frame_ms : 2U);
+        if (diagnostics.vsync_waits != vsync_before) {
+            delay_ms = 2U;
+        } else {
+            delay_ms = frame_ms < 16U ? 16U - frame_ms : 2U;
+        }
+        os_delay_ms(delay_ms);
     }
 }
 

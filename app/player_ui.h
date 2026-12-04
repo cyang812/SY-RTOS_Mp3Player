@@ -15,6 +15,10 @@ typedef struct {
     const char *assert_file;
     uint32_t assert_line;
     uint32_t fatal_uart_errors;
+    uint32_t avg_frame_ms;
+    uint32_t max_frame_ms;
+    uint32_t dma2d_ops;
+    uint32_t vsync_waits;
 } PlayerUiDiagnostics;
 
 bool player_ui_init(const uint8_t *font_data, size_t font_bytes);

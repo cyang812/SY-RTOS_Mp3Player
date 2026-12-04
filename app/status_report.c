@@ -194,7 +194,8 @@ void status_report_task(void *argument)
             " fatal_uart_err=%" PRIu32 " lib_status=%u lib_tracks=%" PRIu32 " lib_err=%" PRIu32
             " display=%" PRIu32 "/%" PRIu32 " touch_err=%" PRIu32 " touch_id=0x%02" PRIx32 " qspi=%" PRIu32
             " bus=%u/%" PRIu32 "/%" PRIu32 "/0x%" PRIx32 "/%" PRIu32
-            " bus_isr=0x%" PRIx32 " bus_abort=%" PRIu32 " bus_reset=%" PRIu32 "/%" PRIu32 "\r\n",
+            " bus_isr=0x%" PRIx32 " bus_abort=%" PRIu32 " bus_reset=%" PRIu32 "/%" PRIu32
+            " frame_ms=%" PRIu32 "/%" PRIu32 " dma2d=%" PRIu32 " vsync=%" PRIu32 "\r\n",
             player.generation, player.command_pending ? 1U : 0U, player.completed ? 1U : 0U,
             ui.frames, ui.fault,
             ui.font_result, ui.image_error, ui.assert_file != NULL ? ui.assert_file : "-", ui.assert_line,
@@ -202,7 +203,8 @@ void status_report_task(void *argument)
             display.stage, display.hal_status, display.touch_errors, display.touch_identity,
             display.qspi_error,
             (unsigned int)bus.fault, bus.failures, bus.hal_status, bus.hal_error, bus.os_error,
-            bus.status_flags, bus.abort_status, bus.recoveries, bus.recovery_status);
+            bus.status_flags, bus.abort_status, bus.recoveries, bus.recovery_status,
+            ui.avg_frame_ms, ui.max_frame_ms, ui.dma2d_ops, ui.vsync_waits);
         emit_or_fallback(buffer, sizeof buffer, length, "ui");
 
         length = status_format_stacks(buffer, sizeof buffer);

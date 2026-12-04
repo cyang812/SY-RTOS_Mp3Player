@@ -270,6 +270,17 @@ class Phase2EvidenceTests(unittest.TestCase):
         report = phase2_check.check_run(start + "[cmd] ok ping\n[cmd] ok vol value=35\n" + final, 44100, 600)
         self.assertGreaterEqual(report["sample_frames"], 26460000)
 
+    def test_phase2_run_accepts_ui_render_telemetry_fields(self):
+        boot = "[boot] SY-RTOS MP3 player uart=115200 8N1 no-FPU fw=UI-VISUALS-TRACE7\n"
+        start = boot + phase2_snapshot(played=0, refill=0, decoded=2, dma=0, ui_frames=10).replace(
+            "bus_reset=0/0\n", "bus_reset=0/0 frame_ms=4/9 dma2d=128 vsync=60\n"
+        )
+        final = phase2_snapshot(ui_frames=610).replace(
+            "bus_reset=0/0\n", "bus_reset=0/0 frame_ms=4/9 dma2d=128 vsync=60\n"
+        )
+        report = phase2_check.check_run(start + final, 44100, 600)
+        self.assertGreaterEqual(report["sample_frames"], 26460000)
+
 
 class _MockBoardSerial:
     def __init__(self, *, inject_fault: bool = False) -> None:
