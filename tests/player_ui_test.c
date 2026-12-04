@@ -325,10 +325,12 @@ bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_
 
 bool display_touch(DisplayTouch *touch)
 {
+    uint16_t phys_x = input.x < DISPLAY_WIDTH ? (uint16_t)((DISPLAY_WIDTH - 1U) - input.x) : input.x;
+    uint16_t phys_y = input.y < DISPLAY_HEIGHT ? (uint16_t)((DISPLAY_HEIGHT - 1U) - input.y) : input.y;
     uint8_t packet[5] = {
         input.pressed ? 1U : 0U,
-        (uint8_t)(input.y >> 8), (uint8_t)input.y,
-        (uint8_t)(input.x >> 8), (uint8_t)input.x
+        (uint8_t)(phys_y >> 8), (uint8_t)phys_y,
+        (uint8_t)(phys_x >> 8), (uint8_t)phys_x
     };
     if (!input.pressed && lift_release) {
         packet[0] = 1U;

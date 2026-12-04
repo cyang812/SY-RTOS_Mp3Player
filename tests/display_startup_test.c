@@ -296,8 +296,10 @@ void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pins, GPIO_PinState state)
         touch_ready_at = ticks + touch_startup_ms;
         splash_present_before_backlight =
             fb[0] != 0U &&
-            fb[86U * DISPLAY_WIDTH + 248U] != fb[0] &&
-            fb[206U * DISPLAY_WIDTH + 240U] != fb[0];
+            fb[(DISPLAY_HEIGHT - 1U - 86U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 248U)] != fb[0] &&
+            fb[(DISPLAY_HEIGHT - 1U - 206U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 240U)] != fb[0] &&
+            fb[(DISPLAY_HEIGHT - 1U - 206U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 148U)] !=
+            fb[(DISPLAY_HEIGHT - 1U - 206U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 331U)];
     } else if (port == GPIOK && pins == GPIO_PIN_3) {
         assert(state == GPIO_PIN_SET || state == GPIO_PIN_RESET);
         backlight_pin_state = state;
@@ -660,6 +662,8 @@ static void assert_qspi_region(void)
 static void check_running_display(void)
 {
     const uint16_t pixels[] = {0x1234, 0x5678};
+    const uint16_t rect2x2[] = {0x1111, 0x2222, 0x3333, 0x4444};
+    const uint16_t *fb = (const uint16_t *)0xC0000000U;
     uint16_t tall_strip[46 * 2];
     DisplayTouch touch;
     size_t i;
@@ -670,25 +674,40 @@ static void check_running_display(void)
     advance_cpsr_on_read = false;
     cpsr_reads = 0U;
     assert(display_flush(0, 0, 1, 0, pixels));
-    assert(memcmp((const void *)0xC0000000U, pixels, sizeof pixels) == 0);
+    assert(fb[(DISPLAY_HEIGHT - 1U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U)] == 0x1234U);
+    assert(fb[(DISPLAY_HEIGHT - 1U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 2U)] == 0x5678U);
+    assert(display_flush(10, 20, 11, 21, rect2x2));
+    assert(fb[(DISPLAY_HEIGHT - 1U - 20U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 10U)] == 0x1111U);
+    assert(fb[(DISPLAY_HEIGHT - 1U - 20U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 11U)] == 0x2222U);
+    assert(fb[(DISPLAY_HEIGHT - 1U - 21U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 10U)] == 0x3333U);
+    assert(fb[(DISPLAY_HEIGHT - 1U - 21U) * DISPLAY_WIDTH + (DISPLAY_WIDTH - 1U - 11U)] == 0x4444U);
 
-    /* Active scanline inside [12 + y1 - 6, 12 + y2] waits until beam passes y2. */
+    /* 180-degree rotation maps logical y=42..87 to physical y=184..229 -> LTDC band [190, 241]. */
     for (i = 0; i < sizeof tall_strip / sizeof tall_strip[0]; ++i) {
         tall_strip[i] = 0x5AD0U;
     }
+    /* Scanline inside the old unrotated band [48, 99] must not stall rotated flush. */
     test_ltdc.CPSR = 60U;
     advance_cpsr_on_read = true;
     cpsr_reads = 0U;
+    assert(display_flush(0, 42, 1, 87, tall_strip) && cpsr_reads == 1U);
+
+    /* Active scanline inside physical [12 + 184 - 6, 12 + 229] = [190, 241] waits past 241. */
+    test_ltdc.CPSR = 200U;
+    advance_cpsr_on_read = true;
+    cpsr_reads = 0U;
     assert(display_flush(0, 42, 1, 87, tall_strip));
-    assert((test_ltdc.CPSR & LTDC_CPSR_CYPOS_Msk) > 99U && cpsr_reads >= 40U);
+    assert((test_ltdc.CPSR & LTDC_CPSR_CYPOS_Msk) > 241U && cpsr_reads >= 42U);
 
     /* Bounded guard prevents hang if LTDC CPSR is stalled inside active band. */
-    test_ltdc.CPSR = 60U;
+    test_ltdc.CPSR = 200U;
     advance_cpsr_on_read = false;
     cpsr_reads = 0U;
     assert(display_flush(0, 42, 1, 87, tall_strip) && cpsr_reads > 1U);
 
-    assert(display_touch(&touch) && touch.pressed && touch.x == 48U && touch.y == 32U);
+    assert(display_touch(&touch) && touch.pressed &&
+           touch.x == (DISPLAY_WIDTH - 1U - 48U) &&
+           touch.y == (DISPLAY_HEIGHT - 1U - 32U));
 }
 
 static void check_bkpsram_and_qspi_storage(void)
