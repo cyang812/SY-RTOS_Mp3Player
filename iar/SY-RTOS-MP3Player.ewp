@@ -314,6 +314,7 @@
     </file>
     <file><name>$PROJ_DIR$\..\bsp\control_bus.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\display.c</name></file>
+    <file><name>$PROJ_DIR$\..\bsp\display_dma2d.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\display_touch.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src\option\unicode.c</name></file>
   </group>
@@ -321,6 +322,7 @@
     <name>Display HAL</name>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_ltdc.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_ltdc_ex.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_dma2d.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_sdram.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_ll_fmc.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_qspi.c</name></file>

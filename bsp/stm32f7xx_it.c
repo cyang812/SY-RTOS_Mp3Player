@@ -55,3 +55,8 @@ void LTDC_IRQHandler(void)
 {
     display_ltdc_irq();
 }
+
+void DMA2D_IRQHandler(void)
+{
+    display_dma2d_irq();
+}

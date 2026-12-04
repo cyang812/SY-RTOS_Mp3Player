@@ -12,6 +12,8 @@
 #define DISPLAY_FB_BYTES (DISPLAY_WIDTH * DISPLAY_HEIGHT * 2U)
 #define DISPLAY_HUD_WIDTH 480U
 #define DISPLAY_HUD_HEIGHT 36U
+#define DISPLAY_DMA2D_FMT_RGB565   0U
+#define DISPLAY_DMA2D_FMT_ARGB8888 1U
 #ifndef DISPLAY_RENDER_MODE_DIRECT
 #define DISPLAY_RENDER_MODE_DIRECT 0
 #endif
@@ -56,7 +58,16 @@ typedef struct {
 bool display_init(void);
 bool display_enable_task_sync(void);
 void display_ltdc_irq(void);
+void display_dma2d_irq(void);
 void display_dcache_clean_range(const void *addr, size_t bytes);
+void display_dcache_invalidate_range(void *addr, size_t bytes);
+bool display_dma2d_fill_rgb565(uint16_t *dst, uint32_t dst_stride_px,
+                               uint32_t width, uint32_t height,
+                               uint32_t argb8888_color, uint8_t opa);
+bool display_dma2d_blit_to_rgb565(uint16_t *dst, uint32_t dst_stride_px,
+                                  const void *src, uint32_t src_stride_px,
+                                  uint32_t src_format,
+                                  uint32_t width, uint32_t height, uint8_t opa);
 void display_set_backlight(bool on);
 bool display_backlight_enabled(void);
 bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels);

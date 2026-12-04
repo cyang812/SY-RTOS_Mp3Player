@@ -18,6 +18,7 @@ possible calls HAL_SAI_IRQHandler : ;
 possible calls HAL_I2C_EV_IRQHandler : I2C_Mem_ISR_IT [stm32f7xx_hal_i2c.o];
 /* Console handles RXNE directly in console_uart_irq; HAL_UART_IRQHandler runs 8-bit TX only. */
 possible calls HAL_UART_IRQHandler : UART_TxISR_8BIT [stm32f7xx_hal_uart.o];
+possible calls HAL_DMA2D_IRQHandler : dma2d_xfer_cplt [display.o], dma2d_xfer_error [display.o];
 possible calls notify_pending_io [usb_msc_device.o] : usb_notification [player.o];
 
 call graph root [task] : player_audio_task, player_reader_task, status_report_task, player_ui_task,
@@ -25,7 +26,7 @@ call graph root [task] : player_audio_task, player_reader_task, status_report_ta
 call graph root [interrupt] : DMA2_Stream3_IRQHandler, DMA2_Stream4_IRQHandler,
     DMA2_Stream6_IRQHandler, SDMMC1_IRQHandler, SAI2_IRQHandler,
     I2C3_EV_IRQHandler, I2C3_ER_IRQHandler,
-    USART1_IRQHandler, OTG_FS_IRQHandler, LTDC_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
+    USART1_IRQHandler, OTG_FS_IRQHandler, LTDC_IRQHandler, DMA2D_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
 call graph root [boot] : SystemInit, __iar_program_start;
 
 /* The application has at most five object ancestors and three class ancestors. */

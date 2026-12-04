@@ -20,19 +20,39 @@ uint32_t test_faultmask;
 FMC_Bank1_TypeDef test_fmc_bank1;
 LTDC_TypeDef test_ltdc;
 LTDC_Layer_TypeDef test_ltdc_layer[2];
+DMA2D_TypeDef test_dma2d;
 QUADSPI_TypeDef test_quadspi;
 uint32_t test_bkpsram[1024];
 QSPI_HandleTypeDef QSPIHandle;
+typedef enum {
+    CACHE_TRACE_NONE = 0,
+    CACHE_TRACE_CLEAN,
+    CACHE_TRACE_DMA2D_START,
+    CACHE_TRACE_INV
+} CacheTraceKind;
+typedef struct {
+    CacheTraceKind kind;
+    uintptr_t addr;
+    int32_t size;
+} CacheTraceEntry;
+static CacheTraceEntry cache_trace[32];
+static size_t cache_trace_count;
 static uint32_t cpsr_reads;
 static uint32_t dcache_clean_calls;
 static uintptr_t dcache_clean_last_addr;
 static int32_t dcache_clean_last_size;
 static uint32_t dcache_inv_calls;
+static uintptr_t dcache_inv_last_addr;
+static int32_t dcache_inv_last_size;
 static uint32_t dcache_clean_inv_calls;
 static uint32_t os_event_inits;
 static uint32_t os_event_clears;
 static uint32_t os_event_sets_from_isr;
 static uint32_t os_event_waits;
+static uint32_t vsync_event_sets_from_isr;
+static uint32_t vsync_event_waits;
+static uint32_t dma2d_event_sets_from_isr;
+static uint32_t dma2d_event_waits;
 static uint32_t os_event_early_wakeups;
 static bool simulate_vsync_timeout;
 static bool inject_stale_rrif_after_event_clear;
@@ -41,6 +61,28 @@ static uint32_t ltdc_irq_priority;
 static uint32_t ltdc_irq_subpriority;
 static uint32_t ltdc_irq_clears;
 static bool ltdc_irq_enabled;
+static bool dma2d_clk_enabled;
+static bool dma2d_irq_priority_set;
+static uint32_t dma2d_irq_priority;
+static uint32_t dma2d_irq_subpriority;
+static uint32_t dma2d_irq_clears;
+static bool dma2d_irq_enabled;
+static bool dma2d_pending_xfer;
+static bool dma2d_pending_blending;
+static uint32_t dma2d_pending_src1;
+static uint32_t dma2d_pending_src2;
+static uint32_t dma2d_pending_dst;
+static uint32_t dma2d_pending_w;
+static uint32_t dma2d_pending_h;
+static uint32_t dma2d_init_calls;
+static uint32_t dma2d_start_it_calls;
+static uint32_t dma2d_blend_it_calls;
+static uint32_t dma2d_poll_calls;
+static uint32_t dma2d_abort_calls;
+static uint32_t dma2d_last_mode;
+static bool simulate_dma2d_error;
+static bool simulate_dma2d_timeout;
+static DMA2D_HandleTypeDef *dma2d_active_handle;
 static uint32_t ltdc_set_addr_calls;
 static uint32_t ltdc_last_addr;
 static uint32_t ltdc_last_addr_layer;
@@ -133,18 +175,172 @@ uint32_t test_display_read_cpsr(const LTDC_TypeDef *instance)
     return test_ltdc.CPSR;
 }
 
+static void cache_trace_push(CacheTraceKind kind, uintptr_t addr, int32_t size)
+{
+    if (cache_trace_count < sizeof cache_trace / sizeof cache_trace[0]) {
+        cache_trace[cache_trace_count].kind = kind;
+        cache_trace[cache_trace_count].addr = addr;
+        cache_trace[cache_trace_count].size = size;
+        cache_trace_count++;
+    }
+}
+
+static uint16_t sim_pack_rgb565(uint8_t r8, uint8_t g8, uint8_t b8)
+{
+    return (uint16_t)((((uint16_t)r8 & 0xF8U) << 8U) |
+                      (((uint16_t)g8 & 0xFCU) << 3U) |
+                      ((uint16_t)b8 >> 3U));
+}
+
+static void sim_unpack_rgb565(uint16_t px, uint8_t *r8, uint8_t *g8, uint8_t *b8)
+{
+    uint32_t r5 = (px >> 11U) & 0x1FU;
+    uint32_t g6 = (px >> 5U) & 0x3FU;
+    uint32_t b5 = px & 0x1FU;
+    *r8 = (uint8_t)((r5 << 3U) | (r5 >> 2U));
+    *g8 = (uint8_t)((g6 << 2U) | (g6 >> 4U));
+    *b8 = (uint8_t)((b5 << 3U) | (b5 >> 2U));
+}
+
+static uint16_t sim_blend_rgb888_over_rgb565(uint8_t fg_r, uint8_t fg_g, uint8_t fg_b,
+                                             uint8_t alpha, uint16_t bg_px)
+{
+    uint8_t bg_r;
+    uint8_t bg_g;
+    uint8_t bg_b;
+    uint32_t inv_a;
+    if (alpha == 0U) {
+        return bg_px;
+    }
+    if (alpha >= 253U) {
+        return sim_pack_rgb565(fg_r, fg_g, fg_b);
+    }
+    sim_unpack_rgb565(bg_px, &bg_r, &bg_g, &bg_b);
+    inv_a = 255U - alpha;
+    return sim_pack_rgb565(
+        (uint8_t)(((uint32_t)fg_r * alpha + (uint32_t)bg_r * inv_a + 127U) / 255U),
+        (uint8_t)(((uint32_t)fg_g * alpha + (uint32_t)bg_g * inv_a + 127U) / 255U),
+        (uint8_t)(((uint32_t)fg_b * alpha + (uint32_t)bg_b * inv_a + 127U) / 255U));
+}
+
+static void sim_execute_dma2d_transfer(const DMA2D_HandleTypeDef *hdma2d,
+                                       uint32_t src1, uint32_t src2, uint32_t dst_addr,
+                                       uint32_t width, uint32_t height)
+{
+    uint16_t *dst = (uint16_t *)(uintptr_t)dst_addr;
+    uint32_t dst_stride = width + hdma2d->Init.OutputOffset;
+    uint32_t y;
+    uint32_t x;
+    assert(hdma2d->Init.ColorMode == DMA2D_OUTPUT_RGB565);
+    if (hdma2d->Init.Mode == DMA2D_R2M) {
+        uint8_t r8 = (uint8_t)((src1 >> 16U) & 0xFFU);
+        uint8_t g8 = (uint8_t)((src1 >> 8U) & 0xFFU);
+        uint8_t b8 = (uint8_t)(src1 & 0xFFU);
+        uint16_t color16 = sim_pack_rgb565(r8, g8, b8);
+        for (y = 0U; y < height; ++y) {
+            uint16_t *row = dst + (size_t)y * dst_stride;
+            for (x = 0U; x < width; ++x) {
+                row[x] = color16;
+            }
+        }
+    } else if (hdma2d->Init.Mode == DMA2D_M2M) {
+        const uint16_t *src = (const uint16_t *)(uintptr_t)src1;
+        uint32_t src_stride = width + hdma2d->LayerCfg[DMA2D_FOREGROUND_LAYER].InputOffset;
+        assert(hdma2d->LayerCfg[DMA2D_FOREGROUND_LAYER].InputColorMode == DMA2D_INPUT_RGB565);
+        for (y = 0U; y < height; ++y) {
+            memcpy(dst + (size_t)y * dst_stride, src + (size_t)y * src_stride,
+                   (size_t)width * sizeof(uint16_t));
+        }
+    } else if (hdma2d->Init.Mode == DMA2D_M2M_BLEND) {
+        const DMA2D_LayerCfgTypeDef *fg = &hdma2d->LayerCfg[DMA2D_FOREGROUND_LAYER];
+        const DMA2D_LayerCfgTypeDef *bg = &hdma2d->LayerCfg[DMA2D_BACKGROUND_LAYER];
+        const uint16_t *bg_buf = (const uint16_t *)(uintptr_t)src2;
+        uint32_t bg_stride = width + bg->InputOffset;
+        assert(bg->InputColorMode == DMA2D_INPUT_RGB565);
+        if (fg->InputColorMode == DMA2D_INPUT_A8) {
+            uint8_t a = (uint8_t)((fg->InputAlpha >> 24U) & 0xFFU);
+            uint8_t r8 = (uint8_t)((fg->InputAlpha >> 16U) & 0xFFU);
+            uint8_t g8 = (uint8_t)((fg->InputAlpha >> 8U) & 0xFFU);
+            uint8_t b8 = (uint8_t)(fg->InputAlpha & 0xFFU);
+            assert(fg->AlphaMode == DMA2D_REPLACE_ALPHA);
+            for (y = 0U; y < height; ++y) {
+                uint16_t *dst_row = dst + (size_t)y * dst_stride;
+                const uint16_t *bg_row = bg_buf + (size_t)y * bg_stride;
+                for (x = 0U; x < width; ++x) {
+                    dst_row[x] = sim_blend_rgb888_over_rgb565(r8, g8, b8, a, bg_row[x]);
+                }
+            }
+        } else if (fg->InputColorMode == DMA2D_INPUT_RGB565) {
+            const uint16_t *fg_buf = (const uint16_t *)(uintptr_t)src1;
+            uint32_t fg_stride = width + fg->InputOffset;
+            uint8_t a = (fg->AlphaMode == DMA2D_REPLACE_ALPHA) ? (uint8_t)fg->InputAlpha : 255U;
+            for (y = 0U; y < height; ++y) {
+                uint16_t *dst_row = dst + (size_t)y * dst_stride;
+                const uint16_t *fg_row = fg_buf + (size_t)y * fg_stride;
+                const uint16_t *bg_row = bg_buf + (size_t)y * bg_stride;
+                for (x = 0U; x < width; ++x) {
+                    uint8_t r8;
+                    uint8_t g8;
+                    uint8_t b8;
+                    sim_unpack_rgb565(fg_row[x], &r8, &g8, &b8);
+                    dst_row[x] = sim_blend_rgb888_over_rgb565(r8, g8, b8, a, bg_row[x]);
+                }
+            }
+        } else if (fg->InputColorMode == DMA2D_INPUT_ARGB8888) {
+            const uint32_t *fg_buf = (const uint32_t *)(uintptr_t)src1;
+            uint32_t fg_stride = width + fg->InputOffset;
+            for (y = 0U; y < height; ++y) {
+                uint16_t *dst_row = dst + (size_t)y * dst_stride;
+                const uint32_t *fg_row = fg_buf + (size_t)y * fg_stride;
+                const uint16_t *bg_row = bg_buf + (size_t)y * bg_stride;
+                for (x = 0U; x < width; ++x) {
+                    uint32_t px = fg_row[x];
+                    uint8_t pa = (uint8_t)((px >> 24U) & 0xFFU);
+                    uint8_t r8 = (uint8_t)((px >> 16U) & 0xFFU);
+                    uint8_t g8 = (uint8_t)((px >> 8U) & 0xFFU);
+                    uint8_t b8 = (uint8_t)(px & 0xFFU);
+                    uint8_t eff_a = (fg->AlphaMode == DMA2D_COMBINE_ALPHA)
+                                        ? (uint8_t)(((uint32_t)pa * fg->InputAlpha + 127U) / 255U)
+                                        : pa;
+                    dst_row[x] = sim_blend_rgb888_over_rgb565(r8, g8, b8, eff_a, bg_row[x]);
+                }
+            }
+        } else {
+            assert(!"unsupported simulated FG color mode");
+        }
+    } else {
+        assert(!"unsupported simulated DMA2D mode");
+    }
+}
+
+void test_display_dma2d_clk_enable(void)
+{
+    dma2d_clk_enabled = true;
+}
+
+void test_display_dma2d_clear_flag(DMA2D_HandleTypeDef *handle, uint32_t flag)
+{
+    assert(handle != NULL && handle->Instance == DMA2D);
+    handle->Instance->IFCR = flag;
+    handle->Instance->ISR &= ~flag;
+}
+
 void SCB_CleanDCache_by_Addr(uint32_t *addr, int32_t dsize)
 {
     assert(((uintptr_t)addr & 31U) == 0U && dsize > 0 && (dsize & 31) == 0);
     dcache_clean_calls++;
     dcache_clean_last_addr = (uintptr_t)addr;
     dcache_clean_last_size = dsize;
+    cache_trace_push(CACHE_TRACE_CLEAN, (uintptr_t)addr, dsize);
 }
 
 void SCB_InvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize)
 {
     assert(((uintptr_t)addr & 31U) == 0U && dsize > 0 && (dsize & 31) == 0);
     dcache_inv_calls++;
+    dcache_inv_last_addr = (uintptr_t)addr;
+    dcache_inv_last_size = dsize;
+    cache_trace_push(CACHE_TRACE_INV, (uintptr_t)addr, dsize);
 }
 
 void SCB_CleanInvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize)
@@ -166,9 +362,11 @@ OsResult os_event_clear(OsEventFlags *events, uint32_t bits)
     assert(events != NULL && bits != 0U && test_ipsr == 0U);
     events->bits &= ~bits;
     os_event_clears++;
-    ltdc_rr_cleared_in_crit = false;
-    if (inject_stale_rrif_after_event_clear) {
-        test_ltdc.ISR |= LTDC_ISR_RRIF;
+    if ((bits & 1U) != 0U) {
+        ltdc_rr_cleared_in_crit = false;
+        if (inject_stale_rrif_after_event_clear) {
+            test_ltdc.ISR |= LTDC_ISR_RRIF;
+        }
     }
     return OS_SUCCESS;
 }
@@ -178,6 +376,12 @@ OsResult os_event_set_from_isr(OsEventFlags *events, uint32_t bits)
     assert(events != NULL && bits != 0U && test_ipsr != 0U);
     events->bits |= bits;
     os_event_sets_from_isr++;
+    if ((bits & 1U) != 0U) {
+        vsync_event_sets_from_isr++;
+    }
+    if ((bits & 6U) != 0U) {
+        dma2d_event_sets_from_isr++;
+    }
     return OS_SUCCESS;
 }
 
@@ -188,16 +392,41 @@ OsResult os_event_wait(OsEventFlags *events, uint32_t bits, OsEventMode mode,
     assert(test_ipsr == 0U && test_primask == 0U && test_basepri == 0U && test_faultmask == 0U);
     assert(mode == OS_EVENT_ANY && clear_on_success && timeout_ms == 50U);
     os_event_waits++;
+    if ((bits & 1U) != 0U) {
+        vsync_event_waits++;
+    }
+    if ((bits & 6U) != 0U) {
+        dma2d_event_waits++;
+    }
     if ((events->bits & bits) != 0U) {
         os_event_early_wakeups++;
     }
-    if ((events->bits & bits) == 0U && ltdc_pending_vsync_reload) {
+    if ((bits & 1U) != 0U && (events->bits & bits) == 0U && ltdc_pending_vsync_reload) {
         ltdc_pending_vsync_reload = false;
         if (!simulate_vsync_timeout) {
             assert(ltdc_irq_enabled);
             test_ltdc.ISR |= LTDC_ISR_RRIF;
             test_ipsr = (uint32_t)LTDC_IRQn + 16U;
             display_ltdc_irq();
+            test_ipsr = 0U;
+        }
+    }
+    if ((bits & 6U) != 0U && (events->bits & bits) == 0U && dma2d_pending_xfer) {
+        dma2d_pending_xfer = false;
+        if (!simulate_dma2d_timeout) {
+            assert(dma2d_irq_enabled && dma2d_active_handle != NULL);
+            if (simulate_dma2d_error) {
+                test_dma2d.CR &= ~DMA2D_CR_START;
+                test_dma2d.ISR |= DMA2D_FLAG_TE;
+            } else {
+                sim_execute_dma2d_transfer(dma2d_active_handle, dma2d_pending_src1,
+                                           dma2d_pending_src2, dma2d_pending_dst,
+                                           dma2d_pending_w, dma2d_pending_h);
+                test_dma2d.CR &= ~DMA2D_CR_START;
+                test_dma2d.ISR |= DMA2D_FLAG_TC;
+            }
+            test_ipsr = (uint32_t)DMA2D_IRQn + 16U;
+            display_dma2d_irq();
             test_ipsr = 0U;
         }
     }
@@ -365,28 +594,52 @@ void BSP_SDRAM_MspInit(SDRAM_HandleTypeDef *handle, void *context)
 
 void HAL_NVIC_SetPriority(IRQn_Type irq, uint32_t priority, uint32_t subpriority)
 {
-    assert(irq == LTDC_IRQn && priority == 8U && subpriority == 0U);
-    ltdc_irq_priority_set = true;
-    ltdc_irq_priority = priority;
-    ltdc_irq_subpriority = subpriority;
+    if (irq == LTDC_IRQn) {
+        assert(priority == 8U && subpriority == 0U);
+        ltdc_irq_priority_set = true;
+        ltdc_irq_priority = priority;
+        ltdc_irq_subpriority = subpriority;
+    } else if (irq == DMA2D_IRQn) {
+        assert(priority == 7U && subpriority == 0U);
+        dma2d_irq_priority_set = true;
+        dma2d_irq_priority = priority;
+        dma2d_irq_subpriority = subpriority;
+    } else {
+        assert(!"unexpected HAL_NVIC_SetPriority IRQ");
+    }
 }
 
 void HAL_NVIC_ClearPendingIRQ(IRQn_Type irq)
 {
-    assert(irq == LTDC_IRQn);
-    ltdc_irq_clears++;
+    if (irq == LTDC_IRQn) {
+        ltdc_irq_clears++;
+    } else if (irq == DMA2D_IRQn) {
+        dma2d_irq_clears++;
+    } else {
+        assert(!"unexpected HAL_NVIC_ClearPendingIRQ IRQ");
+    }
 }
 
 void HAL_NVIC_EnableIRQ(IRQn_Type irq)
 {
-    assert(irq == LTDC_IRQn && test_primask != 0U);
-    ltdc_irq_enabled = true;
+    assert(test_primask != 0U);
+    if (irq == LTDC_IRQn) {
+        ltdc_irq_enabled = true;
+    } else if (irq == DMA2D_IRQn) {
+        dma2d_irq_enabled = true;
+    } else {
+        assert(!"unexpected HAL_NVIC_EnableIRQ IRQ");
+    }
 }
 
 void HAL_NVIC_DisableIRQ(IRQn_Type irq)
 {
     if (irq == LTDC_IRQn) {
         ltdc_irq_enabled = false;
+        return;
+    }
+    if (irq == DMA2D_IRQn) {
+        dma2d_irq_enabled = false;
         return;
     }
     assert(irq == SDRAM_DMAx_IRQn);
@@ -571,6 +824,201 @@ void HAL_LTDC_IRQHandler(LTDC_HandleTypeDef *handle)
         handle->State = HAL_LTDC_STATE_READY;
         handle->Lock = HAL_UNLOCKED;
         HAL_LTDC_ReloadEventCallback(handle);
+    }
+}
+
+HAL_StatusTypeDef HAL_DMA2D_Init(DMA2D_HandleTypeDef *hdma2d)
+{
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D && dma2d_clk_enabled);
+    dma2d_init_calls++;
+    dma2d_last_mode = hdma2d->Init.Mode;
+    dma2d_active_handle = hdma2d;
+    MODIFY_REG(hdma2d->Instance->CR, DMA2D_CR_MODE, hdma2d->Init.Mode);
+    MODIFY_REG(hdma2d->Instance->OPFCCR, DMA2D_OPFCCR_CM, hdma2d->Init.ColorMode);
+    MODIFY_REG(hdma2d->Instance->OOR, DMA2D_OOR_LO, hdma2d->Init.OutputOffset);
+    hdma2d->ErrorCode = HAL_DMA2D_ERROR_NONE;
+    hdma2d->State = HAL_DMA2D_STATE_READY;
+    hdma2d->Lock = HAL_UNLOCKED;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_DMA2D_ConfigLayer(DMA2D_HandleTypeDef *hdma2d, uint32_t layer_idx)
+{
+    const DMA2D_LayerCfgTypeDef *cfg;
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D && layer_idx < MAX_DMA2D_LAYER);
+    cfg = &hdma2d->LayerCfg[layer_idx];
+    if (layer_idx == DMA2D_BACKGROUND_LAYER) {
+        hdma2d->Instance->BGOR = cfg->InputOffset;
+        hdma2d->Instance->BGPFCCR = cfg->InputColorMode | (cfg->AlphaMode << DMA2D_BGPFCCR_AM_Pos) |
+                                    ((cfg->InputColorMode == DMA2D_INPUT_A8 || cfg->InputColorMode == DMA2D_INPUT_A4)
+                                         ? (cfg->InputAlpha & DMA2D_BGPFCCR_ALPHA)
+                                         : (cfg->InputAlpha << DMA2D_BGPFCCR_ALPHA_Pos));
+    } else {
+        hdma2d->Instance->FGOR = cfg->InputOffset;
+        hdma2d->Instance->FGPFCCR = cfg->InputColorMode | (cfg->AlphaMode << DMA2D_FGPFCCR_AM_Pos) |
+                                    ((cfg->InputColorMode == DMA2D_INPUT_A8 || cfg->InputColorMode == DMA2D_INPUT_A4)
+                                         ? (cfg->InputAlpha & DMA2D_FGPFCCR_ALPHA)
+                                         : (cfg->InputAlpha << DMA2D_FGPFCCR_ALPHA_Pos));
+        if (cfg->InputColorMode == DMA2D_INPUT_A8 || cfg->InputColorMode == DMA2D_INPUT_A4) {
+            hdma2d->Instance->FGCOLR = cfg->InputAlpha & 0x00FFFFFFU;
+        }
+    }
+    hdma2d->State = HAL_DMA2D_STATE_READY;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_DMA2D_Start(DMA2D_HandleTypeDef *hdma2d, uint32_t pdata,
+                                  uint32_t dst_address, uint32_t width, uint32_t height)
+{
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D && width > 0U && height > 0U);
+    dma2d_active_handle = hdma2d;
+    cache_trace_push(CACHE_TRACE_DMA2D_START, (uintptr_t)dst_address, (int32_t)(width * height));
+    hdma2d->State = HAL_DMA2D_STATE_BUSY;
+    hdma2d->Instance->OMAR = dst_address;
+    hdma2d->Instance->CR |= DMA2D_CR_START;
+    if (simulate_dma2d_error) {
+        hdma2d->Instance->ISR |= DMA2D_FLAG_TE;
+    } else if (!simulate_dma2d_timeout) {
+        sim_execute_dma2d_transfer(hdma2d, pdata, 0U, dst_address, width, height);
+        hdma2d->Instance->ISR |= DMA2D_FLAG_TC;
+    }
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_DMA2D_BlendingStart(DMA2D_HandleTypeDef *hdma2d, uint32_t src1,
+                                          uint32_t src2, uint32_t dst_address,
+                                          uint32_t width, uint32_t height)
+{
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D && width > 0U && height > 0U);
+    dma2d_active_handle = hdma2d;
+    cache_trace_push(CACHE_TRACE_DMA2D_START, (uintptr_t)dst_address, (int32_t)(width * height));
+    hdma2d->State = HAL_DMA2D_STATE_BUSY;
+    hdma2d->Instance->BGMAR = src2;
+    hdma2d->Instance->OMAR = dst_address;
+    hdma2d->Instance->CR |= DMA2D_CR_START;
+    if (simulate_dma2d_error) {
+        hdma2d->Instance->ISR |= DMA2D_FLAG_TE;
+    } else if (!simulate_dma2d_timeout) {
+        sim_execute_dma2d_transfer(hdma2d, src1, src2, dst_address, width, height);
+        hdma2d->Instance->ISR |= DMA2D_FLAG_TC;
+    }
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_DMA2D_Start_IT(DMA2D_HandleTypeDef *hdma2d, uint32_t pdata,
+                                     uint32_t dst_address, uint32_t width, uint32_t height)
+{
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D && width > 0U && height > 0U);
+    assert(test_primask != 0U);
+    dma2d_start_it_calls++;
+    dma2d_active_handle = hdma2d;
+    dma2d_pending_xfer = true;
+    dma2d_pending_blending = false;
+    dma2d_pending_src1 = pdata;
+    dma2d_pending_src2 = 0U;
+    dma2d_pending_dst = dst_address;
+    dma2d_pending_w = width;
+    dma2d_pending_h = height;
+    cache_trace_push(CACHE_TRACE_DMA2D_START, (uintptr_t)dst_address, (int32_t)(width * height));
+    hdma2d->State = HAL_DMA2D_STATE_BUSY;
+    hdma2d->Instance->OMAR = dst_address;
+    __HAL_DMA2D_ENABLE_IT(hdma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+    hdma2d->Instance->CR |= DMA2D_CR_START;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_DMA2D_BlendingStart_IT(DMA2D_HandleTypeDef *hdma2d, uint32_t src1,
+                                             uint32_t src2, uint32_t dst_address,
+                                             uint32_t width, uint32_t height)
+{
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D && width > 0U && height > 0U);
+    assert(test_primask != 0U);
+    dma2d_blend_it_calls++;
+    dma2d_active_handle = hdma2d;
+    dma2d_pending_xfer = true;
+    dma2d_pending_blending = true;
+    dma2d_pending_src1 = src1;
+    dma2d_pending_src2 = src2;
+    dma2d_pending_dst = dst_address;
+    dma2d_pending_w = width;
+    dma2d_pending_h = height;
+    cache_trace_push(CACHE_TRACE_DMA2D_START, (uintptr_t)dst_address, (int32_t)(width * height));
+    hdma2d->State = HAL_DMA2D_STATE_BUSY;
+    hdma2d->Instance->BGMAR = src2;
+    hdma2d->Instance->OMAR = dst_address;
+    __HAL_DMA2D_ENABLE_IT(hdma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+    hdma2d->Instance->CR |= DMA2D_CR_START;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_DMA2D_PollForTransfer(DMA2D_HandleTypeDef *hdma2d, uint32_t timeout)
+{
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D && timeout == 50U);
+    dma2d_poll_calls++;
+    if ((hdma2d->Instance->ISR & (DMA2D_FLAG_TE | DMA2D_FLAG_CE)) != 0U) {
+        __HAL_DMA2D_CLEAR_FLAG(hdma2d, DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+        hdma2d->State = HAL_DMA2D_STATE_ERROR;
+        hdma2d->Lock = HAL_UNLOCKED;
+        return HAL_ERROR;
+    }
+    if ((hdma2d->Instance->ISR & DMA2D_FLAG_TC) == 0U) {
+        hdma2d->State = HAL_DMA2D_STATE_TIMEOUT;
+        hdma2d->Lock = HAL_UNLOCKED;
+        return HAL_TIMEOUT;
+    }
+    __HAL_DMA2D_CLEAR_FLAG(hdma2d, DMA2D_FLAG_TC);
+    hdma2d->Instance->CR &= ~DMA2D_CR_START;
+    hdma2d->State = HAL_DMA2D_STATE_READY;
+    hdma2d->Lock = HAL_UNLOCKED;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef HAL_DMA2D_Abort(DMA2D_HandleTypeDef *hdma2d)
+{
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D);
+    dma2d_abort_calls++;
+    dma2d_pending_xfer = false;
+    hdma2d->Instance->CR &= ~(DMA2D_CR_START | DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+    hdma2d->State = HAL_DMA2D_STATE_READY;
+    hdma2d->Lock = HAL_UNLOCKED;
+    return HAL_OK;
+}
+
+void HAL_DMA2D_IRQHandler(DMA2D_HandleTypeDef *hdma2d)
+{
+    uint32_t isr;
+    uint32_t cr;
+    assert(hdma2d != NULL && hdma2d->Instance == DMA2D && test_ipsr != 0U);
+    isr = hdma2d->Instance->ISR;
+    cr = hdma2d->Instance->CR;
+    if ((isr & DMA2D_FLAG_TE) != 0U && (cr & DMA2D_IT_TE) != 0U) {
+        __HAL_DMA2D_DISABLE_IT(hdma2d, DMA2D_IT_TE);
+        __HAL_DMA2D_CLEAR_FLAG(hdma2d, DMA2D_FLAG_TE);
+        hdma2d->ErrorCode |= HAL_DMA2D_ERROR_TE;
+        hdma2d->State = HAL_DMA2D_STATE_ERROR;
+        hdma2d->Lock = HAL_UNLOCKED;
+        if (hdma2d->XferErrorCallback != NULL) {
+            hdma2d->XferErrorCallback(hdma2d);
+        }
+    }
+    if ((isr & DMA2D_FLAG_CE) != 0U && (cr & DMA2D_IT_CE) != 0U) {
+        __HAL_DMA2D_DISABLE_IT(hdma2d, DMA2D_IT_CE);
+        __HAL_DMA2D_CLEAR_FLAG(hdma2d, DMA2D_FLAG_CE);
+        hdma2d->ErrorCode |= HAL_DMA2D_ERROR_CE;
+        hdma2d->State = HAL_DMA2D_STATE_ERROR;
+        hdma2d->Lock = HAL_UNLOCKED;
+        if (hdma2d->XferErrorCallback != NULL) {
+            hdma2d->XferErrorCallback(hdma2d);
+        }
+    }
+    if ((isr & DMA2D_FLAG_TC) != 0U && (cr & DMA2D_IT_TC) != 0U) {
+        __HAL_DMA2D_DISABLE_IT(hdma2d, DMA2D_IT_TC);
+        __HAL_DMA2D_CLEAR_FLAG(hdma2d, DMA2D_FLAG_TC);
+        hdma2d->State = HAL_DMA2D_STATE_READY;
+        hdma2d->Lock = HAL_UNLOCKED;
+        if (hdma2d->XferCpltCallback != NULL) {
+            hdma2d->XferCpltCallback(hdma2d);
+        }
     }
 }
 
@@ -858,15 +1306,23 @@ static void reset_external_controller(void)
     qspi_last_indirect_sck_hz = 0U;
     qspi_max_indirect_sck_hz = 0U;
     cpsr_reads = 0U;
+    memset(cache_trace, 0, sizeof cache_trace);
+    cache_trace_count = 0U;
     dcache_clean_calls = 0U;
     dcache_clean_last_addr = 0U;
     dcache_clean_last_size = 0;
     dcache_inv_calls = 0U;
+    dcache_inv_last_addr = 0U;
+    dcache_inv_last_size = 0;
     dcache_clean_inv_calls = 0U;
     os_event_inits = 0U;
     os_event_clears = 0U;
     os_event_sets_from_isr = 0U;
     os_event_waits = 0U;
+    vsync_event_sets_from_isr = 0U;
+    vsync_event_waits = 0U;
+    dma2d_event_sets_from_isr = 0U;
+    dma2d_event_waits = 0U;
     os_event_early_wakeups = 0U;
     simulate_vsync_timeout = false;
     inject_stale_rrif_after_event_clear = false;
@@ -875,6 +1331,28 @@ static void reset_external_controller(void)
     ltdc_irq_subpriority = 0U;
     ltdc_irq_clears = 0U;
     ltdc_irq_enabled = false;
+    dma2d_clk_enabled = false;
+    dma2d_irq_priority_set = false;
+    dma2d_irq_priority = 0U;
+    dma2d_irq_subpriority = 0U;
+    dma2d_irq_clears = 0U;
+    dma2d_irq_enabled = false;
+    dma2d_pending_xfer = false;
+    dma2d_pending_blending = false;
+    dma2d_pending_src1 = 0U;
+    dma2d_pending_src2 = 0U;
+    dma2d_pending_dst = 0U;
+    dma2d_pending_w = 0U;
+    dma2d_pending_h = 0U;
+    dma2d_init_calls = 0U;
+    dma2d_start_it_calls = 0U;
+    dma2d_blend_it_calls = 0U;
+    dma2d_poll_calls = 0U;
+    dma2d_abort_calls = 0U;
+    dma2d_last_mode = 0U;
+    simulate_dma2d_error = false;
+    simulate_dma2d_timeout = false;
+    dma2d_active_handle = NULL;
     ltdc_set_addr_calls = 0U;
     ltdc_last_addr = 0U;
     ltdc_last_addr_layer = 0U;
@@ -896,6 +1374,7 @@ static void reset_external_controller(void)
     test_faultmask = 0U;
     memset(&test_ltdc, 0, sizeof test_ltdc);
     memset(test_ltdc_layer, 0, sizeof test_ltdc_layer);
+    memset(&test_dma2d, 0, sizeof test_dma2d);
     memset((void *)DISPLAY_FB0_ADDR, 0, DISPLAY_FB_BYTES * 2U);
     test_fmc_bank1.BTCR[0] = 0x000030DBU;
     seed_early_board_mpu();
@@ -1037,13 +1516,16 @@ static void check_double_buffer_vsync_and_layers(void)
     assert(diag.active_fb == 0U && diag.layer0_alpha == 255U && !diag.hud_visible &&
            diag.vsync_waits == 0U && diag.vsync_timeouts == 0U);
 
-    /* Enable task-mode VSYNC sync (mimicking post-os_init() PRIMASK=1 in main.c). */
+    /* Enable task-mode VSYNC & DMA2D sync (mimicking post-os_init() PRIMASK=1 in main.c). */
     test_primask = 1U;
     assert(display_enable_task_sync());
     assert(test_primask == 1U);
     assert(os_event_inits == 1U && ltdc_irq_priority_set &&
            ltdc_irq_priority == 8U && ltdc_irq_subpriority == 0U &&
            ltdc_irq_clears == 1U && ltdc_irq_enabled);
+    assert(dma2d_clk_enabled && dma2d_irq_priority_set &&
+           dma2d_irq_priority == 7U && dma2d_irq_subpriority == 0U &&
+           dma2d_irq_clears == 1U && dma2d_irq_enabled);
     /* Idempotent once enabled. */
     assert(display_enable_task_sync());
     assert(os_event_inits == 1U);
@@ -1068,7 +1550,7 @@ static void check_double_buffer_vsync_and_layers(void)
     assert(ltdc_set_addr_calls == 1U && ltdc_last_addr == DISPLAY_FB1_ADDR &&
            ltdc_last_addr_layer == 0U);
     assert(ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
-    assert(os_event_waits == 1U && os_event_sets_from_isr == 1U);
+    assert(vsync_event_waits == 1U && vsync_event_sets_from_isr == 1U);
     display_get_diagnostics(&diag);
     assert(diag.vsync_waits == 1U && diag.vsync_timeouts == 0U && diag.active_fb == 1U);
     for (y = 0U; y < 8U; ++y) {
@@ -1077,15 +1559,17 @@ static void check_double_buffer_vsync_and_layers(void)
         }
     }
 
-    /* Frame 2: disjoint rect B = (20, 10, 35, 17) -> FB0 gets synced A AND new B. */
+    /* Frame 2: disjoint rect B = (20, 10, 35, 17) -> FB0 gets DMA2D-synced A AND new B. */
     assert(display_flush_ex(20, 10, 35, 17, rect_b, true));
     assert(cpsr_reads == 0U);
     assert(ltdc_set_addr_calls == 2U && ltdc_last_addr == DISPLAY_FB0_ADDR &&
            ltdc_last_addr_layer == 0U);
     assert(ltdc_last_reload_type == LTDC_RELOAD_VERTICAL_BLANKING);
-    assert(os_event_waits == 2U && os_event_sets_from_isr == 2U);
+    assert(vsync_event_waits == 2U && vsync_event_sets_from_isr == 2U);
+    assert(dma2d_event_waits >= 1U && dma2d_event_sets_from_isr >= 1U);
     display_get_diagnostics(&diag);
-    assert(diag.vsync_waits == 2U && diag.vsync_timeouts == 0U && diag.active_fb == 0U);
+    assert(diag.vsync_waits == 2U && diag.vsync_timeouts == 0U && diag.active_fb == 0U &&
+           diag.dma2d_ops >= 1U && diag.dma2d_errors == 0U);
     for (y = 0U; y < 8U; ++y) {
         for (x = 0U; x < 16U; ++x) {
             assert(read_logical_pixel(fb0, x, y) == rect_a[y * 16U + x]);
@@ -1224,7 +1708,7 @@ static void check_double_buffer_vsync_and_layers(void)
         waits_before = diag.vsync_waits;
         timeouts_before = diag.vsync_timeouts;
         fb_before = diag.active_fb;
-        isrs_before = os_event_sets_from_isr;
+        isrs_before = vsync_event_sets_from_isr;
         os_event_early_wakeups = 0U;
         ltdc_stale_rrif_on_reload = 0U;
 
@@ -1259,7 +1743,7 @@ static void check_double_buffer_vsync_and_layers(void)
         display_get_diagnostics(&diag);
         assert(diag.vsync_waits == waits_before + 4U &&
                diag.vsync_timeouts == timeouts_before &&
-               os_event_sets_from_isr == isrs_before + 4U &&
+               vsync_event_sets_from_isr == isrs_before + 4U &&
                diag.active_fb == fb_before &&
                diag.layer0_alpha == 180U);
         for (y = 0U; y < 4U; ++y) {
@@ -1277,7 +1761,7 @@ static void check_double_buffer_vsync_and_layers(void)
         display_get_diagnostics(&diag);
         assert(diag.vsync_waits == waits_before + 5U &&
                diag.vsync_timeouts == timeouts_before + 1U &&
-               os_event_sets_from_isr == isrs_before + 4U &&
+               vsync_event_sets_from_isr == isrs_before + 4U &&
                ltdc_stale_rrif_on_reload == 0U &&
                os_event_early_wakeups == 0U);
         assert((test_ltdc.SRCR & LTDC_SRCR_VBR) == 0U &&
@@ -1446,6 +1930,166 @@ static void check_bkpsram_and_qspi_storage(void)
     SET_BIT(QUADSPI->SR, QUADSPI_SR_BUSY);
 }
 
+static void check_dma2d_engine(void)
+{
+    uint16_t *r4_dst = (uint16_t *)(uintptr_t)UINT32_C(0xC0100000);
+    uint16_t *r4_src16 = (uint16_t *)(uintptr_t)UINT32_C(0xC0200004);
+    uint32_t *r4_src32 = (uint32_t *)(uintptr_t)UINT32_C(0xC0240004);
+    uint16_t *r5_dst = (uint16_t *)(uintptr_t)UINT32_C(0xC0000040);
+    const uint16_t *fb0 = (const uint16_t *)DISPLAY_FB0_ADDR;
+    const uint16_t *fb1 = (const uint16_t *)DISPLAY_FB1_ADDR;
+    uint16_t patch_a[8 * 4];
+    uint16_t patch_b[8 * 4];
+    uint16_t patch_c[8 * 4];
+    DisplayDiagnostics diag;
+    uint32_t ops_before;
+    uint32_t errs_before;
+    uint32_t aborts_before;
+    uint32_t x;
+    uint32_t y;
+    size_t i;
+
+    /* 1. D-Cache invalidate range: Region 5 no-op, D-Cache off no-op, Region 4 aligned. */
+    dcache_inv_calls = 0U;
+    display_dcache_invalidate_range((void *)DISPLAY_FB0_ADDR, 64U);
+    display_dcache_invalidate_range((void *)DISPLAY_FB1_ADDR, DISPLAY_FB_BYTES);
+    assert(dcache_inv_calls == 0U);
+    display_dcache_invalidate_range((void *)(uintptr_t)UINT32_C(0xC0100005), 30U);
+    assert(dcache_inv_calls == 1U && dcache_inv_last_addr == UINT32_C(0xC0100000) &&
+           dcache_inv_last_size == 64);
+    test_core.CCR = 0U;
+    display_dcache_invalidate_range((void *)(uintptr_t)UINT32_C(0xC0100000), 64U);
+    assert(dcache_inv_calls == 1U);
+    test_core.CCR = SCB_CCR_DC_Msk;
+
+    /* 2. Region 4 unaligned sub-rect (x=3, y=1, w=17, h=5, stride=64) clean BEFORE / invalidate AFTER. */
+    for (i = 0U; i < 64U * 32U; ++i) {
+        r4_dst[i] = 0x1082U;
+    }
+    cache_trace_count = 0U;
+    dcache_clean_calls = 0U;
+    dcache_inv_calls = 0U;
+    display_get_diagnostics(&diag);
+    ops_before = diag.dma2d_ops;
+    assert(display_dma2d_fill_rgb565(r4_dst + 1U * 64U + 3U, 64U, 17U, 5U,
+                                     UINT32_C(0xFF36DCC8), 255U));
+    assert(dma2d_last_mode == DMA2D_R2M);
+    assert(dcache_clean_calls == 1U && dcache_inv_calls == 1U);
+    assert(cache_trace_count == 3U);
+    assert(cache_trace[0].kind == CACHE_TRACE_CLEAN &&
+           cache_trace[0].addr == UINT32_C(0xC0100080) &&
+           cache_trace[0].size == 576);
+    assert(cache_trace[1].kind == CACHE_TRACE_DMA2D_START &&
+           cache_trace[1].addr == UINT32_C(0xC0100086));
+    assert(cache_trace[2].kind == CACHE_TRACE_INV &&
+           cache_trace[2].addr == UINT32_C(0xC0100080) &&
+           cache_trace[2].size == 576);
+    display_get_diagnostics(&diag);
+    assert(diag.dma2d_ops == ops_before + 1U && diag.dma2d_errors == 0U);
+    assert(r4_dst[1U * 64U + 2U] == 0x1082U);
+    assert(r4_dst[1U * 64U + 3U] == sim_pack_rgb565(0x36U, 0xDCU, 0xC8U));
+    assert(r4_dst[5U * 64U + 19U] == sim_pack_rgb565(0x36U, 0xDCU, 0xC8U));
+    assert(r4_dst[1U * 64U + 20U] == 0x1082U);
+
+    /* 3. Translucent solid fill (opa = 128) uses M2M_BLEND with A8 + REPLACE_ALPHA. */
+    for (i = 0U; i < 64U * 32U; ++i) {
+        r4_dst[i] = 0x1082U;
+    }
+    assert(display_dma2d_fill_rgb565(r4_dst + 1U * 64U + 3U, 64U, 17U, 5U,
+                                     UINT32_C(0x8036DCC8), 128U));
+    assert(dma2d_last_mode == DMA2D_M2M_BLEND);
+    assert(r4_dst[1U * 64U + 3U] ==
+           sim_blend_rgb888_over_rgb565(0x36U, 0xDCU, 0xC8U, 128U, 0x1082U));
+    assert(r4_dst[1U * 64U + 2U] == 0x1082U);
+
+    /* 4. Region 4 ARGB8888 blit cleans src AND dst before DMA2D, invalidates dst after. */
+    for (i = 0U; i < 32U * 16U; ++i) {
+        r4_src32[i] = UINT32_C(0x80FF4020);
+        r4_src16[i] = 0x7E00U;
+    }
+    for (i = 0U; i < 64U * 32U; ++i) {
+        r4_dst[i] = 0x1082U;
+    }
+    cache_trace_count = 0U;
+    assert(display_dma2d_blit_to_rgb565(r4_dst + 1U * 64U + 3U, 64U,
+                                        r4_src32, 32U, DISPLAY_DMA2D_FMT_ARGB8888,
+                                        17U, 5U, 255U));
+    assert(dma2d_last_mode == DMA2D_M2M_BLEND);
+    assert(cache_trace_count == 4U);
+    assert(cache_trace[0].kind == CACHE_TRACE_CLEAN && cache_trace[0].addr == UINT32_C(0xC0240000));
+    assert(cache_trace[1].kind == CACHE_TRACE_CLEAN && cache_trace[1].addr == UINT32_C(0xC0100080));
+    assert(cache_trace[2].kind == CACHE_TRACE_DMA2D_START);
+    assert(cache_trace[3].kind == CACHE_TRACE_INV && cache_trace[3].addr == UINT32_C(0xC0100080));
+    assert(r4_dst[1U * 64U + 3U] ==
+           sim_blend_rgb888_over_rgb565(0xFFU, 0x40U, 0x20U, 0x80U, 0x1082U));
+
+    /* 5. Region 5 (0xC0000040) emits 0 cache-maintenance calls for both fill and blit. */
+    cache_trace_count = 0U;
+    dcache_clean_calls = 0U;
+    dcache_inv_calls = 0U;
+    assert(display_dma2d_fill_rgb565(r5_dst, 64U, 17U, 5U, UINT32_C(0xFF123456), 255U));
+    assert(dcache_clean_calls == 0U && dcache_inv_calls == 0U &&
+           cache_trace_count == 1U && cache_trace[0].kind == CACHE_TRACE_DMA2D_START);
+
+    /* 6. DMA2D Transfer Error (DISP_EVT_DMA2D_ERR) aborts, increments dma2d_errors, and falls back in display_flush_ex. */
+    for (i = 0U; i < sizeof patch_a / sizeof patch_a[0]; ++i) {
+        patch_a[i] = (uint16_t)(0xE100U | (uint16_t)i);
+        patch_b[i] = (uint16_t)(0xE200U | (uint16_t)i);
+        patch_c[i] = (uint16_t)(0xE300U | (uint16_t)i);
+    }
+    assert(display_flush_ex(4, 4, 11, 7, patch_a, true));
+    display_get_diagnostics(&diag);
+    errs_before = diag.dma2d_errors;
+    aborts_before = dma2d_abort_calls;
+    simulate_dma2d_error = true;
+    assert(!display_dma2d_fill_rgb565(r5_dst, 64U, 16U, 4U, UINT32_C(0xFFABCDEF), 255U));
+    display_get_diagnostics(&diag);
+    assert(diag.dma2d_errors == errs_before + 1U && dma2d_abort_calls == aborts_before + 1U);
+    /* display_flush_ex prev_dirty sync hits DMA2D error, aborts, and falls back to CPU memcpy cleanly. */
+    assert(display_flush_ex(20, 4, 27, 7, patch_b, true));
+    simulate_dma2d_error = false;
+    display_get_diagnostics(&diag);
+    assert(diag.dma2d_errors == errs_before + 2U && dma2d_abort_calls == aborts_before + 2U);
+    {
+        const uint16_t *active = (diag.active_fb == 0U) ? fb0 : fb1;
+        for (y = 0U; y < 4U; ++y) {
+            for (x = 0U; x < 8U; ++x) {
+                assert(read_logical_pixel(active, 4U + x, 4U + y) == patch_a[y * 8U + x]);
+                assert(read_logical_pixel(active, 20U + x, 4U + y) == patch_b[y * 8U + x]);
+            }
+        }
+    }
+
+    /* 7. DMA2D timeout (OS_TIMEOUT) aborts, increments dma2d_errors, and falls back in display_flush_ex. */
+    errs_before = diag.dma2d_errors;
+    aborts_before = dma2d_abort_calls;
+    simulate_dma2d_timeout = true;
+    assert(display_flush_ex(36, 4, 43, 7, patch_c, true));
+    simulate_dma2d_timeout = false;
+    display_get_diagnostics(&diag);
+    assert(diag.dma2d_errors == errs_before + 1U && dma2d_abort_calls == aborts_before + 1U);
+    {
+        const uint16_t *active = (diag.active_fb == 0U) ? fb0 : fb1;
+        for (y = 0U; y < 4U; ++y) {
+            for (x = 0U; x < 8U; ++x) {
+                assert(read_logical_pixel(active, 20U + x, 4U + y) == patch_b[y * 8U + x]);
+                assert(read_logical_pixel(active, 36U + x, 4U + y) == patch_c[y * 8U + x]);
+            }
+        }
+    }
+
+    /* 8. Recovery after error/timeout: next DMA2D transfer succeeds normally with clean CR flags. */
+    assert((test_dma2d.CR & (DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE | DMA2D_CR_START)) == 0U);
+    ops_before = diag.dma2d_ops;
+    assert(display_dma2d_blit_to_rgb565(r4_dst, 64U, r4_src16, 32U,
+                                        DISPLAY_DMA2D_FMT_RGB565, 16U, 4U, 255U));
+    display_get_diagnostics(&diag);
+    assert(diag.dma2d_ops == ops_before + 1U);
+    assert((test_dma2d.CR & (DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE | DMA2D_CR_START)) == 0U);
+    assert(r4_dst[0] == 0x7E00U && r4_dst[3U * 64U + 15U] == 0x7E00U);
+    assert(display_present_framebuffer(0U));
+}
+
 int main(void)
 {
     void *framebuffer = VirtualAlloc((void *)0xC0000000U, 8U * 1024U * 1024U,
@@ -1462,6 +2106,7 @@ int main(void)
     assert(!display_backlight_enabled() && backlight_pin_writes == 0U);
     assert(display_init() && !external_bus_stalled && splash_present_before_backlight);
     check_double_buffer_vsync_and_layers();
+    check_dma2d_engine();
     assert(display_backlight_enabled() && backlight_pin_state == GPIO_PIN_SET);
     display_set_backlight(false);
     assert(!display_backlight_enabled() && backlight_pin_state == GPIO_PIN_RESET);
@@ -1497,7 +2142,9 @@ int main(void)
     commands = 0;
     region5_before_region4 = false;
     assert(display_init() && !external_bus_stalled);
+    dma2d_poll_calls = 0U;
     check_running_display();
+    assert(dma2d_poll_calls >= 1U);
     assert_sdram_and_framebuffer_regions();
     assert_qspi_region();
 
