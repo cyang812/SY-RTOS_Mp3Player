@@ -35,6 +35,9 @@ static uint32_t hud_hide_calls;
 static uint16_t last_hud_y_pos;
 static uint8_t last_hud_alpha;
 static bool reject_next_seek;
+static bool defer_volume_updates;
+static uint32_t volume_request_calls;
+static uint32_t last_requested_volume;
 static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
 static uint32_t max_flush_rows;
@@ -257,7 +260,11 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         player.completed = false;
     } else if (command == PLAYER_COMMAND_VOLUME) {
         assert(value <= 100);
-        player.volume = value;
+        volume_request_calls++;
+        last_requested_volume = value;
+        if (!defer_volume_updates) {
+            player.volume = value;
+        }
     } else if (command == PLAYER_COMMAND_EQ) {
         assert(path == NULL && value <= (uint32_t)AUDIO_EQ_CUSTOM);
         eq_calls++;
@@ -2487,6 +2494,9 @@ static void phase2_motion_gestures_hitbox_and_toast_check(const uint8_t *font, s
     last_hud_alpha = 0U;
     mock_hud_visible = false;
     reject_next_seek = false;
+    defer_volume_updates = false;
+    volume_request_calls = 0U;
+    last_requested_volume = 0U;
 
     memset(&player, 0, sizeof player);
     player.state = PLAYER_STOPPED;
@@ -2646,6 +2656,53 @@ static void phase2_motion_gestures_hitbox_and_toast_check(const uint8_t *font, s
     assert(!mock_hud_visible && hud_hide_calls > hud_hide_before);
     assert(label(lv_screen_active(), "Vol 60%") == NULL);
 
+    /* 5b. Async hardware lag regression: deferred player.volume across 4 consecutive 16 ms drag ticks. */
+    player.volume = 40U;
+    player_ui_step(50);
+    assert(lv_slider_get_value(vol_sl) == 40);
+    defer_volume_updates = true;
+    volume_request_calls = 0U;
+    last_requested_volume = 0U;
+    input.x = 456U;
+    input.y = 180U;
+    input.pressed = true;
+    player_ui_step(16);
+    input.y = 170U;
+    player_ui_step(16);
+    input.y = 160U;
+    player_ui_step(16); /* smooth_y=167 -> +6 -> 46 */
+    assert(last_requested_volume == 46U && player.volume == 40U);
+    assert(lv_slider_get_value(vol_sl) == 46);
+    assert(label(lv_screen_active(), "Vol 46%") != NULL);
+    input.y = 150U;
+    player_ui_step(16); /* smooth_y=158 -> +5 -> 51 */
+    assert(last_requested_volume == 51U && player.volume == 40U);
+    assert(lv_slider_get_value(vol_sl) == 51);
+    input.y = 140U;
+    player_ui_step(16); /* smooth_y=149 -> +4 -> 55 */
+    assert(last_requested_volume == 55U && player.volume == 40U);
+    assert(lv_slider_get_value(vol_sl) == 55);
+    input.y = 130U;
+    player_ui_step(16); /* smooth_y=139 -> +5 -> 60 */
+    assert(volume_request_calls == 4U);
+    assert(last_requested_volume == 60U && player.volume == 40U);
+    assert(lv_slider_get_value(vol_sl) == 60);
+    assert(label(lv_screen_active(), "Vol 60%") != NULL);
+    /* Release while player.volume still lags: UI must not stutter backward to 40. */
+    input.pressed = false;
+    player_ui_step(16);
+    assert(lv_slider_get_value(vol_sl) == 60);
+    /* Once hardware audio task catches up, accumulator releases cleanly to snap.volume. */
+    player.volume = last_requested_volume;
+    defer_volume_updates = false;
+    player_ui_step(16);
+    assert(lv_slider_get_value(vol_sl) == 60);
+    player.volume = 35U;
+    player_ui_step(16);
+    assert(lv_slider_get_value(vol_sl) == 35);
+    player.volume = 60U;
+    advance(40);
+
     /* 6. Expanded slider hitbox: tap 10 px above seek_slider (y = 116 in now_view, screen y = 154) and drag horizontally. */
     seek_before = seek_calls;
     input.x = 150U;
@@ -2657,6 +2714,22 @@ static void phase2_motion_gestures_hitbox_and_toast_check(const uint8_t *font, s
     input.pressed = false;
     advance(3);
     assert(seek_calls == seek_before + 1U);
+
+    /* 6b. 3 px hitbox overlap regression (screen y = 151 in [150, 152]): horizontal drag must commit SEEK, not Next/Prev skip. */
+    swipe_drag(320U, 90U, 210U, 90U); /* Move to track 1 so both Prev and Next are valid. */
+    advance(5);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    seek_before = seek_calls;
+    swipe_drag(280U, 151U, 140U, 151U);
+    assert(seek_calls == seek_before + 1U);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    swipe_drag(140U, 151U, 280U, 151U);
+    assert(seek_calls == seek_before + 2U);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    /* Verify upper-deck swipe still works after slider release (slider_drag_active cleared). */
+    swipe_drag(120U, 90U, 240U, 90U);
+    advance(5);
+    assert(strcmp(selected_path, paths[0]) == 0);
 
     /* Rejected seek snaps seek_slider back with LV_ANIM_ON and displays toast notice. */
     player.consumed_frames = 10ULL * 44100ULL;

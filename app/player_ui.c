@@ -71,6 +71,7 @@
 #define HUD_SHOW_ALPHA 224U
 #define NOW_UPPER_DECK_MIN_Y 42
 #define NOW_UPPER_DECK_MAX_Y 152
+#define EDGE_VOL_SETTLE_MS 500U
 
 #define UI_BG_BASE          0x070B12U
 #define UI_BG_OBSIDIAN      0x090F17U
@@ -233,6 +234,10 @@ static UiGestureTracker gesture_tracker;
 static UiGestureEvent pending_gesture_event;
 static int16_t pending_gesture_start_y;
 static int32_t pending_edge_vol_delta;
+static bool edge_vol_active;
+static int32_t edge_vol_target;
+static uint32_t edge_vol_settle_deadline_ms;
+static bool slider_drag_active;
 static bool suppress_click_until_release;
 static bool toast_active;
 static bool toast_hiding;
@@ -510,7 +515,28 @@ static void reset_gesture_state(void)
     ui_gesture_reset(&gesture_tracker);
     pending_gesture_event = UI_GESTURE_NONE;
     pending_edge_vol_delta = 0;
+    edge_vol_active = false;
+    edge_vol_target = 0;
+    edge_vol_settle_deadline_ms = 0U;
+    slider_drag_active = false;
     suppress_click_until_release = false;
+}
+
+static void sync_edge_vol_state(const PlayerDiagnostics *player)
+{
+    uint32_t now;
+    if (!edge_vol_active) {
+        return;
+    }
+    now = lv_tick_get();
+    if (gesture_tracker.dragging_edge_vol || pending_edge_vol_delta != 0) {
+        edge_vol_settle_deadline_ms = now + EDGE_VOL_SETTLE_MS;
+        return;
+    }
+    if ((int32_t)player->volume == edge_vol_target ||
+        (int32_t)(now - edge_vol_settle_deadline_ms) >= 0) {
+        edge_vol_active = false;
+    }
 }
 
 static void anim_set_x(void *var, int32_t value)
@@ -834,10 +860,19 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
     lv_display_flush_ready(display);
 }
 
+static bool slider_is_pressed(void)
+{
+    return (seek_slider != NULL && lv_obj_has_state(seek_slider, LV_STATE_PRESSED)) ||
+           (volume_slider != NULL && lv_obj_has_state(volume_slider, LV_STATE_PRESSED));
+}
+
 static bool gesture_event_consumed(UiGestureEvent event, int16_t start_x, int16_t start_y)
 {
     (void)start_x;
     if (boot_active || active_screen != SCREEN_NOW) {
+        return false;
+    }
+    if (slider_drag_active || slider_is_pressed()) {
         return false;
     }
     if (start_y < NOW_UPPER_DECK_MIN_Y || start_y > NOW_UPPER_DECK_MAX_Y) {
@@ -895,7 +930,11 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
         }
     }
 
-    allow_edge_vol = !boot_active && active_screen == SCREEN_NOW;
+    if (slider_is_pressed()) {
+        slider_drag_active = true;
+    }
+
+    allow_edge_vol = !boot_active && active_screen == SCREEN_NOW && !slider_drag_active;
     ui_gesture_update(&gesture_tracker, &raw, now, allow_edge_vol, &gout);
 
     if (gout.edge_volume_delta != 0) {
@@ -903,7 +942,7 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
     }
 
     if (gout.event == UI_GESTURE_LONG_PRESS) {
-        if (handle_gesture_long_press(gout.start_x, gout.start_y)) {
+        if (!slider_drag_active && handle_gesture_long_press(gout.start_x, gout.start_y)) {
             suppress_click_until_release = true;
             lv_indev_wait_release(device);
             data->state = LV_INDEV_STATE_RELEASED;
@@ -914,6 +953,7 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
     if (suppress_click_until_release) {
         if (!raw.pressed) {
             suppress_click_until_release = false;
+            slider_drag_active = false;
         }
         lv_indev_wait_release(device);
         data->state = LV_INDEV_STATE_RELEASED;
@@ -933,6 +973,9 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
             consumed = true;
         }
         if (consumed) {
+            if (!raw.pressed) {
+                slider_drag_active = false;
+            }
             lv_indev_wait_release(device);
             data->state = LV_INDEV_STATE_RELEASED;
             return;
@@ -942,6 +985,8 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
     if (raw.pressed) {
         data->point.x = gout.smooth_x;
         data->point.y = gout.smooth_y;
+    } else {
+        slider_drag_active = false;
     }
     data->state = raw.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
@@ -1640,9 +1685,12 @@ static void sleep_timer_cycle_event(lv_event_t *event)
 {
     PlayerDiagnostics snap;
     uint8_t restore_vol = 0U;
+    uint8_t cur_vol;
     (void)event;
     player_get_diagnostics(&snap);
-    if (sleep_timer_cycle(&sleep_timer, (uint8_t)snap.volume, &restore_vol)) {
+    cur_vol = edge_vol_active ? (uint8_t)edge_vol_target : (uint8_t)snap.volume;
+    if (sleep_timer_cycle(&sleep_timer, cur_vol, &restore_vol)) {
+        edge_vol_active = false;
         (void)player_request(PLAYER_COMMAND_VOLUME, NULL, restore_vol);
     }
     refresh_sleep_timer_button();
@@ -2850,6 +2898,7 @@ static void volume_event(lv_event_t *event)
     int32_t value = lv_slider_get_value(lv_event_get_target(event));
     if (value < 0) value = 0;
     if (value > 100) value = 100;
+    edge_vol_active = false;
     if (code == LV_EVENT_VALUE_CHANGED) {
         notify_result(player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)value));
         persist_state.volume = (uint8_t)value;
@@ -3952,22 +4001,26 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     }
 
     {
-        const char *vol_icon = (player->muted || player->volume == 0U) ? LV_SYMBOL_MUTE :
-                               player->volume < 50U ? LV_SYMBOL_VOLUME_MID : LV_SYMBOL_VOLUME_MAX;
+        uint32_t display_vol;
+        const char *vol_icon;
         int8_t muted_color = player->muted ? 1 : 0;
+        sync_edge_vol_state(player);
+        display_vol = edge_vol_active ? (uint32_t)edge_vol_target : player->volume;
+        vol_icon = (player->muted || display_vol == 0U) ? LV_SYMBOL_MUTE :
+                   display_vol < 50U ? LV_SYMBOL_VOLUME_MID : LV_SYMBOL_VOLUME_MAX;
         (void)snprintf(status, sizeof status, "%s Vol %lu",
                        vol_icon,
-                       (unsigned long)player->volume);
+                       (unsigned long)display_vol);
         set_text(volume_text, status);
         if (drawn_vol_muted_color != muted_color) {
             drawn_vol_muted_color = muted_color;
             lv_obj_set_style_text_color(volume_text,
                                         lv_color_hex(player->muted ? UI_CORAL_TEXT : UI_TEXT_SECONDARY), 0);
         }
-    }
-    if (!lv_obj_has_state(volume_slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(volume_slider, (int32_t)player->volume,
-                            boot_active ? LV_ANIM_OFF : LV_ANIM_ON);
+        if (!lv_obj_has_state(volume_slider, LV_STATE_PRESSED)) {
+            lv_slider_set_value(volume_slider, (int32_t)display_vol,
+                                (boot_active || gesture_tracker.dragging_edge_vol) ? LV_ANIM_OFF : LV_ANIM_ON);
+        }
     }
     if (visuals != NULL && !preloaded_resume) {
         if (visuals->lyrics_result == LYRICS_OK) {
@@ -4158,6 +4211,7 @@ static void update(void)
         if (volume_restore_pending &&
             player_request(PLAYER_COMMAND_VOLUME, NULL, persist_state.volume) == PLAYER_CONTROL_OK) {
             volume_restore_pending = false;
+            edge_vol_active = false;
             refreshed = true;
         }
         if (eq_restore_pending &&
@@ -5492,23 +5546,34 @@ static void process_pending_gestures(void)
     if (boot_active) {
         pending_gesture_event = UI_GESTURE_NONE;
         pending_edge_vol_delta = 0;
+        edge_vol_active = false;
         return;
     }
 
     if (pending_edge_vol_delta != 0) {
         PlayerDiagnostics snap;
         PlayerControlResult result;
+        int32_t base_vol;
         int32_t next_vol;
         char vol_msg[24];
 
         player_get_diagnostics(&snap);
-        next_vol = (int32_t)snap.volume + pending_edge_vol_delta;
+        if (edge_vol_active && !gesture_tracker.dragging_edge_vol &&
+            ((int32_t)snap.volume == edge_vol_target ||
+             (int32_t)(lv_tick_get() - edge_vol_settle_deadline_ms) >= 0)) {
+            edge_vol_active = false;
+        }
+        base_vol = edge_vol_active ? edge_vol_target : (int32_t)snap.volume;
+        next_vol = base_vol + pending_edge_vol_delta;
         pending_edge_vol_delta = 0;
         if (next_vol < 0) next_vol = 0;
         if (next_vol > 100) next_vol = 100;
 
         result = player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)next_vol);
         if (result == PLAYER_CONTROL_OK) {
+            edge_vol_active = true;
+            edge_vol_target = next_vol;
+            edge_vol_settle_deadline_ms = lv_tick_get() + EDGE_VOL_SETTLE_MS;
             persist_state.volume = (uint8_t)next_vol;
             sleep_timer_update_base_volume(&sleep_timer, (uint8_t)next_vol);
             persist_dirty_bkp = true;
@@ -5574,8 +5639,10 @@ void player_ui_step(uint32_t elapsed_ms)
         player_get_diagnostics(&snap);
         action = sleep_timer_tick(&sleep_timer, elapsed_ms, snap.state == PLAYER_PLAYING, &target_vol);
         if (action == SLEEP_ACTION_SET_VOLUME) {
+            edge_vol_active = false;
             (void)player_request(PLAYER_COMMAND_VOLUME, NULL, target_vol);
         } else if (action == SLEEP_ACTION_STOP_AND_SLEEP) {
+            edge_vol_active = false;
             persist_state.volume = target_vol;
             volume_restore_pending = true;
             (void)player_request(PLAYER_COMMAND_STOP, NULL, 0U);
