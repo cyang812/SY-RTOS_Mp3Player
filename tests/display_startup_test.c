@@ -91,6 +91,7 @@ static uint32_t ticks;
 static uint32_t touch_startup_ms;
 static uint32_t touch_ready_at;
 static uint32_t identity_reads;
+static uint32_t touch_reads;
 static uint32_t polling_writes;
 static uint8_t touch_identity = 0x51U;
 static bool first_identity_unstable;
@@ -204,8 +205,13 @@ bool control_bus_read(uint16_t address, uint16_t reg, ControlBusRegister width,
         *data = ticks < touch_ready_at || (first_identity_unstable && identity_reads == 1U) ?
                 0U : touch_identity;
     } else {
-        static const uint8_t touch[] = {1, 0, 32, 0, 48};
-        assert(reg == 2U && count == sizeof touch);
+        static const uint8_t touch[14] = {
+            DISPLAY_GESTURE_MOVE_RIGHT, 0x01U,
+            0x80U, 32U, 0x00U, 48U, 25U, 0x00U,
+            0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+        };
+        assert(reg == 0x01U && count == sizeof touch);
+        touch_reads++;
         memcpy(data, touch, sizeof touch);
     }
     return !external_bus_stalled;
@@ -579,6 +585,7 @@ static void reset_external_controller(void)
     touch_startup_ms = 0;
     touch_ready_at = 0;
     identity_reads = 0;
+    touch_reads = 0;
     polling_writes = 0;
     touch_identity = 0x51U;
     first_identity_unstable = false;
@@ -705,9 +712,17 @@ static void check_running_display(void)
     cpsr_reads = 0U;
     assert(display_flush(0, 42, 1, 87, tall_strip) && cpsr_reads > 1U);
 
-    assert(display_touch(&touch) && touch.pressed &&
-           touch.x == (DISPLAY_WIDTH - 1U - 48U) &&
-           touch.y == (DISPLAY_HEIGHT - 1U - 32U));
+    {
+        uint32_t reads_before = touch_reads;
+        assert(display_touch(&touch) && touch.pressed &&
+               touch_reads == reads_before + 1U &&
+               touch.x == (DISPLAY_WIDTH - 1U - 48U) &&
+               touch.y == (DISPLAY_HEIGHT - 1U - 32U) &&
+               touch.gesture == DISPLAY_GESTURE_MOVE_RIGHT &&
+               touch.point_count == 1U &&
+               touch.weight == 25U &&
+               !touch.pressed2);
+    }
 }
 
 static void check_bkpsram_and_qspi_storage(void)

@@ -327,16 +327,35 @@ bool display_touch(DisplayTouch *touch)
 {
     uint16_t phys_x = input.x < DISPLAY_WIDTH ? (uint16_t)((DISPLAY_WIDTH - 1U) - input.x) : input.x;
     uint16_t phys_y = input.y < DISPLAY_HEIGHT ? (uint16_t)((DISPLAY_HEIGHT - 1U) - input.y) : input.y;
-    uint8_t packet[5] = {
-        input.pressed ? 1U : 0U,
-        (uint8_t)(phys_y >> 8), (uint8_t)phys_y,
-        (uint8_t)(phys_x >> 8), (uint8_t)phys_x
-    };
-    if (!input.pressed && lift_release) {
-        packet[0] = 1U;
-        packet[1] |= 0x40U;
+    uint16_t phys_x2 = input.x2 < DISPLAY_WIDTH ? (uint16_t)((DISPLAY_WIDTH - 1U) - input.x2) : input.x2;
+    uint16_t phys_y2 = input.y2 < DISPLAY_HEIGHT ? (uint16_t)((DISPLAY_HEIGHT - 1U) - input.y2) : input.y2;
+    uint8_t count = input.pressed2 ? 2U : (input.pressed ? 1U : 0U);
+    uint8_t packet[14];
+    memset(packet, 0, sizeof packet);
+    packet[0] = input.gesture;
+    packet[1] = count;
+    if (input.pressed) {
+        packet[2] = (uint8_t)((phys_y >> 8) & 0x0FU);
+        packet[3] = (uint8_t)(phys_y & 0xFFU);
+        packet[4] = (uint8_t)((phys_x >> 8) & 0x0FU);
+        packet[5] = (uint8_t)(phys_x & 0xFFU);
+        packet[6] = input.weight;
+    } else if (lift_release) {
+        packet[1] = count < 1U ? 1U : count;
+        packet[2] = (uint8_t)(0x40U | ((phys_y >> 8) & 0x0FU));
+        packet[3] = (uint8_t)(phys_y & 0xFFU);
+        packet[4] = (uint8_t)((phys_x >> 8) & 0x0FU);
+        packet[5] = (uint8_t)(phys_x & 0xFFU);
+    } else if (count >= 2U) {
+        packet[2] = 0x40U;
     }
-    return display_decode_touch(packet, touch);
+    if (input.pressed2) {
+        packet[8] = (uint8_t)((phys_y2 >> 8) & 0x0FU);
+        packet[9] = (uint8_t)(phys_y2 & 0xFFU);
+        packet[10] = (uint8_t)((phys_x2 >> 8) & 0x0FU);
+        packet[11] = (uint8_t)(phys_x2 & 0xFFU);
+    }
+    return display_decode_touch_ex(packet, touch);
 }
 void display_set_backlight(bool on) { mock_backlight_on = on; }
 bool display_backlight_enabled(void) { return mock_backlight_on; }

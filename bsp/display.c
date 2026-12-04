@@ -377,12 +377,12 @@ bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_
 
 bool display_touch(DisplayTouch *touch)
 {
-    uint8_t packet[5];
-    if (!ready || !control_bus_read(0x70U, 0x02U, CONTROL_BUS_REG8, packet, sizeof packet) ||
-        !display_decode_touch(packet, touch)) {
+    uint8_t packet[14];
+    if (!ready || !control_bus_read(0x70U, 0x01U, CONTROL_BUS_REG8, packet, sizeof packet) ||
+        !display_decode_touch_ex(packet, touch)) {
         diagnostics.touch_errors++;
         if (touch != NULL) {
-            touch->pressed = false;
+            memset(touch, 0, sizeof *touch);
         }
         return false;
     }
