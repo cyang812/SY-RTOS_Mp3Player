@@ -74,3 +74,41 @@ possible calls jd_mcu_output : jpeg_output [ui_artwork.o];
 possible calls zlib_decompress [lodepng.o] : png_zlib [ui_artwork.o];
 possible calls inflatev [lodepng.o] : ;
 possible calls check_yield [ui_artwork.o] : artwork_yield [player_ui.o];
+/* LVGL animation exec/path/completed callbacks installed by player_ui and linked widgets. */
+/* lv_indev_scroll_throw_handler calls lv_obj_scroll_by with LV_ANIM_OFF, so lv_anim_start never recurses dynamically. */
+max recursion depth lv_anim_start : 1;
+possible calls lv_anim_start :
+    anim_set_x [player_ui.o],
+    anim_set_y [player_ui.o],
+    anim_set_opa [player_ui.o],
+    anim_set_hero_y [player_ui.o],
+    anim_set_hero_opa [player_ui.o],
+    lv_bar_anim [lv_bar.o],
+    set_ofs_x_anim [lv_label.o],
+    set_ofs_y_anim [lv_label.o],
+    scroll_x_anim [lv_obj_scroll.o],
+    scroll_y_anim [lv_obj_scroll.o],
+    indev_scroll_throw_anim_cb [lv_indev.o],
+    trans_anim_cb [lv_obj_style.o];
+possible calls anim_timer [lv_anim.o] :
+    anim_set_x [player_ui.o],
+    anim_set_y [player_ui.o],
+    anim_set_opa [player_ui.o],
+    anim_set_hero_y [player_ui.o],
+    anim_set_hero_opa [player_ui.o],
+    lv_bar_anim [lv_bar.o],
+    set_ofs_x_anim [lv_label.o],
+    set_ofs_y_anim [lv_label.o],
+    scroll_x_anim [lv_obj_scroll.o],
+    scroll_y_anim [lv_obj_scroll.o],
+    indev_scroll_throw_anim_cb [lv_indev.o],
+    trans_anim_cb [lv_obj_style.o],
+    trans_anim_start_cb [lv_obj_style.o],
+    lv_anim_path_linear,
+    lv_anim_path_ease_out;
+possible calls anim_completed_handler [lv_anim.o] :
+    toast_hide_anim_ready [player_ui.o],
+    lv_bar_anim_completed [lv_bar.o],
+    scroll_end_cb [lv_obj_scroll.o],
+    indev_scroll_throw_anim_completed_cb [lv_indev.o],
+    trans_anim_completed_cb [lv_obj_style.o];

@@ -30,6 +30,11 @@ static uint8_t mock_layer0_alpha = 255U;
 static uint32_t mock_alpha_writes;
 static uint32_t mock_flush_is_last_count;
 static bool mock_hud_visible;
+static uint32_t hud_show_calls;
+static uint32_t hud_hide_calls;
+static uint16_t last_hud_y_pos;
+static uint8_t last_hud_alpha;
+static bool reject_next_seek;
 static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
 static uint32_t max_flush_rows;
@@ -279,6 +284,10 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         player.muted = (value != 0U);
     } else if (command == PLAYER_COMMAND_SEEK) {
         assert(path == NULL && player.seekable);
+        if (reject_next_seek) {
+            reject_next_seek = false;
+            return PLAYER_CONTROL_BUSY;
+        }
         seek_calls++;
         last_seek_ms = value;
         if (simulate_pending_switch) {
@@ -477,10 +486,12 @@ uint16_t *display_hud_buffer(void)
 
 bool display_hud_show(uint16_t y_pos, uint8_t alpha)
 {
-    (void)alpha;
     if (y_pos > (DISPLAY_HEIGHT - DISPLAY_HUD_HEIGHT)) {
         return false;
     }
+    hud_show_calls++;
+    last_hud_y_pos = y_pos;
+    last_hud_alpha = alpha;
     mock_hud_visible = true;
     mock_display_diag.hud_visible = true;
     return true;
@@ -488,6 +499,7 @@ bool display_hud_show(uint16_t y_pos, uint8_t alpha)
 
 void display_hud_hide(void)
 {
+    hud_hide_calls++;
     mock_hud_visible = false;
     mock_display_diag.hud_visible = false;
 }
@@ -854,6 +866,7 @@ static void browser_and_queue_check(void)
     assert(find_label(lv_screen_active(), "z.mp3", true) == NULL);
 
     click("another.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
     assert(last_play_start_ms == 0U);
     assert(find_header_button("All") == NULL && find_header_button("Folders") == NULL);
@@ -873,6 +886,7 @@ static void browser_and_queue_check(void)
     click("Shuf");
     assert(find_label(lv_screen_active(), "Seq", true) != NULL);
     click("Library");
+    advance(4);
     assert(label(lv_screen_active(), "0:/Album | 0 folders, 1 tracks") != NULL);
     click("Up");
     assert(label(lv_screen_active(), "0: | 2 folders, 1 tracks") != NULL);
@@ -891,6 +905,7 @@ static void browser_and_queue_check(void)
     assert(find_label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3", true) != NULL);
 
     click("z.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
     click(LV_SYMBOL_NEXT);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
@@ -908,6 +923,7 @@ static void browser_and_queue_check(void)
 
     /* Switch to Library -> Up from Chill Mix -> All tab -> toggle row Fav on another.mp3 without starting playback. */
     click("Library");
+    advance(4);
     click("Up");
     assert(label(lv_screen_active(), "Playlists | 1 lists") != NULL);
     assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
@@ -932,6 +948,7 @@ static void browser_and_queue_check(void)
     assert(find_label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3", true) == NULL);
 
     click("z.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
     assert(find_header_button("Fav *") != NULL);
     click(LV_SYMBOL_NEXT);
@@ -945,6 +962,7 @@ static void browser_and_queue_check(void)
 
     /* Unfavorite the remaining favorite (z.mp3) from Favs tab row button while audio continues playing. */
     click("Library");
+    advance(4);
     assert(label(lv_screen_active(), "Favorites | 1 tracks") != NULL);
     row_fav_btn = find_row_fav_button("z.mp3");
     assert(row_fav_btn != NULL);
@@ -954,6 +972,7 @@ static void browser_and_queue_check(void)
 
     /* Return to Now playing: playback continues cleanly and Prev/Next are safely disabled! */
     click("Now");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
     prev_lbl = find_label(lv_screen_active(), LV_SYMBOL_PREV, true);
     next_lbl = find_label(lv_screen_active(), LV_SYMBOL_NEXT, true);
@@ -976,6 +995,7 @@ static void browser_and_queue_check(void)
 
     /* Return to All tab on Library view for subsequent checks. */
     click("Library");
+    advance(4);
     click_button_obj(find_header_button("All"));
     assert(label(lv_screen_active(), "3 tracks") != NULL);
     assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
@@ -1729,6 +1749,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
 
     /* Select first MP3 track -> verify Now playing header layout and zero overlap inside 480x272. */
     click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING);
     hdr_objs[0] = label(lv_screen_active(), "Now playing");
     hdr_objs[1] = find_header_button("Fav");
@@ -1859,6 +1880,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
 
     /* Verify .wav track in Library (All & Folders) displays and plays cleanly with WAV badge. */
     click_button_obj(find_header_button("Library"));
+    advance(4);
     click_button_obj(find_header_button("All"));
     {
         lv_obj_t *row_lbl = find_label(lv_screen_active(), "z.mp3", true);
@@ -1872,6 +1894,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
     click("[Folder] SFX");
     assert(label(lv_screen_active(), "0:/SFX | 0 folders, 1 tracks") != NULL);
     click("chime.wav");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[3]) == 0);
     assert(player.codec == TRACK_CODEC_WAV && player.sample_rate == 48000U);
     click_button_obj(find_header_button("Audio"));
@@ -1970,6 +1993,7 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
 
     /* 1. PI11 Physical Button Gestures (#10): short press, double press, long press, pocket control. */
     click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
     assert(find_header_button("Stats") == NULL && find_header_button("USB") == NULL);
 
@@ -2042,9 +2066,11 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
 
     /* 2. On-Screen System Diagnostics (#11): live telemetry + 6 stack watermarks + sleep settings. */
     click("Library");
+    advance(4);
     /* USB button is disabled while audio is actively playing! */
     assert(lv_obj_has_state(find_header_button("USB"), LV_STATE_DISABLED));
     click_button_obj(find_header_button("Stats"));
+    advance(4);
 
     stats_hdr[0] = label(lv_screen_active(), "System stats");
     stats_hdr[1] = find_header_button("Sleep: 60s");
@@ -2162,10 +2188,12 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
 
     /* "Back" returns cleanly to Music library. */
     click_button_obj(find_header_button("Back"));
+    advance(4);
     assert(find_header_button("All") != NULL && find_header_button("Stats") != NULL);
 
     /* 3. Idle Auto-Sleep (300 ms LTDC dim-before-sleep), Mid-Dim Touch Cancel & Wake Fade-In (#10, Review Focus #3). */
     click("Now");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Now playing") != NULL);
     stop_lbl = find_label(lv_screen_active(), LV_SYMBOL_STOP, true);
     assert(stop_lbl != NULL);
@@ -2303,9 +2331,11 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
 
     /* 4. USB Card Reader UI (#12). */
     click("Library");
+    advance(4);
     assert(!lv_obj_has_state(find_header_button("USB"), LV_STATE_DISABLED));
     usb_msc_calls = 0U;
     click_button_obj(find_header_button("USB"));
+    advance(4);
     assert(usb_msc_calls == 1U && last_usb_msc_val == 1U && player.usb_msc.active);
 
     usb_hdr[0] = label(lv_screen_active(), "USB card reader");
@@ -2387,14 +2417,296 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
 
     /* Also verify body "Exit USB & Rescan" button exits cleanly. */
     click_button_obj(find_header_button("USB"));
+    advance(4);
     assert(player.usb_msc.active);
     click("Exit USB & Rescan");
+    advance(4);
     assert(!player.usb_msc.active && find_header_button("All") != NULL);
 
     memset(&mock_display_diag, 0, sizeof mock_display_diag);
     memset(&mock_bus_diag, 0, sizeof mock_bus_diag);
     memset(&mock_console_diag, 0, sizeof mock_console_diag);
     mock_console_diag.ready = true;
+}
+
+static void tap_button_immediate(lv_obj_t *btn)
+{
+    lv_area_t area;
+    assert(btn != NULL && lv_obj_is_visible(btn));
+    lv_obj_get_coords(btn, &area);
+    input.x = (uint16_t)((area.x1 + area.x2) / 2);
+    input.y = (uint16_t)((area.y1 + area.y2) / 2);
+    input.pressed = true;
+    player_ui_step(50);
+    input.pressed = false;
+    player_ui_step(20);
+}
+
+static void swipe_drag(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+    uint16_t xm = (uint16_t)(((uint32_t)x0 + (uint32_t)x1) / 2U);
+    uint16_t ym = (uint16_t)(((uint32_t)y0 + (uint32_t)y1) / 2U);
+    input.x = x0;
+    input.y = y0;
+    input.pressed = true;
+    player_ui_step(50);
+    input.x = xm;
+    input.y = ym;
+    player_ui_step(50);
+    input.x = x1;
+    input.y = y1;
+    player_ui_step(50);
+    input.pressed = false;
+    player_ui_step(50);
+}
+
+static void phase2_motion_gestures_hitbox_and_toast_check(const uint8_t *font, size_t font_bytes)
+{
+    lv_obj_t *now_view_obj;
+    lv_obj_t *lib_view_obj;
+    lv_obj_t *vis_curtain_obj;
+    lv_obj_t *audio_curtain_obj;
+    lv_obj_t *cover_img;
+    lv_obj_t *seek_sl = NULL;
+    lv_obj_t *vol_sl = NULL;
+    lv_obj_t *play_btn;
+    lv_obj_t *prev_btn;
+    lv_obj_t *next_btn;
+    uint32_t i;
+    uint32_t hud_show_before;
+    uint32_t hud_hide_before;
+    uint32_t seek_before;
+    uint32_t vol_before;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(mock_hud_buffer, 0x00, sizeof mock_hud_buffer);
+    hud_show_calls = 0U;
+    hud_hide_calls = 0U;
+    last_hud_y_pos = 0U;
+    last_hud_alpha = 0U;
+    mock_hud_visible = false;
+    reject_next_seek = false;
+
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    stub_track_count = 3U;
+    library.status = LIBRARY_READY;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_OK;
+    metadata.lyrics.count = 2U;
+    metadata.lyrics.lines[0].milliseconds = 0U;
+    metadata.lyrics.lines[0].offset = 0U;
+    metadata.lyrics.lines[1].milliseconds = 5000U;
+    metadata.lyrics.lines[1].offset = 10U;
+    strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "First lrc");
+    strcpy_s(metadata.lyrics.text + 10, sizeof metadata.lyrics.text - 10, "Second lrc");
+    metadata_available = true;
+    mock_backlight_on = true;
+
+    assert(player_ui_init(font, font_bytes));
+    assert(hud_hide_calls >= 1U && !mock_hud_visible);
+    advance(30);
+
+    /* 1. Animated screen transition: Library -> Now slides x: +120 -> 0 and fades opa: 0 -> 255 over 220 ms. */
+    tap_button_immediate(find_header_button("Now"));
+    player_ui_step(20);
+    player_ui_step(20);
+    player_ui_step(20); /* 60 ms into 220 ms animation */
+    now_view_obj = lv_obj_get_parent(label(lv_screen_active(), "Stopped"));
+    assert(now_view_obj != NULL && lv_obj_is_visible(now_view_obj));
+    assert(lv_obj_get_x(now_view_obj) > 0);
+    assert(lv_obj_get_style_opa(now_view_obj, 0) < LV_OPA_COVER);
+    for (i = 0U; i < 11U; ++i) {
+        player_ui_step(20); /* +220 ms */
+    }
+    assert(lv_obj_get_x(now_view_obj) == 0);
+    assert(lv_obj_get_style_opa(now_view_obj, 0) == LV_OPA_COVER);
+    assert(lv_anim_get(now_view_obj, NULL) == NULL);
+
+    /* Return Now -> Library slides from negative X (-120 -> 0), then settles cleanly. */
+    tap_button_immediate(find_header_button("Library"));
+    player_ui_step(20);
+    player_ui_step(20);
+    player_ui_step(20);
+    lib_view_obj = lv_obj_get_parent(label(lv_screen_active(), "3 tracks"));
+    assert(lib_view_obj != NULL && lv_obj_is_visible(lib_view_obj));
+    assert(lv_obj_get_x(lib_view_obj) < 0);
+    for (i = 0U; i < 11U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_obj_get_x(lib_view_obj) == 0);
+    assert(lv_obj_get_style_opa(lib_view_obj, 0) == LV_OPA_COVER);
+
+    /* Start track 0 and settle onto Now Playing. */
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
+    now_view_obj = lv_obj_get_parent(label(lv_screen_active(), "Playing"));
+    assert(lv_obj_get_x(now_view_obj) == 0);
+
+    /* Verify micro-animation durations & tactile press scale on transport buttons. */
+    for (i = 0U; i < lv_obj_get_child_count(now_view_obj); ++i) {
+        lv_obj_t *child = lv_obj_get_child(now_view_obj, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_slider_class)) {
+            if (lv_slider_get_max_value(child) == 1000) seek_sl = child;
+            else if (lv_slider_get_max_value(child) == 100) vol_sl = child;
+        }
+    }
+    assert(seek_sl != NULL && vol_sl != NULL);
+    assert(lv_obj_get_style_anim_duration(seek_sl, 0) == 120U);
+    assert(lv_obj_get_style_anim_duration(vol_sl, 0) == 120U);
+    play_btn = lv_obj_get_parent(find_label(lv_screen_active(), LV_SYMBOL_PAUSE, true));
+    prev_btn = lv_obj_get_parent(find_label(lv_screen_active(), LV_SYMBOL_PREV, true));
+    next_btn = lv_obj_get_parent(find_label(lv_screen_active(), LV_SYMBOL_NEXT, true));
+    assert(play_btn != NULL && prev_btn != NULL && next_btn != NULL);
+    assert(lv_obj_get_style_transform_scale_x(play_btn, LV_STATE_PRESSED) == 243);
+    assert(lv_obj_get_style_transform_scale_x(prev_btn, LV_STATE_PRESSED) == 243);
+    assert(lv_obj_get_style_transform_scale_x(next_btn, LV_STATE_PRESSED) == 243);
+
+    /* 2. Animated curtain transition + rapid double-tap ("Vis" then "Audio" within 50 ms). */
+    tap_button_immediate(find_header_button("Vis"));
+    player_ui_step(50);
+    vis_curtain_obj = lv_obj_get_parent(find_exact_label(lv_screen_active(), "L"));
+    assert(vis_curtain_obj != NULL && lv_obj_is_visible(vis_curtain_obj));
+    assert(lv_obj_get_y(vis_curtain_obj) < 4);
+
+    tap_button_immediate(find_header_button("Audio"));
+    assert(!lv_obj_is_visible(vis_curtain_obj));
+    assert(lv_anim_get(vis_curtain_obj, NULL) == NULL);
+    audio_curtain_obj = lv_obj_get_parent(lv_obj_get_parent(find_label(lv_screen_active(), "Flat", true)));
+    assert(audio_curtain_obj != NULL && lv_obj_is_visible(audio_curtain_obj));
+    for (i = 0U; i < 10U; ++i) {
+        player_ui_step(20); /* +200 ms in realistic 20 ms frames */
+    }
+    assert(lv_obj_get_y(audio_curtain_obj) == 4);
+    assert(lv_obj_get_style_opa(audio_curtain_obj, 0) == LV_OPA_COVER);
+    assert(lv_anim_get(vis_curtain_obj, NULL) == NULL);
+    assert(lv_anim_get(audio_curtain_obj, NULL) == NULL);
+
+    /* Close Audio curtain and settle back to hero_card. */
+    click_button_obj(find_header_button("Audio"));
+    advance(4);
+    assert(lv_obj_is_visible(now_cover_image()));
+
+    /* 3. Now Playing horizontal swipes on hero_card (Next / Prev + cover slide-in animation). */
+    swipe_drag(320U, 90U, 210U, 90U);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    player_ui_step(20);
+    cover_img = now_cover_image();
+    assert(cover_img != NULL && lv_obj_get_x(cover_img) > 18);
+    for (i = 0U; i < 10U; ++i) {
+        player_ui_step(20); /* +200 ms settles cover back to x == 18 */
+    }
+    assert(lv_obj_get_x(cover_img) == 18);
+
+    swipe_drag(120U, 90U, 240U, 90U);
+    assert(strcmp(selected_path, paths[0]) == 0);
+    player_ui_step(20);
+    cover_img = now_cover_image();
+    assert(cover_img != NULL && lv_obj_get_x(cover_img) < 18);
+    for (i = 0U; i < 10U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_obj_get_x(cover_img) == 18);
+
+    /* 4. Now Playing vertical swipes on upper deck (Down -> Lyrics curtain, Up -> collapse). */
+    swipe_drag(240U, 60U, 240U, 120U);
+    assert(!lv_obj_is_visible(now_cover_image()));
+    assert(label(lv_screen_active(), "Second lrc") != NULL);
+    advance(4);
+
+    swipe_drag(240U, 120U, 240U, 60U);
+    assert(lv_obj_is_visible(now_cover_image()));
+    assert(label(lv_screen_active(), "Second lrc") == NULL);
+    advance(4);
+
+    /* 5. Right-edge vertical volume drag ((456, 170) -> (456, 130) over 150 ms) -> +20 vol + Layer 1 HUD strip. */
+    vol_before = player.volume;
+    seek_before = seek_calls;
+    hud_show_before = hud_show_calls;
+    hud_hide_before = hud_hide_calls;
+    swipe_drag(456U, 170U, 456U, 130U);
+    assert(player.volume == vol_before + 20U);
+    assert(seek_calls == seek_before);
+    assert(player.state == PLAYER_PLAYING);
+    assert(hud_show_calls > hud_show_before);
+    assert(last_hud_y_pos == 4U && last_hud_alpha == 224U);
+    assert(mock_hud_visible);
+    assert(label(lv_screen_active(), "Vol 60%") != NULL);
+    /* Verify 180-deg mirrored horizontal fill in mock_hud_buffer: logical left (phys x=435) filled, logical right (phys x=45) groove. */
+    assert(mock_hud_buffer[18U * DISPLAY_HUD_WIDTH + 435U] != mock_hud_buffer[18U * DISPLAY_HUD_WIDTH + 45U]);
+    /* Auto-hide after 2000 ms hides both toast_pill and LTDC Layer 1. */
+    advance(40);
+    assert(!mock_hud_visible && hud_hide_calls > hud_hide_before);
+    assert(label(lv_screen_active(), "Vol 60%") == NULL);
+
+    /* 6. Expanded slider hitbox: tap 10 px above seek_slider (y = 116 in now_view, screen y = 154) and drag horizontally. */
+    seek_before = seek_calls;
+    input.x = 150U;
+    input.y = 154U;
+    input.pressed = true;
+    advance(2);
+    input.x = 260U;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+    assert(seek_calls == seek_before + 1U);
+
+    /* Rejected seek snaps seek_slider back with LV_ANIM_ON and displays toast notice. */
+    player.consumed_frames = 10ULL * 44100ULL;
+    advance(2);
+    reject_next_seek = true;
+    input.x = 300U;
+    input.y = 154U;
+    input.pressed = true;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+    assert(label(lv_screen_active(), "Player busy; try again") != NULL);
+    advance(44);
+    assert(label(lv_screen_active(), "Player busy; try again") == NULL);
+
+    /* 7. Toast HUD pill on Favorite toggle & Play Mode cycling, auto-hides after 2000 ms. */
+    click_button_obj(find_header_button("Fav"));
+    assert(label(lv_screen_active(), "Added to Favs") != NULL);
+    assert(!mock_hud_visible); /* Text-only toast keeps Layer 1 disabled. */
+
+    click("Seq");
+    assert(label(lv_screen_active(), "Repeat All") != NULL);
+    click("All");
+    click("One");
+    assert(label(lv_screen_active(), "Shuffle: On") != NULL);
+
+    advance(40); /* +2000 ms */
+    assert(label(lv_screen_active(), "Shuffle: On") == NULL);
+
+    /* Sleep timer toast ("Sleep: 15m" -> "Sleep: 30m") and HUD hide on screen-off. */
+    click_button_obj(find_header_button("Audio"));
+    advance(4);
+    click("Timer: Off");
+    assert(label(lv_screen_active(), "Sleep: 15m") != NULL);
+    click("Timer: 15:00");
+    assert(label(lv_screen_active(), "Sleep: 30m") != NULL);
+    click_button_obj(find_header_button("Audio"));
+    advance(4);
+    swipe_drag(456U, 170U, 456U, 150U);
+    assert(mock_hud_visible);
+    mock_user_button = true;
+    advance(14); /* Long press user button -> backlight OFF must hide Layer 1 HUD immediately */
+    assert(!display_backlight_enabled() && !mock_hud_visible);
+    mock_user_button = false;
+    advance(4);
+    mock_user_button = true;
+    advance(14); /* Wake back on cleanly */
+    mock_user_button = false;
+    advance(6);
+    assert(display_backlight_enabled());
 }
 
 static void write_bmp(const char *path)
@@ -2633,7 +2945,7 @@ int main(int argc, char **argv)
     assert(label(lv_screen_active(), "Playing") != NULL);
     assert(find_label(lv_screen_active(), "Lyrics", true) != NULL);
     assert(find_label(lv_screen_active(), "Seq", true) != NULL);
-    advance(3);
+    advance(4);
     cover_render_check(argc < 4);
     if (argc == 4) {
         write_bmp(argv[2]);
@@ -3025,6 +3337,7 @@ int main(int argc, char **argv)
     click(LV_SYMBOL_STOP);
     assert(label(lv_screen_active(), "Stopped") != NULL);
     click("Library");
+    advance(4);
     assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
     assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
 
@@ -3037,7 +3350,7 @@ int main(int argc, char **argv)
         player.command_pending = false;
         player.generation++;
         player.track_path_hash = playlist_path_hash(paths[1]);
-        advance(4);
+        advance(6);
         assert(find_label(lv_screen_active(), "Lyrics", true) != NULL);
         assert(label(lv_screen_active(), "another.mp3") != NULL);
 
@@ -3049,6 +3362,7 @@ int main(int argc, char **argv)
 
         click(LV_SYMBOL_STOP);
         click("Library");
+        advance(4);
         assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
         player.track_path_hash = 0ULL;
         metadata_available = prev_meta_avail;
@@ -3071,6 +3385,8 @@ int main(int argc, char **argv)
     milestone_2b_visualizer_audio_mute_and_wav_check(font, font_bytes);
     lv_deinit();
     milestone_2c_gestures_sleep_stats_and_usb_check(font, font_bytes);
+    lv_deinit();
+    phase2_motion_gestures_hitbox_and_toast_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);
