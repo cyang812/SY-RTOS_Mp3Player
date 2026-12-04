@@ -3195,6 +3195,7 @@ static void phase3_multimode_vis_and_eq_curve_check(const uint8_t *font, size_t 
 
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    qspi_write_calls = 0U;
     memset(&player, 0, sizeof player);
     player.state = PLAYER_STOPPED;
     player.volume = 55U;
@@ -3426,26 +3427,41 @@ static void phase3_multimode_vis_and_eq_curve_check(const uint8_t *font, size_t 
     advance(2);
     assert(player.eq_preset == AUDIO_EQ_ROCK);
     {
+        uint32_t qspi_before;
+        PersistState loaded;
         const lv_point_precise_t *pts = lv_line_get_points(eq_curve_line_obj);
         assert(pts != NULL);
         assert(pts[0].y < pts[8].y && pts[16].y < pts[8].y);
         assert(pts[0].y < 17 && pts[8].y > 17);
 
         /* Drag node 0 (80 Hz) upward across upper-deck swipe threshold -> boosts band 0 (+6..+12 dB),
-         * switches preset to Cust, and does NOT collapse audio_curtain via Swipe Up! */
+         * switches preset to Cust, does NOT collapse audio_curtain via Swipe Up,
+         * and commits to QSPI flash ONLY on release (not during intermediate dragging ticks). */
         lv_obj_get_content_coords(eq_curve_obj, &curve_content);
         eq_band_calls = 0U;
         memset(eq_band_calls_per, 0, sizeof eq_band_calls_per);
+        qspi_before = qspi_write_calls;
         input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[0].x);
         input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[0].y);
         input.pressed = true;
         player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
         input.y = (uint16_t)(curve_content.y1 + 5);
         player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
         input.y = (uint16_t)(curve_content.y1 - 30); /* >40 px total upward drag */
         player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
         input.pressed = false;
         advance(3);
+        assert(qspi_write_calls == qspi_before + 1U);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.eq_preset == AUDIO_EQ_CUSTOM);
+        assert(loaded.custom_eq_bands[0] == player.custom_eq_bands[0] &&
+               loaded.custom_eq_bands[0] >= 6 && loaded.custom_eq_bands[0] <= 12);
+        assert(loaded.custom_eq_bands[1] == 1 && loaded.custom_eq_bands[2] == -2 &&
+               loaded.custom_eq_bands[3] == 2 && loaded.custom_eq_bands[4] == 4);
     }
     assert(lv_obj_is_visible(audio_curtain_obj) && lv_obj_is_visible(eq_curve_obj));
     assert(eq_band_calls_per[0] > 0U);
@@ -3453,24 +3469,48 @@ static void phase3_multimode_vis_and_eq_curve_check(const uint8_t *font, size_t 
     assert(player.custom_eq_bands[0] >= 6 && player.custom_eq_bands[0] <= 12);
     assert(player.eq_preset == AUDIO_EQ_CUSTOM);
 
-    /* Drag node 4 (12 kHz, x >= 444 right-edge zone) downward -> cuts band 4, does NOT trigger edge volume! */
+    /* Drag node 4 (12 kHz, x >= 444 right-edge zone) downward -> cuts band 4, does NOT trigger edge volume,
+     * and commits to QSPI flash ONLY on release (surviving cold power-off with cleared BKPSRAM). */
     {
         uint32_t vol_before_node4 = player.volume;
+        uint32_t qspi_before = qspi_write_calls;
+        PersistState loaded;
         const lv_point_precise_t *pts = lv_line_get_points(eq_curve_line_obj);
         lv_obj_get_content_coords(eq_curve_obj, &curve_content);
         input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[16].x);
         input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[16].y);
         input.pressed = true;
         player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
         input.y = (uint16_t)(curve_content.y1 + 29);
         player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
         input.y = (uint16_t)(curve_content.y1 + 32);
         player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
         input.pressed = false;
         advance(3);
         assert(player.volume == vol_before_node4);
         assert(player.custom_eq_bands[4] <= -6);
         assert(lv_obj_is_visible(audio_curtain_obj));
+        assert(qspi_write_calls == qspi_before + 1U);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.eq_preset == AUDIO_EQ_CUSTOM);
+        assert(loaded.custom_eq_bands[0] == player.custom_eq_bands[0]);
+        assert(loaded.custom_eq_bands[4] == player.custom_eq_bands[4] &&
+               loaded.custom_eq_bands[4] <= -6);
+
+        /* Tapping an unchanged node in Cust must not trigger an extra QSPI flash write. */
+        qspi_before = qspi_write_calls;
+        pts = lv_line_get_points(eq_curve_line_obj);
+        input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[0].x);
+        input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[0].y);
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        advance(3);
+        assert(qspi_write_calls == qspi_before);
     }
 
     /* Click "Bands" toggle -> 5-band buttons return with updated "80:+..." caption. */

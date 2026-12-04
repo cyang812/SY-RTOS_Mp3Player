@@ -336,6 +336,7 @@ static int8_t drawn_stereo_balance = INT8_MAX;
 static bool drawn_custom_eq_valid;
 static bool audio_eq_curve_view;
 static int8_t eq_curve_active_band = -1;
+static bool eq_curve_dirty;
 static int8_t drawn_eq_curve_bands[AUDIO_EQ_BANDS];
 static int8_t drawn_eq_curve_active_band = -2;
 static bool drawn_eq_curve_valid;
@@ -594,6 +595,7 @@ static void reset_gesture_state(void)
     slider_drag_active = false;
     suppress_click_until_release = false;
     eq_curve_active_band = -1;
+    eq_curve_dirty = false;
 }
 
 static void sync_edge_vol_state(const PlayerDiagnostics *player)
@@ -1705,6 +1707,10 @@ static void apply_curtains(void)
     }
     if (active_curtain != CURTAIN_AUDIO) {
         eq_curve_active_band = -1;
+        if (eq_curve_dirty) {
+            persist_dirty_flash = true;
+            eq_curve_dirty = false;
+        }
     }
     set_button_accent(vis_button, active_curtain == CURTAIN_VIS);
     set_button_accent(audio_button, active_curtain == CURTAIN_AUDIO);
@@ -1823,6 +1829,10 @@ static void apply_audio_eq_view(void)
 {
     uint32_t b;
     eq_curve_active_band = -1;
+    if (eq_curve_dirty) {
+        persist_dirty_flash = true;
+        eq_curve_dirty = false;
+    }
     if (eq_view_button != NULL) {
         set_button_text(eq_view_button, audio_eq_curve_view ? "Bands" : "Curve");
         set_button_accent(eq_view_button, audio_eq_curve_view);
@@ -1860,10 +1870,11 @@ static void eq_curve_touch_event(lv_event_t *event)
     if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         if (eq_curve_active_band >= 0) {
             eq_curve_active_band = -1;
-            if (persist_dirty_bkp) {
-                persist_dirty_flash = true;
-            }
             drawn_eq_curve_valid = false;
+        }
+        if (eq_curve_dirty) {
+            persist_dirty_flash = true;
+            eq_curve_dirty = false;
         }
         return;
     }
@@ -1941,6 +1952,7 @@ static void eq_curve_touch_event(lv_event_t *event)
             }
         }
         persist_dirty_bkp = true;
+        eq_curve_dirty = true;
     }
     drawn_eq_curve_valid = false;
 }
@@ -5345,6 +5357,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     drawn_custom_eq_valid = false;
     audio_eq_curve_view = false;
     eq_curve_active_band = -1;
+    eq_curve_dirty = false;
     memset(drawn_eq_curve_bands, 0, sizeof drawn_eq_curve_bands);
     drawn_eq_curve_active_band = -2;
     drawn_eq_curve_valid = false;
