@@ -1508,16 +1508,71 @@ static void seek_slider_check(bool lift)
     assert(label(lv_screen_active(), "Next line") != NULL);
 }
 
-static lv_obj_t *now_cover_image(void)
+static lv_obj_t *now_view_from_status(void)
 {
     lv_obj_t *status = label(lv_screen_active(), "Playing");
-    lv_obj_t *view;
-    uint32_t index;
     if (status == NULL) {
         status = label(lv_screen_active(), "Opening");
     }
+    if (status == NULL) {
+        status = label(lv_screen_active(), "Paused");
+    }
+    if (status == NULL) {
+        status = label(lv_screen_active(), "Stopped");
+    }
     assert(status != NULL);
-    view = lv_obj_get_parent(status);
+    return lv_obj_get_parent(status);
+}
+
+static lv_obj_t *now_cover_image(void)
+{
+    lv_obj_t *view = now_view_from_status();
+    uint32_t index;
+    for (index = 0; index < lv_obj_get_child_count(view); ++index) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
+        if (lv_obj_check_type(child, &lv_image_class) &&
+            lv_obj_get_width(child) == (int32_t)BOOT_SPLASH_COVER_SIZE) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *now_backdrop_image(void)
+{
+    lv_obj_t *view = now_view_from_status();
+    uint32_t index;
+    for (index = 0; index < lv_obj_get_child_count(view); ++index) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
+        if (lv_obj_check_type(child, &lv_image_class) &&
+            lv_obj_get_width(child) == (int32_t)DISPLAY_WIDTH) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *now_cover_progress_arc(void)
+{
+    lv_obj_t *view = now_view_from_status();
+    uint32_t index;
+    for (index = 0; index < lv_obj_get_child_count(view); ++index) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
+        if (lv_obj_check_type(child, &lv_arc_class) &&
+            lv_arc_get_min_value(child) == 0 && lv_arc_get_max_value(child) == 1000) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *boot_vinyl_image(void)
+{
+    lv_obj_t *title = label(lv_screen_active(), "SY-RTOS");
+    lv_obj_t *view;
+    uint32_t index;
+    assert(title != NULL);
+    view = lv_obj_get_parent(title);
     for (index = 0; index < lv_obj_get_child_count(view); ++index) {
         lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
         if (lv_obj_check_type(child, &lv_image_class)) {
@@ -1525,6 +1580,17 @@ static lv_obj_t *now_cover_image(void)
         }
     }
     return NULL;
+}
+
+static uint32_t fnv1a_bytes(const uint8_t *data, size_t len)
+{
+    uint32_t hash = 2166136261U;
+    size_t i;
+    for (i = 0U; i < len; ++i) {
+        hash ^= (uint32_t)data[i];
+        hash *= 16777619U;
+    }
+    return hash;
 }
 
 static void assert_no_cover_status_labels(void)
@@ -3530,6 +3596,231 @@ static void phase3_multimode_vis_and_eq_curve_check(const uint8_t *font, size_t 
     assert(lv_obj_is_visible(now_cover_image()));
 }
 
+static void phase3_vinyl_crossfade_backdrop_and_arc_check(const uint8_t *font, size_t font_bytes)
+{
+    lv_obj_t *boot_img;
+    lv_obj_t *cover_img;
+    lv_obj_t *backdrop_img;
+    lv_obj_t *progress_arc;
+    const lv_image_dsc_t *boot_dsc;
+    const lv_image_dsc_t *default_dsc;
+    const lv_image_dsc_t *backdrop_dsc;
+    lv_point_t pivot;
+    uint32_t boot_hash_before;
+    uint32_t cover_hash_before;
+    uint32_t i;
+    int32_t rot_after_300;
+    int32_t rot_paused;
+    lv_opa_t opa_start;
+    lv_opa_t opa_mid;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 50U;
+    player.duration_ms = 180000U;
+    player.sample_rate = 44100U;
+    player.seekable = true;
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    library.status = LIBRARY_SCANNING;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    metadata_available = true;
+    mock_backlight_on = true;
+    simulate_pending_switch = false;
+
+    assert(player_ui_init(font, font_bytes));
+
+    /* 1. Boot vinyl rotates via LVGL transform (pivot 44,44) without CPU re-rasterization. */
+    boot_img = boot_vinyl_image();
+    assert(boot_img != NULL);
+    lv_image_get_pivot(boot_img, &pivot);
+    assert(pivot.x == (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U) &&
+           pivot.y == (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U));
+    boot_dsc = (const lv_image_dsc_t *)lv_image_get_src(boot_img);
+    assert(boot_dsc != NULL && boot_dsc->data != NULL &&
+           boot_dsc->header.w == BOOT_SPLASH_VINYL_SIZE &&
+           boot_dsc->header.h == BOOT_SPLASH_VINYL_SIZE);
+    boot_hash_before = fnv1a_bytes(boot_dsc->data, boot_dsc->data_size);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20); /* 300 ms */
+    }
+    assert(lv_image_get_rotation(boot_img) > 0 && lv_image_get_rotation(boot_img) < 3600);
+    assert(fnv1a_bytes(boot_dsc->data, boot_dsc->data_size) == boot_hash_before);
+
+    /* Finish boot and start playing no-artwork track on Now playing. */
+    library.status = LIBRARY_READY;
+    advance(25);
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING);
+
+    cover_img = now_cover_image();
+    backdrop_img = now_backdrop_image();
+    progress_arc = now_cover_progress_arc();
+    assert(cover_img != NULL && lv_obj_is_visible(cover_img));
+    assert(backdrop_img != NULL && !lv_obj_is_visible(backdrop_img));
+    assert(lv_obj_get_index(backdrop_img) == 0);
+    assert(!lv_obj_has_flag(backdrop_img, LV_OBJ_FLAG_CLICKABLE));
+    assert(progress_arc != NULL && lv_obj_is_visible(progress_arc));
+    assert(lv_obj_get_x(progress_arc) == 14 && lv_obj_get_y(progress_arc) == 7);
+    assert(lv_obj_get_width(progress_arc) == 104 && lv_obj_get_height(progress_arc) == 104);
+    assert(!lv_obj_has_flag(progress_arc, LV_OBJ_FLAG_CLICKABLE));
+    assert(!lv_obj_has_flag(progress_arc, LV_OBJ_FLAG_SCROLLABLE));
+
+    /* 2. Fallback vinyl rotates smoothly via LVGL transform (pivot 48,48) with static pixels. */
+    lv_image_get_pivot(cover_img, &pivot);
+    assert(pivot.x == (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U) &&
+           pivot.y == (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U));
+    default_dsc = (const lv_image_dsc_t *)lv_image_get_src(cover_img);
+    assert(default_dsc != NULL && default_dsc->data != NULL &&
+           default_dsc->header.w == BOOT_SPLASH_COVER_SIZE &&
+           default_dsc->header.h == BOOT_SPLASH_COVER_SIZE);
+    cover_hash_before = fnv1a_bytes(default_dsc->data, default_dsc->data_size);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20); /* 300 ms */
+    }
+    rot_after_300 = lv_image_get_rotation(cover_img);
+    assert(rot_after_300 > 0 && rot_after_300 < 3600);
+    assert(fnv1a_bytes(default_dsc->data, default_dsc->data_size) == cover_hash_before);
+
+    /* Pausing freezes vinyl rotation; resuming continues spinning. */
+    click(LV_SYMBOL_PAUSE);
+    assert(player.state == PLAYER_PAUSED);
+    rot_paused = lv_image_get_rotation(cover_img);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(cover_img) == rot_paused);
+    click(LV_SYMBOL_PLAY);
+    assert(player.state == PLAYER_PLAYING);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(cover_img) != rot_paused);
+
+    /* 3. Cover progress arc mirrors 50% playback progress (~500 permille) and hides with curtains. */
+    player.duration_ms = 180000U;
+    player.sample_rate = 44100U;
+    player.consumed_frames = 90ULL * 44100ULL;
+    player_ui_step(20);
+    assert(lv_arc_get_value(progress_arc) >= 495 && lv_arc_get_value(progress_arc) <= 505);
+    click_button_obj(find_header_button("Vis"));
+    advance(4);
+    assert(!lv_obj_is_visible(progress_arc));
+    click_button_obj(find_header_button("Vis"));
+    advance(5);
+    assert(lv_obj_is_visible(progress_arc));
+    assert(lv_obj_get_y(progress_arc) == 7);
+
+    /* 4. Binding an embedded PNG cover resets rotation to 0, cross-fades 0->255 over 200 ms,
+     *    and activates now_backdrop_img with non-zero red-tinted 32x18 RGB565 pixels. */
+    metadata.picture_result = METADATA_READY;
+    metadata.picture_format = METADATA_PNG;
+    metadata.picture_width = 128;
+    metadata.picture_height = 128;
+    metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+        metadata.picture, sizeof metadata.picture, 128, 128);
+    simulate_pending_switch = true;
+    click(LV_SYMBOL_NEXT);
+    simulate_pending_switch = false;
+    player.command_pending = false;
+    player.generation++;
+    player.state = PLAYER_PLAYING;
+    for (i = 0U; i < 20U; ++i) {
+        player_ui_step(20);
+        if (lv_image_get_src(cover_img) != default_dsc) {
+            break;
+        }
+    }
+    assert(lv_image_get_src(cover_img) != default_dsc);
+    assert(lv_image_get_rotation(cover_img) == 0);
+    opa_start = lv_obj_get_style_image_opa(cover_img, 0);
+    assert(opa_start < LV_OPA_COVER);
+
+    assert(lv_obj_is_visible(backdrop_img));
+    assert(lv_image_get_antialias(backdrop_img));
+    assert(lv_obj_get_style_image_opa(backdrop_img, 0) == 140);
+    assert(lv_image_get_scale_x(backdrop_img) ==
+           (int32_t)((DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W));
+    assert(lv_image_get_scale_y(backdrop_img) ==
+           (int32_t)((234U * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H));
+    backdrop_dsc = (const lv_image_dsc_t *)lv_image_get_src(backdrop_img);
+    assert(backdrop_dsc != NULL && backdrop_dsc->data != NULL &&
+           backdrop_dsc->header.cf == LV_COLOR_FORMAT_RGB565 &&
+           backdrop_dsc->header.w == UI_AMBIENT_BACKDROP_W &&
+           backdrop_dsc->header.h == UI_AMBIENT_BACKDROP_H);
+    {
+        const uint16_t *px = (const uint16_t *)backdrop_dsc->data;
+        uint32_t count = UI_AMBIENT_BACKDROP_W * UI_AMBIENT_BACKDROP_H;
+        uint32_t non_zero = 0U;
+        uint32_t red_tinted = 0U;
+        for (i = 0U; i < count; ++i) {
+            uint16_t v = px[i];
+            if (v != 0U) {
+                uint32_t r5 = (v >> 11U) & 0x1FU;
+                uint32_t g6 = (v >> 5U) & 0x3FU;
+                uint32_t b5 = v & 0x1FU;
+                non_zero++;
+                if (r5 > b5 && (r5 * 2U) > g6) {
+                    red_tinted++;
+                }
+            }
+        }
+        assert(non_zero == count && red_tinted == count);
+    }
+
+    /* Mid-fade (~100 ms): strictly between start and full cover. */
+    for (i = 0U; i < 5U; ++i) {
+        player_ui_step(20);
+    }
+    opa_mid = lv_obj_get_style_image_opa(cover_img, 0);
+    assert(opa_mid > opa_start && opa_mid < LV_OPA_COVER);
+
+    /* Settled (>= 250 ms post-bind): full LV_OPA_COVER and red cover pixels match cleanly. */
+    advance(3); /* +150 ms -> 250 ms total */
+    assert(lv_obj_get_style_image_opa(cover_img, 0) == LV_OPA_COVER);
+    cover_render_check(true);
+    /* Verify scaled 32x18 -> 480x234 backdrop paints red-tinted pixels across left, right, and bottom gutters. */
+    {
+        static const uint32_t gutter_pts[3][2] = {
+            { 4U, 38U + 128U },
+            { 475U, 38U + 128U },
+            { 240U, 38U + 232U }
+        };
+        for (i = 0U; i < 3U; ++i) {
+            uint16_t px = framebuffer[(size_t)gutter_pts[i][1] * DISPLAY_WIDTH + gutter_pts[i][0]];
+            uint32_t r5 = (px >> 11U) & 0x1FU;
+            uint32_t b5 = px & 0x1FU;
+            assert(r5 >= 4U && r5 > b5);
+        }
+    }
+
+    /* Real album artwork must never spin while playing. */
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(cover_img) == 0);
+
+    /* 5. Switching to a no-artwork track hides now_backdrop_img and resumes vinyl spin. */
+    metadata.picture_result = METADATA_NONE;
+    click(LV_SYMBOL_NEXT);
+    advance(4);
+    assert(!lv_obj_is_visible(backdrop_img));
+    assert(lv_image_get_src(cover_img) == default_dsc);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(cover_img) > 0 && lv_image_get_rotation(cover_img) < 3600);
+}
+
 static void write_bmp(const char *path)
 {
     FILE *file = NULL;
@@ -3766,7 +4057,7 @@ int main(int argc, char **argv)
     assert(label(lv_screen_active(), "Playing") != NULL);
     assert(find_label(lv_screen_active(), "Lyrics", true) != NULL);
     assert(find_label(lv_screen_active(), "Seq", true) != NULL);
-    advance(4);
+    advance(5);
     cover_render_check(argc < 4);
     if (argc == 4) {
         write_bmp(argv[2]);
@@ -4212,6 +4503,8 @@ int main(int argc, char **argv)
     phase2_recycled_library_filter_and_rail_check(font, font_bytes);
     lv_deinit();
     phase3_multimode_vis_and_eq_curve_check(font, font_bytes);
+    lv_deinit();
+    phase3_vinyl_crossfade_backdrop_and_arc_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);

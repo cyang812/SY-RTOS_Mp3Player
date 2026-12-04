@@ -57,8 +57,10 @@
 #define EQ_CURVE_Y_MID 17
 #define EQ_CURVE_W 272
 #define EQ_CURVE_HALF_H 12
-#define NOW_VINYL_STEP_MS 60U
+#define NOW_VINYL_STEP_MS 20U
+#define NOW_VINYL_DEG10_PER_SEC 600U
 #define PALETTE_MORPH_MS 600U
+#define COVER_FADE_MS 200U
 #define COVER_CORNER_RADIUS_PX 9U
 #define SCREEN_DIM_OUT_MS 300U
 #define SCREEN_FADE_IN_MS 180U
@@ -206,6 +208,7 @@ static lv_obj_t *usb_state_label, *usb_media_label, *usb_io_label, *usb_hint_lab
 static lv_obj_t *boot_pulse, *boot_vinyl, *boot_bar;
 static lv_obj_t *library_status, *track_list, *list_spacer, *az_rail, *lib_dock;
 static lv_obj_t *filter_button, *page_text, *rescan, *previous_page, *next_page;
+static lv_obj_t *now_backdrop_img, *cover_progress_arc;
 static lv_obj_t *hero_card, *hero_rim, *cover_glow, *hero_codec_badge, *deck_card, *deck_rim, *status_dot;
 static lv_obj_t *track_title, *track_artist, *lyric_preview, *cover;
 static lv_obj_t *lyrics_curtain, *lyric_highlight, *lyric_rail;
@@ -245,6 +248,7 @@ static lv_draw_buf_t *cover_pixels;
 static lv_image_dsc_t cover_descriptor;
 static lv_image_dsc_t default_cover_descriptor;
 static lv_image_dsc_t boot_vinyl_descriptor;
+static lv_image_dsc_t ambient_backdrop_descriptor;
 static FontPack font_pack;
 static lv_font_t cjk_font;
 static const lv_font_t *text_font;
@@ -342,6 +346,7 @@ static int8_t drawn_eq_curve_active_band = -2;
 static bool drawn_eq_curve_valid;
 static int16_t drawn_vol_arc_val = -1;
 static int8_t drawn_vol_arc_muted = -1;
+static int16_t drawn_cover_arc_val = -1;
 static SleepTimer sleep_timer;
 static char sleep_timer_caption[24];
 static int32_t lyric_offset_ms;
@@ -414,19 +419,36 @@ static bool stats_force_refresh;
 static bool usb_exit_requested;
 static bool initialized;
 
-#ifdef __ICCARM__
-#pragma data_alignment = 32
-#else
-_Alignas(LV_DRAW_BUF_ALIGN)
-#endif
-static uint16_t default_cover_pixels[BOOT_SPLASH_COVER_SIZE * BOOT_SPLASH_COVER_SIZE];
+typedef struct {
+    uint16_t rgb[BOOT_SPLASH_COVER_SIZE * BOOT_SPLASH_COVER_SIZE];
+    uint8_t alpha[BOOT_SPLASH_COVER_SIZE * BOOT_SPLASH_COVER_SIZE];
+} DefaultCoverVinylBuf;
+
+typedef struct {
+    uint16_t rgb[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
+    uint8_t alpha[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
+} BootVinylBuf;
 
 #ifdef __ICCARM__
 #pragma data_alignment = 32
 #else
 _Alignas(LV_DRAW_BUF_ALIGN)
 #endif
-static uint16_t boot_vinyl_pixels[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
+static DefaultCoverVinylBuf default_cover_pixels;
+
+#ifdef __ICCARM__
+#pragma data_alignment = 32
+#else
+_Alignas(LV_DRAW_BUF_ALIGN)
+#endif
+static BootVinylBuf boot_vinyl_pixels;
+
+#ifdef __ICCARM__
+#pragma data_alignment = 32
+#else
+_Alignas(LV_DRAW_BUF_ALIGN)
+#endif
+static uint16_t ambient_backdrop_pixels[UI_AMBIENT_BACKDROP_W * UI_AMBIENT_BACKDROP_H];
 
 #if !DISPLAY_RENDER_MODE_DIRECT
 #ifdef __ICCARM__
@@ -625,11 +647,63 @@ static void anim_set_y(void *var, int32_t value)
     lv_obj_set_y((lv_obj_t *)var, value);
 }
 
+static uint32_t vinyl_isqrt32(uint32_t value)
+{
+    uint32_t root = 0U;
+    uint32_t bit = UINT32_C(1) << 30U;
+    while (bit > value) {
+        bit >>= 2U;
+    }
+    while (bit != 0U) {
+        if (value >= root + bit) {
+            value -= root + bit;
+            root = (root >> 1U) + bit;
+        } else {
+            root >>= 1U;
+        }
+        bit >>= 2U;
+    }
+    return root;
+}
+
+static void fill_vinyl_circular_alpha(uint8_t *alpha, uint32_t size)
+{
+    int32_t center_2x = (int32_t)(size - 1U);
+    uint32_t disc_r_q4 = (size * 41U * 16U) / 104U;
+    uint32_t inner_q4 = disc_r_q4 + 8U;
+    uint32_t outer_q4 = disc_r_q4 + 24U;
+    uint32_t y;
+    for (y = 0U; y < size; ++y) {
+        int32_t dy_q4 = ((int32_t)(2U * y) - center_2x) * 8;
+        uint32_t x;
+        for (x = 0U; x < size; ++x) {
+            int32_t dx_q4 = ((int32_t)(2U * x) - center_2x) * 8;
+            uint32_t dist_q4 = vinyl_isqrt32((uint32_t)(dx_q4 * dx_q4 + dy_q4 * dy_q4));
+            uint8_t a;
+            if (dist_q4 <= inner_q4) {
+                a = 255U;
+            } else if (dist_q4 >= outer_q4) {
+                a = 0U;
+            } else {
+                a = (uint8_t)(((outer_q4 - dist_q4) * 255U) / (outer_q4 - inner_q4));
+            }
+            alpha[(size_t)y * size + x] = a;
+        }
+    }
+}
+
 static void anim_set_opa(void *var, int32_t value)
 {
     if (value < 0) value = 0;
     if (value > 255) value = 255;
     lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
+}
+
+static void anim_set_img_opa(void *var, int32_t value)
+{
+    if (value < 0) value = 0;
+    if (value > 255) value = 255;
+    lv_obj_set_style_image_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
 }
 
 static void set_hero_group_y(int32_t hero_y)
@@ -639,6 +713,7 @@ static void set_hero_group_y(int32_t hero_y)
     lv_obj_set_y(hero_card, hero_y);
     lv_obj_set_y(hero_rim, 5 + dy);
     lv_obj_set_y(cover_glow, 9 + dy);
+    lv_obj_set_y(cover_progress_arc, 7 + dy);
     lv_obj_set_y(cover, 11 + dy);
     lv_obj_set_y(track_title, (has_cjk ? 10 : 15) + dy);
     lv_obj_set_y(track_artist, (has_cjk ? 44 : 49) + dy);
@@ -650,6 +725,7 @@ static void set_hero_group_opa(lv_opa_t opa)
     lv_obj_set_style_opa(hero_card, opa, 0);
     lv_obj_set_style_opa(hero_rim, opa, 0);
     lv_obj_set_style_opa(cover_glow, opa, 0);
+    lv_obj_set_style_opa(cover_progress_arc, opa, 0);
     lv_obj_set_style_opa(cover, opa, 0);
     lv_obj_set_style_opa(track_title, opa, 0);
     lv_obj_set_style_opa(track_artist, opa, 0);
@@ -1364,6 +1440,10 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
         lv_obj_set_style_shadow_color(cover_glow, lv_color_hex(active_palette.accent), 0);
         lv_obj_set_style_shadow_opa(cover_glow, active_palette.valid ? 115 : 80, 0);
     }
+    if (cover_progress_arc != NULL) {
+        lv_obj_set_style_arc_color(cover_progress_arc, lv_color_hex(active_palette.accent),
+                                   LV_PART_INDICATOR);
+    }
     if (hero_codec_badge != NULL) {
         lv_obj_set_style_bg_color(hero_codec_badge, lv_color_hex(active_palette.surface_deep), 0);
         lv_obj_set_style_border_color(hero_codec_badge, lv_color_hex(active_palette.border_tint), 0);
@@ -1647,6 +1727,7 @@ static void apply_curtains(void)
         lv_obj_remove_flag(hero_card, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(hero_rim, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(cover_glow, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(cover_progress_arc, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(cover, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(track_title, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(track_artist, LV_OBJ_FLAG_HIDDEN);
@@ -1669,6 +1750,7 @@ static void apply_curtains(void)
         lv_obj_add_flag(hero_card, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(hero_rim, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(cover_glow, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(cover_progress_arc, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(cover, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(track_title, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(track_artist, LV_OBJ_FLAG_HIDDEN);
@@ -2697,14 +2779,49 @@ static bool can_step_next(void)
            (removed_queue_slot < active_queue_count);
 }
 
+static void start_cover_fade_in(bool animate)
+{
+    if (cover == NULL) {
+        return;
+    }
+    lv_anim_delete(cover, anim_set_img_opa);
+    if (animate && initialized && !boot_active && active_screen == SCREEN_NOW) {
+        lv_obj_set_style_image_opa(cover, LV_OPA_TRANSP, 0);
+        start_eased_anim(cover, anim_set_img_opa, LV_OPA_TRANSP, LV_OPA_COVER,
+                         COVER_FADE_MS, NULL);
+    } else {
+        lv_obj_set_style_image_opa(cover, LV_OPA_COVER, 0);
+    }
+}
+
+static void set_cover_progress_arc(int32_t permille)
+{
+    if (permille < 0) permille = 0;
+    if (permille > 1000) permille = 1000;
+    if (cover_progress_arc != NULL && drawn_cover_arc_val != permille) {
+        drawn_cover_arc_val = (int16_t)permille;
+        lv_arc_set_value(cover_progress_arc, permille);
+    }
+}
+
 static void bind_default_cover(bool update_palette)
 {
+    if (now_backdrop_img != NULL) {
+        lv_obj_add_flag(now_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+    }
+    last_vinyl_angle = 0U;
+    last_vinyl_tick = lv_tick_get();
     lv_image_set_src(cover, &default_cover_descriptor);
     lv_obj_set_size(cover, BOOT_SPLASH_COVER_SIZE, BOOT_SPLASH_COVER_SIZE);
     lv_image_set_inner_align(cover, LV_IMAGE_ALIGN_CENTER);
     lv_image_set_scale(cover, LV_SCALE_NONE);
-    lv_obj_set_style_radius(cover, 9, 0);
-    lv_obj_set_style_clip_corner(cover, true, 0);
+    lv_image_set_pivot(cover, (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U),
+                       (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U));
+    lv_image_set_rotation(cover, 0);
+    lv_image_set_antialias(cover, true);
+    lv_obj_set_style_radius(cover, 0, 0);
+    lv_obj_set_style_clip_corner(cover, false, 0);
+    start_cover_fade_in(true);
     if (update_palette) {
         transition_dynamic_palette(NULL);
     }
@@ -3393,6 +3510,7 @@ static void snap_seek_slider_back(const PlayerDiagnostics *player)
         actual_permille = (int32_t)permille;
     }
     lv_slider_set_value(seek_slider, actual_permille, LV_ANIM_ON);
+    set_cover_progress_arc(actual_permille);
     seek_snap_until_ms = lv_tick_get() + SLIDER_ANIM_MS;
 }
 
@@ -3422,6 +3540,7 @@ static void seek_event(lv_event_t *event)
         }
         format_mmss(text, sizeof text, target_ms / 1000U);
         set_text(time_elapsed, text);
+        set_cover_progress_arc(permille);
     } else if (code == LV_EVENT_RELEASED) {
         bool active = player.state == PLAYER_PLAYING ||
                       player.state == PLAYER_PAUSED ||
@@ -4716,6 +4835,7 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
             resume_position_ms = preview_ms;
             format_mmss(time_buf, sizeof time_buf, preview_ms / 1000U);
             set_text(time_elapsed, time_buf);
+            set_cover_progress_arc(permille);
         } else {
             format_mmss(time_buf, sizeof time_buf, resume_position_ms / 1000U);
             set_text(time_elapsed, time_buf);
@@ -4723,8 +4843,10 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
                 uint64_t permille = ((uint64_t)resume_position_ms * 1000ULL) / resume_duration_ms;
                 if (permille > 1000ULL) permille = 1000ULL;
                 lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
+                set_cover_progress_arc((int32_t)permille);
             } else {
                 lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+                set_cover_progress_arc(0);
             }
         }
         if (resume_duration_ms != 0U) {
@@ -4744,6 +4866,7 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
             preview_ms = (uint32_t)(((uint64_t)(uint32_t)permille * player->duration_ms) / 1000ULL);
             format_mmss(time_buf, sizeof time_buf, preview_ms / 1000U);
             set_text(time_elapsed, time_buf);
+            set_cover_progress_arc(permille);
         } else {
             uint32_t seconds = (!pending_switch && player->sample_rate != 0U) ?
                                (uint32_t)(player->consumed_frames / player->sample_rate) : 0U;
@@ -4756,8 +4879,10 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
                     uint64_t permille = (elapsed_ms * 1000ULL) / player->duration_ms;
                     if (permille > 1000ULL) permille = 1000ULL;
                     lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
+                    set_cover_progress_arc((int32_t)permille);
                 } else {
                     lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+                    set_cover_progress_arc(0);
                 }
             }
         }
@@ -4882,6 +5007,18 @@ static void bind_cover(uint32_t generation, const TrackMetadata *metadata)
                            cover_pixels->header.w : cover_pixels->header.h;
         uint32_t radius_px = (min_dim * COVER_CORNER_RADIUS_PX) / BOOT_SPLASH_COVER_SIZE;
         ui_artwork_extract_palette(cover_pixels, &extracted);
+        if (ui_artwork_make_ambient_backdrop(cover_pixels, ambient_backdrop_pixels,
+                                             UI_AMBIENT_BACKDROP_W, UI_AMBIENT_BACKDROP_H)) {
+            if (now_backdrop_img != NULL) {
+                lv_image_cache_drop(&ambient_backdrop_descriptor);
+                lv_obj_remove_flag(now_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_invalidate(now_backdrop_img);
+            }
+        } else {
+            if (now_backdrop_img != NULL) {
+                lv_obj_add_flag(now_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
         if (radius_px >= 2U) {
             ui_artwork_apply_rounded_mask(cover_pixels, radius_px);
         }
@@ -4892,11 +5029,14 @@ static void bind_cover(uint32_t generation, const TrackMetadata *metadata)
         lv_image_set_src(cover, &cover_descriptor);
         lv_obj_set_size(cover, BOOT_SPLASH_COVER_SIZE, BOOT_SPLASH_COVER_SIZE);
         lv_image_set_inner_align(cover, LV_IMAGE_ALIGN_CENTER);
+        lv_image_set_rotation(cover, 0);
+        lv_image_set_pivot(cover, LV_PCT(50), LV_PCT(50));
         lv_image_set_scale(cover, BOOT_SPLASH_COVER_SIZE * LV_SCALE_NONE /
                             (cover_pixels->header.w > cover_pixels->header.h ?
                              cover_pixels->header.w : cover_pixels->header.h));
         lv_obj_set_style_radius(cover, 0, 0);
         lv_obj_set_style_clip_corner(cover, false, 0);
+        start_cover_fade_in(true);
         transition_dynamic_palette(&extracted);
     } else {
         bind_default_cover(true);
@@ -4920,11 +5060,10 @@ static void update_boot_overlay(const PlayerLibrary *library)
         lv_obj_add_flag(boot_view, LV_OBJ_FLAG_HIDDEN);
         return;
     }
-    angle = ((elapsed * 180U) / 1000U) % 360U;
+    angle = (uint32_t)((((uint64_t)elapsed * 1800ULL) / 1000ULL) % 3600ULL);
     if (angle != last_boot_angle) {
-        boot_splash_render_vinyl(boot_vinyl_pixels, BOOT_SPLASH_VINYL_SIZE, angle, false);
+        lv_image_set_rotation(boot_vinyl, (int32_t)angle);
         last_boot_angle = angle;
-        lv_obj_invalidate(boot_vinyl);
     }
     phase = elapsed % 800U;
     pulse_size = 76U + 2U * ((phase * 18U) / 800U);
@@ -5226,12 +5365,16 @@ static void update(void)
         cover_pixels == NULL && player.state == PLAYER_PLAYING && !pending_switch &&
         display_backlight_enabled()) {
         uint32_t now_tick = lv_tick_get();
-        if ((uint32_t)(now_tick - last_vinyl_tick) >= NOW_VINYL_STEP_MS) {
+        uint32_t dt = now_tick - last_vinyl_tick;
+        if (dt >= NOW_VINYL_STEP_MS) {
+            uint32_t step_ms = dt > 100U ? 100U : dt;
+            uint32_t delta = (step_ms * NOW_VINYL_DEG10_PER_SEC) / 1000U;
+            if (delta == 0U) {
+                delta = 1U;
+            }
             last_vinyl_tick = now_tick;
-            last_vinyl_angle = (last_vinyl_angle + 4U) % 360U;
-            boot_splash_render_vinyl(default_cover_pixels, BOOT_SPLASH_COVER_SIZE,
-                                     last_vinyl_angle, true);
-            lv_obj_invalidate(cover);
+            last_vinyl_angle = (last_vinyl_angle + delta) % 3600U;
+            lv_image_set_rotation(cover, (int32_t)last_vinyl_angle);
         }
     }
 
@@ -5363,6 +5506,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     drawn_eq_curve_valid = false;
     drawn_vol_arc_val = -1;
     drawn_vol_arc_muted = -1;
+    drawn_cover_arc_val = -1;
     sleep_timer_init(&sleep_timer);
     sleep_timer_caption[0] = '\0';
     lyric_offset_ms = 0;
@@ -5433,13 +5577,15 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     last_stats_refresh_ms = 0U;
     stats_force_refresh = true;
     usb_exit_requested = false;
-    last_vinyl_angle = 45U;
+    last_vinyl_angle = 0U;
     last_vinyl_tick = 0U;
     ui_artwork_default_palette(&active_palette);
     palette_from = active_palette;
     palette_target = active_palette;
     header_bar = NULL;
     lib_dock = NULL;
+    now_backdrop_img = NULL;
+    cover_progress_arc = NULL;
     hero_card = NULL;
     hero_rim = NULL;
     cover_glow = NULL;
@@ -5932,25 +6078,51 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_pad_hor(rescan, 2, 0);
     lv_obj_set_style_pad_hor(filter_button, 2, 0);
 
-    boot_splash_render_vinyl(default_cover_pixels, BOOT_SPLASH_COVER_SIZE, 45U, true);
+    boot_splash_render_vinyl(default_cover_pixels.rgb, BOOT_SPLASH_COVER_SIZE, 0U, false);
+    fill_vinyl_circular_alpha(default_cover_pixels.alpha, BOOT_SPLASH_COVER_SIZE);
     memset(&default_cover_descriptor, 0, sizeof default_cover_descriptor);
     default_cover_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
-    default_cover_descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+    default_cover_descriptor.header.cf = LV_COLOR_FORMAT_RGB565A8;
     default_cover_descriptor.header.w = BOOT_SPLASH_COVER_SIZE;
     default_cover_descriptor.header.h = BOOT_SPLASH_COVER_SIZE;
     default_cover_descriptor.header.stride = BOOT_SPLASH_COVER_SIZE * sizeof(uint16_t);
     default_cover_descriptor.data_size = sizeof default_cover_pixels;
-    default_cover_descriptor.data = (const uint8_t *)default_cover_pixels;
+    default_cover_descriptor.data = (const uint8_t *)&default_cover_pixels;
 
-    boot_splash_render_vinyl(boot_vinyl_pixels, BOOT_SPLASH_VINYL_SIZE, 0U, false);
+    boot_splash_render_vinyl(boot_vinyl_pixels.rgb, BOOT_SPLASH_VINYL_SIZE, 0U, false);
+    fill_vinyl_circular_alpha(boot_vinyl_pixels.alpha, BOOT_SPLASH_VINYL_SIZE);
     memset(&boot_vinyl_descriptor, 0, sizeof boot_vinyl_descriptor);
     boot_vinyl_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
-    boot_vinyl_descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+    boot_vinyl_descriptor.header.cf = LV_COLOR_FORMAT_RGB565A8;
     boot_vinyl_descriptor.header.w = BOOT_SPLASH_VINYL_SIZE;
     boot_vinyl_descriptor.header.h = BOOT_SPLASH_VINYL_SIZE;
     boot_vinyl_descriptor.header.stride = BOOT_SPLASH_VINYL_SIZE * sizeof(uint16_t);
     boot_vinyl_descriptor.data_size = sizeof boot_vinyl_pixels;
-    boot_vinyl_descriptor.data = (const uint8_t *)boot_vinyl_pixels;
+    boot_vinyl_descriptor.data = (const uint8_t *)&boot_vinyl_pixels;
+
+    memset(ambient_backdrop_pixels, 0, sizeof ambient_backdrop_pixels);
+    memset(&ambient_backdrop_descriptor, 0, sizeof ambient_backdrop_descriptor);
+    ambient_backdrop_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
+    ambient_backdrop_descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+    ambient_backdrop_descriptor.header.w = UI_AMBIENT_BACKDROP_W;
+    ambient_backdrop_descriptor.header.h = UI_AMBIENT_BACKDROP_H;
+    ambient_backdrop_descriptor.header.stride = UI_AMBIENT_BACKDROP_W * sizeof(uint16_t);
+    ambient_backdrop_descriptor.data_size = sizeof ambient_backdrop_pixels;
+    ambient_backdrop_descriptor.data = (const uint8_t *)ambient_backdrop_pixels;
+
+    now_backdrop_img = lv_image_create(now_view);
+    lv_obj_set_pos(now_backdrop_img, 0, 0);
+    lv_obj_set_size(now_backdrop_img, DISPLAY_WIDTH, 234);
+    lv_image_set_src(now_backdrop_img, &ambient_backdrop_descriptor);
+    lv_image_set_inner_align(now_backdrop_img, LV_IMAGE_ALIGN_TOP_LEFT);
+    lv_image_set_pivot(now_backdrop_img, 0, 0);
+    lv_image_set_scale_x(now_backdrop_img, (DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W);
+    lv_image_set_scale_y(now_backdrop_img, (234U * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H);
+    lv_image_set_antialias(now_backdrop_img, true);
+    lv_obj_set_style_image_opa(now_backdrop_img, 140, 0);
+    lv_obj_remove_flag(now_backdrop_img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(now_backdrop_img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(now_backdrop_img, LV_OBJ_FLAG_HIDDEN);
 
     hero_card = lv_obj_create(now_view);
     lv_obj_set_pos(hero_card, 8, 4);
@@ -5985,6 +6157,25 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_shadow_opa(cover_glow, 90, 0);
     lv_obj_remove_flag(cover_glow, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(cover_glow, LV_OBJ_FLAG_SCROLLABLE);
+
+    cover_progress_arc = lv_arc_create(now_view);
+    lv_obj_set_pos(cover_progress_arc, 14, 7);
+    lv_obj_set_size(cover_progress_arc, 104, 104);
+    lv_arc_set_range(cover_progress_arc, 0, 1000);
+    lv_arc_set_rotation(cover_progress_arc, 270);
+    lv_arc_set_bg_angles(cover_progress_arc, 0, 360);
+    lv_arc_set_mode(cover_progress_arc, LV_ARC_MODE_NORMAL);
+    lv_arc_set_value(cover_progress_arc, 0);
+    lv_obj_remove_style(cover_progress_arc, NULL, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(cover_progress_arc, 0, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(cover_progress_arc, 2, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(cover_progress_arc, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(cover_progress_arc, 120, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(cover_progress_arc, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(cover_progress_arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(cover_progress_arc, lv_color_hex(active_palette.accent), LV_PART_INDICATOR);
+    lv_obj_remove_flag(cover_progress_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(cover_progress_arc, LV_OBJ_FLAG_SCROLLABLE);
 
     cover = lv_image_create(now_view);
     lv_obj_set_pos(cover, 18, 11);
@@ -6636,6 +6827,10 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
                    (int32_t)(86U - BOOT_SPLASH_VINYL_SIZE / 2U));
     lv_obj_set_size(boot_vinyl, BOOT_SPLASH_VINYL_SIZE, BOOT_SPLASH_VINYL_SIZE);
     lv_image_set_src(boot_vinyl, &boot_vinyl_descriptor);
+    lv_image_set_pivot(boot_vinyl, (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U),
+                       (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U));
+    lv_image_set_rotation(boot_vinyl, 0);
+    lv_image_set_antialias(boot_vinyl, true);
     boot_pulse = lv_obj_create(boot_view);
     lv_obj_set_style_bg_opa(boot_pulse, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(boot_pulse, 2, 0);
