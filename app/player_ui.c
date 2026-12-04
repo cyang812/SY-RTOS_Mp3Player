@@ -279,6 +279,7 @@ static char current_path[PLAYER_PATH_CAPACITY];
 static ActiveScreen active_screen;
 static uint32_t last_activity_ms;
 static bool swallow_wake_touch;
+static bool prev_backlight_enabled;
 static ScreenFadeState screen_fade_state;
 static uint32_t screen_fade_start_ms;
 static uint8_t screen_fade_from_alpha;
@@ -474,6 +475,12 @@ static void set_layer0_alpha(uint8_t alpha)
     }
 }
 
+static void set_backlight_enabled(bool on)
+{
+    display_set_backlight(on);
+    prev_backlight_enabled = display_backlight_enabled();
+}
+
 static void start_screen_dim(uint32_t now)
 {
     if (!display_backlight_enabled() || screen_fade_state == SCREEN_FADE_DIMMING) {
@@ -495,7 +502,7 @@ static void cancel_screen_dim(void)
 static void wake_screen_fade(uint32_t now, bool swallow_touch)
 {
     set_layer0_alpha(SCREEN_ALPHA_DIM);
-    display_set_backlight(true);
+    set_backlight_enabled(true);
     screen_fade_state = SCREEN_FADE_WAKING;
     screen_fade_start_ms = now;
     screen_fade_from_alpha = screen_layer0_alpha;
@@ -507,6 +514,7 @@ static void step_screen_fade(uint32_t now)
 {
     if (!display_backlight_enabled()) {
         screen_fade_state = SCREEN_FADE_IDLE;
+        swallow_wake_touch = false;
         return;
     }
 
@@ -514,7 +522,7 @@ static void step_screen_fade(uint32_t now)
         uint32_t elapsed = now - screen_fade_start_ms;
         if (elapsed >= SCREEN_DIM_OUT_MS) {
             set_layer0_alpha(SCREEN_ALPHA_DIM);
-            display_set_backlight(false);
+            set_backlight_enabled(false);
             swallow_wake_touch = false;
             screen_fade_state = SCREEN_FADE_IDLE;
         } else {
@@ -544,7 +552,7 @@ static void step_screen_fade(uint32_t now)
         return;
     }
 
-    /* Handle external backlight wake (e.g. UART screen on) after dim-to-sleep. */
+    /* Recover if Layer 0 alpha is still dimmed while awake and idle. */
     if (screen_layer0_alpha < SCREEN_ALPHA_FULL) {
         screen_fade_state = SCREEN_FADE_WAKING;
         screen_fade_start_ms = now;
@@ -2825,7 +2833,7 @@ static void stats_off_event(lv_event_t *event)
 {
     (void)event;
     screen_fade_state = SCREEN_FADE_IDLE;
-    display_set_backlight(false);
+    set_backlight_enabled(false);
     swallow_wake_touch = false;
 }
 
@@ -3120,7 +3128,7 @@ static void poll_user_button(void)
             wake_screen_fade(now, false);
         } else {
             screen_fade_state = SCREEN_FADE_IDLE;
-            display_set_backlight(false);
+            set_backlight_enabled(false);
             swallow_wake_touch = false;
         }
     }
@@ -3922,19 +3930,33 @@ static void update(void)
             refresh_stats_view(&player);
         }
     }
-    if (boot_active || player.usb_msc.active) {
-        last_activity_ms = lv_tick_get();
-        cancel_screen_dim();
-    } else {
+    {
         uint32_t now_ms = lv_tick_get();
-        uint32_t timeout_ms = screen_timeout_ms(persist_state.screen_timeout_mode);
-        if (timeout_ms != 0U && display_backlight_enabled() &&
-            screen_fade_state != SCREEN_FADE_DIMMING &&
-            (uint32_t)(now_ms - last_activity_ms) >= timeout_ms) {
-            start_screen_dim(now_ms);
+        bool backlight_on = display_backlight_enabled();
+        if (backlight_on && !prev_backlight_enabled) {
+            last_activity_ms = now_ms;
+            swallow_wake_touch = false;
+            if (screen_layer0_alpha < SCREEN_ALPHA_FULL) {
+                screen_fade_state = SCREEN_FADE_WAKING;
+                screen_fade_start_ms = now_ms;
+                screen_fade_from_alpha = screen_layer0_alpha;
+            }
         }
+        prev_backlight_enabled = backlight_on;
+
+        if (boot_active || player.usb_msc.active) {
+            last_activity_ms = now_ms;
+            cancel_screen_dim();
+        } else {
+            uint32_t timeout_ms = screen_timeout_ms(persist_state.screen_timeout_mode);
+            if (timeout_ms != 0U && backlight_on &&
+                screen_fade_state != SCREEN_FADE_DIMMING &&
+                (uint32_t)(now_ms - last_activity_ms) >= timeout_ms) {
+                start_screen_dim(now_ms);
+            }
+        }
+        step_screen_fade(now_ms);
     }
-    step_screen_fade(lv_tick_get());
 
     if (!preloaded_resume && !pending_switch && !player.command_pending && selected >= 0) {
         title_drawn_generation = player.generation;
@@ -4039,6 +4061,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     active_screen = SCREEN_LIBRARY;
     last_activity_ms = 0U;
     swallow_wake_touch = false;
+    prev_backlight_enabled = true;
     screen_fade_state = SCREEN_FADE_IDLE;
     screen_fade_start_ms = 0U;
     screen_fade_from_alpha = SCREEN_ALPHA_FULL;
@@ -4109,7 +4132,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
 
     has_persisted_state = persist_load(&persist_state);
     play_mode = (PlayMode)persist_state.play_mode;
-    display_set_backlight(true);
+    set_backlight_enabled(true);
     (void)display_set_alpha(SCREEN_ALPHA_FULL);
 
     lv_init();
@@ -4955,7 +4978,6 @@ void player_ui_step(uint32_t elapsed_ms)
         }
     }
     update();
-    flush_pending_persistence();
     frame_ms = os_time_ms() - last_step_ms;
     if (frame_ms > diagnostics.max_frame_ms) {
         diagnostics.max_frame_ms = frame_ms;
@@ -4967,6 +4989,7 @@ void player_ui_step(uint32_t elapsed_ms)
     frame_ms_sum += frame_ms;
     frame_ms_samples++;
     diagnostics.avg_frame_ms = (uint32_t)(frame_ms_sum / frame_ms_samples);
+    flush_pending_persistence();
     display_get_diagnostics(&disp);
     diagnostics.dma2d_ops = disp.dma2d_ops;
     diagnostics.vsync_waits = disp.vsync_waits;

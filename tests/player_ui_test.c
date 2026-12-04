@@ -57,6 +57,7 @@ static uint8_t mock_qspi[DISPLAY_QSPI_JOURNAL_BYTES];
 static uint32_t bkpsram_write_calls;
 static uint32_t qspi_write_calls;
 static uint32_t qspi_erase_calls;
+static uint32_t qspi_latency_ms;
 static bool mock_user_button;
 static bool mock_backlight_on = true;
 static uint32_t usb_msc_calls;
@@ -615,6 +616,7 @@ bool display_qspi_erase_4k(uint32_t offset)
         return false;
     }
     qspi_erase_calls++;
+    simulated_os_ms += qspi_latency_ms;
     memset(&mock_qspi[rel], 0xFF, 4096U);
     return true;
 }
@@ -631,6 +633,7 @@ bool display_qspi_write(uint32_t offset, const uint8_t *data, size_t bytes)
         return false;
     }
     qspi_write_calls++;
+    simulated_os_ms += qspi_latency_ms;
     for (i = 0U; i < bytes; ++i) {
         mock_qspi[rel + i] &= data[i];
     }
@@ -1920,6 +1923,7 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     bkpsram_write_calls = 0U;
     qspi_write_calls = 0U;
     qspi_erase_calls = 0U;
+    qspi_latency_ms = 0U;
     memset(&player, 0, sizeof player);
     player.state = PLAYER_STOPPED;
     player.volume = 40U;
@@ -2101,13 +2105,44 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     advance(6);
     assert(label(lv_screen_active(), "refill 2000us") != NULL);
 
-    /* Cycle "Sleep: 60s" -> "Sleep: 30s" and verify persisted to QSPI. */
-    qspi_before = qspi_write_calls;
-    click_button_obj(find_header_button("Sleep: 60s"));
-    assert(find_header_button("Sleep: 30s") != NULL);
-    assert(qspi_write_calls > qspi_before);
+    /* Cycle "Sleep: 60s" -> "Sleep: 30s" -> "Sleep: Off" -> "Sleep: 60s" -> "Sleep: 30s" with simulated
+     * QSPI erase/write latency and verify render max_frame_ms/avg_frame_ms exclude persistence flash stalls. */
+    {
+        PlayerUiDiagnostics diag_before;
+        PlayerUiDiagnostics diag_after;
+        uint32_t qspi_erase_before = qspi_erase_calls;
+        uint32_t os_ms_before = simulated_os_ms;
+        player_ui_get_diagnostics(&diag_before);
+        qspi_before = qspi_write_calls;
+        qspi_latency_ms = 80U;
+        click_button_obj(find_header_button("Sleep: 60s"));
+        assert(find_header_button("Sleep: 30s") != NULL);
+        click_button_obj(find_header_button("Sleep: 30s"));
+        assert(find_header_button("Sleep: Off") != NULL);
+        click_button_obj(find_header_button("Sleep: Off"));
+        assert(find_header_button("Sleep: 60s") != NULL);
+        click_button_obj(find_header_button("Sleep: 60s"));
+        assert(find_header_button("Sleep: 30s") != NULL);
+        qspi_latency_ms = 0U;
+        assert(qspi_write_calls > qspi_before);
+        assert(qspi_erase_calls > qspi_erase_before);
+        assert(simulated_os_ms - os_ms_before >= 160U);
+        player_ui_get_diagnostics(&diag_after);
+        assert(diag_after.max_frame_ms == diag_before.max_frame_ms);
+        assert(diag_after.max_frame_ms < 80U);
+        assert(diag_after.avg_frame_ms <= diag_after.max_frame_ms);
+    }
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     assert(persist_load(&loaded) && loaded.screen_timeout_mode == 1U);
+
+    /* "Off" turns backlight off immediately; external UART wake past idle timeout refreshes activity and stays ON. */
+    click_button_obj(find_header_button("Off"));
+    assert(!display_backlight_enabled());
+    advance(605); /* > 30,000 ms idle while manually off */
+    display_set_backlight(true);
+    advance(12); /* 600 ms > 500 ms: stays ON without re-sleeping */
+    assert(display_backlight_enabled());
+    assert(mock_layer0_alpha == 255U);
 
     /* "Off" turns backlight off immediately; waking over "Back" swallows the wake touch! */
     click_button_obj(find_header_button("Off"));
@@ -2205,6 +2240,30 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
         alpha_writes_before = mock_alpha_writes;
         advance(3);
         assert(mock_alpha_writes == alpha_writes_before);
+
+        /* External backlight wake (e.g. UART `screen on`) after idle dim-to-sleep (Sleep: 30s):
+         * must refresh activity, stay ON (not immediately re-sleep), and fade 48 -> 255 over 180 ms. */
+        input.x = 2U;
+        input.y = 2U;
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        advance(607); /* 30,350 ms untouched -> dim completes to 48 and backlight OFF */
+        assert(mock_layer0_alpha == 48U);
+        assert(!display_backlight_enabled());
+        display_set_backlight(true); /* External wake */
+        player_ui_step(50); /* t = 0 ms: starts 48 -> 255 fade, stays ON */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 48U);
+        player_ui_step(50); /* t = 50 ms: midway through 180 ms wake fade */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha > 48U && mock_layer0_alpha < 255U);
+        advance(3); /* t = 200 ms >= 180 ms: reaches 255 */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+        advance(12); /* +600 ms (> 500 ms past wake): stays ON without re-sleeping */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
 
         /* Sleep-timer SLEEP_ACTION_STOP_AND_SLEEP also dims smoothly over 300 ms before backlight OFF. */
         click_button_obj(find_header_button("Audio"));
