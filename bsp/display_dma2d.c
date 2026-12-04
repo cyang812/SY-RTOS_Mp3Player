@@ -181,8 +181,15 @@ static bool resolve_image_source(const lv_draw_image_dsc_t *dsc,
     if (lv_image_src_get_type(dsc->src) != LV_IMAGE_SRC_VARIABLE) {
         return false;
     }
+#if !LV_BIG_ENDIAN_SYSTEM
+    /* Check byte 0 first so 1-byte non-LVGL sources (e.g., "") never read past byte 0. */
+    if (((const uint8_t *)dsc->src)[0] != (uint8_t)LV_IMAGE_HEADER_MAGIC) {
+        return false;
+    }
+#endif
     img = (const lv_image_dsc_t *)dsc->src;
-    if (img->data == NULL || img->header.w == 0U || img->header.h == 0U) {
+    if (img->header.magic != LV_IMAGE_HEADER_MAGIC ||
+        img->data == NULL || img->header.w == 0U || img->header.h == 0U) {
         return false;
     }
     if ((img->header.flags & ((uint32_t)LV_IMAGE_FLAGS_COMPRESSED |

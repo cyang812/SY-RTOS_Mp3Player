@@ -300,6 +300,13 @@ static void dma2d_xfer_error(DMA2D_HandleTypeDef *hdma2d)
     }
 }
 
+static void dma2d_disable_it_safe(void)
+{
+    /* Include DMA2D_CR_START in the clear mask (writing 0 has no effect in HW) so a transfer
+     * completing between reading and writing CR cannot be restarted by writing START=1 back. */
+    CLEAR_BIT(dma2d.Instance->CR, DMA2D_CR_START | DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+}
+
 static uint32_t fb_address(uint32_t index)
 {
     return index == 0U ? DISPLAY_FB0_ADDR : DISPLAY_FB1_ADDR;
@@ -498,7 +505,7 @@ bool display_enable_task_sync(void)
     HAL_NVIC_SetPriority(LTDC_IRQn, 8U, 0U);
     HAL_NVIC_ClearPendingIRQ(LTDC_IRQn);
     HAL_NVIC_EnableIRQ(LTDC_IRQn);
-    __HAL_DMA2D_DISABLE_IT(&dma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+    dma2d_disable_it_safe();
     __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
     HAL_NVIC_SetPriority(DMA2D_IRQn, 7U, 0U);
     HAL_NVIC_ClearPendingIRQ(DMA2D_IRQn);
@@ -564,7 +571,7 @@ static bool dma2d_execute(bool blending, uint32_t src1, uint32_t src2,
         OsResult wait_res;
         mask = __get_PRIMASK();
         __disable_irq();
-        __HAL_DMA2D_DISABLE_IT(&dma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+        dma2d_disable_it_safe();
         __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
         __set_PRIMASK(mask);
 
@@ -572,12 +579,12 @@ static bool dma2d_execute(bool blending, uint32_t src1, uint32_t src2,
 
         mask = __get_PRIMASK();
         __disable_irq();
-        __HAL_DMA2D_DISABLE_IT(&dma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+        dma2d_disable_it_safe();
         __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
         result = blending ? HAL_DMA2D_BlendingStart_IT(&dma2d, src1, src2, dst_addr, width, height)
                           : HAL_DMA2D_Start_IT(&dma2d, src1, dst_addr, width, height);
         if (result != HAL_OK) {
-            __HAL_DMA2D_DISABLE_IT(&dma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+            dma2d_disable_it_safe();
             __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
         }
         __set_PRIMASK(mask);
@@ -592,7 +599,7 @@ static bool dma2d_execute(bool blending, uint32_t src1, uint32_t src2,
             (matched & DISP_EVT_DMA2D_DONE) == 0U) {
             mask = __get_PRIMASK();
             __disable_irq();
-            __HAL_DMA2D_DISABLE_IT(&dma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+            dma2d_disable_it_safe();
             __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
             __set_PRIMASK(mask);
             (void)HAL_DMA2D_Abort(&dma2d);
@@ -602,13 +609,13 @@ static bool dma2d_execute(bool blending, uint32_t src1, uint32_t src2,
         }
         mask = __get_PRIMASK();
         __disable_irq();
-        __HAL_DMA2D_DISABLE_IT(&dma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+        dma2d_disable_it_safe();
         __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
         __set_PRIMASK(mask);
         diagnostics.dma2d_ops++;
         return true;
     }
-    __HAL_DMA2D_DISABLE_IT(&dma2d, DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+    dma2d_disable_it_safe();
     __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
     result = blending ? HAL_DMA2D_BlendingStart(&dma2d, src1, src2, dst_addr, width, height)
                       : HAL_DMA2D_Start(&dma2d, src1, dst_addr, width, height);

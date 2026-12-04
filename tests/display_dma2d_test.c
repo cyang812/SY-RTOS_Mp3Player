@@ -558,6 +558,30 @@ static void test_evaluate_rules(void)
     evaluate_all_units(&task);
     assert(task.preference_score == 100U && task.preferred_draw_unit_id == 1U);
 
+    /* 11. Non-LVGL variable pointers (bad magic < 0x20 or empty string "") -> stay on SW. */
+    {
+        lv_image_dsc_t bad_magic = img565;
+        static const uint8_t custom_blob[32] = { 0x01U, LV_COLOR_FORMAT_RGB565, 0U, 0U };
+        bad_magic.header.magic = 0x10U;
+        assert(lv_image_src_get_type(&bad_magic) == LV_IMAGE_SRC_VARIABLE);
+        img_dsc.src = &bad_magic;
+        img_dsc.header = img565.header;
+        evaluate_all_units(&task);
+        assert(task.preference_score == 100U && task.preferred_draw_unit_id == 1U);
+
+        assert(lv_image_src_get_type("") == LV_IMAGE_SRC_VARIABLE);
+        img_dsc.src = "";
+        img_dsc.header = img565.header;
+        evaluate_all_units(&task);
+        assert(task.preference_score == 100U && task.preferred_draw_unit_id == 1U);
+
+        assert(lv_image_src_get_type(custom_blob) == LV_IMAGE_SRC_VARIABLE);
+        img_dsc.src = custom_blob;
+        img_dsc.header = img565.header;
+        evaluate_all_units(&task);
+        assert(task.preference_score == 100U && task.preferred_draw_unit_id == 1U);
+    }
+
     lv_deinit();
 }
 

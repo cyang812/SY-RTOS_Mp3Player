@@ -82,6 +82,11 @@ static uint32_t dma2d_abort_calls;
 static uint32_t dma2d_last_mode;
 static bool simulate_dma2d_error;
 static bool simulate_dma2d_timeout;
+static bool simulate_dma2d_start_still_high_on_done;
+static bool dma2d_timeout_observe_clear;
+static uint32_t dma2d_cr_on_timeout;
+static uint32_t dma2d_cr_on_clear_flag_after_timeout;
+static uint32_t dma2d_cr_on_abort_entry;
 static DMA2D_HandleTypeDef *dma2d_active_handle;
 static uint32_t ltdc_set_addr_calls;
 static uint32_t ltdc_last_addr;
@@ -321,6 +326,11 @@ void test_display_dma2d_clk_enable(void)
 void test_display_dma2d_clear_flag(DMA2D_HandleTypeDef *handle, uint32_t flag)
 {
     assert(handle != NULL && handle->Instance == DMA2D);
+    if (dma2d_timeout_observe_clear) {
+        assert(test_primask != 0U);
+        dma2d_cr_on_clear_flag_after_timeout = handle->Instance->CR;
+        dma2d_timeout_observe_clear = false;
+    }
     handle->Instance->IFCR = flag;
     handle->Instance->ISR &= ~flag;
 }
@@ -428,6 +438,12 @@ OsResult os_event_wait(OsEventFlags *events, uint32_t bits, OsEventMode mode,
             test_ipsr = (uint32_t)DMA2D_IRQn + 16U;
             display_dma2d_irq();
             test_ipsr = 0U;
+            if (!simulate_dma2d_error && simulate_dma2d_start_still_high_on_done) {
+                test_dma2d.CR |= DMA2D_CR_START;
+            }
+        } else {
+            dma2d_cr_on_timeout = test_dma2d.CR;
+            dma2d_timeout_observe_clear = true;
         }
     }
     *matched = events->bits & bits;
@@ -976,6 +992,7 @@ HAL_StatusTypeDef HAL_DMA2D_PollForTransfer(DMA2D_HandleTypeDef *hdma2d, uint32_
 HAL_StatusTypeDef HAL_DMA2D_Abort(DMA2D_HandleTypeDef *hdma2d)
 {
     assert(hdma2d != NULL && hdma2d->Instance == DMA2D);
+    dma2d_cr_on_abort_entry = hdma2d->Instance->CR;
     dma2d_abort_calls++;
     dma2d_pending_xfer = false;
     hdma2d->Instance->CR &= ~(DMA2D_CR_START | DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
@@ -1352,6 +1369,11 @@ static void reset_external_controller(void)
     dma2d_last_mode = 0U;
     simulate_dma2d_error = false;
     simulate_dma2d_timeout = false;
+    simulate_dma2d_start_still_high_on_done = false;
+    dma2d_timeout_observe_clear = false;
+    dma2d_cr_on_timeout = 0U;
+    dma2d_cr_on_clear_flag_after_timeout = 0U;
+    dma2d_cr_on_abort_entry = 0U;
     dma2d_active_handle = NULL;
     ltdc_set_addr_calls = 0U;
     ltdc_last_addr = 0U;
@@ -2060,12 +2082,22 @@ static void check_dma2d_engine(void)
         }
     }
 
-    /* 7. DMA2D timeout (OS_TIMEOUT) aborts, increments dma2d_errors, and falls back in display_flush_ex. */
+    /* 7. DMA2D timeout (OS_TIMEOUT) aborts without writing CR.START=1 back, increments dma2d_errors, and falls back. */
     errs_before = diag.dma2d_errors;
     aborts_before = dma2d_abort_calls;
+    dma2d_cr_on_timeout = 0U;
+    dma2d_cr_on_clear_flag_after_timeout = UINT32_MAX;
+    dma2d_cr_on_abort_entry = UINT32_MAX;
     simulate_dma2d_timeout = true;
     assert(display_flush_ex(36, 4, 43, 7, patch_c, true));
     simulate_dma2d_timeout = false;
+    assert((dma2d_cr_on_timeout & (DMA2D_CR_START | DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE)) ==
+           (DMA2D_CR_START | DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE));
+    assert(!dma2d_timeout_observe_clear);
+    assert((dma2d_cr_on_clear_flag_after_timeout &
+            (DMA2D_CR_START | DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE)) == 0U);
+    assert((dma2d_cr_on_abort_entry &
+            (DMA2D_CR_START | DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE)) == 0U);
     display_get_diagnostics(&diag);
     assert(diag.dma2d_errors == errs_before + 1U && dma2d_abort_calls == aborts_before + 1U);
     {
@@ -2078,11 +2110,13 @@ static void check_dma2d_engine(void)
         }
     }
 
-    /* 8. Recovery after error/timeout: next DMA2D transfer succeeds normally with clean CR flags. */
+    /* 8. Recovery after error/timeout: normal completion also clears CR.START during IT disable RMW. */
     assert((test_dma2d.CR & (DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE | DMA2D_CR_START)) == 0U);
     ops_before = diag.dma2d_ops;
+    simulate_dma2d_start_still_high_on_done = true;
     assert(display_dma2d_blit_to_rgb565(r4_dst, 64U, r4_src16, 32U,
                                         DISPLAY_DMA2D_FMT_RGB565, 16U, 4U, 255U));
+    simulate_dma2d_start_still_high_on_done = false;
     display_get_diagnostics(&diag);
     assert(diag.dma2d_ops == ops_before + 1U);
     assert((test_dma2d.CR & (DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE | DMA2D_CR_START)) == 0U);
