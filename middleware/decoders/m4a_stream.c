@@ -27,7 +27,6 @@ static M4aState state;
 static bool configured;
 static uint8_t active_codec;
 static uint8_t stream_channels;
-static uint8_t stream_bps;
 static uint32_t stream_sample_rate;
 static uint32_t stream_output_rate;
 static uint8_t aac_upsample_factor;
@@ -144,7 +143,6 @@ static AudioDecoderResult apply_config_packet(const uint8_t *cfg)
 {
     uint8_t codec = cfg[4];
     uint8_t chans = cfg[5];
-    uint8_t bps = cfg[6];
     uint8_t cookie_len = cfg[7];
     uint32_t rate = read_be32(&cfg[8]);
     uint32_t bitrate = read_be32(&cfg[12]);
@@ -163,7 +161,6 @@ static AudioDecoderResult apply_config_packet(const uint8_t *cfg)
         }
         active_codec = M4A_CODEC_ALAC;
         stream_channels = alac_cfg.channels;
-        stream_bps = alac_cfg.bit_depth;
         stream_sample_rate = alac_cfg.sample_rate;
         stream_output_rate = alac_cfg.sample_rate;
         aac_upsample_factor = 1U;
@@ -203,7 +200,6 @@ static AudioDecoderResult apply_config_packet(const uint8_t *cfg)
 
         active_codec = M4A_CODEC_AAC_LC;
         stream_channels = chans;
-        stream_bps = bps != 0U ? bps : 16U;
         stream_sample_rate = rate;
         stream_output_rate = out_rate;
         aac_upsample_factor = factor;
@@ -354,7 +350,6 @@ AudioDecoderResult m4a_reset(void)
     configured = false;
     active_codec = 0U;
     stream_channels = 0U;
-    stream_bps = 16U;
     stream_sample_rate = 0U;
     stream_output_rate = 0U;
     aac_upsample_factor = 1U;

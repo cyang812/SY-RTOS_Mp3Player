@@ -707,7 +707,7 @@ static void test_flac_vorbis_comment_and_picture(void)
     uint8_t *p = mp3;
     uint32_t vc_len;
     uint32_t pic_len;
-    TrackMetadata meta;
+    static TrackMetadata meta;
 
     memset(mp3, 0, 4096U);
     memcpy(p, "fLaC", 4U);
@@ -814,7 +814,7 @@ static void test_m4a_ilst_tags_cover_and_lyrics(void)
     static const char lyr[] = "[00:05.00]M4A line\n";
     size_t pos = 0U;
     size_t p_moov, p_udta, p_meta, p_ilst;
-    TrackMetadata meta;
+    static TrackMetadata meta;
 
     memset(mp3, 0, 4096U);
     /* ftyp */
@@ -881,7 +881,7 @@ static void test_apev2_tags_cover_and_lyrics(void)
     size_t pos = 0U;
     size_t items_start;
     size_t tag_size;
-    TrackMetadata meta;
+    static TrackMetadata meta;
 
     memset(mp3, 0, 4096U);
     memcpy(mp3, "MAC \x96\x0F", 6U); /* minimal MAC header stub */

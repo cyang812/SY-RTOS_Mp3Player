@@ -12,7 +12,8 @@ Integration changes dated 2026-12-03:
   source basenames (bitstream/dequant/huffman/hufftabs/imdct/stproc/trigtabs.c -> aac_*.c)
   so Helix MP3 and Helix AAC share one flat include/object space cleanly in IAR/MSVC/GCC.
 - Guarded GCC-only #pragma GCC diagnostic directives with #if defined(__GNUC__) for IAR/MSVC
-  strict warning-as-error builds, and const-qualified fft.c R4Core wtab.
+  strict warning-as-error builds, const-qualified fft.c R4Core wtab, and widened the
+  fft.c BitReverse offset shift to size_t for 64-bit MSVC /W4 /WX.
 - aac_assembly.h: explicit IAR/scalar integer-only primitives (no FPU/float/asm).
 - aacdec.h: added __ICCARM__ and SY_HELIX_HOST_TEST platform checks.
 - aaccommon.h: replaced Arduino header dependencies with portable PROGMEM/pgm_read_* macros.

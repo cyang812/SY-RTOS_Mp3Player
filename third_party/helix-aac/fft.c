@@ -43,6 +43,7 @@
  * fft.c - Ken's optimized radix-4 DIT FFT, optional radix-8 first pass for odd log2(N)
  **************************************************************************************/
 
+#include <stddef.h>
 #include "aac_coder.h"
 #include "aac_assembly.h"
 
@@ -75,7 +76,7 @@ static const int nfftlog2Tab[NUM_FFT_SIZES] PROGMEM = {6, 9};
 	int nbits = nfftlog2Tab[tabidx];
 
 	part0 = inout;
-    part1 = inout + (1 << nbits);
+    part1 = inout + ((size_t)1U << nbits);
 	
 	while ((a = pgm_read_byte(tab++)) != 0) {
         b = pgm_read_byte(tab++);
