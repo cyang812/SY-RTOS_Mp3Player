@@ -24,6 +24,20 @@ static TrackMetadata metadata;
 static DisplayTouch input;
 static bool lift_release;
 static uint16_t framebuffer[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+static uint16_t framebuffer_alt[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+static uint16_t mock_hud_buffer[DISPLAY_HUD_WIDTH * DISPLAY_HUD_HEIGHT];
+static uint8_t mock_layer0_alpha = 255U;
+static uint32_t mock_alpha_writes;
+static uint32_t mock_flush_is_last_count;
+static bool mock_hud_visible;
+static uint32_t hud_show_calls;
+static uint32_t hud_hide_calls;
+static uint16_t last_hud_y_pos;
+static uint8_t last_hud_alpha;
+static bool reject_next_seek;
+static bool defer_volume_updates;
+static uint32_t volume_request_calls;
+static uint32_t last_requested_volume;
 static char selected_path[PLAYER_PATH_CAPACITY];
 static uint32_t flush_count;
 static uint32_t max_flush_rows;
@@ -32,6 +46,7 @@ static bool simulate_prio0_preemption;
 static bool metadata_available = true;
 static uint32_t simulated_os_ms;
 static uint32_t os_tick_step_on_read;
+static uint32_t mock_flush_stall_ms;
 static uint32_t auto_release_reads;
 static uint32_t test_yield_calls;
 static uint32_t test_cancel_at;
@@ -41,6 +56,12 @@ static uint32_t last_play_start_ms;
 static SpectrumSnapshot mock_spectrum;
 static uint32_t eq_calls;
 static AudioEqPreset last_eq_preset;
+static uint32_t eq_band_calls;
+static uint32_t eq_band_calls_per[5];
+static uint32_t last_eq_band;
+static int8_t last_eq_band_gain;
+static uint32_t balance_calls;
+static int8_t last_balance_val;
 static uint32_t route_calls;
 static AudioOutputRoute last_output_route;
 static uint32_t mute_calls;
@@ -51,6 +72,7 @@ static uint8_t mock_qspi[DISPLAY_QSPI_JOURNAL_BYTES];
 static uint32_t bkpsram_write_calls;
 static uint32_t qspi_write_calls;
 static uint32_t qspi_erase_calls;
+static uint32_t qspi_latency_ms;
 static bool mock_user_button;
 static bool mock_backlight_on = true;
 static uint32_t usb_msc_calls;
@@ -87,12 +109,20 @@ static size_t fatal_output_len;
 static const char *const paths[] = {
     "0:/Music/\xE4\xB8\xAD\xE6\x96\x87.mp3", "0:/Album/another.mp3", "0:/z.mp3", "0:/SFX/chime.wav"
 };
+static const char *const *active_stub_paths = paths;
+static uint32_t rescan_calls;
+
+static const char *stub_track_path(uint32_t index)
+{
+    assert(active_stub_paths != NULL && index < stub_track_count);
+    return active_stub_paths[index];
+}
 
 static uint32_t selected_track_index(void)
 {
     uint32_t i;
     for (i = 0U; i < stub_track_count; ++i) {
-        if (strcmp(selected_path, paths[i]) == 0) {
+        if (strcmp(selected_path, stub_track_path(i)) == 0) {
             return i;
         }
     }
@@ -112,7 +142,7 @@ static void build_stub_library_index(LibraryIndex *idx)
     idx->status = library.status;
     idx->count = library.count <= stub_track_count ? library.count : stub_track_count;
     for (i = 0U; i < idx->count; ++i) {
-        strcpy_s(idx->paths[i], sizeof idx->paths[i], paths[i]);
+        strcpy_s(idx->paths[i], sizeof idx->paths[i], stub_track_path(i));
     }
 }
 
@@ -124,15 +154,23 @@ void player_get_spectrum(SpectrumSnapshot *snapshot)
 }
 void player_get_library(PlayerLibrary *snapshot) { *snapshot = library; }
 const TrackMetadata *player_get_metadata(void) { return metadata_available ? &metadata : NULL; }
-PlayerControlResult player_scan_library(void) { return PLAYER_CONTROL_OK; }
+PlayerControlResult player_scan_library(void)
+{
+    rescan_calls++;
+    return PLAYER_CONTROL_OK;
+}
 
 bool player_library_path(uint32_t index, char *path, size_t capacity)
 {
-    if (library.status == LIBRARY_SCANNING || index >= library.count || index >= stub_track_count ||
-        strlen(paths[index]) >= capacity) {
+    const char *src;
+    if (library.status == LIBRARY_SCANNING || index >= library.count || index >= stub_track_count) {
         return false;
     }
-    memcpy(path, paths[index], strlen(paths[index]) + 1);
+    src = stub_track_path(index);
+    if (strlen(src) >= capacity) {
+        return false;
+    }
+    memcpy(path, src, strlen(src) + 1U);
     return true;
 }
 
@@ -245,7 +283,11 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         player.completed = false;
     } else if (command == PLAYER_COMMAND_VOLUME) {
         assert(value <= 100);
-        player.volume = value;
+        volume_request_calls++;
+        last_requested_volume = value;
+        if (!defer_volume_updates) {
+            player.volume = value;
+        }
     } else if (command == PLAYER_COMMAND_EQ) {
         assert(path == NULL && value <= (uint32_t)AUDIO_EQ_CUSTOM);
         eq_calls++;
@@ -255,10 +297,16 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         uint32_t band = (value >> 8U) & 0xFFU;
         int32_t gain = (int32_t)(value & 0xFFU) - 12;
         assert(path == NULL && band < 5U && gain >= -12 && gain <= 12);
+        eq_band_calls++;
+        eq_band_calls_per[band]++;
+        last_eq_band = band;
+        last_eq_band_gain = (int8_t)gain;
         player.custom_eq_bands[band] = (int8_t)gain;
     } else if (command == PLAYER_COMMAND_BALANCE) {
         int32_t bal = (int32_t)value - 12;
         assert(path == NULL && bal >= -12 && bal <= 12);
+        balance_calls++;
+        last_balance_val = (int8_t)bal;
         player.stereo_balance = (int8_t)bal;
     } else if (command == PLAYER_COMMAND_ROUTE) {
         assert(path == NULL && value <= (uint32_t)AUDIO_ROUTE_BOTH);
@@ -272,6 +320,10 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
         player.muted = (value != 0U);
     } else if (command == PLAYER_COMMAND_SEEK) {
         assert(path == NULL && player.seekable);
+        if (reject_next_seek) {
+            reject_next_seek = false;
+            return PLAYER_CONTROL_BUSY;
+        }
         seek_calls++;
         last_seek_ms = value;
         if (simulate_pending_switch) {
@@ -307,7 +359,8 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     return PLAYER_CONTROL_OK;
 }
 
-bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                      const uint16_t *pixels, bool is_last)
 {
     int32_t y;
     uint32_t rows = (uint32_t)(y2 - y1 + 1);
@@ -320,23 +373,215 @@ bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_
         memcpy(framebuffer + (size_t)y * DISPLAY_WIDTH + x1, pixels, (size_t)(x2-x1+1) * 2);
         pixels += x2-x1+1;
     }
+    if (is_last) {
+        mock_flush_is_last_count++;
+        mock_display_diag.vsync_waits++;
+        if (mock_flush_stall_ms != 0U) {
+            simulated_os_ms += mock_flush_stall_ms;
+        }
+    }
     return true;
+}
+
+bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+{
+    return display_flush_ex(x1, y1, x2, y2, pixels, true);
+}
+
+static uint16_t stub_pack_rgb565(uint8_t r8, uint8_t g8, uint8_t b8)
+{
+    return (uint16_t)((((uint16_t)r8 & 0xF8U) << 8U) |
+                      (((uint16_t)g8 & 0xFCU) << 3U) |
+                      ((uint16_t)b8 >> 3U));
+}
+
+static void stub_unpack_rgb565(uint16_t px, uint8_t *r8, uint8_t *g8, uint8_t *b8)
+{
+    uint32_t r5 = (px >> 11U) & 0x1FU;
+    uint32_t g6 = (px >> 5U) & 0x3FU;
+    uint32_t b5 = px & 0x1FU;
+    *r8 = (uint8_t)((r5 << 3U) | (r5 >> 2U));
+    *g8 = (uint8_t)((g6 << 2U) | (g6 >> 4U));
+    *b8 = (uint8_t)((b5 << 3U) | (b5 >> 2U));
+}
+
+static uint16_t stub_blend_rgb888_over_rgb565(uint8_t fg_r, uint8_t fg_g, uint8_t fg_b,
+                                              uint8_t alpha, uint16_t bg_px)
+{
+    uint8_t bg_r;
+    uint8_t bg_g;
+    uint8_t bg_b;
+    uint32_t inv_a;
+    if (alpha == 0U) {
+        return bg_px;
+    }
+    if (alpha >= 253U) {
+        return stub_pack_rgb565(fg_r, fg_g, fg_b);
+    }
+    stub_unpack_rgb565(bg_px, &bg_r, &bg_g, &bg_b);
+    inv_a = 255U - alpha;
+    return stub_pack_rgb565(
+        (uint8_t)(((uint32_t)fg_r * alpha + (uint32_t)bg_r * inv_a + 127U) / 255U),
+        (uint8_t)(((uint32_t)fg_g * alpha + (uint32_t)bg_g * inv_a + 127U) / 255U),
+        (uint8_t)(((uint32_t)fg_b * alpha + (uint32_t)bg_b * inv_a + 127U) / 255U));
+}
+
+bool display_dma2d_fill_rgb565(uint16_t *dst, uint32_t dst_stride_px,
+                               uint32_t width, uint32_t height,
+                               uint32_t argb8888_color, uint8_t opa)
+{
+    uint32_t y;
+    uint32_t x;
+    uint8_t fg_r = (uint8_t)((argb8888_color >> 16U) & 0xFFU);
+    uint8_t fg_g = (uint8_t)((argb8888_color >> 8U) & 0xFFU);
+    uint8_t fg_b = (uint8_t)(argb8888_color & 0xFFU);
+    if (dst == NULL || width == 0U || height == 0U || dst_stride_px < width) {
+        return false;
+    }
+    for (y = 0U; y < height; ++y) {
+        uint16_t *row = dst + (size_t)y * dst_stride_px;
+        for (x = 0U; x < width; ++x) {
+            row[x] = stub_blend_rgb888_over_rgb565(fg_r, fg_g, fg_b, opa, row[x]);
+        }
+    }
+    mock_display_diag.dma2d_ops++;
+    return true;
+}
+
+bool display_dma2d_blit_to_rgb565(uint16_t *dst, uint32_t dst_stride_px,
+                                  const void *src, uint32_t src_stride_px,
+                                  uint32_t src_format,
+                                  uint32_t width, uint32_t height, uint8_t opa)
+{
+    uint32_t y;
+    uint32_t x;
+    if (dst == NULL || src == NULL || width == 0U || height == 0U ||
+        dst_stride_px < width || src_stride_px < width) {
+        return false;
+    }
+    if (src_format != DISPLAY_DMA2D_FMT_RGB565 && src_format != DISPLAY_DMA2D_FMT_ARGB8888) {
+        return false;
+    }
+    for (y = 0U; y < height; ++y) {
+        uint16_t *dst_row = dst + (size_t)y * dst_stride_px;
+        if (src_format == DISPLAY_DMA2D_FMT_RGB565) {
+            const uint16_t *src_row = (const uint16_t *)src + (size_t)y * src_stride_px;
+            for (x = 0U; x < width; ++x) {
+                if (opa >= 253U) {
+                    dst_row[x] = src_row[x];
+                } else {
+                    uint8_t r8;
+                    uint8_t g8;
+                    uint8_t b8;
+                    stub_unpack_rgb565(src_row[x], &r8, &g8, &b8);
+                    dst_row[x] = stub_blend_rgb888_over_rgb565(r8, g8, b8, opa, dst_row[x]);
+                }
+            }
+        } else {
+            const uint32_t *src_row = (const uint32_t *)src + (size_t)y * src_stride_px;
+            for (x = 0U; x < width; ++x) {
+                uint32_t argb = src_row[x];
+                uint8_t pa = (uint8_t)((argb >> 24U) & 0xFFU);
+                uint8_t r8 = (uint8_t)((argb >> 16U) & 0xFFU);
+                uint8_t g8 = (uint8_t)((argb >> 8U) & 0xFFU);
+                uint8_t b8 = (uint8_t)(argb & 0xFFU);
+                uint8_t eff_a = (opa >= 253U) ? pa : (uint8_t)(((uint32_t)pa * opa + 127U) / 255U);
+                dst_row[x] = stub_blend_rgb888_over_rgb565(r8, g8, b8, eff_a, dst_row[x]);
+            }
+        }
+    }
+    mock_display_diag.dma2d_ops++;
+    return true;
+}
+
+uint16_t *display_framebuffer(uint32_t index)
+{
+    return index == 0U ? framebuffer : (index == 1U ? framebuffer_alt : NULL);
+}
+
+bool display_present_framebuffer(uint32_t index)
+{
+    if (index > 1U) {
+        return false;
+    }
+    mock_display_diag.active_fb = index;
+    mock_display_diag.vsync_waits++;
+    return true;
+}
+
+bool display_set_alpha(uint8_t alpha)
+{
+    mock_layer0_alpha = alpha;
+    mock_alpha_writes++;
+    mock_display_diag.layer0_alpha = alpha;
+    mock_display_diag.vsync_waits++;
+    return true;
+}
+
+uint16_t *display_hud_buffer(void)
+{
+    return mock_hud_buffer;
+}
+
+bool display_hud_show(uint16_t y_pos, uint8_t alpha)
+{
+    if (y_pos > (DISPLAY_HEIGHT - DISPLAY_HUD_HEIGHT)) {
+        return false;
+    }
+    hud_show_calls++;
+    last_hud_y_pos = y_pos;
+    last_hud_alpha = alpha;
+    mock_hud_visible = true;
+    mock_display_diag.hud_visible = true;
+    return true;
+}
+
+void display_hud_hide(void)
+{
+    hud_hide_calls++;
+    mock_hud_visible = false;
+    mock_display_diag.hud_visible = false;
+}
+
+void display_dcache_clean_range(const void *addr, size_t bytes)
+{
+    (void)addr;
+    (void)bytes;
 }
 
 bool display_touch(DisplayTouch *touch)
 {
     uint16_t phys_x = input.x < DISPLAY_WIDTH ? (uint16_t)((DISPLAY_WIDTH - 1U) - input.x) : input.x;
     uint16_t phys_y = input.y < DISPLAY_HEIGHT ? (uint16_t)((DISPLAY_HEIGHT - 1U) - input.y) : input.y;
-    uint8_t packet[5] = {
-        input.pressed ? 1U : 0U,
-        (uint8_t)(phys_y >> 8), (uint8_t)phys_y,
-        (uint8_t)(phys_x >> 8), (uint8_t)phys_x
-    };
-    if (!input.pressed && lift_release) {
-        packet[0] = 1U;
-        packet[1] |= 0x40U;
+    uint16_t phys_x2 = input.x2 < DISPLAY_WIDTH ? (uint16_t)((DISPLAY_WIDTH - 1U) - input.x2) : input.x2;
+    uint16_t phys_y2 = input.y2 < DISPLAY_HEIGHT ? (uint16_t)((DISPLAY_HEIGHT - 1U) - input.y2) : input.y2;
+    uint8_t count = input.pressed2 ? 2U : (input.pressed ? 1U : 0U);
+    uint8_t packet[14];
+    memset(packet, 0, sizeof packet);
+    packet[0] = input.gesture;
+    packet[1] = count;
+    if (input.pressed) {
+        packet[2] = (uint8_t)((phys_y >> 8) & 0x0FU);
+        packet[3] = (uint8_t)(phys_y & 0xFFU);
+        packet[4] = (uint8_t)((phys_x >> 8) & 0x0FU);
+        packet[5] = (uint8_t)(phys_x & 0xFFU);
+        packet[6] = input.weight;
+    } else if (lift_release) {
+        packet[1] = count < 1U ? 1U : count;
+        packet[2] = (uint8_t)(0x40U | ((phys_y >> 8) & 0x0FU));
+        packet[3] = (uint8_t)(phys_y & 0xFFU);
+        packet[4] = (uint8_t)((phys_x >> 8) & 0x0FU);
+        packet[5] = (uint8_t)(phys_x & 0xFFU);
+    } else if (count >= 2U) {
+        packet[2] = 0x40U;
     }
-    return display_decode_touch(packet, touch);
+    if (input.pressed2) {
+        packet[8] = (uint8_t)((phys_y2 >> 8) & 0x0FU);
+        packet[9] = (uint8_t)(phys_y2 & 0xFFU);
+        packet[10] = (uint8_t)((phys_x2 >> 8) & 0x0FU);
+        packet[11] = (uint8_t)(phys_x2 & 0xFFU);
+    }
+    return display_decode_touch_ex(packet, touch);
 }
 void display_set_backlight(bool on) { mock_backlight_on = on; }
 bool display_backlight_enabled(void) { return mock_backlight_on; }
@@ -422,6 +667,7 @@ bool display_qspi_erase_4k(uint32_t offset)
         return false;
     }
     qspi_erase_calls++;
+    simulated_os_ms += qspi_latency_ms;
     memset(&mock_qspi[rel], 0xFF, 4096U);
     return true;
 }
@@ -438,6 +684,7 @@ bool display_qspi_write(uint32_t offset, const uint8_t *data, size_t bytes)
         return false;
     }
     qspi_write_calls++;
+    simulated_os_ms += qspi_latency_ms;
     for (i = 0U; i < bytes; ++i) {
         mock_qspi[rel + i] &= data[i];
     }
@@ -658,6 +905,7 @@ static void browser_and_queue_check(void)
     assert(find_label(lv_screen_active(), "z.mp3", true) == NULL);
 
     click("another.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[1]) == 0);
     assert(last_play_start_ms == 0U);
     assert(find_header_button("All") == NULL && find_header_button("Folders") == NULL);
@@ -677,6 +925,7 @@ static void browser_and_queue_check(void)
     click("Shuf");
     assert(find_label(lv_screen_active(), "Seq", true) != NULL);
     click("Library");
+    advance(4);
     assert(label(lv_screen_active(), "0:/Album | 0 folders, 1 tracks") != NULL);
     click("Up");
     assert(label(lv_screen_active(), "0: | 2 folders, 1 tracks") != NULL);
@@ -695,6 +944,7 @@ static void browser_and_queue_check(void)
     assert(find_label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3", true) != NULL);
 
     click("z.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
     click(LV_SYMBOL_NEXT);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
@@ -712,6 +962,7 @@ static void browser_and_queue_check(void)
 
     /* Switch to Library -> Up from Chill Mix -> All tab -> toggle row Fav on another.mp3 without starting playback. */
     click("Library");
+    advance(4);
     click("Up");
     assert(label(lv_screen_active(), "Playlists | 1 lists") != NULL);
     assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
@@ -736,6 +987,7 @@ static void browser_and_queue_check(void)
     assert(find_label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3", true) == NULL);
 
     click("z.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
     assert(find_header_button("Fav *") != NULL);
     click(LV_SYMBOL_NEXT);
@@ -749,6 +1001,7 @@ static void browser_and_queue_check(void)
 
     /* Unfavorite the remaining favorite (z.mp3) from Favs tab row button while audio continues playing. */
     click("Library");
+    advance(4);
     assert(label(lv_screen_active(), "Favorites | 1 tracks") != NULL);
     row_fav_btn = find_row_fav_button("z.mp3");
     assert(row_fav_btn != NULL);
@@ -758,6 +1011,7 @@ static void browser_and_queue_check(void)
 
     /* Return to Now playing: playback continues cleanly and Prev/Next are safely disabled! */
     click("Now");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
     prev_lbl = find_label(lv_screen_active(), LV_SYMBOL_PREV, true);
     next_lbl = find_label(lv_screen_active(), LV_SYMBOL_NEXT, true);
@@ -780,6 +1034,7 @@ static void browser_and_queue_check(void)
 
     /* Return to All tab on Library view for subsequent checks. */
     click("Library");
+    advance(4);
     click_button_obj(find_header_button("All"));
     assert(label(lv_screen_active(), "3 tracks") != NULL);
     assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
@@ -1257,16 +1512,71 @@ static void seek_slider_check(bool lift)
     assert(label(lv_screen_active(), "Next line") != NULL);
 }
 
-static lv_obj_t *now_cover_image(void)
+static lv_obj_t *now_view_from_status(void)
 {
     lv_obj_t *status = label(lv_screen_active(), "Playing");
-    lv_obj_t *view;
-    uint32_t index;
     if (status == NULL) {
         status = label(lv_screen_active(), "Opening");
     }
+    if (status == NULL) {
+        status = label(lv_screen_active(), "Paused");
+    }
+    if (status == NULL) {
+        status = label(lv_screen_active(), "Stopped");
+    }
     assert(status != NULL);
-    view = lv_obj_get_parent(status);
+    return lv_obj_get_parent(status);
+}
+
+static lv_obj_t *now_cover_image(void)
+{
+    lv_obj_t *view = now_view_from_status();
+    uint32_t index;
+    for (index = 0; index < lv_obj_get_child_count(view); ++index) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
+        if (lv_obj_check_type(child, &lv_image_class) &&
+            lv_obj_get_width(child) == (int32_t)BOOT_SPLASH_COVER_SIZE) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *now_backdrop_image(void)
+{
+    lv_obj_t *view = now_view_from_status();
+    uint32_t index;
+    for (index = 0; index < lv_obj_get_child_count(view); ++index) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
+        if (lv_obj_check_type(child, &lv_image_class) &&
+            lv_obj_get_width(child) == (int32_t)DISPLAY_WIDTH) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *now_cover_progress_arc(void)
+{
+    lv_obj_t *view = now_view_from_status();
+    uint32_t index;
+    for (index = 0; index < lv_obj_get_child_count(view); ++index) {
+        lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
+        if (lv_obj_check_type(child, &lv_arc_class) &&
+            lv_arc_get_min_value(child) == 0 && lv_arc_get_max_value(child) == 1000) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *boot_vinyl_image(void)
+{
+    lv_obj_t *title = label(lv_screen_active(), "SY-RTOS");
+    lv_obj_t *view;
+    uint32_t index;
+    assert(title != NULL);
+    view = lv_obj_get_parent(title);
     for (index = 0; index < lv_obj_get_child_count(view); ++index) {
         lv_obj_t *child = lv_obj_get_child(view, (int32_t)index);
         if (lv_obj_check_type(child, &lv_image_class)) {
@@ -1274,6 +1584,17 @@ static lv_obj_t *now_cover_image(void)
         }
     }
     return NULL;
+}
+
+static uint32_t fnv1a_bytes(const uint8_t *data, size_t len)
+{
+    uint32_t hash = 2166136261U;
+    size_t i;
+    for (i = 0U; i < len; ++i) {
+        hash ^= (uint32_t)data[i];
+        hash *= 16777619U;
+    }
+    return hash;
 }
 
 static void assert_no_cover_status_labels(void)
@@ -1533,6 +1854,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
 
     /* Select first MP3 track -> verify Now playing header layout and zero overlap inside 480x272. */
     click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING);
     hdr_objs[0] = label(lv_screen_active(), "Now playing");
     hdr_objs[1] = find_header_button("Fav");
@@ -1663,6 +1985,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
 
     /* Verify .wav track in Library (All & Folders) displays and plays cleanly with WAV badge. */
     click_button_obj(find_header_button("Library"));
+    advance(4);
     click_button_obj(find_header_button("All"));
     {
         lv_obj_t *row_lbl = find_label(lv_screen_active(), "z.mp3", true);
@@ -1676,6 +1999,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
     click("[Folder] SFX");
     assert(label(lv_screen_active(), "0:/SFX | 0 folders, 1 tracks") != NULL);
     click("chime.wav");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[3]) == 0);
     assert(player.codec == TRACK_CODEC_WAV && player.sample_rate == 48000U);
     click_button_obj(find_header_button("Audio"));
@@ -1727,6 +2051,7 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     bkpsram_write_calls = 0U;
     qspi_write_calls = 0U;
     qspi_erase_calls = 0U;
+    qspi_latency_ms = 0U;
     memset(&player, 0, sizeof player);
     player.state = PLAYER_STOPPED;
     player.volume = 40U;
@@ -1773,6 +2098,7 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
 
     /* 1. PI11 Physical Button Gestures (#10): short press, double press, long press, pocket control. */
     click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
     assert(find_header_button("Stats") == NULL && find_header_button("USB") == NULL);
 
@@ -1845,9 +2171,11 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
 
     /* 2. On-Screen System Diagnostics (#11): live telemetry + 6 stack watermarks + sleep settings. */
     click("Library");
+    advance(4);
     /* USB button is disabled while audio is actively playing! */
     assert(lv_obj_has_state(find_header_button("USB"), LV_STATE_DISABLED));
     click_button_obj(find_header_button("Stats"));
+    advance(4);
 
     stats_hdr[0] = label(lv_screen_active(), "System stats");
     stats_hdr[1] = find_header_button("Sleep: 60s");
@@ -1861,6 +2189,9 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     assert(label(lv_screen_active(), "QSPI:2") != NULL);
     assert(label(lv_screen_active(), "I2C:3") != NULL);
     assert(label(lv_screen_active(), "UART:4") != NULL);
+    assert(label(lv_screen_active(), "GFX: avg ") != NULL);
+    assert(label(lv_screen_active(), "DMA2D:") != NULL);
+    assert(label(lv_screen_active(), "VSYNC:") != NULL);
     assert(find_exact_label(lv_screen_active(), "audio") != NULL);
     assert(find_exact_label(lv_screen_active(), "reader") != NULL);
     assert(find_exact_label(lv_screen_active(), "status") != NULL);
@@ -1872,17 +2203,32 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     assert(label(lv_screen_active(), "768/4096") != NULL);
     {
         lv_obj_t *stats_body = lv_obj_get_parent(find_exact_label(lv_screen_active(), "audio"));
-        lv_obj_t *all_stats_objs[24];
+        lv_obj_t *all_stats_objs[25];
         uint32_t cnt = lv_obj_get_child_count(stats_body);
         uint32_t idx;
-        assert(cnt == 20U);
+        assert(cnt == 21U);
         for (idx = 0U; idx < 4U; ++idx) {
             all_stats_objs[idx] = stats_hdr[idx];
         }
         for (idx = 0U; idx < cnt; ++idx) {
             all_stats_objs[4U + idx] = lv_obj_get_child(stats_body, (int32_t)idx);
         }
-        assert_areas_inside_and_disjoint(all_stats_objs, 24U);
+        assert_areas_inside_and_disjoint(all_stats_objs, 25U);
+    }
+
+    /* Verify render diagnostics populate frames, vsync_waits, dma2d_ops, and bounded frame timing. */
+    {
+        PlayerUiDiagnostics ui_diag;
+        os_tick_step_on_read = 3U;
+        advance(64);
+        os_tick_step_on_read = 0U;
+        player_ui_get_diagnostics(&ui_diag);
+        assert(ui_diag.frames > 0U);
+        assert(ui_diag.vsync_waits > 0U);
+        assert(ui_diag.dma2d_ops > 0U);
+        assert(mock_flush_is_last_count > 0U);
+        assert(ui_diag.max_frame_ms >= 3U);
+        assert(ui_diag.avg_frame_ms >= 3U && ui_diag.avg_frame_ms <= ui_diag.max_frame_ms);
     }
 
     /* Verify 250 ms live telemetry refresh updates refill_us dynamically. */
@@ -1890,13 +2236,46 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     advance(6);
     assert(label(lv_screen_active(), "refill 2000us") != NULL);
 
-    /* Cycle "Sleep: 60s" -> "Sleep: 30s" and verify persisted to QSPI. */
-    qspi_before = qspi_write_calls;
-    click_button_obj(find_header_button("Sleep: 60s"));
-    assert(find_header_button("Sleep: 30s") != NULL);
-    assert(qspi_write_calls > qspi_before);
+    /* Cycle "Sleep: 60s" -> "Sleep: 30s" -> "Sleep: Off" -> "Sleep: Amb" -> "Sleep: 60s" -> "Sleep: 30s"
+     * with simulated QSPI erase/write latency and verify render max_frame_ms/avg_frame_ms exclude flash stalls. */
+    {
+        PlayerUiDiagnostics diag_before;
+        PlayerUiDiagnostics diag_after;
+        uint32_t qspi_erase_before = qspi_erase_calls;
+        uint32_t os_ms_before = simulated_os_ms;
+        player_ui_get_diagnostics(&diag_before);
+        qspi_before = qspi_write_calls;
+        qspi_latency_ms = 80U;
+        click_button_obj(find_header_button("Sleep: 60s"));
+        assert(find_header_button("Sleep: 30s") != NULL);
+        click_button_obj(find_header_button("Sleep: 30s"));
+        assert(find_header_button("Sleep: Off") != NULL);
+        click_button_obj(find_header_button("Sleep: Off"));
+        assert(find_header_button("Sleep: Amb") != NULL);
+        click_button_obj(find_header_button("Sleep: Amb"));
+        assert(find_header_button("Sleep: 60s") != NULL);
+        click_button_obj(find_header_button("Sleep: 60s"));
+        assert(find_header_button("Sleep: 30s") != NULL);
+        qspi_latency_ms = 0U;
+        assert(qspi_write_calls > qspi_before);
+        assert(qspi_erase_calls > qspi_erase_before);
+        assert(simulated_os_ms - os_ms_before >= 160U);
+        player_ui_get_diagnostics(&diag_after);
+        assert(diag_after.max_frame_ms == diag_before.max_frame_ms);
+        assert(diag_after.max_frame_ms < 80U);
+        assert(diag_after.avg_frame_ms <= diag_after.max_frame_ms);
+    }
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     assert(persist_load(&loaded) && loaded.screen_timeout_mode == 1U);
+
+    /* "Off" turns backlight off immediately; external UART wake past idle timeout refreshes activity and stays ON. */
+    click_button_obj(find_header_button("Off"));
+    assert(!display_backlight_enabled());
+    advance(605); /* > 30,000 ms idle while manually off */
+    display_set_backlight(true);
+    advance(12); /* 600 ms > 500 ms: stays ON without re-sleeping */
+    assert(display_backlight_enabled());
+    assert(mock_layer0_alpha == 255U);
 
     /* "Off" turns backlight off immediately; waking over "Back" swallows the wake touch! */
     click_button_obj(find_header_button("Off"));
@@ -1916,42 +2295,156 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
 
     /* "Back" returns cleanly to Music library. */
     click_button_obj(find_header_button("Back"));
+    advance(4);
     assert(find_header_button("All") != NULL && find_header_button("Stats") != NULL);
 
-    /* 3. Idle Auto-Sleep & Wake-on-Touch Consumption (#10, Review Focus #1). */
+    /* 3. Idle Auto-Sleep (300 ms LTDC dim-before-sleep), Mid-Dim Touch Cancel & Wake Fade-In (#10, Review Focus #3). */
     click("Now");
+    advance(4);
     assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Now playing") != NULL);
     stop_lbl = find_label(lv_screen_active(), LV_SYMBOL_STOP, true);
     assert(stop_lbl != NULL);
     stop_btn = lv_obj_get_parent(stop_lbl);
     lv_obj_get_coords(stop_btn, &stop_area);
 
-    /* Advance > 30,000 ms (610 * 50 ms = 30,500 ms) with no touch -> auto-sleeps! */
-    advance(610);
-    assert(!display_backlight_enabled());
-    assert(player.state == PLAYER_PLAYING);
+    /* Anchor last_activity_ms cleanly and verify no redundant alpha writes during steady state. */
+    {
+        uint32_t alpha_writes_before;
+        input.x = 2U;
+        input.y = 2U;
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        assert(display_backlight_enabled() && mock_layer0_alpha == 255U);
 
-    /* Touch directly on "Stop" while asleep -> wakes screen AND swallows touch ("Stop" NOT clicked)! */
-    input.x = (uint16_t)((stop_area.x1 + stop_area.x2) / 2);
-    input.y = (uint16_t)((stop_area.y1 + stop_area.y2) / 2);
-    input.pressed = true;
-    advance(3);
-    assert(display_backlight_enabled());
-    assert(player.state == PLAYER_PLAYING);
-    input.pressed = false;
-    advance(3);
-    assert(display_backlight_enabled());
-    assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
+        alpha_writes_before = mock_alpha_writes;
+        advance(4);
+        assert(mock_alpha_writes == alpha_writes_before);
 
-    /* Tap "Stop" a second time while awake -> now stops! */
+        /* Re-anchor t = 0 and advance 30,150 ms (midway through the 300 ms fade-out). */
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        advance(603);
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha < 255U && mock_layer0_alpha >= 48U);
+        assert(player.state == PLAYER_PLAYING);
+
+        /* Touch mid-dim cancels dimming immediately, restores alpha = 255, and keeps backlight ON past 500 ms. */
+        input.x = (uint16_t)((stop_area.x1 + stop_area.x2) / 2);
+        input.y = (uint16_t)((stop_area.y1 + stop_area.y2) / 2);
+        input.pressed = true;
+        player_ui_step(50);
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+        assert(player.state == PLAYER_PLAYING);
+        input.pressed = false;
+        player_ui_step(50);
+        advance(10); /* +500 ms */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+        assert(player.state == PLAYER_PLAYING);
+
+        /* Let 30,350 ms total elapse untouched (500 ms already elapsed + 597 * 50 ms = 30,350 ms) -> dim completes to 48 and backlight turns OFF. */
+        advance(597);
+        assert(mock_layer0_alpha == 48U);
+        assert(!display_backlight_enabled());
+        assert(player.state == PLAYER_PLAYING);
+
+        /* Touch directly on "Stop" while asleep -> wakes screen, swallows touch until lift, and ramps alpha 48 -> 255 over 180 ms. */
+        input.x = (uint16_t)((stop_area.x1 + stop_area.x2) / 2);
+        input.y = (uint16_t)((stop_area.y1 + stop_area.y2) / 2);
+        input.pressed = true;
+        player_ui_step(50); /* Wake at t=0 */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 48U);
+        assert(player.state == PLAYER_PLAYING);
+        player_ui_step(50); /* t=50 ms: midway through 180 ms fade-in */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha > 48U && mock_layer0_alpha < 255U);
+        assert(player.state == PLAYER_PLAYING);
+        input.pressed = false;
+        player_ui_step(50); /* t=100 ms: lift clears swallow, fade continues */
+        assert(mock_layer0_alpha > 48U && mock_layer0_alpha < 255U);
+        assert(player.state == PLAYER_PLAYING);
+        advance(2); /* t=200 ms >= 180 ms: fully bright */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+        assert(player.state == PLAYER_PLAYING && label(lv_screen_active(), "Playing") != NULL);
+
+        alpha_writes_before = mock_alpha_writes;
+        advance(3);
+        assert(mock_alpha_writes == alpha_writes_before);
+
+        /* External backlight wake (e.g. UART `screen on`) after idle dim-to-sleep (Sleep: 30s):
+         * must refresh activity, stay ON (not immediately re-sleep), and fade 48 -> 255 over 180 ms. */
+        input.x = 2U;
+        input.y = 2U;
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        advance(607); /* 30,350 ms untouched -> dim completes to 48 and backlight OFF */
+        assert(mock_layer0_alpha == 48U);
+        assert(!display_backlight_enabled());
+        display_set_backlight(true); /* External wake */
+        player_ui_step(50); /* t = 0 ms: starts 48 -> 255 fade, stays ON */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 48U);
+        player_ui_step(50); /* t = 50 ms: midway through 180 ms wake fade */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha > 48U && mock_layer0_alpha < 255U);
+        advance(3); /* t = 200 ms >= 180 ms: reaches 255 */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+        advance(12); /* +600 ms (> 500 ms past wake): stays ON without re-sleeping */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha == 255U);
+
+        /* Sleep-timer SLEEP_ACTION_STOP_AND_SLEEP also dims smoothly over 300 ms before backlight OFF. */
+        click_button_obj(find_header_button("Audio"));
+        click("Timer: Off");   /* 15m */
+        click("Timer: 15:00"); /* 30m */
+        click("Timer: 30:00"); /* 45m */
+        click("Timer: 45:00"); /* 60m */
+        click("Timer: 60:00"); /* Track */
+        assert(find_label(lv_screen_active(), "Timer: Track", true) != NULL);
+        click_button_obj(find_header_button("Audio"));
+        player.state = PLAYER_STOPPED;
+        player.completed = true;
+        player_ui_step(50); /* Triggers SLEEP_ACTION_STOP_AND_SLEEP -> starts 300 ms dim & hides toast immediately */
+        assert(display_backlight_enabled());
+        assert(label(lv_screen_active(), "Sleep: Track") == NULL);
+        assert(!mock_hud_visible);
+        advance(3); /* 150 ms into dim */
+        assert(display_backlight_enabled());
+        assert(mock_layer0_alpha < 255U && mock_layer0_alpha >= 48U);
+        advance(4); /* 350 ms >= 300 ms -> backlight OFF at alpha 48 */
+        assert(mock_layer0_alpha == 48U);
+        assert(!display_backlight_enabled());
+        /* Wake cleanly and let 180 ms fade-in complete before continuing. */
+        input.x = 2U;
+        input.y = 2U;
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        advance(5);
+        assert(display_backlight_enabled() && mock_layer0_alpha == 255U);
+        player.completed = false;
+        click(LV_SYMBOL_PLAY);
+        assert(player.state == PLAYER_PLAYING);
+    }
+
+    /* Tap "Stop" while awake -> stops! */
     click(LV_SYMBOL_STOP);
     assert(player.state == PLAYER_STOPPED && label(lv_screen_active(), "Stopped") != NULL);
 
     /* 4. USB Card Reader UI (#12). */
     click("Library");
+    advance(4);
     assert(!lv_obj_has_state(find_header_button("USB"), LV_STATE_DISABLED));
     usb_msc_calls = 0U;
     click_button_obj(find_header_button("USB"));
+    advance(4);
     assert(usb_msc_calls == 1U && last_usb_msc_val == 1U && player.usb_msc.active);
 
     usb_hdr[0] = label(lv_screen_active(), "USB card reader");
@@ -2028,19 +2521,1798 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     advance(1250);
     assert(display_backlight_enabled());
     click_button_obj(find_header_button("Sleep: Off"));
+    assert(find_header_button("Sleep: Amb") != NULL);
+    click_button_obj(find_header_button("Sleep: Amb"));
     assert(find_header_button("Sleep: 60s") != NULL);
     click_button_obj(find_header_button("Back"));
 
     /* Also verify body "Exit USB & Rescan" button exits cleanly. */
     click_button_obj(find_header_button("USB"));
+    advance(4);
     assert(player.usb_msc.active);
     click("Exit USB & Rescan");
+    advance(4);
     assert(!player.usb_msc.active && find_header_button("All") != NULL);
 
     memset(&mock_display_diag, 0, sizeof mock_display_diag);
     memset(&mock_bus_diag, 0, sizeof mock_bus_diag);
     memset(&mock_console_diag, 0, sizeof mock_console_diag);
     mock_console_diag.ready = true;
+}
+
+static void tap_button_immediate(lv_obj_t *btn)
+{
+    lv_area_t area;
+    assert(btn != NULL && lv_obj_is_visible(btn));
+    lv_obj_get_coords(btn, &area);
+    input.x = (uint16_t)((area.x1 + area.x2) / 2);
+    input.y = (uint16_t)((area.y1 + area.y2) / 2);
+    input.pressed = true;
+    player_ui_step(50);
+    input.pressed = false;
+    player_ui_step(20);
+}
+
+static void swipe_drag(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+    uint16_t xm = (uint16_t)(((uint32_t)x0 + (uint32_t)x1) / 2U);
+    uint16_t ym = (uint16_t)(((uint32_t)y0 + (uint32_t)y1) / 2U);
+    input.x = x0;
+    input.y = y0;
+    input.pressed = true;
+    player_ui_step(50);
+    input.x = xm;
+    input.y = ym;
+    player_ui_step(50);
+    input.x = x1;
+    input.y = y1;
+    player_ui_step(50);
+    input.pressed = false;
+    player_ui_step(50);
+}
+
+static void phase2_motion_gestures_hitbox_and_toast_check(const uint8_t *font, size_t font_bytes)
+{
+    lv_obj_t *now_view_obj;
+    lv_obj_t *lib_view_obj;
+    lv_obj_t *vis_curtain_obj;
+    lv_obj_t *audio_curtain_obj;
+    lv_obj_t *cover_img;
+    lv_obj_t *seek_sl = NULL;
+    lv_obj_t *vol_sl = NULL;
+    lv_obj_t *play_btn;
+    lv_obj_t *prev_btn;
+    lv_obj_t *next_btn;
+    uint32_t i;
+    uint32_t hud_show_before;
+    uint32_t hud_hide_before;
+    uint32_t seek_before;
+    uint32_t vol_before;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(mock_hud_buffer, 0x00, sizeof mock_hud_buffer);
+    hud_show_calls = 0U;
+    hud_hide_calls = 0U;
+    last_hud_y_pos = 0U;
+    last_hud_alpha = 0U;
+    mock_hud_visible = false;
+    reject_next_seek = false;
+    defer_volume_updates = false;
+    volume_request_calls = 0U;
+    last_requested_volume = 0U;
+
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    stub_track_count = 3U;
+    library.status = LIBRARY_READY;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_OK;
+    metadata.lyrics.count = 2U;
+    metadata.lyrics.lines[0].milliseconds = 0U;
+    metadata.lyrics.lines[0].offset = 0U;
+    metadata.lyrics.lines[1].milliseconds = 5000U;
+    metadata.lyrics.lines[1].offset = 10U;
+    strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "First lrc");
+    strcpy_s(metadata.lyrics.text + 10, sizeof metadata.lyrics.text - 10, "Second lrc");
+    metadata_available = true;
+    mock_backlight_on = true;
+
+    assert(player_ui_init(font, font_bytes));
+    assert(hud_hide_calls >= 1U && !mock_hud_visible);
+    advance(30);
+
+    /* 1. Animated screen transition: Library -> Now slides x: +100 -> 0 at LV_OPA_COVER (DMA2D-friendly). */
+    tap_button_immediate(find_header_button("Now"));
+    player_ui_step(20);
+    player_ui_step(20);
+    player_ui_step(20); /* 60 ms into 180 ms animation */
+    now_view_obj = lv_obj_get_parent(label(lv_screen_active(), "Stopped"));
+    assert(now_view_obj != NULL && lv_obj_is_visible(now_view_obj));
+    assert(lv_obj_get_x(now_view_obj) > 0);
+    assert(lv_obj_get_style_opa(now_view_obj, 0) == LV_OPA_COVER);
+    for (i = 0U; i < 11U; ++i) {
+        player_ui_step(20); /* +220 ms */
+    }
+    assert(lv_obj_get_x(now_view_obj) == 0);
+    assert(lv_obj_get_style_opa(now_view_obj, 0) == LV_OPA_COVER);
+    assert(lv_anim_get(now_view_obj, NULL) == NULL);
+
+    /* Return Now -> Library slides from negative X (-120 -> 0), then settles cleanly. */
+    tap_button_immediate(find_header_button("Library"));
+    player_ui_step(20);
+    player_ui_step(20);
+    player_ui_step(20);
+    lib_view_obj = lv_obj_get_parent(label(lv_screen_active(), "3 tracks"));
+    assert(lib_view_obj != NULL && lv_obj_is_visible(lib_view_obj));
+    assert(lv_obj_get_x(lib_view_obj) < 0);
+    for (i = 0U; i < 11U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_obj_get_x(lib_view_obj) == 0);
+    assert(lv_obj_get_style_opa(lib_view_obj, 0) == LV_OPA_COVER);
+
+    /* Start track 0 and settle onto Now Playing. */
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
+    now_view_obj = lv_obj_get_parent(label(lv_screen_active(), "Playing"));
+    assert(lv_obj_get_x(now_view_obj) == 0);
+
+    /* Verify micro-animation durations & tactile press scale on transport buttons. */
+    for (i = 0U; i < lv_obj_get_child_count(now_view_obj); ++i) {
+        lv_obj_t *child = lv_obj_get_child(now_view_obj, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_slider_class)) {
+            if (lv_slider_get_max_value(child) == 1000) seek_sl = child;
+            else if (lv_slider_get_max_value(child) == 100) vol_sl = child;
+        }
+    }
+    assert(seek_sl != NULL && vol_sl != NULL);
+    assert(lv_obj_get_style_anim_duration(seek_sl, 0) == 120U);
+    assert(lv_obj_get_style_anim_duration(vol_sl, 0) == 120U);
+    play_btn = lv_obj_get_parent(find_label(lv_screen_active(), LV_SYMBOL_PAUSE, true));
+    prev_btn = lv_obj_get_parent(find_label(lv_screen_active(), LV_SYMBOL_PREV, true));
+    next_btn = lv_obj_get_parent(find_label(lv_screen_active(), LV_SYMBOL_NEXT, true));
+    assert(play_btn != NULL && prev_btn != NULL && next_btn != NULL);
+    assert(lv_obj_get_style_transform_scale_x(play_btn, LV_STATE_PRESSED) == 243);
+    assert(lv_obj_get_style_transform_scale_x(prev_btn, LV_STATE_PRESSED) == 243);
+    assert(lv_obj_get_style_transform_scale_x(next_btn, LV_STATE_PRESSED) == 243);
+
+    /* 2. Animated curtain transition + rapid double-tap ("Vis" then "Audio" within 50 ms). */
+    tap_button_immediate(find_header_button("Vis"));
+    player_ui_step(50);
+    vis_curtain_obj = lv_obj_get_parent(find_exact_label(lv_screen_active(), "L"));
+    assert(vis_curtain_obj != NULL && lv_obj_is_visible(vis_curtain_obj));
+    assert(lv_obj_get_y(vis_curtain_obj) < 4);
+
+    tap_button_immediate(find_header_button("Audio"));
+    assert(!lv_obj_is_visible(vis_curtain_obj));
+    assert(lv_anim_get(vis_curtain_obj, NULL) == NULL);
+    audio_curtain_obj = lv_obj_get_parent(lv_obj_get_parent(find_label(lv_screen_active(), "Flat", true)));
+    assert(audio_curtain_obj != NULL && lv_obj_is_visible(audio_curtain_obj));
+    for (i = 0U; i < 10U; ++i) {
+        player_ui_step(20); /* +200 ms in realistic 20 ms frames */
+    }
+    assert(lv_obj_get_y(audio_curtain_obj) == 4);
+    assert(lv_obj_get_style_opa(audio_curtain_obj, 0) == LV_OPA_COVER);
+    assert(lv_anim_get(vis_curtain_obj, NULL) == NULL);
+    assert(lv_anim_get(audio_curtain_obj, NULL) == NULL);
+
+    /* Close Audio curtain and settle back to hero_card. */
+    click_button_obj(find_header_button("Audio"));
+    advance(4);
+    assert(lv_obj_is_visible(now_cover_image()));
+
+    /* 3. Now Playing horizontal swipes on hero_card (Next / Prev + cover slide-in animation). */
+    swipe_drag(320U, 90U, 210U, 90U);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    player_ui_step(20);
+    cover_img = now_cover_image();
+    assert(cover_img != NULL && lv_obj_get_x(cover_img) > 18);
+    for (i = 0U; i < 10U; ++i) {
+        player_ui_step(20); /* +200 ms settles cover back to x == 18 */
+    }
+    assert(lv_obj_get_x(cover_img) == 18);
+
+    swipe_drag(120U, 90U, 240U, 90U);
+    assert(strcmp(selected_path, paths[0]) == 0);
+    player_ui_step(20);
+    cover_img = now_cover_image();
+    assert(cover_img != NULL && lv_obj_get_x(cover_img) < 18);
+    for (i = 0U; i < 10U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_obj_get_x(cover_img) == 18);
+
+    /* 3b. Stray raw FT5336 GEST_ID with < 48 px movement must NOT spuriously skip tracks. */
+    input.gesture = DISPLAY_GESTURE_MOVE_LEFT;
+    swipe_drag(260U, 90U, 240U, 90U);
+    input.gesture = DISPLAY_GESTURE_NONE;
+    assert(strcmp(selected_path, paths[0]) == 0);
+
+    /* 4. Now Playing vertical swipes on upper deck (Down -> Lyrics curtain, Up -> collapse). */
+    swipe_drag(240U, 60U, 240U, 120U);
+    assert(!lv_obj_is_visible(now_cover_image()));
+    assert(label(lv_screen_active(), "Second lrc") != NULL);
+    advance(4);
+
+    swipe_drag(240U, 120U, 240U, 60U);
+    assert(lv_obj_is_visible(now_cover_image()));
+    assert(label(lv_screen_active(), "Second lrc") == NULL);
+    advance(4);
+
+    /* 5. Right-edge vertical volume drag ((456, 170) -> (456, 130) over 150 ms) -> +20 vol + Layer 1 HUD strip. */
+    vol_before = player.volume;
+    seek_before = seek_calls;
+    hud_show_before = hud_show_calls;
+    hud_hide_before = hud_hide_calls;
+    swipe_drag(456U, 170U, 456U, 130U);
+    assert(player.volume == vol_before + 20U);
+    assert(seek_calls == seek_before);
+    assert(player.state == PLAYER_PLAYING);
+    assert(hud_show_calls > hud_show_before);
+    assert(last_hud_y_pos == 4U && last_hud_alpha == 224U);
+    assert(mock_hud_visible);
+    assert(label(lv_screen_active(), "Vol 60%") != NULL);
+    /* Verify 180-deg mirrored horizontal fill in mock_hud_buffer: logical left (phys x=435) filled, logical right (phys x=45) groove. */
+    assert(mock_hud_buffer[18U * DISPLAY_HUD_WIDTH + 435U] != mock_hud_buffer[18U * DISPLAY_HUD_WIDTH + 45U]);
+    /* Auto-hide after 2000 ms hides both toast_pill and LTDC Layer 1. */
+    advance(40);
+    assert(!mock_hud_visible && hud_hide_calls > hud_hide_before);
+    assert(label(lv_screen_active(), "Vol 60%") == NULL);
+
+    /* 5b. Async hardware lag regression: deferred player.volume across 4 consecutive 16 ms drag ticks. */
+    player.volume = 40U;
+    player_ui_step(50);
+    assert(lv_slider_get_value(vol_sl) == 40);
+    defer_volume_updates = true;
+    volume_request_calls = 0U;
+    last_requested_volume = 0U;
+    input.x = 456U;
+    input.y = 180U;
+    input.pressed = true;
+    player_ui_step(16);
+    input.y = 170U;
+    player_ui_step(16);
+    input.y = 160U;
+    player_ui_step(16); /* smooth_y=167 -> +6 -> 46 */
+    assert(last_requested_volume == 46U && player.volume == 40U);
+    assert(lv_slider_get_value(vol_sl) == 46);
+    assert(label(lv_screen_active(), "Vol 46%") != NULL);
+    input.y = 150U;
+    player_ui_step(16); /* smooth_y=158 -> +5 -> 51 */
+    assert(last_requested_volume == 51U && player.volume == 40U);
+    assert(lv_slider_get_value(vol_sl) == 51);
+    input.y = 140U;
+    player_ui_step(16); /* smooth_y=149 -> +4 -> 55 */
+    assert(last_requested_volume == 55U && player.volume == 40U);
+    assert(lv_slider_get_value(vol_sl) == 55);
+    input.y = 130U;
+    player_ui_step(16); /* smooth_y=139 -> +5 -> 60 */
+    assert(volume_request_calls == 4U);
+    assert(last_requested_volume == 60U && player.volume == 40U);
+    assert(lv_slider_get_value(vol_sl) == 60);
+    assert(label(lv_screen_active(), "Vol 60%") != NULL);
+    /* Release while player.volume still lags: UI must not stutter backward to 40. */
+    input.pressed = false;
+    player_ui_step(16);
+    assert(lv_slider_get_value(vol_sl) == 60);
+    /* Once hardware audio task catches up, accumulator releases cleanly to snap.volume. */
+    player.volume = last_requested_volume;
+    defer_volume_updates = false;
+    player_ui_step(16);
+    assert(lv_slider_get_value(vol_sl) == 60);
+    player.volume = 35U;
+    player_ui_step(16);
+    assert(lv_slider_get_value(vol_sl) == 35);
+    player.volume = 60U;
+    advance(40);
+
+    /* 6. Expanded slider hitbox: tap 10 px above seek_slider (y = 116 in now_view, screen y = 154) and drag horizontally. */
+    seek_before = seek_calls;
+    input.x = 150U;
+    input.y = 154U;
+    input.pressed = true;
+    advance(2);
+    input.x = 260U;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+    assert(seek_calls == seek_before + 1U);
+
+    /* 6b. 3 px hitbox overlap regression (screen y = 151 in [150, 152]): horizontal drag must commit SEEK, not Next/Prev skip. */
+    swipe_drag(320U, 90U, 210U, 90U); /* Move to track 1 so both Prev and Next are valid. */
+    advance(5);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    seek_before = seek_calls;
+    swipe_drag(280U, 151U, 140U, 151U);
+    assert(seek_calls == seek_before + 1U);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    swipe_drag(140U, 151U, 280U, 151U);
+    assert(seek_calls == seek_before + 2U);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    /* Verify upper-deck swipe still works after slider release (slider_drag_active cleared). */
+    swipe_drag(120U, 90U, 240U, 90U);
+    advance(5);
+    assert(strcmp(selected_path, paths[0]) == 0);
+
+    /* Rejected seek snaps seek_slider back with LV_ANIM_ON and displays toast notice. */
+    player.consumed_frames = 10ULL * 44100ULL;
+    advance(2);
+    reject_next_seek = true;
+    input.x = 300U;
+    input.y = 154U;
+    input.pressed = true;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+    assert(label(lv_screen_active(), "Player busy; try again") != NULL);
+    advance(44);
+    assert(label(lv_screen_active(), "Player busy; try again") == NULL);
+
+    /* 7. Toast HUD pill on Favorite toggle & Play Mode cycling, auto-hides after 2000 ms. */
+    click_button_obj(find_header_button("Fav"));
+    assert(label(lv_screen_active(), "Added to Favs") != NULL);
+    assert(!mock_hud_visible); /* Text-only toast keeps Layer 1 disabled. */
+
+    click("Seq");
+    assert(label(lv_screen_active(), "Repeat All") != NULL);
+    click("All");
+    click("One");
+    assert(label(lv_screen_active(), "Shuffle: On") != NULL);
+
+    advance(40); /* +2000 ms */
+    assert(label(lv_screen_active(), "Shuffle: On") == NULL);
+
+    /* Sleep timer toast ("Sleep: 15m" -> "Sleep: 30m") and HUD hide on screen-off. */
+    click_button_obj(find_header_button("Audio"));
+    advance(4);
+    click("Timer: Off");
+    assert(label(lv_screen_active(), "Sleep: 15m") != NULL);
+    click("Timer: 15:00");
+    assert(label(lv_screen_active(), "Sleep: 30m") != NULL);
+    click_button_obj(find_header_button("Audio"));
+    advance(4);
+    swipe_drag(456U, 170U, 456U, 150U);
+    assert(mock_hud_visible);
+    mock_user_button = true;
+    advance(14); /* Long press user button -> backlight OFF must hide Layer 1 HUD immediately */
+    assert(!display_backlight_enabled() && !mock_hud_visible);
+    mock_user_button = false;
+    advance(4);
+    mock_user_button = true;
+    advance(14); /* Wake back on cleanly */
+    mock_user_button = false;
+    advance(6);
+    assert(display_backlight_enabled());
+}
+
+static lv_obj_t *find_child_button_exact(lv_obj_t *parent, const char *exact_text)
+{
+    uint32_t i;
+    if (parent == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(parent); ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_button_class) &&
+            lv_obj_get_child_count(child) > 0U) {
+            lv_obj_t *cap = lv_obj_get_child(child, 0);
+            if (lv_obj_check_type(cap, &lv_label_class) &&
+                strcmp(lv_label_get_text(cap), exact_text) == 0) {
+                return child;
+            }
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_scrollable_child(lv_obj_t *parent)
+{
+    uint32_t i;
+    if (parent == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(parent); ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_obj_class) &&
+            lv_obj_has_flag(child, LV_OBJ_FLAG_SCROLLABLE)) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_az_rail_child(lv_obj_t *lib_view)
+{
+    uint32_t i;
+    if (lib_view == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(lib_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(lib_view, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_has_flag(child, LV_OBJ_FLAG_CLICKABLE) &&
+            !lv_obj_check_type(child, &lv_button_class) &&
+            lv_obj_get_width(child) == 24 && lv_obj_get_height(child) == 168) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static void phase2_recycled_library_filter_and_rail_check(const uint8_t *font, size_t font_bytes)
+{
+    static const char *const twenty_tracks[20] = {
+        "0:/Music/Alpha_00.mp3",  "0:/Music/Bravo_01.mp3",  "0:/Music/Charlie_02.mp3",
+        "0:/Music/Delta_03.mp3",  "0:/Music/Echo_04.mp3",   "0:/Music/Foxtrot_05.mp3",
+        "0:/Music/Golf_06.mp3",   "0:/Music/Hotel_07.mp3",  "0:/Music/India_08.mp3",
+        "0:/Music/Juliet_09.mp3", "0:/Music/Kilo_10.mp3",   "0:/Music/Lima_11.mp3",
+        "0:/Music/Mike_12.mp3",   "0:/Music/November_13.mp3","0:/Music/Oscar_14.mp3",
+        "0:/Music/Papa_15.mp3",   "0:/Music/Quebec_16.mp3", "0:/Music/Romeo_17.mp3",
+        "0:/Music/Sierra_18.mp3", "0:/Music/Tango_19.mp3"
+    };
+    lv_obj_t *up_btn;
+    lv_obj_t *lib_view;
+    lv_obj_t *list_obj;
+    lv_obj_t *rail_obj;
+    lv_obj_t *filter_btn;
+    lv_obj_t *prev_btn;
+    lv_obj_t *next_btn;
+    lv_obj_t *rescan_btn;
+    lv_obj_t *dock_objs[9];
+    lv_area_t rail_area;
+    int32_t saved_scroll;
+    uint32_t initial_children;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    active_stub_paths = paths;
+    stub_track_count = 4U;
+    library.status = LIBRARY_READY;
+    library.count = 4U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    metadata_available = true;
+    mock_backlight_on = true;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+
+    up_btn = lv_obj_get_parent(find_label(lv_screen_active(), "Up", true));
+    assert(up_btn != NULL);
+    lib_view = lv_obj_get_parent(up_btn);
+    list_obj = find_scrollable_child(lib_view);
+    rail_obj = find_az_rail_child(lib_view);
+    filter_btn = find_child_button_exact(lib_view, "All");
+    rescan_btn = lv_obj_get_parent(find_label(lv_screen_active(), "Rescan", true));
+    prev_btn = find_child_button_exact(lib_view, LV_SYMBOL_LEFT);
+    next_btn = find_child_button_exact(lib_view, LV_SYMBOL_RIGHT);
+    assert(list_obj != NULL && rail_obj != NULL && filter_btn != NULL);
+    assert(rescan_btn != NULL && prev_btn != NULL && next_btn != NULL);
+
+    /* Geometry: library_status, track_list, az_rail, and lib_dock controls are inside & disjoint. */
+    dock_objs[0] = label(lib_view, "4 tracks");
+    dock_objs[1] = list_obj;
+    dock_objs[2] = rail_obj;
+    dock_objs[3] = up_btn;
+    dock_objs[4] = rescan_btn;
+    dock_objs[5] = filter_btn;
+    dock_objs[6] = label(lib_view, " / 4");
+    dock_objs[7] = prev_btn;
+    dock_objs[8] = next_btn;
+    assert_areas_inside_and_disjoint(dock_objs, 9U);
+
+    /* 1. Format filter cycle: All -> FLAC (0 tracks) -> MP3 (3 tracks) -> WAV (chime.wav only) -> AIFF (0) -> All. */
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "FLAC") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: FLAC") != NULL);
+    assert(label(lib_view, "0 / 0") != NULL);
+    assert(lv_obj_get_scroll_y(list_obj) == 0);
+    assert(find_label(list_obj, ".mp3", true) == NULL);
+    assert(find_label(list_obj, "chime.wav", true) == NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "MP3") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: MP3") != NULL);
+    assert(find_label(list_obj, "another.mp3", true) != NULL);
+    assert(find_label(list_obj, "chime.wav", true) == NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "WAV") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: WAV") != NULL);
+    assert(find_label(list_obj, "chime.wav", true) != NULL);
+    assert(find_label(list_obj, "another.mp3", true) == NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "AIFF") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: AIFF") != NULL);
+    assert(label(lib_view, "0 / 0") != NULL);
+    assert(find_label(list_obj, "chime.wav", true) == NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "All") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: All") != NULL);
+    assert(find_label(list_obj, "another.mp3", true) != NULL);
+
+    /* 2. Long-press (>= 600 ms) on a track row toggles Favorite + toast without starting playback. */
+    {
+        lv_obj_t *row_lbl = find_label(list_obj, "another.mp3", true);
+        lv_obj_t *row_btn = row_lbl != NULL ? lv_obj_get_parent(row_lbl) : NULL;
+        lv_obj_t *fav_btn;
+        lv_area_t row_area;
+        assert(row_btn != NULL);
+        lv_obj_get_coords(row_btn, &row_area);
+        input.x = (uint16_t)((row_area.x1 + row_area.x2) / 2);
+        input.y = (uint16_t)((row_area.y1 + row_area.y2) / 2);
+        input.pressed = true;
+        advance(14); /* 700 ms >= 600 ms long press */
+        assert(label(lv_screen_active(), "Added to Favs") != NULL);
+        input.pressed = false;
+        advance(3);
+        assert(player.state == PLAYER_STOPPED);
+        assert(find_header_button("All") != NULL); /* Stayed on Library; did NOT play! */
+        fav_btn = find_row_fav_button("another.mp3");
+        assert(fav_btn != NULL && strcmp(lv_label_get_text(lv_obj_get_child(fav_btn, 0)), "Fav*") == 0);
+
+        /* Second long-press removes favorite cleanly. */
+        input.pressed = true;
+        advance(14);
+        assert(label(lv_screen_active(), "Removed from Favs") != NULL);
+        input.pressed = false;
+        advance(3);
+        assert(player.state == PLAYER_STOPPED);
+        fav_btn = find_row_fav_button("another.mp3");
+        assert(fav_btn != NULL && strcmp(lv_label_get_text(lv_obj_get_child(fav_btn, 0)), "Fav") == 0);
+    }
+
+    /* 3. 20-track recycled pool: fixed 12-slot widget count, scroll to bottom, tap 18th track (index 17),
+     *    and verify scroll offset persists across Now playing -> Library round-trip. */
+    active_stub_paths = twenty_tracks;
+    stub_track_count = 20U;
+    library.count = 20U;
+    library.generation++;
+    advance(2);
+
+    initial_children = lv_obj_get_child_count(list_obj);
+    assert(initial_children == 1U + 2U * 12U); /* list_spacer + 12 entry buttons + 12 fav buttons */
+    assert(find_label(list_obj, "Alpha_00.mp3", true) != NULL);
+    assert(find_label(list_obj, "Romeo_17.mp3", true) == NULL);
+
+    /* Scroll to bottom (20 items: 19*54 + 48 - 160 = 914) -> slots recycle without creating widgets. */
+    lv_obj_scroll_to_y(list_obj, 914, LV_ANIM_OFF);
+    advance(2);
+    assert(lv_obj_get_child_count(list_obj) == initial_children);
+    assert(lv_obj_get_scroll_y(list_obj) == 914);
+    assert(find_label(list_obj, "Alpha_00.mp3", true) == NULL);
+    assert(find_label(list_obj, "Romeo_17.mp3", true) != NULL);
+    assert(find_label(list_obj, "Tango_19.mp3", true) != NULL);
+
+    /* Tap 18th track ("Romeo_17.mp3") -> plays index 17 (not a stale recycled binding!). */
+    click("Romeo_17.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING);
+    assert(strcmp(selected_path, twenty_tracks[17]) == 0);
+
+    /* Return to Library -> restores saved scroll offset (914) with Romeo_17.mp3 still visible! */
+    click_button_obj(find_header_button("Library"));
+    advance(5);
+    saved_scroll = lv_obj_get_scroll_y(list_obj);
+    assert(saved_scroll == 914);
+    assert(find_label(list_obj, "Romeo_17.mp3", true) != NULL);
+
+    /* Up button works as scroll-to-top in flat All list when scrolled down, then disables at top. */
+    assert(!lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    click_button_obj(up_btn);
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 0);
+    assert(find_label(list_obj, "Alpha_00.mp3", true) != NULL);
+    assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    /* Restore scrolled position so subsequent az_rail test starts from non-zero scroll. */
+    lv_obj_scroll_to_y(list_obj, 914, LV_ANIM_OFF);
+    advance(2);
+
+    /* 4. Dragging az_rail jumps track_list scroll position to matching letter ('M' -> Mike_12.mp3) and flashes pill. */
+    lv_obj_get_coords(rail_obj, &rail_area);
+    input.x = (uint16_t)((rail_area.x1 + rail_area.x2) / 2);
+    input.y = (uint16_t)(rail_area.y1 + 2);
+    input.pressed = true;
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 0);
+    assert(find_label(list_obj, "Alpha_00.mp3", true) != NULL);
+
+    /* Drag vertically down to middle of az_rail (bucket 13 = 'M' -> track 12, y = 12 * 54 = 648). */
+    input.y = (uint16_t)(rail_area.y1 + (rail_area.y2 - rail_area.y1 + 1) / 2);
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+    assert(find_label(list_obj, "Mike_12.mp3", true) != NULL);
+    assert(find_exact_label(lv_screen_active(), "M") != NULL);
+
+    /* Drag past last present letter ('Z' when tracks end at 'T') -> clamps to bottom (914) showing Tango_19.mp3. */
+    input.y = (uint16_t)(rail_area.y2 - 1);
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 914);
+    assert(find_label(list_obj, "Tango_19.mp3", true) != NULL);
+    assert(label(lib_view, "17-20 / 20") != NULL);
+
+    /* Drag back to 'M' (648) before release. */
+    input.y = (uint16_t)(rail_area.y1 + (rail_area.y2 - rail_area.y1 + 1) / 2);
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+    input.pressed = false;
+    advance(2);
+
+    /* 4b. Per-tab scroll persistence across All -> Folders -> All and 1-tap < / > dock scroll buttons. */
+    click_button_obj(find_header_button("Folders"));
+    assert(lv_obj_get_scroll_y(list_obj) == 0);
+    click_button_obj(find_header_button("All"));
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+    assert(find_label(list_obj, "Mike_12.mp3", true) != NULL);
+
+    click_button_obj(prev_btn);
+    advance(12);
+    assert(lv_obj_get_scroll_y(list_obj) == 9 * 54);
+    click_button_obj(next_btn);
+    advance(12);
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+
+    /* 5. Mid-scroll rescan reset: stop playback, click Rescan while scrolled at y=648, simulate scan -> scroll resets to 0. */
+    click_button_obj(find_header_button("Now"));
+    advance(5);
+    click(LV_SYMBOL_STOP);
+    click_button_obj(find_header_button("Library"));
+    advance(5);
+    assert(lv_obj_get_scroll_y(list_obj) == 12 * 54);
+
+    {
+        uint32_t scans_before = rescan_calls;
+        click_button_obj(rescan_btn);
+        assert(rescan_calls == scans_before + 1U);
+        library.status = LIBRARY_SCANNING;
+        advance(2);
+        assert(lv_obj_get_scroll_y(list_obj) == 0);
+        assert(find_label(list_obj, "Mike_12.mp3", true) == NULL);
+
+        library.status = LIBRARY_READY;
+        library.generation++;
+        advance(2);
+        assert(lv_obj_get_scroll_y(list_obj) == 0);
+        assert(find_label(list_obj, "Alpha_00.mp3", true) != NULL);
+        assert(lv_obj_get_child_count(list_obj) == initial_children);
+    }
+
+    /* 6. Unsorted multi-folder All list: az_rail shows "<N> / <M>" proportional toast instead of A..Z letter. */
+    {
+        static const char *const unsorted_multi_folder[8] = {
+            "0:/AlbumA/Mike.mp3",    "0:/AlbumA/Zebra.mp3",
+            "0:/AlbumB/Alpha.mp3",   "0:/AlbumB/Bravo.mp3",
+            "0:/AlbumB/Charlie.mp3", "0:/AlbumB/Delta.mp3",
+            "0:/AlbumB/Echo.mp3",    "0:/AlbumB/Foxtrot.mp3"
+        };
+        int32_t rail_h;
+        int32_t rel_y;
+        uint32_t expected_idx;
+        char expected_pill[24];
+
+        active_stub_paths = unsorted_multi_folder;
+        stub_track_count = 8U;
+        library.count = 8U;
+        library.generation++;
+        advance(2);
+
+        lv_obj_get_coords(rail_obj, &rail_area);
+        rail_h = rail_area.y2 - rail_area.y1 + 1;
+        rel_y = rail_h / 2;
+        expected_idx = (uint32_t)(((uint64_t)(uint32_t)rel_y * 7U) /
+                                  (uint64_t)(uint32_t)(rail_h - 1));
+        (void)snprintf(expected_pill, sizeof expected_pill, "%lu / 8",
+                       (unsigned long)(expected_idx + 1U));
+
+        input.x = (uint16_t)((rail_area.x1 + rail_area.x2) / 2);
+        input.y = (uint16_t)(rail_area.y1 + rel_y);
+        input.pressed = true;
+        advance(2);
+        assert(find_exact_label(lv_screen_active(), expected_pill) != NULL);
+        assert(find_exact_label(lv_screen_active(), "M") == NULL);
+        input.pressed = false;
+        advance(2);
+    }
+
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    library.count = 3U;
+}
+
+static void tap_point(uint16_t x, uint16_t y)
+{
+    input.x = x;
+    input.y = y;
+    input.pressed = true;
+    advance(2);
+    input.pressed = false;
+    advance(3);
+}
+
+static lv_obj_t *find_visible_line_with_count(lv_obj_t *parent, uint32_t point_count, uint32_t skip)
+{
+    uint32_t i;
+    uint32_t seen = 0U;
+    if (parent == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(parent); ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_line_class) &&
+            lv_line_get_point_count(child) == point_count) {
+            if (seen == skip) {
+                return child;
+            }
+            seen++;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_visible_arc_by_range(lv_obj_t *parent, int32_t min_v, int32_t max_v, uint32_t skip)
+{
+    uint32_t i;
+    uint32_t seen = 0U;
+    if (parent == NULL) {
+        return NULL;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(parent); ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_arc_class) &&
+            lv_arc_get_min_value(child) == min_v && lv_arc_get_max_value(child) == max_v) {
+            if (seen == skip) {
+                return child;
+            }
+            seen++;
+        }
+    }
+    return NULL;
+}
+
+static void assert_curtain_children_disjoint(lv_obj_t *curtain)
+{
+    lv_obj_t *visible[32];
+    size_t count = 0U;
+    uint32_t i;
+    assert(curtain != NULL && lv_obj_is_visible(curtain));
+    for (i = 0U; i < lv_obj_get_child_count(curtain); ++i) {
+        lv_obj_t *child = lv_obj_get_child(curtain, (int32_t)i);
+        if (lv_obj_is_visible(child)) {
+            assert(count < 32U);
+            visible[count++] = child;
+        }
+    }
+    assert(count > 0U);
+    assert_areas_inside_and_disjoint(visible, count);
+}
+
+static void phase3_multimode_vis_and_eq_curve_check(const uint8_t *font, size_t font_bytes)
+{
+    static const int8_t sine_quarter[16] = {
+          0,  31,  59,  76,  80,  76,  59,  31,
+          0, -31, -59, -76, -80, -76, -59, -31
+    };
+    lv_obj_t *vis_badge;
+    lv_obj_t *vis_curtain_obj;
+    lv_obj_t *wave_line;
+    lv_obj_t *vu_arc_l;
+    lv_obj_t *vu_arc_r;
+    lv_obj_t *vu_needle_l;
+    lv_obj_t *vu_needle_r;
+    lv_obj_t *audio_curtain_obj;
+    lv_obj_t *vol_arc_obj;
+    lv_obj_t *bal_arc_obj;
+    lv_obj_t *eq_curve_obj = NULL;
+    lv_obj_t *eq_curve_line_obj;
+    lv_area_t vis_area;
+    lv_area_t curve_content;
+    uint32_t i;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    qspi_write_calls = 0U;
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 55U;
+    player.eq_preset = AUDIO_EQ_FLAT;
+    player.output_route = AUDIO_ROUTE_HEADPHONE;
+    player.muted = false;
+    eq_calls = 0U;
+    eq_band_calls = 0U;
+    memset(eq_band_calls_per, 0, sizeof eq_band_calls_per);
+    last_eq_band = UINT32_MAX;
+    last_eq_band_gain = 0;
+    balance_calls = 0U;
+    last_balance_val = 0;
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    library.status = LIBRARY_READY;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    metadata_available = true;
+    mock_backlight_on = true;
+
+    memset(&mock_spectrum, 0, sizeof mock_spectrum);
+    for (i = 0U; i < SPECTRUM_BANDS; ++i) {
+        mock_spectrum.bands[i] = (uint8_t)(40U + i * 4U);
+    }
+    mock_spectrum.vu_left = 80U;
+    mock_spectrum.vu_right = 40U;
+    for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+        mock_spectrum.wave[i] = sine_quarter[i % 16U];
+    }
+    mock_spectrum.sequence = 1U;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING);
+
+    /* 1. Multi-mode Vis curtain: Bars -> Mirror -> Scope -> VU -> Bars. */
+    click_button_obj(find_header_button("Vis"));
+    advance(5);
+    assert(!lv_obj_is_visible(now_cover_image()));
+
+    vis_badge = find_exact_label(lv_screen_active(), "Bars");
+    assert(vis_badge != NULL);
+    vis_curtain_obj = lv_obj_get_parent(vis_badge);
+    assert(vis_curtain_obj != NULL && lv_obj_is_visible(vis_curtain_obj));
+    lv_obj_get_coords(vis_curtain_obj, &vis_area);
+
+    /* Tap 1 inside vis_curtain -> Mirror mode (symmetrical bars around local y=44). */
+    tap_point((uint16_t)((vis_area.x1 + vis_area.x2) / 2),
+              (uint16_t)((vis_area.y1 + vis_area.y2) / 2));
+    assert(find_exact_label(lv_screen_active(), "Mirror") != NULL);
+    assert(find_exact_label(lv_screen_active(), "Bars") == NULL);
+    {
+        int32_t axis_y = vis_area.y1 + 1 + 44;
+        uint32_t mirrored_bars = 0U;
+        for (i = 0U; i < lv_obj_get_child_count(vis_curtain_obj); ++i) {
+            lv_obj_t *child = lv_obj_get_child(vis_curtain_obj, (int32_t)i);
+            if (lv_obj_is_visible(child) && lv_obj_check_type(child, &lv_obj_class)) {
+                int32_t w = lv_obj_get_width(child);
+                int32_t h = lv_obj_get_height(child);
+                if (w >= 16 && w <= 36 && h > 2) {
+                    lv_area_t ba;
+                    lv_obj_get_coords(child, &ba);
+                    assert(ba.y1 < axis_y && ba.y2 > axis_y);
+                    assert(abs(((ba.y1 + ba.y2) / 2) - axis_y) <= 1);
+                    mirrored_bars++;
+                }
+            }
+        }
+        assert(mirrored_bars == SPECTRUM_BANDS);
+    }
+
+    /* Tap 2 inside vis_curtain -> Scope mode (64-pt lv_line rendering non-flat oscilloscope pixels). */
+    tap_point((uint16_t)((vis_area.x1 + vis_area.x2) / 2),
+              (uint16_t)((vis_area.y1 + vis_area.y2) / 2));
+    assert(find_exact_label(lv_screen_active(), "Scope") != NULL);
+    wave_line = find_visible_line_with_count(vis_curtain_obj, SPECTRUM_WAVE_SAMPLES, 0U);
+    assert(wave_line != NULL);
+    {
+        static uint16_t scope_sine_fb[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+        const lv_point_precise_t *pts = lv_line_get_points(wave_line);
+        int32_t min_y = 1000;
+        int32_t max_y = -1000;
+        uint32_t above_diff = 0U;
+        uint32_t below_diff = 0U;
+        int32_t x;
+        int32_t y;
+        assert(pts != NULL);
+        for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+            if ((int32_t)pts[i].y < min_y) min_y = (int32_t)pts[i].y;
+            if ((int32_t)pts[i].y > max_y) max_y = (int32_t)pts[i].y;
+        }
+        assert(min_y < 40 && max_y > 68);
+        /* Compare live sine framebuffer against flat-silence framebuffer strictly above & below center. */
+        memcpy(scope_sine_fb, framebuffer, sizeof scope_sine_fb);
+        memset(mock_spectrum.wave, 0, sizeof mock_spectrum.wave);
+        advance(2);
+        for (y = vis_area.y1 + 16; y <= vis_area.y1 + 48; ++y) {
+            for (x = vis_area.x1 + 16; x <= vis_area.x2 - 16; ++x) {
+                size_t idx = (size_t)y * DISPLAY_WIDTH + (size_t)x;
+                if (scope_sine_fb[idx] != framebuffer[idx]) {
+                    above_diff++;
+                }
+            }
+        }
+        for (y = vis_area.y1 + 60; y <= vis_area.y1 + 92; ++y) {
+            for (x = vis_area.x1 + 16; x <= vis_area.x2 - 16; ++x) {
+                size_t idx = (size_t)y * DISPLAY_WIDTH + (size_t)x;
+                if (scope_sine_fb[idx] != framebuffer[idx]) {
+                    below_diff++;
+                }
+            }
+        }
+        assert(above_diff >= 30U && below_diff >= 30U);
+        for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+            mock_spectrum.wave[i] = sine_quarter[i % 16U];
+        }
+        advance(2);
+    }
+
+    /* Tap 3 inside vis_curtain -> VU mode (dual 220..320 arcs + stereo ballistic needles). */
+    tap_point((uint16_t)((vis_area.x1 + vis_area.x2) / 2),
+              (uint16_t)((vis_area.y1 + vis_area.y2) / 2));
+    assert(find_exact_label(lv_screen_active(), "VU") != NULL);
+    assert(find_visible_line_with_count(vis_curtain_obj, SPECTRUM_WAVE_SAMPLES, 0U) == NULL);
+    advance(6);
+    vu_arc_l = find_visible_arc_by_range(vis_curtain_obj, 0, 100, 0U);
+    vu_arc_r = find_visible_arc_by_range(vis_curtain_obj, 0, 100, 1U);
+    vu_needle_l = find_visible_line_with_count(vis_curtain_obj, 2U, 0U);
+    vu_needle_r = find_visible_line_with_count(vis_curtain_obj, 2U, 1U);
+    assert(vu_arc_l != NULL && vu_arc_r != NULL);
+    assert(vu_needle_l != NULL && vu_needle_r != NULL);
+    assert((int32_t)lv_arc_get_bg_angle_start(vu_arc_l) == 220 &&
+           (int32_t)lv_arc_get_bg_angle_end(vu_arc_l) == 320);
+    assert((int32_t)lv_arc_get_bg_angle_start(vu_arc_r) == 220 &&
+           (int32_t)lv_arc_get_bg_angle_end(vu_arc_r) == 320);
+    {
+        const lv_point_precise_t *nl = lv_line_get_points(vu_needle_l);
+        const lv_point_precise_t *nr = lv_line_get_points(vu_needle_r);
+        int32_t old_lx = (int32_t)nl[1].x;
+        int32_t old_rx = (int32_t)nr[1].x;
+        int32_t old_la = lv_arc_get_value(vu_arc_l);
+        int32_t old_ra = lv_arc_get_value(vu_arc_r);
+        assert((int32_t)nl[0].x == 118 && (int32_t)nl[0].y == 94);
+        assert((int32_t)nr[0].x == 346 && (int32_t)nr[0].y == 94);
+        assert(old_la > old_ra);
+        assert(old_lx > 118 && old_rx < 346);
+
+        /* Flip stereo VU targets (L=15, R=95) and verify ballistic arcs & needles respond. */
+        mock_spectrum.vu_left = 15U;
+        mock_spectrum.vu_right = 95U;
+        advance(12);
+        nl = lv_line_get_points(vu_needle_l);
+        nr = lv_line_get_points(vu_needle_r);
+        assert(lv_arc_get_value(vu_arc_l) < old_la);
+        assert(lv_arc_get_value(vu_arc_r) > old_ra);
+        assert((int32_t)nl[1].x < old_lx && (int32_t)nl[1].x < 118);
+        assert((int32_t)nr[1].x > old_rx && (int32_t)nr[1].x > 346);
+    }
+
+    /* Tap 4 inside vis_curtain -> wraps back to Bars. */
+    tap_point((uint16_t)((vis_area.x1 + vis_area.x2) / 2),
+              (uint16_t)((vis_area.y1 + vis_area.y2) / 2));
+    assert(find_exact_label(lv_screen_active(), "Bars") != NULL);
+    assert(find_visible_arc_by_range(vis_curtain_obj, 0, 100, 0U) == NULL);
+
+    /* Tapping header "Vis" button closes vis_curtain cleanly and restores hero_card. */
+    click_button_obj(find_header_button("Vis"));
+    advance(5);
+    assert(!lv_obj_is_visible(vis_curtain_obj));
+    assert(lv_obj_is_visible(now_cover_image()));
+
+    /* Swiping up while vis_curtain is open also closes vis_curtain cleanly. */
+    click_button_obj(find_header_button("Vis"));
+    advance(5);
+    assert(lv_obj_is_visible(vis_curtain_obj));
+    swipe_drag(240U, 120U, 240U, 60U);
+    advance(5);
+    assert(!lv_obj_is_visible(vis_curtain_obj));
+    assert(lv_obj_is_visible(now_cover_image()));
+
+    /* 2. Audio curtain: radial vol_arc + symmetrical bal_arc + interactive 5-band EQ Curve. */
+    click_button_obj(find_header_button("Audio"));
+    advance(5);
+    audio_curtain_obj = lv_obj_get_parent(lv_obj_get_parent(find_label(lv_screen_active(), "Flat", true)));
+    assert(audio_curtain_obj != NULL && lv_obj_is_visible(audio_curtain_obj));
+    assert_curtain_children_disjoint(audio_curtain_obj);
+
+    vol_arc_obj = find_visible_arc_by_range(audio_curtain_obj, 0, 100, 0U);
+    bal_arc_obj = find_visible_arc_by_range(audio_curtain_obj, -12, 12, 0U);
+    assert(vol_arc_obj != NULL && lv_arc_get_value(vol_arc_obj) == 55);
+    assert(bal_arc_obj != NULL && lv_arc_get_mode(bal_arc_obj) == LV_ARC_MODE_SYMMETRICAL);
+    assert(lv_arc_get_value(bal_arc_obj) == 0);
+    assert(find_label(audio_curtain_obj, "80:+0", true) != NULL);
+
+    /* Step balance Right (+2 dB) and verify bal_arc updates live. */
+    click_button_obj(find_child_button_exact(audio_curtain_obj, "R"));
+    assert(balance_calls == 1U && last_balance_val == 2);
+    assert(player.stereo_balance == 2 && lv_arc_get_value(bal_arc_obj) == 2);
+
+    /* Switch to "Curve" view: hides 5-band buttons, shows eq_curve_panel (304x36), zero overlap. */
+    click_button_obj(find_child_button_exact(audio_curtain_obj, "Curve"));
+    advance(2);
+    assert(find_child_button_exact(audio_curtain_obj, "Bands") != NULL);
+    assert(find_label(audio_curtain_obj, "80:", true) == NULL);
+    assert_curtain_children_disjoint(audio_curtain_obj);
+    for (i = 0U; i < lv_obj_get_child_count(audio_curtain_obj); ++i) {
+        lv_obj_t *child = lv_obj_get_child(audio_curtain_obj, (int32_t)i);
+        if (lv_obj_is_visible(child) && lv_obj_get_width(child) == 304 && lv_obj_get_height(child) == 36) {
+            eq_curve_obj = child;
+            break;
+        }
+    }
+    assert(eq_curve_obj != NULL);
+    eq_curve_line_obj = find_visible_line_with_count(eq_curve_obj, 17U, 0U);
+    assert(eq_curve_line_obj != NULL);
+    assert(find_visible_line_with_count(eq_curve_obj, 2U, 0U) != NULL);
+
+    /* Click "Rock" preset -> spline reflects Rock (+4, +1, -2, +2, +4). */
+    click_button_obj(find_child_button_exact(audio_curtain_obj, "Rock"));
+    advance(2);
+    assert(player.eq_preset == AUDIO_EQ_ROCK);
+    {
+        uint32_t qspi_before;
+        PersistState loaded;
+        const lv_point_precise_t *pts = lv_line_get_points(eq_curve_line_obj);
+        assert(pts != NULL);
+        assert(pts[0].y < pts[8].y && pts[16].y < pts[8].y);
+        assert(pts[0].y < 17 && pts[8].y > 17);
+
+        /* Drag node 0 (80 Hz) upward across upper-deck swipe threshold -> boosts band 0 (+6..+12 dB),
+         * switches preset to Cust, does NOT collapse audio_curtain via Swipe Up,
+         * and commits to QSPI flash ONLY on release (not during intermediate dragging ticks). */
+        lv_obj_get_content_coords(eq_curve_obj, &curve_content);
+        eq_band_calls = 0U;
+        memset(eq_band_calls_per, 0, sizeof eq_band_calls_per);
+        qspi_before = qspi_write_calls;
+        input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[0].x);
+        input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[0].y);
+        input.pressed = true;
+        player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
+        input.y = (uint16_t)(curve_content.y1 + 5);
+        player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
+        input.y = (uint16_t)(curve_content.y1 - 30); /* >40 px total upward drag */
+        player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
+        input.pressed = false;
+        advance(3);
+        assert(qspi_write_calls == qspi_before + 1U);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.eq_preset == AUDIO_EQ_CUSTOM);
+        assert(loaded.custom_eq_bands[0] == player.custom_eq_bands[0] &&
+               loaded.custom_eq_bands[0] >= 6 && loaded.custom_eq_bands[0] <= 12);
+        assert(loaded.custom_eq_bands[1] == 1 && loaded.custom_eq_bands[2] == -2 &&
+               loaded.custom_eq_bands[3] == 2 && loaded.custom_eq_bands[4] == 4);
+    }
+    assert(lv_obj_is_visible(audio_curtain_obj) && lv_obj_is_visible(eq_curve_obj));
+    assert(eq_band_calls_per[0] > 0U);
+    assert(last_eq_band == 0U && last_eq_band_gain >= 6 && last_eq_band_gain <= 12);
+    assert(player.custom_eq_bands[0] >= 6 && player.custom_eq_bands[0] <= 12);
+    assert(player.eq_preset == AUDIO_EQ_CUSTOM);
+
+    /* Drag node 4 (12 kHz, x >= 444 right-edge zone) downward -> cuts band 4, does NOT trigger edge volume,
+     * and commits to QSPI flash ONLY on release (surviving cold power-off with cleared BKPSRAM). */
+    {
+        uint32_t vol_before_node4 = player.volume;
+        uint32_t qspi_before = qspi_write_calls;
+        PersistState loaded;
+        const lv_point_precise_t *pts = lv_line_get_points(eq_curve_line_obj);
+        lv_obj_get_content_coords(eq_curve_obj, &curve_content);
+        input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[16].x);
+        input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[16].y);
+        input.pressed = true;
+        player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
+        input.y = (uint16_t)(curve_content.y1 + 29);
+        player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
+        input.y = (uint16_t)(curve_content.y1 + 32);
+        player_ui_step(50);
+        assert(qspi_write_calls == qspi_before);
+        input.pressed = false;
+        advance(3);
+        assert(player.volume == vol_before_node4);
+        assert(player.custom_eq_bands[4] <= -6);
+        assert(lv_obj_is_visible(audio_curtain_obj));
+        assert(qspi_write_calls == qspi_before + 1U);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.eq_preset == AUDIO_EQ_CUSTOM);
+        assert(loaded.custom_eq_bands[0] == player.custom_eq_bands[0]);
+        assert(loaded.custom_eq_bands[4] == player.custom_eq_bands[4] &&
+               loaded.custom_eq_bands[4] <= -6);
+
+        /* Tapping an unchanged node in Cust must not trigger an extra QSPI flash write. */
+        qspi_before = qspi_write_calls;
+        pts = lv_line_get_points(eq_curve_line_obj);
+        input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[0].x);
+        input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[0].y);
+        input.pressed = true;
+        player_ui_step(50);
+        input.pressed = false;
+        advance(3);
+        assert(qspi_write_calls == qspi_before);
+
+        /* Mid-drag backlight OFF must still flush pending EQ curve QSPI flash commit via reset_gesture_state(). */
+        qspi_before = qspi_write_calls;
+        pts = lv_line_get_points(eq_curve_line_obj);
+        input.x = (uint16_t)(curve_content.x1 + (int32_t)pts[8].x);
+        input.y = (uint16_t)(curve_content.y1 + (int32_t)pts[8].y);
+        input.pressed = true;
+        player_ui_step(50);
+        input.y = (uint16_t)(curve_content.y1 + 2);
+        player_ui_step(50);
+        assert(player.custom_eq_bands[2] >= 6);
+        assert(qspi_write_calls == qspi_before);
+        display_set_backlight(false);
+        player_ui_step(50);
+        assert(qspi_write_calls == qspi_before + 1U);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.eq_preset == AUDIO_EQ_CUSTOM);
+        assert(loaded.custom_eq_bands[2] == player.custom_eq_bands[2] &&
+               loaded.custom_eq_bands[2] >= 6);
+        input.pressed = false;
+        display_set_backlight(true);
+        advance(6);
+    }
+
+    /* Click "Bands" toggle -> 5-band buttons return with updated "80:+..." caption. */
+    click_button_obj(find_child_button_exact(audio_curtain_obj, "Bands"));
+    advance(2);
+    assert(!lv_obj_is_visible(eq_curve_obj));
+    assert(find_child_button_exact(audio_curtain_obj, "Curve") != NULL);
+    assert(find_label(audio_curtain_obj, "80:+", true) != NULL);
+    {
+        char expected[16];
+        (void)snprintf(expected, sizeof expected, "80:+%ld", (long)player.custom_eq_bands[0]);
+        assert(find_label(audio_curtain_obj, expected, true) != NULL);
+    }
+
+    click_button_obj(find_header_button("Audio"));
+    advance(5);
+    assert(lv_obj_is_visible(now_cover_image()));
+}
+
+static void phase3_vinyl_crossfade_backdrop_and_arc_check(const uint8_t *font, size_t font_bytes)
+{
+    lv_obj_t *boot_img;
+    lv_obj_t *cover_img;
+    lv_obj_t *backdrop_img;
+    lv_obj_t *progress_arc;
+    const lv_image_dsc_t *boot_dsc;
+    const lv_image_dsc_t *default_dsc;
+    const lv_image_dsc_t *backdrop_dsc;
+    lv_point_t pivot;
+    uint32_t boot_hash_before;
+    uint32_t cover_hash_before;
+    uint32_t i;
+    int32_t rot_after_300;
+    int32_t rot_paused;
+    lv_opa_t opa_start;
+    lv_opa_t opa_mid;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 50U;
+    player.duration_ms = 180000U;
+    player.sample_rate = 44100U;
+    player.seekable = true;
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    library.status = LIBRARY_SCANNING;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    metadata_available = true;
+    mock_backlight_on = true;
+    simulate_pending_switch = false;
+
+    assert(player_ui_init(font, font_bytes));
+
+    /* 1. Boot vinyl rotates via LVGL transform (pivot 44,44) without CPU re-rasterization. */
+    boot_img = boot_vinyl_image();
+    assert(boot_img != NULL);
+    lv_image_get_pivot(boot_img, &pivot);
+    assert(pivot.x == (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U) &&
+           pivot.y == (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U));
+    boot_dsc = (const lv_image_dsc_t *)lv_image_get_src(boot_img);
+    assert(boot_dsc != NULL && boot_dsc->data != NULL &&
+           boot_dsc->header.w == BOOT_SPLASH_VINYL_SIZE &&
+           boot_dsc->header.h == BOOT_SPLASH_VINYL_SIZE);
+    boot_hash_before = fnv1a_bytes(boot_dsc->data, boot_dsc->data_size);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20); /* 300 ms */
+    }
+    assert(lv_image_get_rotation(boot_img) > 0 && lv_image_get_rotation(boot_img) < 3600);
+    assert(fnv1a_bytes(boot_dsc->data, boot_dsc->data_size) == boot_hash_before);
+
+    /* Finish boot and start playing no-artwork track on Now playing. */
+    library.status = LIBRARY_READY;
+    advance(25);
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING);
+
+    cover_img = now_cover_image();
+    backdrop_img = now_backdrop_image();
+    progress_arc = now_cover_progress_arc();
+    assert(cover_img != NULL && lv_obj_is_visible(cover_img));
+    assert(backdrop_img != NULL && !lv_obj_is_visible(backdrop_img));
+    assert(lv_obj_get_index(backdrop_img) == 0);
+    assert(!lv_obj_has_flag(backdrop_img, LV_OBJ_FLAG_CLICKABLE));
+    assert(progress_arc != NULL && lv_obj_is_visible(progress_arc));
+    assert(lv_obj_get_x(progress_arc) == 14 && lv_obj_get_y(progress_arc) == 7);
+    assert(lv_obj_get_width(progress_arc) == 104 && lv_obj_get_height(progress_arc) == 104);
+    assert(!lv_obj_has_flag(progress_arc, LV_OBJ_FLAG_CLICKABLE));
+    assert(!lv_obj_has_flag(progress_arc, LV_OBJ_FLAG_SCROLLABLE));
+
+    /* 2. Fallback vinyl rotates smoothly via LVGL transform (pivot 48,48) with static pixels. */
+    lv_image_get_pivot(cover_img, &pivot);
+    assert(pivot.x == (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U) &&
+           pivot.y == (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U));
+    default_dsc = (const lv_image_dsc_t *)lv_image_get_src(cover_img);
+    assert(default_dsc != NULL && default_dsc->data != NULL &&
+           default_dsc->header.w == BOOT_SPLASH_COVER_SIZE &&
+           default_dsc->header.h == BOOT_SPLASH_COVER_SIZE);
+    cover_hash_before = fnv1a_bytes(default_dsc->data, default_dsc->data_size);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20); /* 300 ms */
+    }
+    rot_after_300 = lv_image_get_rotation(cover_img);
+    assert(rot_after_300 > 0 && rot_after_300 < 3600);
+    assert(fnv1a_bytes(default_dsc->data, default_dsc->data_size) == cover_hash_before);
+
+    /* Pausing freezes vinyl rotation; resuming continues spinning. */
+    click(LV_SYMBOL_PAUSE);
+    assert(player.state == PLAYER_PAUSED);
+    rot_paused = lv_image_get_rotation(cover_img);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(cover_img) == rot_paused);
+    click(LV_SYMBOL_PLAY);
+    assert(player.state == PLAYER_PLAYING);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(cover_img) != rot_paused);
+
+    /* 3. Cover progress arc mirrors 50% playback progress (~500 permille) and hides with curtains. */
+    player.duration_ms = 180000U;
+    player.sample_rate = 44100U;
+    player.consumed_frames = 90ULL * 44100ULL;
+    player_ui_step(20);
+    assert(lv_arc_get_value(progress_arc) >= 495 && lv_arc_get_value(progress_arc) <= 505);
+    click_button_obj(find_header_button("Vis"));
+    advance(4);
+    assert(!lv_obj_is_visible(progress_arc));
+    click_button_obj(find_header_button("Vis"));
+    advance(5);
+    assert(lv_obj_is_visible(progress_arc));
+    assert(lv_obj_get_y(progress_arc) == 7);
+
+    /* 4. Binding an embedded PNG cover resets rotation to 0, cross-fades 0->255 over 200 ms,
+     *    and activates now_backdrop_img with non-zero red-tinted 32x18 RGB565 pixels. */
+    metadata.picture_result = METADATA_READY;
+    metadata.picture_format = METADATA_PNG;
+    metadata.picture_width = 128;
+    metadata.picture_height = 128;
+    metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+        metadata.picture, sizeof metadata.picture, 128, 128);
+    simulate_pending_switch = true;
+    click(LV_SYMBOL_NEXT);
+    simulate_pending_switch = false;
+    player.command_pending = false;
+    player.generation++;
+    player.state = PLAYER_PLAYING;
+    for (i = 0U; i < 20U; ++i) {
+        player_ui_step(20);
+        if (lv_image_get_src(cover_img) != default_dsc) {
+            break;
+        }
+    }
+    assert(lv_image_get_src(cover_img) != default_dsc);
+    assert(lv_image_get_rotation(cover_img) == 0);
+    opa_start = lv_obj_get_style_image_opa(cover_img, 0);
+    assert(opa_start < LV_OPA_COVER);
+
+    assert(lv_obj_is_visible(backdrop_img));
+    assert(!lv_image_get_antialias(backdrop_img));
+    assert(lv_obj_get_style_image_opa(backdrop_img, 0) == LV_OPA_COVER);
+    assert(lv_image_get_scale_x(backdrop_img) == LV_SCALE_NONE);
+    assert(lv_image_get_scale_y(backdrop_img) == LV_SCALE_NONE);
+    assert(lv_image_get_scale_x(cover_img) == LV_SCALE_NONE);
+    backdrop_dsc = (const lv_image_dsc_t *)lv_image_get_src(backdrop_img);
+    assert(backdrop_dsc != NULL && backdrop_dsc->data != NULL &&
+           backdrop_dsc->header.cf == LV_COLOR_FORMAT_RGB565 &&
+           backdrop_dsc->header.w == DISPLAY_WIDTH &&
+           backdrop_dsc->header.h == 234U);
+    {
+        const uint16_t *px = (const uint16_t *)backdrop_dsc->data;
+        uint32_t count = DISPLAY_WIDTH * 234U;
+        uint32_t non_zero = 0U;
+        uint32_t red_tinted = 0U;
+        for (i = 0U; i < count; i += 37U) {
+            uint16_t v = px[i];
+            if (v != 0U) {
+                uint32_t r5 = (v >> 11U) & 0x1FU;
+                uint32_t g6 = (v >> 5U) & 0x3FU;
+                uint32_t b5 = v & 0x1FU;
+                non_zero++;
+                if (r5 > b5 && (r5 * 2U) > g6) {
+                    red_tinted++;
+                }
+            }
+        }
+        assert(non_zero > 0U && red_tinted == non_zero);
+    }
+
+    /* Mid-fade (~100 ms): strictly between start and full cover, driven through DMA2D blits. */
+    {
+        uint32_t dma2d_before = mock_display_diag.dma2d_ops;
+        for (i = 0U; i < 5U; ++i) {
+            player_ui_step(20);
+        }
+        assert(mock_display_diag.dma2d_ops > dma2d_before);
+    }
+    opa_mid = lv_obj_get_style_image_opa(cover_img, 0);
+    assert(opa_mid > opa_start && opa_mid < LV_OPA_COVER);
+
+    /* Settled (>= 250 ms post-bind): full LV_OPA_COVER and red cover pixels match cleanly. */
+    advance(3); /* +150 ms -> 250 ms total */
+    assert(lv_obj_get_style_image_opa(cover_img, 0) == LV_OPA_COVER);
+    cover_render_check(true);
+    /* Verify 1:1 pre-upscaled 480x234 backdrop paints red-tinted pixels across left, right, and bottom gutters. */
+    {
+        static const uint32_t gutter_pts[3][2] = {
+            { 4U, 38U + 128U },
+            { 475U, 38U + 128U },
+            { 240U, 38U + 232U }
+        };
+        for (i = 0U; i < 3U; ++i) {
+            uint16_t px = framebuffer[(size_t)gutter_pts[i][1] * DISPLAY_WIDTH + gutter_pts[i][0]];
+            uint32_t r5 = (px >> 11U) & 0x1FU;
+            uint32_t b5 = px & 0x1FU;
+            assert(r5 >= 4U && r5 > b5);
+        }
+    }
+
+    /* Regression: slow UI flush (55 ms) inside artwork_yield() must NOT starve PNG decode. */
+    {
+        uint32_t flushes_before = mock_flush_is_last_count;
+        uint32_t os_before;
+        metadata.picture_result = METADATA_READY;
+        metadata.picture_format = METADATA_PNG;
+        metadata.picture_width = 256;
+        metadata.picture_height = 256;
+        metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+            metadata.picture, sizeof metadata.picture, 256, 256);
+        assert(metadata.picture_bytes > 0U);
+        player.generation++;
+        os_before = simulated_os_ms;
+        os_tick_step_on_read = 1U;
+        mock_flush_stall_ms = 55U;
+        player_ui_step(20);
+        os_tick_step_on_read = 0U;
+        mock_flush_stall_ms = 0U;
+        /* A 256x256 decode makes ~10+ yield checks; post-render 64 ms cooldown bounds mid-decode flushes. */
+        assert(mock_flush_is_last_count - flushes_before <= 3U);
+        assert(simulated_os_ms - os_before < 300U);
+        advance(6);
+        cover_render_check(true);
+    }
+
+    /* Real album artwork must never spin while playing. */
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(cover_img) == 0);
+
+    /* 5. Switching to a no-artwork track hides now_backdrop_img and resumes vinyl spin. */
+    metadata.picture_result = METADATA_NONE;
+    click(LV_SYMBOL_NEXT);
+    advance(4);
+    assert(!lv_obj_is_visible(backdrop_img));
+    assert(lv_image_get_src(cover_img) == default_dsc);
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(cover_img) > 0 && lv_image_get_rotation(cover_img) < 3600);
+}
+
+static lv_obj_t *find_header_bar(void)
+{
+    lv_obj_t *root = lv_screen_active();
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(root); ++i) {
+        lv_obj_t *child = lv_obj_get_child(root, (int32_t)i);
+        if (lv_obj_get_x(child) == 0 && lv_obj_get_y(child) == 0 &&
+            lv_obj_get_width(child) == (int32_t)DISPLAY_WIDTH &&
+            lv_obj_get_height(child) == 38) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_visible_ambient_view(void)
+{
+    lv_obj_t *root = lv_screen_active();
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(root); ++i) {
+        lv_obj_t *child = lv_obj_get_child(root, (int32_t)i);
+        if (lv_obj_is_visible(child) &&
+            lv_obj_get_x(child) == 0 && lv_obj_get_y(child) == 0 &&
+            lv_obj_get_width(child) == (int32_t)DISPLAY_WIDTH &&
+            lv_obj_get_height(child) == (int32_t)DISPLAY_HEIGHT &&
+            label(child, "SY-RTOS") == NULL) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_ambient_cover_img(lv_obj_t *ambient_view)
+{
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(ambient_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(ambient_view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_image_class) &&
+            lv_obj_get_width(child) != (int32_t)DISPLAY_WIDTH) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_ambient_backdrop_img(lv_obj_t *ambient_view)
+{
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(ambient_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(ambient_view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_image_class) &&
+            lv_obj_get_width(child) == (int32_t)DISPLAY_WIDTH &&
+            lv_obj_get_height(child) == (int32_t)DISPLAY_HEIGHT) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_ambient_arc(lv_obj_t *ambient_view)
+{
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(ambient_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(ambient_view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_arc_class)) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static lv_obj_t *find_ambient_bar(lv_obj_t *ambient_view)
+{
+    uint32_t i;
+    for (i = 0U; i < lv_obj_get_child_count(ambient_view); ++i) {
+        lv_obj_t *child = lv_obj_get_child(ambient_view, (int32_t)i);
+        if (lv_obj_check_type(child, &lv_bar_class)) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+static size_t lv_mem_used_bytes(void)
+{
+    lv_mem_monitor_t mon;
+    memset(&mon, 0, sizeof mon);
+    lv_mem_monitor(&mon);
+    return mon.total_size - mon.free_size;
+}
+
+static void phase3_ambient_desk_mode_check(const uint8_t *font, size_t font_bytes)
+{
+    lv_obj_t *hdr;
+    lv_obj_t *cover_img;
+    lv_obj_t *amb_view;
+    lv_obj_t *amb_cover;
+    lv_obj_t *amb_backdrop;
+    lv_obj_t *amb_arc;
+    lv_obj_t *amb_bar;
+    const lv_image_dsc_t *vinyl_dsc;
+    PlayerUiDiagnostics ui_diag;
+    PersistState loaded;
+    size_t mem_now_no_art;
+    size_t mem_amb_vinyl;
+    size_t mem_amb_cover;
+    size_t mem_after_exit;
+    uint32_t i;
+    int32_t rot_paused;
+    lv_area_t cover_area;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 50U;
+    player.codec = TRACK_CODEC_FLAC;
+    player.duration_ms = 200000U;
+    player.sample_rate = 48000U;
+    player.consumed_frames = 100ULL * 48000ULL;
+    player.seekable = true;
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    library.status = LIBRARY_READY;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    strcpy_s(metadata.artist, sizeof metadata.artist, "Desk Artist");
+    strcpy_s(metadata.album, sizeof metadata.album, "Showcase");
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_OK;
+    metadata.lyrics.count = 2U;
+    metadata.lyrics.lines[0].milliseconds = 0U;
+    metadata.lyrics.lines[0].offset = 0U;
+    metadata.lyrics.lines[1].milliseconds = 150000U;
+    metadata.lyrics.lines[1].offset = 20U;
+    strcpy_s(metadata.lyrics.text, sizeof metadata.lyrics.text, "Ambient line one");
+    strcpy_s(metadata.lyrics.text + 20, sizeof metadata.lyrics.text - 20, "Ambient line two");
+    metadata_available = true;
+    mock_backlight_on = true;
+    simulate_pending_switch = false;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
+    advance(5);
+    assert(player.state == PLAYER_PLAYING);
+
+    hdr = find_header_bar();
+    cover_img = now_cover_image();
+    assert(hdr != NULL && lv_obj_is_visible(hdr));
+    assert(cover_img != NULL && lv_obj_is_visible(cover_img));
+    assert(find_visible_ambient_view() == NULL);
+    mem_now_no_art = lv_mem_used_bytes();
+
+    /* Swiping horizontally across cover changes track and must NOT enter Ambient mode. */
+    lv_obj_get_coords(cover_img, &cover_area);
+    swipe_drag((uint16_t)(cover_area.x2 - 10), (uint16_t)((cover_area.y1 + cover_area.y2) / 2),
+               (uint16_t)(cover_area.x1 + 10), (uint16_t)((cover_area.y1 + cover_area.y2) / 2));
+    advance(5);
+    assert(lv_obj_is_visible(hdr));
+    assert(find_visible_ambient_view() == NULL);
+    assert(strcmp(selected_path, paths[1]) == 0);
+
+    /* 1. Tapping cover (96x96) on Now Playing enters SCREEN_AMBIENT with 180x180 spinning vinyl. */
+    player.codec = TRACK_CODEC_FLAC;
+    player.duration_ms = 200000U;
+    player.sample_rate = 48000U;
+    player.source_sample_rate = 48000U;
+    player.consumed_frames = 100ULL * 48000ULL;
+    player_ui_step(20);
+    tap_button_immediate(cover_img);
+    advance(6);
+    assert(!lv_obj_is_visible(hdr));
+    amb_view = find_visible_ambient_view();
+    assert(amb_view != NULL);
+    amb_cover = find_ambient_cover_img(amb_view);
+    amb_backdrop = find_ambient_backdrop_img(amb_view);
+    amb_arc = find_ambient_arc(amb_view);
+    amb_bar = find_ambient_bar(amb_view);
+    assert(amb_cover != NULL && lv_obj_is_visible(amb_cover));
+    assert(amb_backdrop != NULL && !lv_obj_is_visible(amb_backdrop));
+    assert(amb_arc != NULL && lv_obj_is_visible(amb_arc));
+    assert(lv_obj_get_x(amb_arc) == 16 && lv_obj_get_y(amb_arc) == 32 &&
+           lv_obj_get_width(amb_arc) == 208 && lv_obj_get_height(amb_arc) == 208);
+    assert(amb_bar != NULL && lv_obj_is_visible(amb_bar));
+    assert(lv_obj_get_x(amb_bar) == 0 && lv_obj_get_y(amb_bar) == 269 &&
+           lv_obj_get_width(amb_bar) == (int32_t)DISPLAY_WIDTH && lv_obj_get_height(amb_bar) == 3);
+    assert(lv_arc_get_value(amb_arc) >= 495 && lv_arc_get_value(amb_arc) <= 505);
+    assert(lv_bar_get_value(amb_bar) >= 495 && lv_bar_get_value(amb_bar) <= 505);
+
+    vinyl_dsc = (const lv_image_dsc_t *)lv_image_get_src(amb_cover);
+    assert(vinyl_dsc != NULL && vinyl_dsc->data != NULL &&
+           vinyl_dsc->header.w == 180U && vinyl_dsc->header.h == 180U);
+    mem_amb_vinyl = lv_mem_used_bytes();
+    assert(mem_amb_vinyl >= mem_now_no_art + 60000U);
+
+    for (i = 0U; i < 15U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(amb_cover) > 0 && lv_image_get_rotation(amb_cover) < 3600);
+    assert(label(amb_view, "another.mp3") != NULL);
+    assert(label(amb_view, "Desk Artist") != NULL);
+    assert(label(amb_view, "FLAC") != NULL && label(amb_view, "48.0 kHz") != NULL);
+    assert(label(amb_view, "Ambient line one") != NULL);
+    assert(label(amb_view, "Ambient line two") != NULL);
+
+    /* 2. Auto-hiding overlay controls: hidden initially -> tap reveals Prev/Pause/Next/Exit -> hides after 3000 ms. */
+    assert(find_label(amb_view, "Exit", true) == NULL);
+    input.x = 320U;
+    input.y = 120U;
+    input.pressed = true;
+    player_ui_step(50);
+    input.pressed = false;
+    advance(4); /* 200 ms fade-in */
+    {
+        lv_obj_t *exit_lbl = find_label(amb_view, "Exit", true);
+        lv_obj_t *controls_bar;
+        assert(exit_lbl != NULL);
+        assert(find_label(amb_view, LV_SYMBOL_PREV, true) != NULL);
+        assert(find_label(amb_view, LV_SYMBOL_PAUSE, true) != NULL);
+        assert(find_label(amb_view, LV_SYMBOL_NEXT, true) != NULL);
+        controls_bar = lv_obj_get_parent(lv_obj_get_parent(exit_lbl));
+        assert(lv_obj_get_y(controls_bar) == 216 && lv_obj_get_height(controls_bar) == 40);
+    }
+
+    /* Pause/Play inside overlay works and pauses/resumes vinyl spin. */
+    click(LV_SYMBOL_PAUSE);
+    assert(player.state == PLAYER_PAUSED);
+    rot_paused = lv_image_get_rotation(amb_cover);
+    for (i = 0U; i < 10U; ++i) {
+        player_ui_step(20);
+    }
+    assert(lv_image_get_rotation(amb_cover) == rot_paused);
+    click(LV_SYMBOL_PLAY);
+    assert(player.state == PLAYER_PLAYING);
+
+    /* Advance 3300 ms untouched -> overlay pills auto-hide cleanly. */
+    advance(66);
+    assert(find_label(amb_view, "Exit", true) == NULL);
+
+    /* Right-edge vertical drag in Ambient adjusts volume cleanly without revealing controls overlay. */
+    {
+        uint32_t vol_before = player.volume;
+        swipe_drag(456U, 170U, 456U, 130U);
+        advance(2);
+        assert(player.volume > vol_before);
+        assert(find_label(amb_view, "Exit", true) == NULL);
+    }
+
+    /* 3. Switching from Ambient spinning vinyl to a large 640x640 (~740 KiB) embedded PNG cover
+     *    frees ambient_vinyl_buf before decode so LODEPNG_MAX_ALLOC stays unobstructed, yields
+     *    image_error == 0, binds 200x200 cover with rotation == 0, and activates backdrop. */
+    metadata.picture_result = METADATA_READY;
+    metadata.picture_format = METADATA_PNG;
+    metadata.picture_width = 640;
+    metadata.picture_height = 640;
+    metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+        metadata.picture, sizeof metadata.picture, 640, 640);
+    if (metadata.picture_bytes < 740000U) {
+        memset(metadata.picture + metadata.picture_bytes, 0,
+               740000U - metadata.picture_bytes);
+        metadata.picture_bytes = 740000U;
+    }
+    swipe_drag(340U, 130U, 180U, 130U); /* Swipe Left -> Next track while staying in Ambient */
+    for (i = 0U; i < 25U; ++i) {
+        player_ui_step(20);
+        if (lv_image_get_src(amb_cover) != vinyl_dsc &&
+            lv_obj_get_width(amb_cover) == 200) {
+            break;
+        }
+    }
+    advance(6);
+    player_ui_get_diagnostics(&ui_diag);
+    assert(ui_diag.image_error == 0U);
+    assert(find_visible_ambient_view() == amb_view);
+    assert(lv_obj_get_x(amb_cover) == 20 && lv_obj_get_y(amb_cover) == 36 &&
+           lv_obj_get_width(amb_cover) == 200 && lv_obj_get_height(amb_cover) == 200);
+    assert(lv_image_get_rotation(amb_cover) == 0);
+    assert(lv_obj_is_visible(amb_backdrop));
+    assert(lv_obj_get_style_image_opa(amb_backdrop, 0) == LV_OPA_COVER);
+    assert(lv_image_get_scale_x(amb_backdrop) == LV_SCALE_NONE);
+    assert(lv_image_get_scale_y(amb_backdrop) == LV_SCALE_NONE);
+    assert(lv_image_get_scale_x(amb_cover) == LV_SCALE_NONE);
+    /* Verify 128x128 cover decodes cleanly and Ambient exit reclaims lazy Ambient art caches. */
+    metadata.picture_width = 128;
+    metadata.picture_height = 128;
+    metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+        metadata.picture, sizeof metadata.picture, 128, 128);
+    swipe_drag(180U, 130U, 340U, 130U); /* Swipe Right -> Prev track */
+    for (i = 0U; i < 25U; ++i) {
+        player_ui_step(20);
+        if (lv_obj_get_width(amb_cover) == 200) {
+            break;
+        }
+    }
+    advance(6);
+    player_ui_get_diagnostics(&ui_diag);
+    assert(ui_diag.image_error == 0U);
+    mem_amb_cover = lv_mem_used_bytes();
+    assert(mem_amb_cover > mem_amb_vinyl); /* includes pre-scaled 1:1 DMA2D backdrop cache */
+
+    /* Switching to a corrupt PNG track while in SCREEN_AMBIENT falls back cleanly to 180x180 vinyl. */
+    metadata.picture_result = METADATA_READY;
+    metadata.picture_format = METADATA_PNG;
+    metadata.picture_bytes = 8U;
+    memset(metadata.picture, 0xFF, 8U);
+    swipe_drag(340U, 130U, 180U, 130U); /* Swipe Left -> Next track */
+    advance(10);
+    assert(find_visible_ambient_view() == amb_view);
+    assert(!lv_obj_is_visible(amb_backdrop));
+    assert(lv_obj_get_width(amb_cover) == 180 && lv_obj_get_height(amb_cover) == 180);
+    metadata.picture_result = METADATA_NONE;
+
+    /* 4. Tap ambient_view then click "Exit" -> returns to SCREEN_NOW, restores header_bar, frees vinyl buf. */
+    input.x = 320U;
+    input.y = 120U;
+    input.pressed = true;
+    player_ui_step(50);
+    input.pressed = false;
+    advance(4);
+    assert(find_label(amb_view, "Exit", true) != NULL);
+    click("Exit");
+    advance(6);
+    assert(lv_obj_is_visible(hdr));
+    assert(find_visible_ambient_view() == NULL);
+    assert(label(lv_screen_active(), "Now playing") != NULL);
+    mem_after_exit = lv_mem_used_bytes();
+    assert(mem_after_exit < mem_amb_vinyl - 50000U);
+
+    /* Re-enter via cover tap and exit via Swipe Up. */
+    tap_button_immediate(now_cover_image());
+    advance(6);
+    assert(find_visible_ambient_view() == amb_view && !lv_obj_is_visible(hdr));
+    swipe_drag(240U, 190U, 240U, 90U);
+    advance(6);
+    assert(lv_obj_is_visible(hdr) && find_visible_ambient_view() == NULL);
+    assert(label(lv_screen_active(), "Now playing") != NULL);
+
+    /* 5. Select "Sleep: Amb" in Stats, return to Now playing while playing, advance 30,500 ms ->
+     *    enters SCREEN_AMBIENT automatically with backlight ON and alpha == 255. */
+    click("Library");
+    advance(4);
+    click_button_obj(find_header_button("Stats"));
+    advance(4);
+    click_button_obj(find_header_button("Sleep: 60s"));
+    click_button_obj(find_header_button("Sleep: 30s"));
+    click_button_obj(find_header_button("Sleep: Off"));
+    assert(find_header_button("Sleep: Amb") != NULL);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded) &&
+           loaded.screen_timeout_mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_AMBIENT);
+    click_button_obj(find_header_button("Back"));
+    advance(4);
+    click("Now");
+    advance(4);
+    assert(player.state == PLAYER_PLAYING && lv_obj_is_visible(hdr));
+
+    /* Anchor activity and advance 30,500 ms untouched -> enters SCREEN_AMBIENT with backlight ON. */
+    input.x = 2U;
+    input.y = 2U;
+    input.pressed = true;
+    player_ui_step(50);
+    input.pressed = false;
+    advance(610); /* 30,500 ms */
+    assert(display_backlight_enabled());
+    assert(mock_layer0_alpha == 255U);
+    assert(!lv_obj_is_visible(hdr));
+    assert(find_visible_ambient_view() == amb_view);
+
+    /* Staying in Ambient Desk Mode past another 35,000 ms keeps backlight ON. */
+    advance(700);
+    assert(display_backlight_enabled());
+    assert(mock_layer0_alpha == 255U);
+    assert(find_visible_ambient_view() == amb_view);
 }
 
 static void write_bmp(const char *path)
@@ -2279,7 +4551,7 @@ int main(int argc, char **argv)
     assert(label(lv_screen_active(), "Playing") != NULL);
     assert(find_label(lv_screen_active(), "Lyrics", true) != NULL);
     assert(find_label(lv_screen_active(), "Seq", true) != NULL);
-    advance(3);
+    advance(5);
     cover_render_check(argc < 4);
     if (argc == 4) {
         write_bmp(argv[2]);
@@ -2671,6 +4943,7 @@ int main(int argc, char **argv)
     click(LV_SYMBOL_STOP);
     assert(label(lv_screen_active(), "Stopped") != NULL);
     click("Library");
+    advance(4);
     assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
     assert(label(lv_screen_active(), "\xE4\xB8\xAD\xE6\x96\x87.mp3") != NULL);
 
@@ -2683,7 +4956,7 @@ int main(int argc, char **argv)
         player.command_pending = false;
         player.generation++;
         player.track_path_hash = playlist_path_hash(paths[1]);
-        advance(4);
+        advance(6);
         assert(find_label(lv_screen_active(), "Lyrics", true) != NULL);
         assert(label(lv_screen_active(), "another.mp3") != NULL);
 
@@ -2695,6 +4968,7 @@ int main(int argc, char **argv)
 
         click(LV_SYMBOL_STOP);
         click("Library");
+        advance(4);
         assert(find_label(lv_screen_active(), "Lyrics", true) == NULL);
         player.track_path_hash = 0ULL;
         metadata_available = prev_meta_avail;
@@ -2717,6 +4991,16 @@ int main(int argc, char **argv)
     milestone_2b_visualizer_audio_mute_and_wav_check(font, font_bytes);
     lv_deinit();
     milestone_2c_gestures_sleep_stats_and_usb_check(font, font_bytes);
+    lv_deinit();
+    phase2_motion_gestures_hitbox_and_toast_check(font, font_bytes);
+    lv_deinit();
+    phase2_recycled_library_filter_and_rail_check(font, font_bytes);
+    lv_deinit();
+    phase3_multimode_vis_and_eq_curve_check(font, font_bytes);
+    lv_deinit();
+    phase3_vinyl_crossfade_backdrop_and_arc_check(font, font_bytes);
+    lv_deinit();
+    phase3_ambient_desk_mode_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);

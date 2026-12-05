@@ -3,11 +3,22 @@
 #include <string.h>
 #include "boot_splash.h"
 #include "control_bus.h"
+#include "os.h"
 #include "stm32f7xx_hal.h"
 #include "stm32746g_discovery_sdram.h"
 #include "stm32746g_discovery_qspi.h"
 #include "rk043fn48h.h"
 
+#define DISPLAY_MPU_REGION5_BASE        0xC0000000U
+#define DISPLAY_MPU_REGION5_END         0xC0080000U
+#define DISPLAY_VSYNC_TIMEOUT_MS        50U
+#define DISPLAY_DMA2D_TIMEOUT_MS        50U
+#define DISPLAY_DMA2D_MAX_WIDTH         0x3FFFU
+#define DISPLAY_DMA2D_MAX_HEIGHT        0xFFFFU
+#define DISPLAY_DMA2D_MAX_OFFSET        0x3FFFU
+#define DISP_EVT_VSYNC                  (1U << 0)
+#define DISP_EVT_DMA2D_DONE             (1U << 1)
+#define DISP_EVT_DMA2D_ERR              (1U << 2)
 #define DISPLAY_BKPSRAM_BYTES           4096U
 #define DISPLAY_QSPI_PAGE_BYTES         256U
 #define DISPLAY_QSPI_INDIRECT_PRESCALER 5U
@@ -22,15 +33,41 @@
 #define JEDEC_CMD_SUBSECTOR_ERASE_4K  0x20U
 #define JEDEC_SR_WIP                  0x01U
 
+typedef struct {
+    int32_t x1;
+    int32_t y1;
+    int32_t x2;
+    int32_t y2;
+    bool valid;
+} DirtyRect;
+
 extern QSPI_HandleTypeDef QSPIHandle;
 
 static LTDC_HandleTypeDef lcd;
+static DMA2D_HandleTypeDef dma2d;
 static SDRAM_HandleTypeDef sdram;
+static OsEventFlags sync_events;
 static volatile DisplayDiagnostics diagnostics;
 static bool ready;
+static volatile bool task_sync;
 static bool backlight_on;
 static bool font_mapped;
 static bool bkpsram_ready;
+static uint32_t front_fb;
+static uint32_t back_fb;
+static DirtyRect prev_dirty;
+static DirtyRect curr_dirty;
+static bool frame_started;
+static bool hud_visible;
+
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+#pragma data_alignment = 32
+__no_init
+#else
+_Alignas(32)
+#endif
+static uint16_t hud_fb[DISPLAY_HUD_WIDTH * DISPLAY_HUD_HEIGHT];
 
 static void lcd_pins(void)
 {
@@ -192,6 +229,95 @@ static bool memory_init(void)
     return result == HAL_OK || failed(1, result);
 }
 
+static bool in_noncacheable_region5(uintptr_t start, size_t bytes)
+{
+    return start >= (uintptr_t)DISPLAY_MPU_REGION5_BASE &&
+           start < (uintptr_t)DISPLAY_MPU_REGION5_END &&
+           bytes <= (size_t)((uintptr_t)DISPLAY_MPU_REGION5_END - start);
+}
+
+void display_dcache_clean_range(const void *addr, size_t bytes)
+{
+    uintptr_t start;
+    uintptr_t end;
+    uintptr_t aligned_start;
+    uintptr_t aligned_end;
+    if (addr == NULL || bytes == 0U || (SCB->CCR & SCB_CCR_DC_Msk) == 0U) {
+        return;
+    }
+    start = (uintptr_t)addr;
+    if (in_noncacheable_region5(start, bytes)) {
+        return;
+    }
+    aligned_start = start & ~(uintptr_t)31U;
+    end = start + bytes;
+    if (end < start) {
+        return;
+    }
+    aligned_end = (end + 31U) & ~(uintptr_t)31U;
+    if (aligned_end < end) {
+        return;
+    }
+    SCB_CleanDCache_by_Addr((uint32_t *)aligned_start, (int32_t)(aligned_end - aligned_start));
+}
+
+void display_dcache_invalidate_range(void *addr, size_t bytes)
+{
+    uintptr_t start;
+    uintptr_t end;
+    uintptr_t aligned_start;
+    uintptr_t aligned_end;
+    if (addr == NULL || bytes == 0U || (SCB->CCR & SCB_CCR_DC_Msk) == 0U) {
+        return;
+    }
+    start = (uintptr_t)addr;
+    if (in_noncacheable_region5(start, bytes)) {
+        return;
+    }
+    aligned_start = start & ~(uintptr_t)31U;
+    end = start + bytes;
+    if (end < start) {
+        return;
+    }
+    aligned_end = (end + 31U) & ~(uintptr_t)31U;
+    if (aligned_end < end) {
+        return;
+    }
+    SCB_InvalidateDCache_by_Addr((uint32_t *)aligned_start, (int32_t)(aligned_end - aligned_start));
+}
+
+static void dma2d_xfer_cplt(DMA2D_HandleTypeDef *hdma2d)
+{
+    if (hdma2d == &dma2d && task_sync) {
+        (void)os_event_set_from_isr(&sync_events, DISP_EVT_DMA2D_DONE);
+    }
+}
+
+static void dma2d_xfer_error(DMA2D_HandleTypeDef *hdma2d)
+{
+    if (hdma2d == &dma2d && task_sync) {
+        (void)os_event_set_from_isr(&sync_events, DISP_EVT_DMA2D_ERR);
+    }
+}
+
+static void dma2d_disable_it_safe(void)
+{
+    /* Include DMA2D_CR_START in the clear mask (writing 0 has no effect in HW) so a transfer
+     * completing between reading and writing CR cannot be restarted by writing START=1 back. */
+    CLEAR_BIT(dma2d.Instance->CR, DMA2D_CR_START | DMA2D_IT_TC | DMA2D_IT_TE | DMA2D_IT_CE);
+}
+
+static uint32_t fb_address(uint32_t index)
+{
+    return index == 0U ? DISPLAY_FB0_ADDR : DISPLAY_FB1_ADDR;
+}
+
+static bool valid_sync_context(void)
+{
+    return __get_IPSR() == 0U && __get_PRIMASK() == 0U &&
+           __get_BASEPRI() == 0U && __get_FAULTMASK() == 0U;
+}
+
 static void rotate_framebuffer_180(uint16_t *framebuffer)
 {
     size_t count = (size_t)DISPLAY_WIDTH * DISPLAY_HEIGHT;
@@ -212,10 +338,25 @@ bool display_init(void)
     uint8_t polling = 0;
     uint32_t attempt;
     ready = false;
+    task_sync = false;
     backlight_on = false;
     font_mapped = false;
     bkpsram_ready = false;
-    diagnostics.touch_identity = 0;
+    front_fb = 0U;
+    back_fb = 1U;
+    memset(&prev_dirty, 0, sizeof prev_dirty);
+    memset(&curr_dirty, 0, sizeof curr_dirty);
+    memset(&dma2d, 0, sizeof dma2d);
+    frame_started = false;
+    hud_visible = false;
+    diagnostics.touch_identity = 0U;
+    diagnostics.dma2d_ops = 0U;
+    diagnostics.dma2d_errors = 0U;
+    diagnostics.vsync_waits = 0U;
+    diagnostics.vsync_timeouts = 0U;
+    diagnostics.active_fb = 0U;
+    diagnostics.layer0_alpha = 255U;
+    diagnostics.hud_visible = false;
     memory_policy();
     if (!control_bus_init()) {
         return failed(1, HAL_ERROR);
@@ -253,18 +394,33 @@ bool display_init(void)
     lcd.Init.VSPolarity = LTDC_VSPOLARITY_AL;
     lcd.Init.DEPolarity = LTDC_DEPOLARITY_AL;
     lcd.Init.PCPolarity = LTDC_PCPOLARITY_IPC;
+    lcd.Init.Backcolor.Red = 0U;
+    lcd.Init.Backcolor.Green = 0U;
+    lcd.Init.Backcolor.Blue = 0U;
     lcd_pins();
+    __HAL_RCC_DMA2D_CLK_ENABLE();
+    dma2d.Instance = DMA2D;
+    dma2d.Init.Mode = DMA2D_R2M;
+    dma2d.Init.ColorMode = DMA2D_OUTPUT_RGB565;
+    dma2d.Init.OutputOffset = 0U;
+    dma2d.XferCpltCallback = dma2d_xfer_cplt;
+    dma2d.XferErrorCallback = dma2d_xfer_error;
+    result = HAL_DMA2D_Init(&dma2d);
+    if (result != HAL_OK) {
+        return failed(2, result);
+    }
     result = HAL_LTDC_Init(&lcd);
     if (result != HAL_OK) {
         return failed(2, result);
     }
-    boot_splash_render_screen((uint16_t *)0xC0000000U, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-    rotate_framebuffer_180((uint16_t *)0xC0000000U);
+    boot_splash_render_screen((uint16_t *)DISPLAY_FB0_ADDR, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    rotate_framebuffer_180((uint16_t *)DISPLAY_FB0_ADDR);
+    memcpy((void *)DISPLAY_FB1_ADDR, (const void *)DISPLAY_FB0_ADDR, DISPLAY_FB_BYTES);
     layer.WindowX1 = DISPLAY_WIDTH;
     layer.WindowY1 = DISPLAY_HEIGHT;
     layer.PixelFormat = LTDC_PIXEL_FORMAT_RGB565;
-    layer.FBStartAdress = 0xC0000000U;
-    layer.Alpha = 255;
+    layer.FBStartAdress = DISPLAY_FB0_ADDR;
+    layer.Alpha = 255U;
     layer.BlendingFactor1 = LTDC_BLENDING_FACTOR1_CA;
     layer.BlendingFactor2 = LTDC_BLENDING_FACTOR2_CA;
     layer.ImageWidth = DISPLAY_WIDTH;
@@ -325,64 +481,603 @@ bool display_backlight_enabled(void)
     return ready && backlight_on;
 }
 
-#ifdef TEST_DISPLAY
-uint32_t test_display_read_cpsr(const LTDC_TypeDef *instance);
-#define DISPLAY_READ_CPSR(instance) test_display_read_cpsr(instance)
-#else
-#define DISPLAY_READ_CPSR(instance) ((instance)->CPSR)
-#endif
-
-bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+bool display_enable_task_sync(void)
 {
-    uint16_t *framebuffer = (uint16_t *)0xC0000000U;
-    uint32_t active_top = RK043FN48H_VSYNC + RK043FN48H_VBP;
-    uint32_t phys_y1;
-    uint32_t phys_y2;
-    uint32_t first_line;
-    uint32_t last_line;
-    uint32_t guard = 65536U;
-    int32_t row;
-    size_t width;
-    size_t phys_x1;
-    if (!ready || pixels == NULL || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 ||
-        x2 >= (int32_t)DISPLAY_WIDTH || y2 >= (int32_t)DISPLAY_HEIGHT) {
-        return failed(4, HAL_ERROR);
+    OsResult result;
+    uint32_t mask;
+    if (__get_IPSR() != 0U || __get_BASEPRI() != 0U || __get_FAULTMASK() != 0U) {
+        return failed(5U, HAL_ERROR);
     }
-    /* 180-degree rotation maps logical y1..y2 to physical (H-1-y2)..(H-1-y1). */
-    phys_y1 = (DISPLAY_HEIGHT - 1U) - (uint32_t)y2;
-    phys_y2 = (DISPLAY_HEIGHT - 1U) - (uint32_t)y1;
-    first_line = active_top + phys_y1 > 6U ? active_top + phys_y1 - 6U : 0U;
-    last_line = active_top + phys_y2;
-    /* Avoid writing rows currently being scanned out by LTDC to prevent horizontal tearing. */
-    while (guard != 0U) {
-        uint32_t line = DISPLAY_READ_CPSR(lcd.Instance) & LTDC_CPSR_CYPOS_Msk;
-        if (line < first_line || line > last_line) {
-            break;
-        }
-        --guard;
+    if (!ready) {
+        return failed(5U, HAL_ERROR);
     }
-    width = (size_t)(x2 - x1 + 1);
-    phys_x1 = (size_t)(DISPLAY_WIDTH - 1U) - (size_t)x2;
-    for (row = y2; row >= y1; --row) {
-        const uint16_t *src = pixels + (size_t)(row - y1) * width;
-        size_t phys_row = (size_t)(DISPLAY_HEIGHT - 1U) - (size_t)row;
-        uint16_t *dst = framebuffer + phys_row * DISPLAY_WIDTH + phys_x1;
-        size_t col;
-        for (col = 0U; col < width; ++col) {
-            dst[col] = src[width - 1U - col];
+    if (task_sync) {
+        return true;
+    }
+    result = os_event_init(&sync_events, 0U);
+    if (result != OS_SUCCESS) {
+        return failed(5U, HAL_ERROR);
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+    __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+    HAL_NVIC_SetPriority(LTDC_IRQn, 8U, 0U);
+    HAL_NVIC_ClearPendingIRQ(LTDC_IRQn);
+    HAL_NVIC_EnableIRQ(LTDC_IRQn);
+    dma2d_disable_it_safe();
+    __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+    HAL_NVIC_SetPriority(DMA2D_IRQn, 7U, 0U);
+    HAL_NVIC_ClearPendingIRQ(DMA2D_IRQn);
+    HAL_NVIC_EnableIRQ(DMA2D_IRQn);
+    task_sync = true;
+    __set_PRIMASK(mask);
+    return true;
+}
+
+void display_ltdc_irq(void)
+{
+    if (ready && lcd.Instance != NULL) {
+        HAL_LTDC_IRQHandler(&lcd);
+    }
+}
+
+void display_dma2d_irq(void)
+{
+    if (ready && dma2d.Instance != NULL) {
+        HAL_DMA2D_IRQHandler(&dma2d);
+    }
+}
+
+void HAL_LTDC_ReloadEventCallback(LTDC_HandleTypeDef *hltdc)
+{
+    if (hltdc == &lcd && task_sync) {
+        (void)os_event_set_from_isr(&sync_events, DISP_EVT_VSYNC);
+    }
+}
+
+static bool dma2d_addr_valid(const void *ptr)
+{
+    if (ptr == NULL) {
+        return false;
+    }
+#if UINTPTR_MAX > UINT32_MAX
+    if ((uintptr_t)ptr > (uintptr_t)UINT32_MAX) {
+        return false;
+    }
+#endif
+    return true;
+}
+
+static bool dma2d_compute_span_bytes(uint32_t stride_px, uint32_t width, uint32_t height,
+                                     size_t bpp, size_t *out_bytes)
+{
+    uint64_t pixels = (uint64_t)(height - 1U) * (uint64_t)stride_px + (uint64_t)width;
+    uint64_t bytes = pixels * (uint64_t)bpp;
+    if (bytes == 0U || bytes > UINT64_C(0x7FFFFFC0)) {
+        return false;
+    }
+    *out_bytes = (size_t)bytes;
+    return true;
+}
+
+static bool dma2d_execute(bool blending, uint32_t src1, uint32_t src2,
+                          uint32_t dst_addr, uint32_t width, uint32_t height)
+{
+    HAL_StatusTypeDef result;
+    uint32_t mask;
+    if (task_sync && valid_sync_context()) {
+        uint32_t matched = 0U;
+        OsResult wait_res;
+        mask = __get_PRIMASK();
+        __disable_irq();
+        dma2d_disable_it_safe();
+        __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+        __set_PRIMASK(mask);
+
+        (void)os_event_clear(&sync_events, DISP_EVT_DMA2D_DONE | DISP_EVT_DMA2D_ERR);
+
+        mask = __get_PRIMASK();
+        __disable_irq();
+        dma2d_disable_it_safe();
+        __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+        result = blending ? HAL_DMA2D_BlendingStart_IT(&dma2d, src1, src2, dst_addr, width, height)
+                          : HAL_DMA2D_Start_IT(&dma2d, src1, dst_addr, width, height);
+        if (result != HAL_OK) {
+            dma2d_disable_it_safe();
+            __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
         }
+        __set_PRIMASK(mask);
+        if (result != HAL_OK) {
+            (void)HAL_DMA2D_Abort(&dma2d);
+            diagnostics.dma2d_errors++;
+            return false;
+        }
+        wait_res = os_event_wait(&sync_events, DISP_EVT_DMA2D_DONE | DISP_EVT_DMA2D_ERR,
+                                 OS_EVENT_ANY, true, DISPLAY_DMA2D_TIMEOUT_MS, &matched);
+        if (wait_res != OS_SUCCESS || (matched & DISP_EVT_DMA2D_ERR) != 0U ||
+            (matched & DISP_EVT_DMA2D_DONE) == 0U) {
+            mask = __get_PRIMASK();
+            __disable_irq();
+            dma2d_disable_it_safe();
+            __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+            __set_PRIMASK(mask);
+            (void)HAL_DMA2D_Abort(&dma2d);
+            __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+            diagnostics.dma2d_errors++;
+            return false;
+        }
+        mask = __get_PRIMASK();
+        __disable_irq();
+        dma2d_disable_it_safe();
+        __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+        __set_PRIMASK(mask);
+        diagnostics.dma2d_ops++;
+        return true;
+    }
+    dma2d_disable_it_safe();
+    __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+    result = blending ? HAL_DMA2D_BlendingStart(&dma2d, src1, src2, dst_addr, width, height)
+                      : HAL_DMA2D_Start(&dma2d, src1, dst_addr, width, height);
+    if (result != HAL_OK || HAL_DMA2D_PollForTransfer(&dma2d, DISPLAY_DMA2D_TIMEOUT_MS) != HAL_OK) {
+        (void)HAL_DMA2D_Abort(&dma2d);
+        __HAL_DMA2D_CLEAR_FLAG(&dma2d, DMA2D_FLAG_TC | DMA2D_FLAG_TE | DMA2D_FLAG_CE);
+        diagnostics.dma2d_errors++;
+        return false;
+    }
+    diagnostics.dma2d_ops++;
+    return true;
+}
+
+bool display_dma2d_fill_rgb565(uint16_t *dst, uint32_t dst_stride_px,
+                               uint32_t width, uint32_t height,
+                               uint32_t argb8888_color, uint8_t opa)
+{
+    uint32_t dst_offset;
+    uint32_t dst_addr;
+    size_t dst_span;
+    bool ok;
+    if (!ready || !dma2d_addr_valid(dst) || width == 0U || height == 0U ||
+        dst_stride_px < width || width > DISPLAY_DMA2D_MAX_WIDTH ||
+        height > DISPLAY_DMA2D_MAX_HEIGHT) {
+        return false;
+    }
+    dst_offset = dst_stride_px - width;
+    if (dst_offset > DISPLAY_DMA2D_MAX_OFFSET) {
+        return false;
+    }
+    if (opa == 0U) {
+        return true;
+    }
+    if (!dma2d_compute_span_bytes(dst_stride_px, width, height, sizeof(uint16_t), &dst_span)) {
+        return false;
+    }
+    dst_addr = (uint32_t)(uintptr_t)dst;
+    display_dcache_clean_range(dst, dst_span);
+
+    dma2d.Init.ColorMode = DMA2D_OUTPUT_RGB565;
+    dma2d.Init.OutputOffset = dst_offset;
+    if (opa >= 253U) {
+        dma2d.Init.Mode = DMA2D_R2M;
+        if (HAL_DMA2D_Init(&dma2d) != HAL_OK) {
+            diagnostics.dma2d_errors++;
+            return false;
+        }
+        ok = dma2d_execute(false, argb8888_color | UINT32_C(0xFF000000), 0U,
+                           dst_addr, width, height);
+    } else {
+        dma2d.Init.Mode = DMA2D_M2M_BLEND;
+        if (HAL_DMA2D_Init(&dma2d) != HAL_OK) {
+            diagnostics.dma2d_errors++;
+            return false;
+        }
+        /* A8 + REPLACE_ALPHA uses FGCOLR for solid RGB and ALPHA[7:0] for opa; FGMAR dummy reads stay within dst_span. */
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].InputOffset = 0U;
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].InputColorMode = DMA2D_INPUT_A8;
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].AlphaMode = DMA2D_REPLACE_ALPHA;
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].InputAlpha =
+            ((uint32_t)opa << 24U) | (argb8888_color & UINT32_C(0x00FFFFFF));
+        if (HAL_DMA2D_ConfigLayer(&dma2d, DMA2D_FOREGROUND_LAYER) != HAL_OK) {
+            diagnostics.dma2d_errors++;
+            return false;
+        }
+        dma2d.LayerCfg[DMA2D_BACKGROUND_LAYER].InputOffset = dst_offset;
+        dma2d.LayerCfg[DMA2D_BACKGROUND_LAYER].InputColorMode = DMA2D_INPUT_RGB565;
+        dma2d.LayerCfg[DMA2D_BACKGROUND_LAYER].AlphaMode = DMA2D_NO_MODIF_ALPHA;
+        dma2d.LayerCfg[DMA2D_BACKGROUND_LAYER].InputAlpha = 0xFFU;
+        if (HAL_DMA2D_ConfigLayer(&dma2d, DMA2D_BACKGROUND_LAYER) != HAL_OK) {
+            diagnostics.dma2d_errors++;
+            return false;
+        }
+        ok = dma2d_execute(true, dst_addr, dst_addr, dst_addr, width, height);
+    }
+    display_dcache_invalidate_range(dst, dst_span);
+    return ok;
+}
+
+bool display_dma2d_blit_to_rgb565(uint16_t *dst, uint32_t dst_stride_px,
+                                  const void *src, uint32_t src_stride_px,
+                                  uint32_t src_format,
+                                  uint32_t width, uint32_t height, uint8_t opa)
+{
+    uint32_t dst_offset;
+    uint32_t src_offset;
+    uint32_t dst_addr;
+    uint32_t src_addr;
+    size_t src_bpp;
+    size_t src_span;
+    size_t dst_span;
+    bool blending;
+    bool ok;
+    if (!ready || !dma2d_addr_valid(dst) || !dma2d_addr_valid(src) ||
+        width == 0U || height == 0U || dst_stride_px < width || src_stride_px < width ||
+        width > DISPLAY_DMA2D_MAX_WIDTH || height > DISPLAY_DMA2D_MAX_HEIGHT) {
+        return false;
+    }
+    if (src_format != DISPLAY_DMA2D_FMT_RGB565 && src_format != DISPLAY_DMA2D_FMT_ARGB8888) {
+        return false;
+    }
+    dst_offset = dst_stride_px - width;
+    src_offset = src_stride_px - width;
+    if (dst_offset > DISPLAY_DMA2D_MAX_OFFSET || src_offset > DISPLAY_DMA2D_MAX_OFFSET) {
+        return false;
+    }
+    if (opa == 0U) {
+        return true;
+    }
+    src_bpp = (src_format == DISPLAY_DMA2D_FMT_ARGB8888) ? 4U : 2U;
+    if (!dma2d_compute_span_bytes(src_stride_px, width, height, src_bpp, &src_span) ||
+        !dma2d_compute_span_bytes(dst_stride_px, width, height, sizeof(uint16_t), &dst_span)) {
+        return false;
+    }
+    src_addr = (uint32_t)(uintptr_t)src;
+    dst_addr = (uint32_t)(uintptr_t)dst;
+    display_dcache_clean_range(src, src_span);
+    display_dcache_clean_range(dst, dst_span);
+
+    blending = (src_format == DISPLAY_DMA2D_FMT_ARGB8888) || (opa < 253U);
+    dma2d.Init.Mode = blending ? DMA2D_M2M_BLEND : DMA2D_M2M;
+    dma2d.Init.ColorMode = DMA2D_OUTPUT_RGB565;
+    dma2d.Init.OutputOffset = dst_offset;
+    if (HAL_DMA2D_Init(&dma2d) != HAL_OK) {
+        diagnostics.dma2d_errors++;
+        return false;
+    }
+
+    dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].InputOffset = src_offset;
+    if (src_format == DISPLAY_DMA2D_FMT_RGB565) {
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].InputColorMode = DMA2D_INPUT_RGB565;
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].AlphaMode =
+            (opa >= 253U) ? DMA2D_NO_MODIF_ALPHA : DMA2D_REPLACE_ALPHA;
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].InputAlpha = (opa >= 253U) ? 0xFFU : (uint32_t)opa;
+    } else {
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].InputColorMode = DMA2D_INPUT_ARGB8888;
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].AlphaMode =
+            (opa >= 253U) ? DMA2D_NO_MODIF_ALPHA : DMA2D_COMBINE_ALPHA;
+        dma2d.LayerCfg[DMA2D_FOREGROUND_LAYER].InputAlpha = (opa >= 253U) ? 0xFFU : (uint32_t)opa;
+    }
+    if (HAL_DMA2D_ConfigLayer(&dma2d, DMA2D_FOREGROUND_LAYER) != HAL_OK) {
+        diagnostics.dma2d_errors++;
+        return false;
+    }
+
+    if (blending) {
+        dma2d.LayerCfg[DMA2D_BACKGROUND_LAYER].InputOffset = dst_offset;
+        dma2d.LayerCfg[DMA2D_BACKGROUND_LAYER].InputColorMode = DMA2D_INPUT_RGB565;
+        dma2d.LayerCfg[DMA2D_BACKGROUND_LAYER].AlphaMode = DMA2D_NO_MODIF_ALPHA;
+        dma2d.LayerCfg[DMA2D_BACKGROUND_LAYER].InputAlpha = 0xFFU;
+        if (HAL_DMA2D_ConfigLayer(&dma2d, DMA2D_BACKGROUND_LAYER) != HAL_OK) {
+            diagnostics.dma2d_errors++;
+            return false;
+        }
+        ok = dma2d_execute(true, src_addr, dst_addr, dst_addr, width, height);
+    } else {
+        ok = dma2d_execute(false, src_addr, 0U, dst_addr, width, height);
+    }
+    display_dcache_invalidate_range(dst, dst_span);
+    return ok;
+}
+
+static void copy_rect_rgb565(uint16_t *dst_fb, const uint16_t *src_fb,
+                             int32_t x1, int32_t y1, int32_t x2, int32_t y2)
+{
+    uint32_t w = (uint32_t)(x2 - x1 + 1);
+    uint32_t h = (uint32_t)(y2 - y1 + 1);
+    size_t offset = (size_t)y1 * DISPLAY_WIDTH + (size_t)x1;
+    if (!display_dma2d_blit_to_rgb565(dst_fb + offset, DISPLAY_WIDTH,
+                                      src_fb + offset, DISPLAY_WIDTH,
+                                      DISPLAY_DMA2D_FMT_RGB565, w, h, 255U)) {
+        size_t row_bytes = (size_t)w * sizeof(uint16_t);
+        int32_t y;
+        for (y = y1; y <= y2; ++y) {
+            size_t row_offset = (size_t)y * DISPLAY_WIDTH + (size_t)x1;
+            memcpy(dst_fb + row_offset, src_fb + row_offset, row_bytes);
+        }
+    }
+}
+
+static bool reload_and_wait_vsync(void)
+{
+    HAL_StatusTypeDef result;
+    uint32_t mask;
+    if (task_sync && valid_sync_context()) {
+        uint32_t matched = 0U;
+        OsResult wait_res;
+        mask = __get_PRIMASK();
+        __disable_irq();
+        __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+        __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+        __set_PRIMASK(mask);
+
+        (void)os_event_clear(&sync_events, DISP_EVT_VSYNC);
+
+        mask = __get_PRIMASK();
+        __disable_irq();
+        __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+        __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+        result = HAL_LTDC_Reload(&lcd, LTDC_RELOAD_VERTICAL_BLANKING);
+        if (result != HAL_OK) {
+            __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+            __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+        }
+        __set_PRIMASK(mask);
+        if (result != HAL_OK) {
+            return failed(4U, result);
+        }
+        diagnostics.vsync_waits++;
+        wait_res = os_event_wait(&sync_events, DISP_EVT_VSYNC, OS_EVENT_ANY,
+                                 true, DISPLAY_VSYNC_TIMEOUT_MS, &matched);
+        if (wait_res != OS_SUCCESS || (matched & DISP_EVT_VSYNC) == 0U) {
+            mask = __get_PRIMASK();
+            __disable_irq();
+            __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+            __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+            __HAL_LTDC_RELOAD_IMMEDIATE_CONFIG(&lcd);
+            __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+            __set_PRIMASK(mask);
+            diagnostics.vsync_timeouts++;
+        }
+        return true;
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+    __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+    result = HAL_LTDC_Reload(&lcd, LTDC_RELOAD_IMMEDIATE);
+    __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
+    __HAL_LTDC_CLEAR_FLAG(&lcd, LTDC_FLAG_RR);
+    __set_PRIMASK(mask);
+    if (result != HAL_OK) {
+        return failed(4U, result);
     }
     return true;
 }
 
+bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                      const uint16_t *pixels, bool is_last)
+{
+    uint16_t *dst_fb;
+    const uint16_t *src_fb;
+    int32_t phys_x1;
+    int32_t phys_x2;
+    int32_t phys_y1;
+    int32_t phys_y2;
+    int32_t row;
+    size_t width;
+    if (!ready || pixels == NULL || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 ||
+        x2 >= (int32_t)DISPLAY_WIDTH || y2 >= (int32_t)DISPLAY_HEIGHT) {
+        return failed(4U, HAL_ERROR);
+    }
+    dst_fb = (uint16_t *)(uintptr_t)fb_address(back_fb);
+    src_fb = (const uint16_t *)(uintptr_t)fb_address(front_fb);
+    /* 180-degree rotation maps logical rect to physical coordinates so prev_dirty sync stays linear. */
+    phys_x1 = (int32_t)(DISPLAY_WIDTH - 1U) - x2;
+    phys_x2 = (int32_t)(DISPLAY_WIDTH - 1U) - x1;
+    phys_y1 = (int32_t)(DISPLAY_HEIGHT - 1U) - y2;
+    phys_y2 = (int32_t)(DISPLAY_HEIGHT - 1U) - y1;
+    if (!frame_started) {
+        frame_started = true;
+        curr_dirty.valid = false;
+        if (prev_dirty.valid) {
+            copy_rect_rgb565(dst_fb, src_fb,
+                             prev_dirty.x1, prev_dirty.y1,
+                             prev_dirty.x2, prev_dirty.y2);
+        }
+    }
+    width = (size_t)(x2 - x1 + 1);
+    for (row = y2; row >= y1; --row) {
+        const uint16_t *src = pixels + (size_t)(row - y1) * width;
+        size_t phys_row = (size_t)(DISPLAY_HEIGHT - 1U) - (size_t)row;
+        uint16_t *dst = dst_fb + phys_row * DISPLAY_WIDTH + (size_t)phys_x1;
+        size_t rem = width;
+        const uint16_t *src_rev = src + width;
+
+        /* Align destination to 32 bits so Cortex-M7 bursts 2 RGB565 pixels per FMC write. */
+        if (rem != 0U && (((uintptr_t)dst & 2U) != 0U)) {
+            *dst++ = *--src_rev;
+            rem--;
+        }
+        {
+            uint32_t *dst32 = (uint32_t *)(void *)dst;
+            while (rem >= 8U) {
+                uint32_t p0 = (uint32_t)src_rev[-1] | ((uint32_t)src_rev[-2] << 16U);
+                uint32_t p1 = (uint32_t)src_rev[-3] | ((uint32_t)src_rev[-4] << 16U);
+                uint32_t p2 = (uint32_t)src_rev[-5] | ((uint32_t)src_rev[-6] << 16U);
+                uint32_t p3 = (uint32_t)src_rev[-7] | ((uint32_t)src_rev[-8] << 16U);
+                dst32[0] = p0;
+                dst32[1] = p1;
+                dst32[2] = p2;
+                dst32[3] = p3;
+                dst32 += 4;
+                src_rev -= 8;
+                rem -= 8U;
+            }
+            while (rem >= 2U) {
+                *dst32++ = (uint32_t)src_rev[-1] | ((uint32_t)src_rev[-2] << 16U);
+                src_rev -= 2;
+                rem -= 2U;
+            }
+            dst = (uint16_t *)(void *)dst32;
+        }
+        if (rem != 0U) {
+            *dst = *--src_rev;
+        }
+    }
+    if (!curr_dirty.valid) {
+        curr_dirty.x1 = phys_x1;
+        curr_dirty.y1 = phys_y1;
+        curr_dirty.x2 = phys_x2;
+        curr_dirty.y2 = phys_y2;
+        curr_dirty.valid = true;
+    } else {
+        if (phys_x1 < curr_dirty.x1) {
+            curr_dirty.x1 = phys_x1;
+        }
+        if (phys_y1 < curr_dirty.y1) {
+            curr_dirty.y1 = phys_y1;
+        }
+        if (phys_x2 > curr_dirty.x2) {
+            curr_dirty.x2 = phys_x2;
+        }
+        if (phys_y2 > curr_dirty.y2) {
+            curr_dirty.y2 = phys_y2;
+        }
+    }
+    if (is_last) {
+        HAL_StatusTypeDef result = HAL_LTDC_SetAddress_NoReload(&lcd, fb_address(back_fb), 0U);
+        if (result != HAL_OK) {
+            return failed(4U, result);
+        }
+        if (!reload_and_wait_vsync()) {
+            return false;
+        }
+        front_fb = back_fb;
+        back_fb = 1U - front_fb;
+        diagnostics.active_fb = front_fb;
+        prev_dirty = curr_dirty;
+        curr_dirty.valid = false;
+        frame_started = false;
+    }
+    return true;
+}
+
+bool display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const uint16_t *pixels)
+{
+    return display_flush_ex(x1, y1, x2, y2, pixels, true);
+}
+
+uint16_t *display_framebuffer(uint32_t index)
+{
+    if (!ready || index > 1U) {
+        return NULL;
+    }
+    return (uint16_t *)(uintptr_t)fb_address(index);
+}
+
+bool display_present_framebuffer(uint32_t index)
+{
+    HAL_StatusTypeDef result;
+    if (!ready || index > 1U) {
+        return failed(4U, HAL_ERROR);
+    }
+    result = HAL_LTDC_SetAddress_NoReload(&lcd, fb_address(index), 0U);
+    if (result != HAL_OK) {
+        return failed(4U, result);
+    }
+    if (!reload_and_wait_vsync()) {
+        return false;
+    }
+    front_fb = index;
+    back_fb = 1U - front_fb;
+    diagnostics.active_fb = front_fb;
+    prev_dirty.valid = false;
+    curr_dirty.valid = false;
+    frame_started = false;
+    return true;
+}
+
+bool display_set_alpha(uint8_t alpha)
+{
+    HAL_StatusTypeDef result;
+    if (!ready) {
+        return false;
+    }
+    result = HAL_LTDC_SetAlpha_NoReload(&lcd, alpha, 0U);
+    if (result != HAL_OK) {
+        return failed(4U, result);
+    }
+    if (!reload_and_wait_vsync()) {
+        return false;
+    }
+    diagnostics.layer0_alpha = alpha;
+    return true;
+}
+
+uint16_t *display_hud_buffer(void)
+{
+    return hud_fb;
+}
+
+bool display_hud_show(uint16_t y_pos, uint8_t alpha)
+{
+    LTDC_LayerCfgTypeDef layer = {0};
+    HAL_StatusTypeDef result;
+    uint32_t phys_y0;
+    uint32_t phys_y1;
+    if (!ready || y_pos > (DISPLAY_HEIGHT - DISPLAY_HUD_HEIGHT)) {
+        return false;
+    }
+    display_dcache_clean_range(hud_fb, sizeof hud_fb);
+    phys_y0 = (DISPLAY_HEIGHT - DISPLAY_HUD_HEIGHT) - (uint32_t)y_pos;
+    phys_y1 = DISPLAY_HEIGHT - (uint32_t)y_pos;
+    layer.WindowX0 = 0U;
+    layer.WindowX1 = DISPLAY_WIDTH;
+    layer.WindowY0 = phys_y0;
+    layer.WindowY1 = phys_y1;
+    layer.PixelFormat = LTDC_PIXEL_FORMAT_RGB565;
+    layer.FBStartAdress = (uint32_t)(uintptr_t)hud_fb;
+    layer.Alpha = alpha;
+    layer.Alpha0 = 0U;
+    layer.Backcolor.Red = 0U;
+    layer.Backcolor.Green = 0U;
+    layer.Backcolor.Blue = 0U;
+    layer.BlendingFactor1 = LTDC_BLENDING_FACTOR1_PAxCA;
+    layer.BlendingFactor2 = LTDC_BLENDING_FACTOR2_PAxCA;
+    layer.ImageWidth = DISPLAY_HUD_WIDTH;
+    layer.ImageHeight = DISPLAY_HUD_HEIGHT;
+    result = HAL_LTDC_ConfigLayer_NoReload(&lcd, &layer, 1U);
+    if (result != HAL_OK) {
+        return failed(4U, result);
+    }
+    if (!reload_and_wait_vsync()) {
+        return false;
+    }
+    hud_visible = true;
+    diagnostics.hud_visible = true;
+    return true;
+}
+
+void display_hud_hide(void)
+{
+    if (!ready) {
+        return;
+    }
+    __HAL_LTDC_LAYER_DISABLE(&lcd, 1U);
+    if (hud_visible) {
+        (void)reload_and_wait_vsync();
+        hud_visible = false;
+        diagnostics.hud_visible = false;
+    }
+}
+
 bool display_touch(DisplayTouch *touch)
 {
-    uint8_t packet[5];
-    if (!ready || !control_bus_read(0x70U, 0x02U, CONTROL_BUS_REG8, packet, sizeof packet) ||
-        !display_decode_touch(packet, touch)) {
+    uint8_t packet[14];
+    if (!ready || !control_bus_read(0x70U, 0x01U, CONTROL_BUS_REG8, packet, sizeof packet) ||
+        !display_decode_touch_ex(packet, touch)) {
         diagnostics.touch_errors++;
         if (touch != NULL) {
-            touch->pressed = false;
+            memset(touch, 0, sizeof *touch);
         }
         return false;
     }

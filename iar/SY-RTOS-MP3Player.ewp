@@ -257,7 +257,66 @@
   </group>
   <group>
     <name>Player UI and metadata</name>
-    <file><name>$PROJ_DIR$\..\app\player_ui.c</name></file>
+    <file>
+      <name>$PROJ_DIR$\..\app\player_ui.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
+    <file>
+      <name>$PROJ_DIR$\..\app\ui_gesture.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
+    <file>
+      <name>$PROJ_DIR$\..\app\ui_list_window.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
+    <file>
+      <name>$PROJ_DIR$\..\app\ui_vis_eq.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
     <file>
       <name>$PROJ_DIR$\..\app\ui_artwork.c</name>
       <configuration>
@@ -313,7 +372,36 @@
       </configuration>
     </file>
     <file><name>$PROJ_DIR$\..\bsp\control_bus.c</name></file>
-    <file><name>$PROJ_DIR$\..\bsp\display.c</name></file>
+    <file>
+      <name>$PROJ_DIR$\..\bsp\display.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
+    <file>
+      <name>$PROJ_DIR$\..\bsp\display_dma2d.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
     <file><name>$PROJ_DIR$\..\bsp\display_touch.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src\option\unicode.c</name></file>
   </group>
@@ -321,6 +409,7 @@
     <name>Display HAL</name>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_ltdc.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_ltdc_ex.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_dma2d.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_sdram.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_ll_fmc.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_qspi.c</name></file>
@@ -338,6 +427,9 @@
         <name>ICCARM</name>
         <data>
           <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+          <option><name>CCOptLevel</name><state>3</state></option>
+          <option><name>CCOptLevelSlave</name><state>3</state></option>
+          <option><name>CCOptStrategy</name><state>1</state></option>
           <option><name>IExtraOptionsCheck</name><state>1</state></option>
           <option><name>IExtraOptions</name><state>--require_prototypes --diag_remark=Pe188,Pa089,Pe111,Pe236,Pe177,Pe191,Pe186,Pe546</state></option>
         </data>

@@ -403,7 +403,9 @@ static void test_validation_and_sequence_wrap(void)
     state.output_route = 3U;
     assert(!persist_save(&state, false));
     state.output_route = 0U;
-    state.screen_timeout_mode = 3U;
+    state.screen_timeout_mode = (uint8_t)PERSIST_SCREEN_TIMEOUT_AMBIENT;
+    assert(persist_save(&state, false));
+    state.screen_timeout_mode = 4U;
     assert(!persist_save(&state, false));
 }
 
@@ -515,8 +517,10 @@ static void test_screen_timeout_persistence_and_legacy_v1(void)
     PersistRecord raw;
     uint8_t timeout_mode;
 
-    /* Round-trip every valid screen_timeout_mode (0..2) across BKPSRAM and cold QSPI. */
-    for (timeout_mode = 0U; timeout_mode <= 2U; ++timeout_mode) {
+    assert((uint8_t)PERSIST_SCREEN_TIMEOUT_AMBIENT == 3U);
+
+    /* Round-trip every valid screen_timeout_mode (0..3, including AMBIENT) across BKPSRAM and cold QSPI. */
+    for (timeout_mode = 0U; timeout_mode <= (uint8_t)PERSIST_SCREEN_TIMEOUT_AMBIENT; ++timeout_mode) {
         reset_storage_media();
         persist_defaults(&saved);
         saved.volume = 58U;
@@ -545,13 +549,14 @@ static void test_screen_timeout_persistence_and_legacy_v1(void)
     assert(loaded.sequence == 11U && loaded.volume == 45U);
     assert(loaded.screen_timeout_mode == 0U);
 
-    /* Out-of-range screen_timeout_mode (> 2) in raw record is rejected by record_valid(). */
+    /* Out-of-range screen_timeout_mode (>= 4) in raw record is rejected and defaults cleanly. */
     reset_storage_media();
-    raw.screen_timeout_mode = 3U;
+    raw.screen_timeout_mode = 4U;
     raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
     memcpy(mock_qspi, &raw, sizeof raw);
     memcpy(mock_bkpsram, &raw, sizeof raw);
     assert(!persist_load(&loaded));
+    assert(loaded.screen_timeout_mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_60S);
 
     reset_storage_media();
     raw.screen_timeout_mode = 0xFFU;
@@ -559,6 +564,7 @@ static void test_screen_timeout_persistence_and_legacy_v1(void)
     memcpy(mock_qspi, &raw, sizeof raw);
     memcpy(mock_bkpsram, &raw, sizeof raw);
     assert(!persist_load(&loaded));
+    assert(loaded.screen_timeout_mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_60S);
 }
 
 int main(void)

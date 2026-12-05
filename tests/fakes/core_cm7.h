@@ -138,6 +138,9 @@ void test_board_wfi(void);
 #ifndef __ISB
 #define __ISB() ((void)0)
 #endif
+void SCB_CleanDCache_by_Addr(uint32_t *addr, int32_t dsize);
+void SCB_InvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize);
+void SCB_CleanInvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize);
 #endif
 
 #ifdef TEST_AUDIO_OUTPUT

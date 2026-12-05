@@ -156,6 +156,7 @@ void spectrum_analyze_block(const int16_t *interleaved_stereo, size_t frames,
     }
     if (interleaved_stereo == NULL || frames == 0U || coeffs == NULL) {
         memset(out->bands, 0, sizeof out->bands);
+        memset(out->wave, 0, sizeof out->wave);
         out->vu_left = 0U;
         out->vu_right = 0U;
         return;
@@ -177,8 +178,26 @@ void spectrum_analyze_block(const int16_t *interleaved_stereo, size_t frames,
 
     if (peak_l < 128U && peak_r < 128U) {
         memset(out->bands, 0, sizeof out->bands);
+        memset(out->wave, 0, sizeof out->wave);
         out->sequence = next_seq;
         return;
+    }
+
+    {
+        size_t stride = frames / SPECTRUM_WAVE_SAMPLES;
+        for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+            size_t idx = stride != 0U ? (i * stride)
+                                      : ((i * frames) / SPECTRUM_WAVE_SAMPLES);
+            int32_t mono = ((int32_t)interleaved_stereo[idx * 2U + 0U] +
+                            (int32_t)interleaved_stereo[idx * 2U + 1U]) >> 1;
+            int32_t scaled = (mono * 100) / 32768;
+            if (scaled > 100) {
+                scaled = 100;
+            } else if (scaled < -100) {
+                scaled = -100;
+            }
+            out->wave[i] = (int8_t)scaled;
+        }
     }
 
     n_dec = frames / 4U;

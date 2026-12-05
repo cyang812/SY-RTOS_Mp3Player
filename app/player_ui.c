@@ -13,12 +13,16 @@
 #include "console.h"
 #include "boot_splash.h"
 #include "display.h"
+#include "display_dma2d.h"
 #include "font_pack.h"
 #include "ui_artwork.h"
+#include "ui_gesture.h"
+#include "ui_list_window.h"
+#include "ui_vis_eq.h"
 #include "audio_eq.h"
 #include "sleep_timer.h"
 
-#define PAGE_TRACKS 8U
+#define LIST_PAGE_STEP_ROWS 3U
 #define LYRIC_NUDGE_STEP_MS 500
 #define LYRIC_NUDGE_MAX_MS 10000
 #define CUSTOM_EQ_STEP_DB 3
@@ -35,12 +39,65 @@
 #define VIS_BAR_W 26
 #define VIS_BAR_BOTTOM_Y 78
 #define VIS_BAR_MAX_H 64
+#define VIS_MIRROR_AXIS_Y 44
+#define VIS_MIRROR_MAX_HALF_H 34
+#define VIS_SCOPE_X0 14
+#define VIS_SCOPE_Y_MID 54
+#define VIS_SCOPE_WIDTH 434
+#define VIS_SCOPE_HALF_AMP 40
+#define VIS_VU_PIVOT_L_X 118
+#define VIS_VU_PIVOT_R_X 346
+#define VIS_VU_PIVOT_Y 94
+#define VIS_VU_NEEDLE_R 62
+#define VIS_VU_ARC_R 68
 #define VIS_DECAY_STEP 6U
 #define VIS_PEAK_HOLD 6U
 #define VIS_PEAK_DECAY 2U
-#define NOW_VINYL_STEP_MS 60U
+#define EQ_CURVE_X0 15
+#define EQ_CURVE_Y_MID 17
+#define EQ_CURVE_W 272
+#define EQ_CURVE_HALF_H 12
+#define NOW_VINYL_STEP_MS 33U
+#define NOW_VINYL_DEG10_PER_SEC 600U
+#define ARTWORK_YIELD_INTERVAL_MS 64U
+#define AMBIENT_COVER_SIZE 200U
+#define AMBIENT_VINYL_SIZE 180U
+#define AMBIENT_TIMEOUT_MS 30000U
+#define AMBIENT_CONTROLS_TIMEOUT_MS 3000U
+#define AMBIENT_CONTROLS_FADE_IN_MS 160U
+#define AMBIENT_CONTROLS_FADE_OUT_MS 220U
 #define PALETTE_MORPH_MS 600U
+#define COVER_FADE_MS 200U
 #define COVER_CORNER_RADIUS_PX 9U
+#define SCREEN_DIM_OUT_MS 300U
+#define SCREEN_FADE_IN_MS 180U
+#define SCREEN_ALPHA_FULL 255U
+#define SCREEN_ALPHA_DIM  48U
+#define SCREEN_ANIM_MS 180U
+#define SCREEN_SLIDE_PX 100
+#define CURTAIN_ANIM_MS 150U
+#define CURTAIN_Y_SHOWN 4
+#define CURTAIN_Y_HIDDEN (-20)
+#define HERO_Y_HIDDEN (-16)
+#define COVER_SWIPE_ANIM_MS 180U
+#define COVER_X_BASE 18
+#define COVER_X_SWIPE_LEFT 48
+#define COVER_X_SWIPE_RIGHT (-30)
+#define SLIDER_ANIM_MS 120U
+#define SLIDER_EXT_CLICK_PX 14
+#define TOAST_ANIM_MS 160U
+#define TOAST_DEFAULT_MS 1800U
+#define TOAST_Y_SHOWN 42
+#define TOAST_Y_HIDDEN 28
+#define HUD_BAR_X 40U
+#define HUD_BAR_Y 13U
+#define HUD_BAR_W 400U
+#define HUD_BAR_H 10U
+#define HUD_SHOW_Y 4U
+#define HUD_SHOW_ALPHA 224U
+#define NOW_UPPER_DECK_MIN_Y 42
+#define NOW_UPPER_DECK_MAX_Y 152
+#define EDGE_VOL_SETTLE_MS 500U
 
 #define UI_BG_BASE          0x070B12U
 #define UI_BG_OBSIDIAN      0x090F17U
@@ -78,7 +135,8 @@ typedef enum {
     SCREEN_LIBRARY = 0,
     SCREEN_NOW,
     SCREEN_STATS,
-    SCREEN_USB
+    SCREEN_USB,
+    SCREEN_AMBIENT
 } ActiveScreen;
 
 typedef enum {
@@ -96,6 +154,14 @@ typedef enum {
 } CurtainMode;
 
 typedef enum {
+    VIS_MODE_BARS = 0,
+    VIS_MODE_MIRRORED,
+    VIS_MODE_OSCILLOSCOPE,
+    VIS_MODE_ANALOG_VU,
+    VIS_MODE_COUNT
+} VisMode;
+
+typedef enum {
     BROWSER_TAB_ALL = 0,
     BROWSER_TAB_FOLDERS,
     BROWSER_TAB_PLAYLISTS,
@@ -108,6 +174,12 @@ typedef enum {
     ROW_KIND_PLAYLIST
 } RowKind;
 
+typedef enum {
+    SCREEN_FADE_IDLE = 0,
+    SCREEN_FADE_DIMMING,
+    SCREEN_FADE_WAKING
+} ScreenFadeState;
+
 typedef struct {
     RowKind kind;
     uint32_t item_index;
@@ -115,36 +187,68 @@ typedef struct {
     uint64_t track_hash;
 } RowItem;
 
+typedef struct {
+    lv_obj_t *entry;
+    lv_obj_t *title_label;
+    lv_obj_t *sub_label;
+    lv_obj_t *badge;
+    lv_obj_t *chevron;
+    lv_obj_t *rail;
+    lv_obj_t *fav_btn;
+    RowItem item;
+    bool active;
+    uint32_t bound_row_idx;
+} ListRowSlot;
+
 static lv_obj_t *header_bar;
-static lv_obj_t *library_view, *now_view, *stats_view, *usb_view, *boot_view;
+static lv_obj_t *library_view, *now_view, *stats_view, *usb_view, *ambient_view, *boot_view;
+static lv_obj_t *ambient_backdrop_img, *ambient_cover_glow, *ambient_progress_arc, *ambient_cover;
+static lv_obj_t *ambient_title, *ambient_artist, *ambient_codec_pill, *ambient_time_label;
+static lv_obj_t *ambient_lyric_curr, *ambient_lyric_next, *ambient_progress_bar;
+static lv_obj_t *ambient_controls, *ambient_prev_btn, *ambient_play_btn, *ambient_next_btn, *ambient_exit_btn;
 static lv_obj_t *navigation, *lyrics_toggle, *screen_title;
 static lv_obj_t *vis_button, *audio_button, *mute_button;
 static lv_obj_t *tab_all, *tab_folders, *tab_playlists, *tab_favs, *fav_button, *up_button;
 static lv_obj_t *stats_button, *usb_button;
 static lv_obj_t *stats_sleep_button, *stats_off_button, *stats_back_button;
-static lv_obj_t *stats_audio_label, *stats_bus_label;
+static lv_obj_t *stats_audio_label, *stats_bus_label, *stats_gfx_label;
 static lv_obj_t *stack_name_labels[STATS_STACK_ROWS];
 static lv_obj_t *stack_bars[STATS_STACK_ROWS];
 static lv_obj_t *stack_val_labels[STATS_STACK_ROWS];
 static lv_obj_t *usb_exit_hdr_button, *usb_exit_body_button;
 static lv_obj_t *usb_state_label, *usb_media_label, *usb_io_label, *usb_hint_label;
 static lv_obj_t *boot_pulse, *boot_vinyl, *boot_bar;
-static lv_obj_t *library_status, *track_list, *lib_dock, *page_text, *rescan, *previous_page, *next_page;
+static lv_obj_t *library_status, *track_list, *list_spacer, *az_rail, *lib_dock;
+static lv_obj_t *filter_button, *page_text, *rescan, *previous_page, *next_page;
+static lv_obj_t *now_backdrop_img, *cover_progress_arc;
 static lv_obj_t *hero_card, *hero_rim, *cover_glow, *hero_codec_badge, *deck_card, *deck_rim, *status_dot;
 static lv_obj_t *track_title, *track_artist, *lyric_preview, *cover;
 static lv_obj_t *lyrics_curtain, *lyric_highlight, *lyric_rail;
 static lv_obj_t *lyric_prev, *lyric_curr, *lyric_next, *lyric_offset_label;
-static lv_obj_t *vis_curtain, *vis_floor, *vu_bar_left, *vu_bar_right;
+static lv_obj_t *vis_curtain, *vis_grid_hi, *vis_grid_lo, *vis_floor;
+static lv_obj_t *vu_label_l, *vu_label_r, *vu_bar_left, *vu_bar_right;
 static lv_obj_t *vis_bars[SPECTRUM_BANDS], *vis_peaks[SPECTRUM_BANDS];
+static lv_obj_t *vis_wave_line, *vis_mode_badge;
+static lv_obj_t *vu_arc_left, *vu_arc_right, *vu_needle_left, *vu_needle_right;
+static lv_obj_t *vu_pivot_left, *vu_pivot_right, *vu_title_left, *vu_title_right;
+static lv_obj_t *vu_scale_labels[6];
 static lv_obj_t *audio_curtain, *codec_info_label;
 static lv_obj_t *eq_buttons[5], *route_buttons[3];
-static lv_obj_t *sleep_timer_button;
-static lv_obj_t *balance_label, *bal_indicator;
+static lv_obj_t *sleep_timer_button, *eq_view_button, *vol_arc;
+static lv_obj_t *balance_label, *bal_arc;
 static lv_obj_t *eq_band_buttons[AUDIO_EQ_BANDS];
 static lv_obj_t *eq_band_meters[AUDIO_EQ_BANDS];
+static lv_obj_t *eq_curve_panel, *eq_zero_line, *eq_curve_line;
+static lv_obj_t *eq_curve_nodes[AUDIO_EQ_BANDS];
+static lv_point_precise_t vis_wave_pts[SPECTRUM_WAVE_SAMPLES];
+static lv_point_precise_t vu_needle_l_pts[2];
+static lv_point_precise_t vu_needle_r_pts[2];
+static lv_point_precise_t eq_curve_pts[UI_EQ_CURVE_POINTS];
+static lv_point_precise_t eq_zero_pts[2];
 static lv_obj_t *time_elapsed, *seek_slider, *time_total;
 static lv_obj_t *play_button, *previous_button, *next_button, *stop_button, *mode_button;
 static lv_obj_t *playback_status, *volume_slider, *volume_text;
+static lv_obj_t *toast_pill, *toast_label;
 static UiArtworkPalette active_palette;
 static UiArtworkPalette palette_from;
 static UiArtworkPalette palette_target;
@@ -153,9 +257,24 @@ static uint32_t palette_anim_start_ms;
 static uint32_t last_vinyl_angle = UINT32_MAX;
 static uint32_t last_vinyl_tick;
 static lv_draw_buf_t *cover_pixels;
+static lv_draw_buf_t *cover_thumb_pixels;
+static lv_draw_buf_t *now_backdrop_buf;
+static lv_draw_buf_t *ambient_vinyl_buf;
+static lv_draw_buf_t *ambient_cover_thumb;
+static lv_draw_buf_t *ambient_backdrop_buf;
 static lv_image_dsc_t cover_descriptor;
+static lv_image_dsc_t cover_thumb_descriptor;
+static lv_image_dsc_t now_backdrop_descriptor;
 static lv_image_dsc_t default_cover_descriptor;
 static lv_image_dsc_t boot_vinyl_descriptor;
+static lv_image_dsc_t ambient_vinyl_descriptor;
+static lv_image_dsc_t ambient_cover_thumb_descriptor;
+static lv_image_dsc_t ambient_backdrop_descriptor;
+static lv_image_dsc_t ambient_backdrop_full_descriptor;
+static bool ambient_backdrop_valid;
+static bool ambient_controls_visible;
+static bool ambient_controls_hiding;
+static uint32_t ambient_controls_expire_ms;
 static FontPack font_pack;
 static lv_font_t cjk_font;
 static const lv_font_t *text_font;
@@ -164,14 +283,23 @@ static const lv_font_t *list_text_font;
 static lv_font_t latin_font_12;
 static lv_font_t latin_font_16;
 static lv_font_t latin_font_20;
+static lv_font_t latin_font_24;
 static lv_font_t dot_font_sm;
 static lv_font_t dot_font_md;
 static PlayerUiDiagnostics diagnostics;
 static char last_library_warning[160];
 static char notice[80];
 static uint32_t notice_until;
-static uint32_t page;
-static RowItem row_items[PAGE_TRACKS];
+static ListRowSlot list_slots[UI_LIST_POOL_SLOTS];
+static UiListWindow list_win;
+static uint32_t view_sub_count;
+static uint32_t view_track_count;
+static uint8_t view_first_chars[LIBRARY_MAX_TRACKS];
+static bool view_az_sorted;
+static bool view_can_go_up;
+static bool view_library_scanning;
+static bool list_scroll_sync_guard;
+static uint64_t pending_long_press_fav_hash;
 static uint32_t last_library_generation = UINT32_MAX;
 static LibraryStatus last_library_status = LIBRARY_IDLE;
 static uint32_t last_library_count = UINT32_MAX;
@@ -182,6 +310,8 @@ static uint32_t title_drawn_generation = UINT32_MAX;
 static uint32_t pending_from_generation;
 static uint32_t cover_ready_at;
 static uint32_t last_step_ms;
+static uint32_t last_lvgl_wait_ms;
+static uint32_t artwork_yield_next_ms;
 static uint32_t boot_started_ms;
 static uint32_t last_boot_angle = UINT32_MAX;
 static bool boot_active;
@@ -189,7 +319,22 @@ static bool pending_switch;
 static bool decoding_cover;
 static bool cancel_cover_decode;
 static CurtainMode active_curtain;
+static CurtainMode last_applied_curtain;
 static bool seek_in_flight;
+static uint32_t seek_snap_until_ms;
+static UiGestureTracker gesture_tracker;
+static UiGestureEvent pending_gesture_event;
+static int16_t pending_gesture_start_y;
+static int32_t pending_edge_vol_delta;
+static bool edge_vol_active;
+static int32_t edge_vol_target;
+static uint32_t edge_vol_settle_deadline_ms;
+static bool slider_drag_active;
+static bool suppress_click_until_release;
+static bool toast_active;
+static bool toast_hiding;
+static bool toast_hud_active;
+static uint32_t toast_expire_ms;
 static PlayMode play_mode;
 static BrowserTab active_tab;
 static char current_folder[PLAYER_PATH_CAPACITY];
@@ -223,20 +368,36 @@ static uint8_t drawn_output_route = UINT8_MAX;
 static int8_t drawn_custom_eq[AUDIO_EQ_BANDS];
 static int8_t drawn_stereo_balance = INT8_MAX;
 static bool drawn_custom_eq_valid;
+static bool audio_eq_curve_view;
+static int8_t eq_curve_active_band = -1;
+static bool eq_curve_dirty;
+static int8_t drawn_eq_curve_bands[AUDIO_EQ_BANDS];
+static int8_t drawn_eq_curve_active_band = -2;
+static bool drawn_eq_curve_valid;
+static int16_t drawn_vol_arc_val = -1;
+static int8_t drawn_vol_arc_muted = -1;
+static int16_t drawn_cover_arc_val = -1;
 static SleepTimer sleep_timer;
 static char sleep_timer_caption[24];
 static int32_t lyric_offset_ms;
 static int32_t current_lyric_line = -1;
+static VisMode vis_mode;
 static uint8_t vis_bar_level[SPECTRUM_BANDS];
 static uint8_t vis_peak_level[SPECTRUM_BANDS];
 static uint8_t vis_peak_hold[SPECTRUM_BANDS];
 static uint8_t vis_vu_left;
 static uint8_t vis_vu_right;
+static uint8_t vis_vu_bal_left;
+static uint8_t vis_vu_bal_right;
 static int16_t vis_drawn_bar_px[SPECTRUM_BANDS];
 static int16_t vis_drawn_peak_px[SPECTRUM_BANDS];
 static uint8_t vis_drawn_peak_hot[SPECTRUM_BANDS];
 static int16_t vis_drawn_vu_l;
 static int16_t vis_drawn_vu_r;
+static int16_t vis_drawn_vu_bal_l;
+static int16_t vis_drawn_vu_bal_r;
+static int8_t vis_drawn_wave[SPECTRUM_WAVE_SAMPLES];
+static bool vis_wave_drawn_valid;
 static uint32_t drawn_status_dot_hex;
 static uint32_t drawn_status_txt_hex;
 static int8_t drawn_vol_muted_color = -1;
@@ -268,6 +429,13 @@ static char current_path[PLAYER_PATH_CAPACITY];
 static ActiveScreen active_screen;
 static uint32_t last_activity_ms;
 static bool swallow_wake_touch;
+static bool prev_backlight_enabled;
+static ScreenFadeState screen_fade_state;
+static uint32_t screen_fade_start_ms;
+static uint8_t screen_fade_from_alpha;
+static uint8_t screen_layer0_alpha;
+static uint64_t frame_ms_sum;
+static uint32_t frame_ms_samples;
 static bool btn_raw_prev;
 static bool btn_debounced;
 static uint32_t btn_edge_ms;
@@ -281,20 +449,38 @@ static bool stats_force_refresh;
 static bool usb_exit_requested;
 static bool initialized;
 
-#ifdef __ICCARM__
-#pragma data_alignment = 32
-#else
-_Alignas(LV_DRAW_BUF_ALIGN)
-#endif
-static uint16_t default_cover_pixels[BOOT_SPLASH_COVER_SIZE * BOOT_SPLASH_COVER_SIZE];
+typedef struct {
+    uint16_t rgb[BOOT_SPLASH_COVER_SIZE * BOOT_SPLASH_COVER_SIZE];
+    uint8_t alpha[BOOT_SPLASH_COVER_SIZE * BOOT_SPLASH_COVER_SIZE];
+} DefaultCoverVinylBuf;
+
+typedef struct {
+    uint16_t rgb[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
+    uint8_t alpha[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
+} BootVinylBuf;
 
 #ifdef __ICCARM__
 #pragma data_alignment = 32
 #else
 _Alignas(LV_DRAW_BUF_ALIGN)
 #endif
-static uint16_t boot_vinyl_pixels[BOOT_SPLASH_VINYL_SIZE * BOOT_SPLASH_VINYL_SIZE];
+static DefaultCoverVinylBuf default_cover_pixels;
 
+#ifdef __ICCARM__
+#pragma data_alignment = 32
+#else
+_Alignas(LV_DRAW_BUF_ALIGN)
+#endif
+static BootVinylBuf boot_vinyl_pixels;
+
+#ifdef __ICCARM__
+#pragma data_alignment = 32
+#else
+_Alignas(LV_DRAW_BUF_ALIGN)
+#endif
+static uint16_t ambient_backdrop_pixels[UI_AMBIENT_BACKDROP_W * UI_AMBIENT_BACKDROP_H];
+
+#if !DISPLAY_RENDER_MODE_DIRECT
 #ifdef __ICCARM__
 #pragma location = ".sdram"
 #pragma data_alignment = 32
@@ -303,6 +489,7 @@ __no_init
 _Alignas(LV_DRAW_BUF_ALIGN)
 #endif
 static uint16_t draw_pixels[DISPLAY_WIDTH * 56U];
+#endif
 
 static void library_log(lv_log_level_t level, const char *message)
 {
@@ -446,32 +633,573 @@ static const void *dot_glyph_bitmap(lv_font_glyph_dsc_t *descriptor, lv_draw_buf
     return buffer;
 }
 
+static void hide_toast_immediate(void);
+
+static void reset_gesture_state(void)
+{
+    ui_gesture_reset(&gesture_tracker);
+    pending_gesture_event = UI_GESTURE_NONE;
+    pending_edge_vol_delta = 0;
+    pending_long_press_fav_hash = 0ULL;
+    edge_vol_active = false;
+    edge_vol_target = 0;
+    edge_vol_settle_deadline_ms = 0U;
+    slider_drag_active = false;
+    suppress_click_until_release = false;
+    eq_curve_active_band = -1;
+    if (eq_curve_dirty) {
+        persist_dirty_flash = true;
+        eq_curve_dirty = false;
+    }
+}
+
+static void sync_edge_vol_state(const PlayerDiagnostics *player)
+{
+    uint32_t now;
+    if (!edge_vol_active) {
+        return;
+    }
+    now = lv_tick_get();
+    if (gesture_tracker.dragging_edge_vol || pending_edge_vol_delta != 0) {
+        edge_vol_settle_deadline_ms = now + EDGE_VOL_SETTLE_MS;
+        return;
+    }
+    if ((int32_t)player->volume == edge_vol_target ||
+        (int32_t)(now - edge_vol_settle_deadline_ms) >= 0) {
+        edge_vol_active = false;
+    }
+}
+
+static void anim_set_x(void *var, int32_t value)
+{
+    lv_obj_set_x((lv_obj_t *)var, value);
+}
+
+static void anim_set_y(void *var, int32_t value)
+{
+    lv_obj_set_y((lv_obj_t *)var, value);
+}
+
+static uint32_t vinyl_isqrt32(uint32_t value)
+{
+    uint32_t root = 0U;
+    uint32_t bit = UINT32_C(1) << 30U;
+    while (bit > value) {
+        bit >>= 2U;
+    }
+    while (bit != 0U) {
+        if (value >= root + bit) {
+            value -= root + bit;
+            root = (root >> 1U) + bit;
+        } else {
+            root >>= 1U;
+        }
+        bit >>= 2U;
+    }
+    return root;
+}
+
+static void fill_vinyl_circular_alpha(uint8_t *alpha, uint32_t size)
+{
+    int32_t center_2x = (int32_t)(size - 1U);
+    uint32_t disc_r_q4 = (size * 41U * 16U) / 104U;
+    uint32_t inner_q4 = disc_r_q4 + 8U;
+    uint32_t outer_q4 = disc_r_q4 + 24U;
+    uint32_t y;
+    for (y = 0U; y < size; ++y) {
+        int32_t dy_q4 = ((int32_t)(2U * y) - center_2x) * 8;
+        uint32_t x;
+        for (x = 0U; x < size; ++x) {
+            int32_t dx_q4 = ((int32_t)(2U * x) - center_2x) * 8;
+            uint32_t dist_q4 = vinyl_isqrt32((uint32_t)(dx_q4 * dx_q4 + dy_q4 * dy_q4));
+            uint8_t a;
+            if (dist_q4 <= inner_q4) {
+                a = 255U;
+            } else if (dist_q4 >= outer_q4) {
+                a = 0U;
+            } else {
+                a = (uint8_t)(((outer_q4 - dist_q4) * 255U) / (outer_q4 - inner_q4));
+            }
+            alpha[(size_t)y * size + x] = a;
+        }
+    }
+}
+
+static void anim_set_opa(void *var, int32_t value)
+{
+    if (value < 0) value = 0;
+    if (value > 255) value = 255;
+    lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
+}
+
+static void anim_set_img_opa(void *var, int32_t value)
+{
+    if (value < 0) value = 0;
+    if (value > 255) value = 255;
+    lv_obj_set_style_image_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
+}
+
+static void set_hero_group_y(int32_t hero_y)
+{
+    int32_t dy = hero_y - CURTAIN_Y_SHOWN;
+    bool has_cjk = (diagnostics.font_result == FONT_PACK_OK);
+    lv_obj_set_y(hero_card, hero_y);
+    lv_obj_set_y(hero_rim, 5 + dy);
+    lv_obj_set_y(cover_glow, 9 + dy);
+    lv_obj_set_y(cover_progress_arc, 7 + dy);
+    lv_obj_set_y(cover, 11 + dy);
+    lv_obj_set_y(track_title, (has_cjk ? 10 : 15) + dy);
+    lv_obj_set_y(track_artist, (has_cjk ? 44 : 49) + dy);
+    lv_obj_set_y(lyric_preview, (has_cjk ? 78 : 80) + dy);
+}
+
+static void set_hero_group_opa(lv_opa_t opa)
+{
+    lv_obj_set_style_opa(hero_card, opa, 0);
+    lv_obj_set_style_opa(hero_rim, opa, 0);
+    lv_obj_set_style_opa(cover_glow, opa, 0);
+    lv_obj_set_style_opa(cover_progress_arc, opa, 0);
+    lv_obj_set_style_opa(cover, opa, 0);
+    lv_obj_set_style_opa(track_title, opa, 0);
+    lv_obj_set_style_opa(track_artist, opa, 0);
+    lv_obj_set_style_opa(lyric_preview, opa, 0);
+}
+
+static void anim_set_hero_y(void *var, int32_t value)
+{
+    (void)var;
+    set_hero_group_y(value);
+}
+
+static void toast_hide_anim_ready(lv_anim_t *anim)
+{
+    (void)anim;
+    if (toast_pill != NULL) {
+        lv_obj_add_flag(toast_pill, LV_OBJ_FLAG_HIDDEN);
+    }
+    toast_active = false;
+    toast_hiding = false;
+    if (toast_hud_active) {
+        display_hud_hide();
+        toast_hud_active = false;
+    }
+}
+
+static void ambient_controls_hide_anim_ready(lv_anim_t *anim)
+{
+    (void)anim;
+    if (ambient_controls != NULL) {
+        lv_obj_add_flag(ambient_controls, LV_OBJ_FLAG_HIDDEN);
+    }
+    ambient_controls_visible = false;
+    ambient_controls_hiding = false;
+}
+
+static void start_eased_anim(void *var, lv_anim_exec_xcb_t exec_cb,
+                             int32_t start, int32_t end, uint32_t duration_ms,
+                             lv_anim_completed_cb_t completed_cb)
+{
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, var);
+    lv_anim_set_exec_cb(&anim, exec_cb);
+    lv_anim_set_values(&anim, start, end);
+    lv_anim_set_duration(&anim, duration_ms);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    if (completed_cb != NULL) {
+        lv_anim_set_completed_cb(&anim, completed_cb);
+    }
+    (void)lv_anim_start(&anim);
+}
+
+static void hide_toast_immediate(void)
+{
+    if (toast_active || toast_hiding) {
+        if (toast_pill != NULL) {
+            lv_anim_delete(toast_pill, NULL);
+            lv_obj_add_flag(toast_pill, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_y(toast_pill, TOAST_Y_SHOWN);
+            lv_obj_set_style_opa(toast_pill, LV_OPA_COVER, 0);
+        }
+        toast_active = false;
+        toast_hiding = false;
+    }
+    if (toast_hud_active) {
+        display_hud_hide();
+        toast_hud_active = false;
+    }
+}
+
+static void set_text(lv_obj_t *object, const char *text);
+
+static void render_hud_level_strip(int32_t level_0_100)
+{
+    uint16_t *hud = display_hud_buffer();
+    uint32_t fill_w;
+    uint32_t phys_bar_y = DISPLAY_HUD_HEIGHT - HUD_BAR_Y - HUD_BAR_H;
+    uint32_t phys_groove_x = DISPLAY_HUD_WIDTH - HUD_BAR_X - HUD_BAR_W;
+
+    if (hud == NULL) {
+        return;
+    }
+    if (level_0_100 < 0) level_0_100 = 0;
+    if (level_0_100 > 100) level_0_100 = 100;
+
+    (void)display_dma2d_fill_rgb565(hud, DISPLAY_HUD_WIDTH,
+                                    DISPLAY_HUD_WIDTH, DISPLAY_HUD_HEIGHT,
+                                    0xFF0A121CU, 255U);
+    (void)display_dma2d_fill_rgb565(hud, DISPLAY_HUD_WIDTH,
+                                    DISPLAY_HUD_WIDTH, 1U,
+                                    0xFF000000U | active_palette.border_tint, 255U);
+    (void)display_dma2d_fill_rgb565(hud + (size_t)phys_bar_y * DISPLAY_HUD_WIDTH + phys_groove_x,
+                                    DISPLAY_HUD_WIDTH, HUD_BAR_W, HUD_BAR_H,
+                                    0xFF000000U | UI_TRACK_GROOVE, 255U);
+    fill_w = ((uint32_t)level_0_100 * HUD_BAR_W + 50U) / 100U;
+    if (fill_w > HUD_BAR_W) {
+        fill_w = HUD_BAR_W;
+    }
+    if (fill_w > 0U) {
+        uint32_t phys_fill_x = DISPLAY_WIDTH - HUD_BAR_X - fill_w;
+        (void)display_dma2d_fill_rgb565(hud + (size_t)phys_bar_y * DISPLAY_HUD_WIDTH + phys_fill_x,
+                                        DISPLAY_HUD_WIDTH, fill_w, HUD_BAR_H,
+                                        0xFF000000U | active_palette.accent, 255U);
+    }
+    if (display_hud_show(HUD_SHOW_Y, HUD_SHOW_ALPHA)) {
+        toast_hud_active = true;
+    }
+}
+
+static void show_toast(const char *message, int32_t level_0_100, uint32_t duration_ms)
+{
+    bool already_visible;
+    if (!initialized || toast_pill == NULL || toast_label == NULL ||
+        message == NULL || message[0] == '\0' ||
+        boot_active || !display_backlight_enabled()) {
+        return;
+    }
+    if (duration_ms == 0U) {
+        duration_ms = TOAST_DEFAULT_MS;
+    }
+    already_visible = toast_active && !toast_hiding &&
+                      !lv_obj_has_flag(toast_pill, LV_OBJ_FLAG_HIDDEN);
+    set_text(toast_label, message);
+    lv_anim_delete(toast_pill, NULL);
+    lv_obj_remove_flag(toast_pill, LV_OBJ_FLAG_HIDDEN);
+    toast_active = true;
+    toast_hiding = false;
+    toast_expire_ms = lv_tick_get() + duration_ms;
+
+    if (!already_visible) {
+        lv_obj_set_y(toast_pill, TOAST_Y_HIDDEN);
+        lv_obj_set_style_opa(toast_pill, LV_OPA_TRANSP, 0);
+        start_eased_anim(toast_pill, anim_set_y, TOAST_Y_HIDDEN, TOAST_Y_SHOWN,
+                         TOAST_ANIM_MS, NULL);
+        start_eased_anim(toast_pill, anim_set_opa, LV_OPA_TRANSP, LV_OPA_COVER,
+                         TOAST_ANIM_MS, NULL);
+    } else {
+        lv_obj_set_y(toast_pill, TOAST_Y_SHOWN);
+        lv_obj_set_style_opa(toast_pill, LV_OPA_COVER, 0);
+    }
+
+    if (level_0_100 >= 0) {
+        render_hud_level_strip(level_0_100);
+    } else if (toast_hud_active) {
+        display_hud_hide();
+        toast_hud_active = false;
+    }
+}
+
+static void step_toast(uint32_t now_ms)
+{
+    if (!toast_active || toast_hiding) {
+        return;
+    }
+    if ((int32_t)(now_ms - toast_expire_ms) >= 0) {
+        toast_hiding = true;
+        if (toast_hud_active) {
+            display_hud_hide();
+            toast_hud_active = false;
+        }
+        lv_anim_delete(toast_pill, NULL);
+        start_eased_anim(toast_pill, anim_set_y, TOAST_Y_SHOWN, TOAST_Y_HIDDEN,
+                         TOAST_ANIM_MS, NULL);
+        start_eased_anim(toast_pill, anim_set_opa, LV_OPA_COVER, LV_OPA_TRANSP,
+                         TOAST_ANIM_MS, toast_hide_anim_ready);
+    }
+}
+
+static void hide_ambient_controls_immediate(void)
+{
+    if (ambient_controls != NULL) {
+        lv_anim_delete(ambient_controls, NULL);
+        lv_obj_add_flag(ambient_controls, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_opa(ambient_controls, LV_OPA_COVER, 0);
+    }
+    ambient_controls_visible = false;
+    ambient_controls_hiding = false;
+}
+
+static void show_ambient_controls(void)
+{
+    bool already_shown;
+    if (!initialized || ambient_controls == NULL ||
+        boot_active || active_screen != SCREEN_AMBIENT || !display_backlight_enabled()) {
+        return;
+    }
+    already_shown = ambient_controls_visible && !ambient_controls_hiding &&
+                    !lv_obj_has_flag(ambient_controls, LV_OBJ_FLAG_HIDDEN);
+    {
+        lv_opa_t start_opa = ambient_controls_hiding
+                                 ? lv_obj_get_style_opa(ambient_controls, 0)
+                                 : LV_OPA_TRANSP;
+        lv_anim_delete(ambient_controls, NULL);
+        lv_obj_remove_flag(ambient_controls, LV_OBJ_FLAG_HIDDEN);
+        ambient_controls_visible = true;
+        ambient_controls_hiding = false;
+        ambient_controls_expire_ms = lv_tick_get() + AMBIENT_CONTROLS_TIMEOUT_MS;
+        if (!already_shown) {
+            lv_obj_set_style_opa(ambient_controls, start_opa, 0);
+            start_eased_anim(ambient_controls, anim_set_opa, start_opa, LV_OPA_COVER,
+                             AMBIENT_CONTROLS_FADE_IN_MS, NULL);
+        } else {
+            lv_obj_set_style_opa(ambient_controls, LV_OPA_COVER, 0);
+        }
+    }
+}
+
+static void step_ambient_controls(uint32_t now_ms)
+{
+    if (!ambient_controls_visible || ambient_controls_hiding ||
+        active_screen != SCREEN_AMBIENT) {
+        return;
+    }
+    if ((int32_t)(now_ms - ambient_controls_expire_ms) >= 0) {
+        ambient_controls_hiding = true;
+        lv_anim_delete(ambient_controls, NULL);
+        start_eased_anim(ambient_controls, anim_set_opa, LV_OPA_COVER, LV_OPA_TRANSP,
+                         AMBIENT_CONTROLS_FADE_OUT_MS, ambient_controls_hide_anim_ready);
+    }
+}
+
+static void set_layer0_alpha(uint8_t alpha)
+{
+    if (alpha != screen_layer0_alpha) {
+        if (display_set_alpha(alpha)) {
+            screen_layer0_alpha = alpha;
+        }
+    }
+}
+
+static void set_backlight_enabled(bool on)
+{
+    display_set_backlight(on);
+    prev_backlight_enabled = display_backlight_enabled();
+}
+
+static void start_screen_dim(uint32_t now)
+{
+    if (!display_backlight_enabled() || screen_fade_state == SCREEN_FADE_DIMMING) {
+        return;
+    }
+    hide_toast_immediate();
+    screen_fade_state = SCREEN_FADE_DIMMING;
+    screen_fade_start_ms = now;
+    screen_fade_from_alpha = screen_layer0_alpha;
+}
+
+static void cancel_screen_dim(void)
+{
+    if (screen_fade_state == SCREEN_FADE_DIMMING) {
+        screen_fade_state = SCREEN_FADE_IDLE;
+        set_layer0_alpha(SCREEN_ALPHA_FULL);
+    }
+}
+
+static void wake_screen_fade(uint32_t now, bool swallow_touch)
+{
+    reset_gesture_state();
+    set_layer0_alpha(SCREEN_ALPHA_DIM);
+    set_backlight_enabled(true);
+    screen_fade_state = SCREEN_FADE_WAKING;
+    screen_fade_start_ms = now;
+    screen_fade_from_alpha = screen_layer0_alpha;
+    last_activity_ms = now;
+    swallow_wake_touch = swallow_touch;
+}
+
+static void step_screen_fade(uint32_t now)
+{
+    if (!display_backlight_enabled()) {
+        screen_fade_state = SCREEN_FADE_IDLE;
+        swallow_wake_touch = false;
+        hide_toast_immediate();
+        return;
+    }
+
+    if (screen_fade_state == SCREEN_FADE_DIMMING) {
+        uint32_t elapsed = now - screen_fade_start_ms;
+        if (elapsed >= SCREEN_DIM_OUT_MS) {
+            hide_toast_immediate();
+            reset_gesture_state();
+            set_layer0_alpha(SCREEN_ALPHA_DIM);
+            set_backlight_enabled(false);
+            swallow_wake_touch = false;
+            screen_fade_state = SCREEN_FADE_IDLE;
+        } else {
+            uint32_t span = screen_fade_from_alpha > SCREEN_ALPHA_DIM
+                                ? (uint32_t)(screen_fade_from_alpha - SCREEN_ALPHA_DIM)
+                                : 0U;
+            uint8_t next_alpha = (uint8_t)(screen_fade_from_alpha -
+                                           (span * elapsed) / SCREEN_DIM_OUT_MS);
+            set_layer0_alpha(next_alpha);
+        }
+        return;
+    }
+
+    if (screen_fade_state == SCREEN_FADE_WAKING) {
+        uint32_t elapsed = now - screen_fade_start_ms;
+        if (elapsed >= SCREEN_FADE_IN_MS) {
+            set_layer0_alpha(SCREEN_ALPHA_FULL);
+            screen_fade_state = SCREEN_FADE_IDLE;
+        } else {
+            uint32_t span = SCREEN_ALPHA_FULL > screen_fade_from_alpha
+                                ? (uint32_t)(SCREEN_ALPHA_FULL - screen_fade_from_alpha)
+                                : 0U;
+            uint8_t next_alpha = (uint8_t)(screen_fade_from_alpha +
+                                           (span * elapsed) / SCREEN_FADE_IN_MS);
+            set_layer0_alpha(next_alpha);
+        }
+        return;
+    }
+
+    /* Recover if Layer 0 alpha is still dimmed while awake and idle. */
+    if (screen_layer0_alpha < SCREEN_ALPHA_FULL) {
+        screen_fade_state = SCREEN_FADE_WAKING;
+        screen_fade_start_ms = now;
+        screen_fade_from_alpha = screen_layer0_alpha;
+        last_activity_ms = now;
+    }
+}
+
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
 {
-    if (!display_flush(area->x1, area->y1, area->x2, area->y2, (const uint16_t *)pixels)) {
+    bool is_last = lv_display_flush_is_last(display);
+#if DISPLAY_RENDER_MODE_DIRECT
+    (void)area;
+    if (is_last) {
+        uint32_t fb_index = ((const uint16_t *)pixels == display_framebuffer(1U)) ? 1U : 0U;
+        if (!display_present_framebuffer(fb_index)) {
+            diagnostics.fault = 1;
+        }
+    }
+#else
+    if (!display_flush_ex(area->x1, area->y1, area->x2, area->y2,
+                          (const uint16_t *)pixels, is_last)) {
         diagnostics.fault = 1;
     }
+#endif
     lv_display_flush_ready(display);
+}
+
+static bool slider_is_pressed(void)
+{
+    return (seek_slider != NULL && lv_obj_has_state(seek_slider, LV_STATE_PRESSED)) ||
+           (volume_slider != NULL && lv_obj_has_state(volume_slider, LV_STATE_PRESSED));
+}
+
+static bool eq_curve_is_pressed(void)
+{
+    return active_curtain == CURTAIN_AUDIO &&
+           audio_eq_curve_view &&
+           eq_curve_panel != NULL &&
+           (eq_curve_active_band >= 0 || lv_obj_has_state(eq_curve_panel, LV_STATE_PRESSED));
+}
+
+static bool point_in_eq_curve(int16_t x, int16_t y)
+{
+    lv_area_t area;
+    if (active_curtain != CURTAIN_AUDIO || !audio_eq_curve_view || eq_curve_panel == NULL) {
+        return false;
+    }
+    lv_obj_get_coords(eq_curve_panel, &area);
+    return x >= area.x1 && x <= area.x2 && y >= area.y1 && y <= area.y2;
+}
+
+static bool gesture_event_consumed(UiGestureEvent event, int16_t start_x, int16_t start_y)
+{
+    if (boot_active) {
+        return false;
+    }
+    if (active_screen == SCREEN_AMBIENT) {
+        return event == UI_GESTURE_SWIPE_LEFT ||
+               event == UI_GESTURE_SWIPE_RIGHT ||
+               event == UI_GESTURE_SWIPE_UP;
+    }
+    if (active_screen != SCREEN_NOW) {
+        return false;
+    }
+    if (slider_drag_active || slider_is_pressed() || eq_curve_is_pressed() ||
+        point_in_eq_curve(start_x, start_y)) {
+        return false;
+    }
+    if (start_y < NOW_UPPER_DECK_MIN_Y || start_y > NOW_UPPER_DECK_MAX_Y) {
+        return false;
+    }
+    return event == UI_GESTURE_SWIPE_LEFT ||
+           event == UI_GESTURE_SWIPE_RIGHT ||
+           event == UI_GESTURE_SWIPE_UP ||
+           event == UI_GESTURE_SWIPE_DOWN;
+}
+
+static bool handle_gesture_long_press(int16_t start_x, int16_t start_y)
+{
+    lv_area_t list_area;
+    uint32_t i;
+    if (boot_active || active_screen != SCREEN_LIBRARY || track_list == NULL) {
+        return false;
+    }
+    lv_obj_get_content_coords(track_list, &list_area);
+    if (start_x < list_area.x1 || start_x > list_area.x2 ||
+        start_y < list_area.y1 || start_y > list_area.y2) {
+        return false;
+    }
+    for (i = 0U; i < UI_LIST_POOL_SLOTS; ++i) {
+        lv_area_t row_area;
+        if (!list_slots[i].active || list_slots[i].item.kind != ROW_KIND_TRACK ||
+            list_slots[i].item.track_hash == 0ULL || list_slots[i].entry == NULL) {
+            continue;
+        }
+        lv_obj_get_coords(list_slots[i].entry, &row_area);
+        if (start_x >= row_area.x1 && start_x <= row_area.x2 &&
+            start_y >= row_area.y1 && start_y <= row_area.y2) {
+            pending_long_press_fav_hash = list_slots[i].item.track_hash;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
 {
     DisplayTouch raw = {0};
-    (void)device;
+    DisplayTouch gesture_sample;
+    UiGestureOutput gout;
+    uint32_t now = lv_tick_get();
+    bool allow_edge_vol;
     if (!display_touch(&raw)) {
         diagnostics.fault = 2;
     }
     if (!display_backlight_enabled()) {
+        reset_gesture_state();
         if (raw.pressed) {
-            display_set_backlight(true);
-            last_activity_ms = lv_tick_get();
-            swallow_wake_touch = true;
+            wake_screen_fade(now, true);
         }
         data->state = LV_INDEV_STATE_RELEASED;
         return;
     }
     if (swallow_wake_touch) {
-        last_activity_ms = lv_tick_get();
+        last_activity_ms = now;
+        reset_gesture_state();
         if (!raw.pressed) {
             swallow_wake_touch = false;
         }
@@ -480,9 +1208,81 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
     }
     /* Release packets have no coordinates; LVGL retains the last valid point. */
     if (raw.pressed) {
-        last_activity_ms = lv_tick_get();
-        data->point.x = raw.x;
-        data->point.y = raw.y;
+        last_activity_ms = now;
+        if (screen_fade_state == SCREEN_FADE_DIMMING) {
+            cancel_screen_dim();
+            reset_gesture_state();
+            swallow_wake_touch = true;
+            data->state = LV_INDEV_STATE_RELEASED;
+            return;
+        }
+    }
+
+    if (slider_is_pressed() || eq_curve_is_pressed() ||
+        (raw.pressed && !gesture_tracker.active &&
+         point_in_eq_curve((int16_t)raw.x, (int16_t)raw.y))) {
+        slider_drag_active = true;
+    }
+
+    allow_edge_vol = !boot_active &&
+                     (active_screen == SCREEN_NOW || active_screen == SCREEN_AMBIENT) &&
+                     !slider_drag_active;
+    /* Mask raw FT5336 GEST_ID until transposed+180-deg sensor axes are bench-verified;
+     * logical-coordinate (dx, dy, dt_ms) tracking drives all UI swipes. */
+    gesture_sample = raw;
+    gesture_sample.gesture = DISPLAY_GESTURE_NONE;
+    ui_gesture_update(&gesture_tracker, &gesture_sample, now, allow_edge_vol, &gout);
+
+    if (gout.edge_volume_delta != 0) {
+        pending_edge_vol_delta += (int32_t)gout.edge_volume_delta;
+    }
+
+    if (gout.event == UI_GESTURE_LONG_PRESS) {
+        if (!slider_drag_active && handle_gesture_long_press(gout.start_x, gout.start_y)) {
+            suppress_click_until_release = true;
+            lv_indev_wait_release(device);
+            data->state = LV_INDEV_STATE_RELEASED;
+            return;
+        }
+    }
+
+    if (suppress_click_until_release) {
+        if (!raw.pressed) {
+            suppress_click_until_release = false;
+            slider_drag_active = false;
+        }
+        lv_indev_wait_release(device);
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (gout.consume_click) {
+        bool consumed = false;
+        if (gesture_tracker.dragging_edge_vol || (gout.event == UI_GESTURE_NONE && !raw.pressed)) {
+            consumed = true;
+            if (raw.pressed) {
+                suppress_click_until_release = true;
+            }
+        } else if (gesture_event_consumed(gout.event, gout.start_x, gout.start_y)) {
+            pending_gesture_event = gout.event;
+            pending_gesture_start_y = gout.start_y;
+            consumed = true;
+        }
+        if (consumed) {
+            if (!raw.pressed) {
+                slider_drag_active = false;
+            }
+            lv_indev_wait_release(device);
+            data->state = LV_INDEV_STATE_RELEASED;
+            return;
+        }
+    }
+
+    if (raw.pressed) {
+        data->point.x = gout.smooth_x;
+        data->point.y = gout.smooth_y;
+    } else {
+        slider_drag_active = false;
     }
     data->state = raw.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
@@ -696,6 +1496,19 @@ static void style_hero_play_button(void)
     }
 }
 
+static void style_transport_press_feedback(lv_obj_t *btn)
+{
+    if (btn == NULL) {
+        return;
+    }
+    lv_obj_set_style_transform_pivot_x(btn, LV_PCT(50), 0);
+    lv_obj_set_style_transform_pivot_y(btn, LV_PCT(50), 0);
+    lv_obj_set_style_transform_scale(btn, 243, LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_width(btn, 14, LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_color(btn, lv_color_hex(active_palette.accent), LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_opa(btn, 180, LV_STATE_PRESSED);
+}
+
 static void update_tab_accents(void);
 static void apply_curtains(void);
 
@@ -711,8 +1524,7 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
         return;
     }
     lv_obj_set_style_bg_color(now_view, lv_color_hex(active_palette.surface_deep), 0);
-    lv_obj_set_style_bg_grad_color(now_view, lv_color_hex(0x060A10U), 0);
-    lv_obj_set_style_bg_grad_dir(now_view, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_grad_dir(now_view, LV_GRAD_DIR_NONE, 0);
 
     if (hero_card != NULL) {
         style_glass_panel(hero_card, active_palette.surface_tint, UI_CARD_BOT,
@@ -730,6 +1542,10 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
         lv_obj_set_style_border_color(cover_glow, lv_color_hex(active_palette.accent), 0);
         lv_obj_set_style_shadow_color(cover_glow, lv_color_hex(active_palette.accent), 0);
         lv_obj_set_style_shadow_opa(cover_glow, active_palette.valid ? 115 : 80, 0);
+    }
+    if (cover_progress_arc != NULL) {
+        lv_obj_set_style_arc_color(cover_progress_arc, lv_color_hex(active_palette.accent),
+                                   LV_PART_INDICATOR);
     }
     if (hero_codec_badge != NULL) {
         lv_obj_set_style_bg_color(hero_codec_badge, lv_color_hex(active_palette.surface_deep), 0);
@@ -753,6 +1569,51 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
         lv_obj_set_style_border_color(volume_slider, lv_color_hex(active_palette.accent), LV_PART_KNOB);
     }
     style_hero_play_button();
+    style_transport_press_feedback(play_button);
+    style_transport_press_feedback(previous_button);
+    style_transport_press_feedback(next_button);
+    if (toast_pill != NULL) {
+        lv_obj_set_style_border_color(toast_pill, lv_color_hex(active_palette.accent), 0);
+    }
+    if (ambient_view != NULL) {
+        lv_obj_set_style_bg_color(ambient_view, lv_color_hex(active_palette.surface_deep), 0);
+        lv_obj_set_style_bg_grad_dir(ambient_view, LV_GRAD_DIR_NONE, 0);
+    }
+    if (ambient_cover_glow != NULL) {
+        uint32_t frame_bg = cover_pixels != NULL ? active_palette.surface_tint : 0x101B27U;
+        lv_obj_set_style_bg_color(ambient_cover_glow, lv_color_hex(frame_bg), 0);
+        lv_obj_set_style_border_color(ambient_cover_glow, lv_color_hex(active_palette.accent), 0);
+        lv_obj_set_style_shadow_color(ambient_cover_glow, lv_color_hex(active_palette.accent), 0);
+        lv_obj_set_style_shadow_opa(ambient_cover_glow, active_palette.valid ? 125 : 90, 0);
+    }
+    if (ambient_progress_arc != NULL) {
+        lv_obj_set_style_arc_color(ambient_progress_arc, lv_color_hex(active_palette.accent),
+                                   LV_PART_INDICATOR);
+    }
+    if (ambient_codec_pill != NULL) {
+        lv_obj_set_style_bg_color(ambient_codec_pill, lv_color_hex(active_palette.surface_deep), 0);
+        lv_obj_set_style_border_color(ambient_codec_pill, lv_color_hex(active_palette.border_tint), 0);
+        lv_obj_set_style_text_color(ambient_codec_pill, lv_color_hex(active_palette.accent_glow), 0);
+    }
+    if (ambient_lyric_curr != NULL) {
+        lv_obj_set_style_text_color(ambient_lyric_curr, lv_color_hex(active_palette.accent_glow), 0);
+    }
+    if (ambient_progress_bar != NULL) {
+        lv_obj_set_style_bg_color(ambient_progress_bar, lv_color_hex(active_palette.accent_deep),
+                                  LV_PART_INDICATOR);
+        lv_obj_set_style_bg_grad_color(ambient_progress_bar, lv_color_hex(active_palette.accent_glow),
+                                       LV_PART_INDICATOR);
+        lv_obj_set_style_bg_grad_dir(ambient_progress_bar, LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
+    }
+    if (ambient_controls != NULL) {
+        lv_obj_set_style_border_color(ambient_controls, lv_color_hex(active_palette.border_tint), 0);
+    }
+    if (ambient_play_btn != NULL) {
+        set_button_accent(ambient_play_btn, true);
+        style_transport_press_feedback(ambient_play_btn);
+    }
+    style_transport_press_feedback(ambient_prev_btn);
+    style_transport_press_feedback(ambient_next_btn);
 
     if (vis_curtain != NULL) {
         lv_obj_set_style_border_color(vis_curtain, lv_color_hex(active_palette.border_tint), 0);
@@ -775,11 +1636,37 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
             lv_obj_set_style_bg_color(vu_bar_right, lv_color_hex(active_palette.accent_deep), LV_PART_INDICATOR);
             lv_obj_set_style_bg_grad_color(vu_bar_right, lv_color_hex(active_palette.accent_glow), LV_PART_INDICATOR);
         }
+        if (vis_wave_line != NULL) {
+            lv_obj_set_style_line_color(vis_wave_line, lv_color_hex(active_palette.accent_glow), 0);
+        }
+        if (vis_mode_badge != NULL) {
+            lv_obj_set_style_border_color(vis_mode_badge, lv_color_hex(active_palette.border_tint), 0);
+            lv_obj_set_style_text_color(vis_mode_badge, lv_color_hex(active_palette.accent_glow), 0);
+        }
+        if (vu_pivot_left != NULL) {
+            lv_obj_set_style_bg_color(vu_pivot_left, lv_color_hex(active_palette.accent), 0);
+        }
+        if (vu_pivot_right != NULL) {
+            lv_obj_set_style_bg_color(vu_pivot_right, lv_color_hex(active_palette.accent), 0);
+        }
     }
     if (audio_curtain != NULL) {
         lv_obj_set_style_border_color(audio_curtain, lv_color_hex(active_palette.border_tint), 0);
         if (codec_info_label != NULL) {
             lv_obj_set_style_text_color(codec_info_label, lv_color_hex(active_palette.accent_glow), 0);
+        }
+        if (eq_view_button != NULL) {
+            set_button_accent(eq_view_button, audio_eq_curve_view);
+        }
+        if (eq_curve_panel != NULL) {
+            lv_obj_set_style_border_color(eq_curve_panel, lv_color_hex(active_palette.border_tint), 0);
+        }
+        if (eq_curve_line != NULL) {
+            lv_obj_set_style_line_color(eq_curve_line, lv_color_hex(active_palette.accent_glow), 0);
+            drawn_eq_curve_valid = false;
+        }
+        if (vol_arc != NULL && drawn_vol_arc_muted != 1) {
+            lv_obj_set_style_arc_color(vol_arc, lv_color_hex(active_palette.accent), LV_PART_INDICATOR);
         }
     }
     if (lyrics_curtain != NULL) {
@@ -797,6 +1684,12 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
     }
     if (track_list != NULL) {
         lv_obj_set_style_bg_color(track_list, lv_color_hex(active_palette.accent), LV_PART_SCROLLBAR);
+    }
+    if (az_rail != NULL) {
+        lv_obj_set_style_border_color(az_rail, lv_color_hex(active_palette.border_tint), 0);
+    }
+    if (filter_button != NULL) {
+        set_button_accent(filter_button, list_win.filter != UI_FORMAT_FILTER_ALL);
     }
     if (mode_button != NULL) {
         set_button_accent(mode_button, play_mode != PLAY_MODE_SEQUENTIAL);
@@ -825,8 +1718,8 @@ static void apply_dynamic_palette(const UiArtworkPalette *palette)
             }
         }
     }
-    if (bal_indicator != NULL && drawn_stereo_balance == 0) {
-        lv_obj_set_style_bg_color(bal_indicator, lv_color_hex(active_palette.accent), 0);
+    if (bal_arc != NULL && drawn_stereo_balance == 0) {
+        lv_obj_set_style_arc_color(bal_arc, lv_color_hex(active_palette.accent), LV_PART_INDICATOR);
     }
     if (vis_button != NULL && audio_button != NULL && lyrics_toggle != NULL) {
         set_button_accent(vis_button, active_curtain == CURTAIN_VIS);
@@ -846,7 +1739,8 @@ static void transition_dynamic_palette(const UiArtworkPalette *target)
     } else {
         ui_artwork_default_palette(&dst);
     }
-    if (!initialized || now_view == NULL || boot_active || active_screen != SCREEN_NOW ||
+    if (!initialized || now_view == NULL || boot_active ||
+        (active_screen != SCREEN_NOW && active_screen != SCREEN_AMBIENT) ||
         memcmp(&active_palette, &dst, sizeof dst) == 0) {
         palette_anim_active = false;
         apply_dynamic_palette(&dst);
@@ -952,44 +1846,336 @@ static void ensure_shuffle_ready(void)
 
 static void apply_curtains(void)
 {
+    bool animate = initialized && !boot_active && (active_curtain != last_applied_curtain);
+    last_applied_curtain = active_curtain;
+
+    lv_anim_delete(vis_curtain, NULL);
+    lv_anim_delete(audio_curtain, NULL);
+    lv_anim_delete(lyrics_curtain, NULL);
+    lv_anim_delete(hero_card, NULL);
+    lv_anim_delete(cover, anim_set_x);
+    lv_obj_set_x(cover, COVER_X_BASE);
+
     if (active_curtain == CURTAIN_NONE) {
         lv_obj_add_flag(vis_curtain, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(audio_curtain, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lyrics_curtain, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_y(vis_curtain, CURTAIN_Y_SHOWN);
+        lv_obj_set_style_opa(vis_curtain, LV_OPA_COVER, 0);
+        lv_obj_set_y(audio_curtain, CURTAIN_Y_SHOWN);
+        lv_obj_set_style_opa(audio_curtain, LV_OPA_COVER, 0);
+        lv_obj_set_y(lyrics_curtain, CURTAIN_Y_SHOWN);
+        lv_obj_set_style_opa(lyrics_curtain, LV_OPA_COVER, 0);
+
         lv_obj_remove_flag(hero_card, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(hero_rim, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(cover_glow, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(cover_progress_arc, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(cover, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(track_title, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(track_artist, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(lyric_preview, LV_OBJ_FLAG_HIDDEN);
+
+        if (animate) {
+            set_hero_group_y(HERO_Y_HIDDEN);
+            set_hero_group_opa(LV_OPA_COVER);
+            start_eased_anim(hero_card, anim_set_hero_y, HERO_Y_HIDDEN, CURTAIN_Y_SHOWN,
+                             CURTAIN_ANIM_MS, NULL);
+        } else {
+            set_hero_group_y(CURTAIN_Y_SHOWN);
+            set_hero_group_opa(LV_OPA_COVER);
+        }
     } else {
+        lv_obj_t *target = (active_curtain == CURTAIN_VIS) ? vis_curtain :
+                           (active_curtain == CURTAIN_AUDIO) ? audio_curtain : lyrics_curtain;
         lv_obj_add_flag(hero_card, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(hero_rim, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(cover_glow, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(cover_progress_arc, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(cover, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(track_title, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(track_artist, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lyric_preview, LV_OBJ_FLAG_HIDDEN);
-        if (active_curtain == CURTAIN_VIS) {
-            lv_obj_remove_flag(vis_curtain, LV_OBJ_FLAG_HIDDEN);
-        } else {
+        set_hero_group_y(CURTAIN_Y_SHOWN);
+        set_hero_group_opa(LV_OPA_COVER);
+
+        if (active_curtain != CURTAIN_VIS) {
             lv_obj_add_flag(vis_curtain, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_y(vis_curtain, CURTAIN_Y_SHOWN);
+            lv_obj_set_style_opa(vis_curtain, LV_OPA_COVER, 0);
         }
-        if (active_curtain == CURTAIN_AUDIO) {
-            lv_obj_remove_flag(audio_curtain, LV_OBJ_FLAG_HIDDEN);
-        } else {
+        if (active_curtain != CURTAIN_AUDIO) {
             lv_obj_add_flag(audio_curtain, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_y(audio_curtain, CURTAIN_Y_SHOWN);
+            lv_obj_set_style_opa(audio_curtain, LV_OPA_COVER, 0);
         }
-        if (active_curtain == CURTAIN_LYRICS) {
-            lv_obj_remove_flag(lyrics_curtain, LV_OBJ_FLAG_HIDDEN);
-        } else {
+        if (active_curtain != CURTAIN_LYRICS) {
             lv_obj_add_flag(lyrics_curtain, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_y(lyrics_curtain, CURTAIN_Y_SHOWN);
+            lv_obj_set_style_opa(lyrics_curtain, LV_OPA_COVER, 0);
+        }
+
+        lv_obj_remove_flag(target, LV_OBJ_FLAG_HIDDEN);
+        if (animate) {
+            lv_obj_set_y(target, CURTAIN_Y_HIDDEN);
+            lv_obj_set_style_opa(target, LV_OPA_COVER, 0);
+            start_eased_anim(target, anim_set_y, CURTAIN_Y_HIDDEN, CURTAIN_Y_SHOWN,
+                             CURTAIN_ANIM_MS, NULL);
+        } else {
+            lv_obj_set_y(target, CURTAIN_Y_SHOWN);
+            lv_obj_set_style_opa(target, LV_OPA_COVER, 0);
+        }
+    }
+    if (active_curtain != CURTAIN_AUDIO) {
+        eq_curve_active_band = -1;
+        if (eq_curve_dirty) {
+            persist_dirty_flash = true;
+            eq_curve_dirty = false;
         }
     }
     set_button_accent(vis_button, active_curtain == CURTAIN_VIS);
     set_button_accent(audio_button, active_curtain == CURTAIN_AUDIO);
     set_button_accent(lyrics_toggle, active_curtain == CURTAIN_LYRICS);
+}
+
+static void set_text(lv_obj_t *object, const char *text);
+static void notify_result(PlayerControlResult result);
+
+static const char *vis_mode_caption(VisMode mode)
+{
+    switch (mode) {
+    case VIS_MODE_MIRRORED:
+        return "Mirror";
+    case VIS_MODE_OSCILLOSCOPE:
+        return "Scope";
+    case VIS_MODE_ANALOG_VU:
+        return "VU";
+    default:
+        return "Bars";
+    }
+}
+
+static void set_obj_visible(lv_obj_t *obj, bool visible)
+{
+    if (obj == NULL) {
+        return;
+    }
+    if (visible) {
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void apply_vis_mode(void)
+{
+    uint32_t i;
+    bool show_bars = (vis_mode == VIS_MODE_BARS || vis_mode == VIS_MODE_MIRRORED);
+    bool show_vu_bars = (vis_mode == VIS_MODE_BARS || vis_mode == VIS_MODE_MIRRORED);
+    bool show_grid = (vis_mode != VIS_MODE_ANALOG_VU);
+    bool show_scope = (vis_mode == VIS_MODE_OSCILLOSCOPE);
+    bool show_vu_analog = (vis_mode == VIS_MODE_ANALOG_VU);
+
+    if (vis_mode_badge != NULL) {
+        set_text(vis_mode_badge, vis_mode_caption(vis_mode));
+    }
+    set_obj_visible(vis_grid_hi, show_grid);
+    set_obj_visible(vis_grid_lo, show_grid);
+    set_obj_visible(vis_floor, show_grid);
+    if (show_grid && vis_grid_hi != NULL && vis_grid_lo != NULL && vis_floor != NULL) {
+        if (vis_mode == VIS_MODE_MIRRORED) {
+            lv_obj_set_pos(vis_grid_hi, 16, 22);
+            lv_obj_set_size(vis_grid_hi, 432, 1);
+            lv_obj_set_pos(vis_floor, 16, VIS_MIRROR_AXIS_Y);
+            lv_obj_set_size(vis_floor, 432, 1);
+            lv_obj_set_pos(vis_grid_lo, 16, 66);
+            lv_obj_set_size(vis_grid_lo, 432, 1);
+        } else if (vis_mode == VIS_MODE_OSCILLOSCOPE) {
+            lv_obj_set_pos(vis_grid_hi, VIS_SCOPE_X0, VIS_SCOPE_Y_MID - VIS_SCOPE_HALF_AMP / 2);
+            lv_obj_set_size(vis_grid_hi, VIS_SCOPE_WIDTH, 1);
+            lv_obj_set_pos(vis_floor, VIS_SCOPE_X0, VIS_SCOPE_Y_MID);
+            lv_obj_set_size(vis_floor, VIS_SCOPE_WIDTH, 1);
+            lv_obj_set_pos(vis_grid_lo, VIS_SCOPE_X0, VIS_SCOPE_Y_MID + VIS_SCOPE_HALF_AMP / 2);
+            lv_obj_set_size(vis_grid_lo, VIS_SCOPE_WIDTH, 1);
+        } else {
+            lv_obj_set_pos(vis_grid_hi, 16, 34);
+            lv_obj_set_size(vis_grid_hi, 432, 1);
+            lv_obj_set_pos(vis_grid_lo, 16, 56);
+            lv_obj_set_size(vis_grid_lo, 432, 1);
+            lv_obj_set_pos(vis_floor, 16, VIS_BAR_BOTTOM_Y);
+            lv_obj_set_size(vis_floor, 432, 1);
+        }
+    }
+    for (i = 0U; i < SPECTRUM_BANDS; ++i) {
+        set_obj_visible(vis_bars[i], show_bars);
+        if (vis_mode != VIS_MODE_BARS) {
+            set_obj_visible(vis_peaks[i], false);
+        }
+    }
+    set_obj_visible(vu_label_l, show_vu_bars);
+    set_obj_visible(vu_label_r, show_vu_bars);
+    set_obj_visible(vu_bar_left, show_vu_bars);
+    set_obj_visible(vu_bar_right, show_vu_bars);
+    set_obj_visible(vis_wave_line, show_scope);
+    set_obj_visible(vu_arc_left, show_vu_analog);
+    set_obj_visible(vu_arc_right, show_vu_analog);
+    set_obj_visible(vu_needle_left, show_vu_analog);
+    set_obj_visible(vu_needle_right, show_vu_analog);
+    set_obj_visible(vu_pivot_left, show_vu_analog);
+    set_obj_visible(vu_pivot_right, show_vu_analog);
+    set_obj_visible(vu_title_left, show_vu_analog);
+    set_obj_visible(vu_title_right, show_vu_analog);
+    for (i = 0U; i < 6U; ++i) {
+        set_obj_visible(vu_scale_labels[i], show_vu_analog);
+    }
+
+    memset(vis_drawn_bar_px, 0xFF, sizeof vis_drawn_bar_px);
+    memset(vis_drawn_peak_px, 0xFF, sizeof vis_drawn_peak_px);
+    memset(vis_drawn_peak_hot, 0xFF, sizeof vis_drawn_peak_hot);
+    vis_drawn_vu_l = -1;
+    vis_drawn_vu_r = -1;
+    vis_drawn_vu_bal_l = -1;
+    vis_drawn_vu_bal_r = -1;
+    vis_wave_drawn_valid = false;
+}
+
+static void vis_mode_cycle_event(lv_event_t *event)
+{
+    (void)event;
+    vis_mode = (VisMode)(((unsigned int)vis_mode + 1U) % (unsigned int)VIS_MODE_COUNT);
+    apply_vis_mode();
+}
+
+static void apply_audio_eq_view(void)
+{
+    uint32_t b;
+    eq_curve_active_band = -1;
+    if (eq_curve_dirty) {
+        persist_dirty_flash = true;
+        eq_curve_dirty = false;
+    }
+    if (eq_view_button != NULL) {
+        set_button_text(eq_view_button, audio_eq_curve_view ? "Bands" : "Curve");
+        set_button_accent(eq_view_button, audio_eq_curve_view);
+    }
+    for (b = 0U; b < AUDIO_EQ_BANDS; ++b) {
+        set_obj_visible(eq_band_buttons[b], !audio_eq_curve_view);
+    }
+    set_obj_visible(eq_curve_panel, audio_eq_curve_view);
+    if (audio_eq_curve_view) {
+        drawn_eq_curve_valid = false;
+    }
+}
+
+static void eq_view_toggle_event(lv_event_t *event)
+{
+    (void)event;
+    audio_eq_curve_view = !audio_eq_curve_view;
+    apply_audio_eq_view();
+}
+
+static void eq_curve_touch_event(lv_event_t *event)
+{
+    lv_event_code_t code = lv_event_get_code(event);
+    lv_indev_t *indev;
+    lv_point_t pt;
+    lv_area_t content;
+    PlayerDiagnostics snap;
+    uint8_t cur_preset;
+    int8_t cur_band_db;
+    int32_t rel_x;
+    int32_t rel_y;
+    int8_t next_gain;
+    uint32_t band;
+
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (eq_curve_active_band >= 0) {
+            eq_curve_active_band = -1;
+            drawn_eq_curve_valid = false;
+        }
+        if (eq_curve_dirty) {
+            persist_dirty_flash = true;
+            eq_curve_dirty = false;
+        }
+        return;
+    }
+
+    indev = lv_indev_active();
+    if (indev == NULL || eq_curve_panel == NULL) {
+        return;
+    }
+    lv_indev_get_point(indev, &pt);
+    lv_obj_get_content_coords(eq_curve_panel, &content);
+    rel_x = pt.x - content.x1;
+    rel_y = pt.y - content.y1;
+
+    if (code == LV_EVENT_PRESSED || eq_curve_active_band < 0) {
+        uint32_t k;
+        int32_t best_dist = INT32_MAX;
+        uint32_t best_band = 0U;
+        for (k = 0U; k < AUDIO_EQ_BANDS; ++k) {
+            int32_t nx = EQ_CURVE_X0 + (int32_t)(k * (EQ_CURVE_W / (AUDIO_EQ_BANDS - 1U)));
+            int32_t dist = rel_x >= nx ? (rel_x - nx) : (nx - rel_x);
+            if (dist < best_dist) {
+                best_dist = dist;
+                best_band = k;
+            }
+        }
+        eq_curve_active_band = (int8_t)best_band;
+    }
+
+    band = (uint32_t)eq_curve_active_band;
+    if (band >= AUDIO_EQ_BANDS) {
+        return;
+    }
+    next_gain = ui_eq_y_to_db(rel_y, EQ_CURVE_Y_MID, EQ_CURVE_HALF_H);
+
+    player_get_diagnostics(&snap);
+    cur_preset = eq_restore_pending ? persist_state.eq_preset : (uint8_t)snap.eq_preset;
+    cur_band_db = ((eq_band_restore_mask & (uint8_t)(1U << band)) != 0U) ?
+                  persist_state.custom_eq_bands[band] : snap.custom_eq_bands[band];
+
+    if (cur_preset != (uint8_t)AUDIO_EQ_CUSTOM || cur_band_db != next_gain) {
+        bool switching_from_preset = (cur_preset != (uint8_t)AUDIO_EQ_CUSTOM);
+        uint32_t encoded = (band << 8U) | (uint32_t)((int32_t)next_gain - AUDIO_EQ_MIN_DB);
+
+        if (switching_from_preset) {
+            int8_t base_bands[AUDIO_EQ_BANDS];
+            uint32_t j;
+            audio_eq_preset_bands(cur_preset, snap.custom_eq_bands, base_bands);
+            for (j = 0U; j < AUDIO_EQ_BANDS; ++j) {
+                if (j != band) {
+                    uint32_t enc_j = (j << 8U) |
+                        (uint32_t)((int32_t)base_bands[j] - AUDIO_EQ_MIN_DB);
+                    persist_state.custom_eq_bands[j] = base_bands[j];
+                    if (player_request(PLAYER_COMMAND_EQ_BAND, NULL, enc_j) == PLAYER_CONTROL_OK) {
+                        eq_band_restore_mask &= (uint8_t)~(1U << j);
+                    } else {
+                        eq_band_restore_mask |= (uint8_t)(1U << j);
+                    }
+                }
+            }
+        }
+
+        persist_state.custom_eq_bands[band] = next_gain;
+        if (player_request(PLAYER_COMMAND_EQ_BAND, NULL, encoded) == PLAYER_CONTROL_OK) {
+            eq_band_restore_mask &= (uint8_t)~(1U << band);
+        } else {
+            eq_band_restore_mask |= (uint8_t)(1U << band);
+        }
+
+        if (switching_from_preset) {
+            persist_state.eq_preset = (uint8_t)AUDIO_EQ_CUSTOM;
+            if (player_request(PLAYER_COMMAND_EQ, NULL, (uint32_t)AUDIO_EQ_CUSTOM) == PLAYER_CONTROL_OK) {
+                eq_restore_pending = false;
+            } else {
+                eq_restore_pending = true;
+            }
+        }
+        persist_dirty_bkp = true;
+        eq_curve_dirty = true;
+    }
+    drawn_eq_curve_valid = false;
 }
 
 static void toggle_curtain(CurtainMode mode)
@@ -1015,9 +2201,6 @@ static void lyrics_toggle_event(lv_event_t *event)
     (void)event;
     toggle_curtain(CURTAIN_LYRICS);
 }
-
-static void set_text(lv_obj_t *object, const char *text);
-static void notify_result(PlayerControlResult result);
 
 static void refresh_lyric_offset_label(void)
 {
@@ -1093,16 +2276,38 @@ static void refresh_sleep_timer_button(void)
     }
 }
 
+static const char *sleep_timer_toast_text(SleepTimerMode mode)
+{
+    switch (mode) {
+    case SLEEP_TIMER_15M:
+        return "Sleep: 15m";
+    case SLEEP_TIMER_30M:
+        return "Sleep: 30m";
+    case SLEEP_TIMER_45M:
+        return "Sleep: 45m";
+    case SLEEP_TIMER_60M:
+        return "Sleep: 60m";
+    case SLEEP_TIMER_END_OF_TRACK:
+        return "Sleep: Track";
+    default:
+        return "Sleep: Off";
+    }
+}
+
 static void sleep_timer_cycle_event(lv_event_t *event)
 {
     PlayerDiagnostics snap;
     uint8_t restore_vol = 0U;
+    uint8_t cur_vol;
     (void)event;
     player_get_diagnostics(&snap);
-    if (sleep_timer_cycle(&sleep_timer, (uint8_t)snap.volume, &restore_vol)) {
+    cur_vol = edge_vol_active ? (uint8_t)edge_vol_target : (uint8_t)snap.volume;
+    if (sleep_timer_cycle(&sleep_timer, cur_vol, &restore_vol)) {
+        edge_vol_active = false;
         (void)player_request(PLAYER_COMMAND_VOLUME, NULL, restore_vol);
     }
     refresh_sleep_timer_button();
+    show_toast(sleep_timer_toast_text(sleep_timer.mode), -1, TOAST_DEFAULT_MS);
 }
 
 static void eq_preset_event(lv_event_t *event)
@@ -1116,6 +2321,7 @@ static void eq_preset_event(lv_event_t *event)
     notify_result(result);
     if (result == PLAYER_CONTROL_OK) {
         persist_state.eq_preset = (uint8_t)preset;
+        eq_restore_pending = false;
         persist_dirty_bkp = true;
         persist_dirty_flash = true;
     }
@@ -1239,7 +2445,7 @@ static void refresh_audio_curtain_state(const PlayerDiagnostics *player)
     if (!drawn_custom_eq_valid ||
         memcmp(drawn_custom_eq, player->custom_eq_bands, sizeof drawn_custom_eq) != 0) {
         static const char *const band_names[AUDIO_EQ_BANDS] = {
-            "B1", "B2", "B3", "B4", "B5"
+            "80", "250", "1k", "4k", "12k"
         };
         char band_buf[16];
         drawn_custom_eq_valid = true;
@@ -1274,22 +2480,69 @@ static void refresh_audio_curtain_state(const PlayerDiagnostics *player)
             }
         }
     }
+    if (eq_curve_line != NULL) {
+        int8_t eff_custom[AUDIO_EQ_BANDS];
+        int8_t eff_bands[AUDIO_EQ_BANDS];
+        uint8_t eff_preset = eq_restore_pending ? persist_state.eq_preset : (uint8_t)player->eq_preset;
+        for (i = 0U; i < AUDIO_EQ_BANDS; ++i) {
+            eff_custom[i] = ((eq_band_restore_mask & (uint8_t)(1U << i)) != 0U) ?
+                            persist_state.custom_eq_bands[i] : player->custom_eq_bands[i];
+        }
+        audio_eq_preset_bands(eff_preset, eff_custom, eff_bands);
+        if (!drawn_eq_curve_valid ||
+            drawn_eq_curve_active_band != eq_curve_active_band ||
+            memcmp(drawn_eq_curve_bands, eff_bands, sizeof eff_bands) != 0) {
+            drawn_eq_curve_valid = true;
+            drawn_eq_curve_active_band = eq_curve_active_band;
+            memcpy(drawn_eq_curve_bands, eff_bands, sizeof eff_bands);
+            ui_eq_build_curve_points(eff_bands, EQ_CURVE_X0, EQ_CURVE_Y_MID,
+                                     EQ_CURVE_W, EQ_CURVE_HALF_H, eq_curve_pts);
+            lv_line_set_points(eq_curve_line, eq_curve_pts, UI_EQ_CURVE_POINTS);
+            for (i = 0U; i < AUDIO_EQ_BANDS; ++i) {
+                if (eq_curve_nodes[i] != NULL) {
+                    bool dragging = (eq_curve_active_band == (int8_t)i);
+                    int32_t sz = dragging ? 10 : 8;
+                    int32_t half = sz / 2;
+                    int32_t px = (int32_t)eq_curve_pts[i * 4U].x;
+                    int32_t py = (int32_t)eq_curve_pts[i * 4U].y;
+                    uint32_t fill_hex = dragging ? UI_GOLD_TEXT :
+                                        eff_bands[i] > 0 ? active_palette.accent_glow :
+                                        eff_bands[i] < 0 ? UI_INDIGO_ACCENT :
+                                        active_palette.accent;
+                    lv_obj_set_size(eq_curve_nodes[i], sz, sz);
+                    lv_obj_set_pos(eq_curve_nodes[i], px - half, py - half);
+                    lv_obj_set_style_bg_color(eq_curve_nodes[i], lv_color_hex(fill_hex), 0);
+                }
+            }
+        }
+    }
+    {
+        uint32_t display_vol = edge_vol_active ? (uint32_t)edge_vol_target : player->volume;
+        if (vol_arc != NULL &&
+            (drawn_vol_arc_val != (int16_t)display_vol || drawn_vol_arc_muted != muted_val)) {
+            drawn_vol_arc_val = (int16_t)display_vol;
+            drawn_vol_arc_muted = muted_val;
+            lv_arc_set_value(vol_arc, (int32_t)display_vol);
+            lv_obj_set_style_arc_color(vol_arc,
+                                       lv_color_hex(player->muted ? UI_CORAL_TEXT : active_palette.accent),
+                                       LV_PART_INDICATOR);
+        }
+    }
     if (drawn_stereo_balance != player->stereo_balance) {
-        char bal_buf[16];
+        char bal_buf[12];
         drawn_stereo_balance = player->stereo_balance;
         if (player->stereo_balance == 0) {
-            (void)snprintf(bal_buf, sizeof bal_buf, "Bal 0");
+            (void)snprintf(bal_buf, sizeof bal_buf, "0dB");
         } else if (player->stereo_balance < 0) {
-            (void)snprintf(bal_buf, sizeof bal_buf, "L %lddB", (long)(-player->stereo_balance));
+            (void)snprintf(bal_buf, sizeof bal_buf, "L%ld", (long)(-player->stereo_balance));
         } else {
-            (void)snprintf(bal_buf, sizeof bal_buf, "R %lddB", (long)player->stereo_balance);
+            (void)snprintf(bal_buf, sizeof bal_buf, "R%ld", (long)player->stereo_balance);
         }
         set_text(balance_label, bal_buf);
-        if (bal_indicator != NULL) {
-            int32_t offset = ((int32_t)player->stereo_balance * 22) / 12;
-            uint32_t ind_hex = player->stereo_balance == 0 ? active_palette.accent : UI_GOLD_TEXT;
-            lv_obj_set_pos(bal_indicator, 24 + offset, 0);
-            lv_obj_set_style_bg_color(bal_indicator, lv_color_hex(ind_hex), 0);
+        if (bal_arc != NULL) {
+            uint32_t arc_hex = player->stereo_balance == 0 ? active_palette.accent : UI_GOLD_TEXT;
+            lv_arc_set_value(bal_arc, (int32_t)player->stereo_balance);
+            lv_obj_set_style_arc_color(bal_arc, lv_color_hex(arc_hex), LV_PART_INDICATOR);
         }
     }
     refresh_sleep_timer_button();
@@ -1332,6 +2585,9 @@ static void refresh_audio_curtain_state(const PlayerDiagnostics *player)
     set_text(codec_info_label, codec_buf);
     if (hero_codec_badge != NULL) {
         set_text(hero_codec_badge, hero_badge_buf);
+    }
+    if (ambient_codec_pill != NULL) {
+        set_text(ambient_codec_pill, hero_badge_buf);
     }
 }
 
@@ -1384,71 +2640,138 @@ static void refresh_visualizer(const PlayerDiagnostics *player)
     } else {
         vis_vu_right = 0U;
     }
+    vis_vu_bal_left = ui_vu_ballistic_step(vis_vu_bal_left, spec.vu_left);
+    vis_vu_bal_right = ui_vu_ballistic_step(vis_vu_bal_right, spec.vu_right);
 
     if (active_curtain != CURTAIN_VIS) {
         return;
     }
 
-    for (i = 0U; i < SPECTRUM_BANDS; ++i) {
-        int16_t bar_px = 0;
-        int16_t peak_px = 0;
-        if (vis_bar_level[i] > 0U) {
-            bar_px = (int16_t)(((uint32_t)vis_bar_level[i] * VIS_BAR_MAX_H + 50U) / 100U);
-            if (bar_px < 4) {
-                bar_px = 4;
-            }
-        }
-        if (vis_peak_level[i] > 0U) {
-            peak_px = (int16_t)(((uint32_t)vis_peak_level[i] * VIS_BAR_MAX_H + 50U) / 100U);
-            if (peak_px < bar_px) {
-                peak_px = bar_px;
-            }
-            if (peak_px < 4) {
-                peak_px = 4;
-            }
-        }
-        if (vis_drawn_bar_px[i] != bar_px) {
+    if (vis_mode == VIS_MODE_BARS || vis_mode == VIS_MODE_MIRRORED) {
+        for (i = 0U; i < SPECTRUM_BANDS; ++i) {
             int32_t x = VIS_BAR_X0 + (int32_t)i * VIS_BAR_STEP;
-            vis_drawn_bar_px[i] = bar_px;
-            lv_obj_set_pos(vis_bars[i], x, VIS_BAR_BOTTOM_Y - bar_px);
-            lv_obj_set_size(vis_bars[i], VIS_BAR_W, bar_px);
-            lv_obj_set_style_bg_opa(vis_bars[i], bar_px > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        }
-        if (vis_drawn_peak_px[i] != peak_px) {
-            int32_t x = VIS_BAR_X0 + (int32_t)i * VIS_BAR_STEP;
-            vis_drawn_peak_px[i] = peak_px;
-            if (peak_px <= 0) {
-                lv_obj_add_flag(vis_peaks[i], LV_OBJ_FLAG_HIDDEN);
+            if (vis_mode == VIS_MODE_MIRRORED) {
+                int16_t half_px = 0;
+                int16_t bar_px = 0;
+                if (vis_bar_level[i] > 0U) {
+                    half_px = (int16_t)(((uint32_t)vis_bar_level[i] * VIS_MIRROR_MAX_HALF_H + 50U) / 100U);
+                    if (half_px < 2) {
+                        half_px = 2;
+                    }
+                    bar_px = (int16_t)(half_px * 2);
+                }
+                if (vis_drawn_bar_px[i] != bar_px) {
+                    vis_drawn_bar_px[i] = bar_px;
+                    lv_obj_set_pos(vis_bars[i], x, VIS_MIRROR_AXIS_Y - half_px);
+                    lv_obj_set_size(vis_bars[i], VIS_BAR_W, bar_px);
+                    lv_obj_set_style_bg_opa(vis_bars[i], bar_px > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+                }
             } else {
-                int32_t py = VIS_BAR_BOTTOM_Y - peak_px - 3;
-                uint8_t hot = vis_peak_level[i] >= 88U ? 2U : (vis_peak_level[i] >= 74U ? 1U : 0U);
-                if (py < 4) {
-                    py = 4;
+                int16_t bar_px = 0;
+                int16_t peak_px = 0;
+                if (vis_bar_level[i] > 0U) {
+                    bar_px = (int16_t)(((uint32_t)vis_bar_level[i] * VIS_BAR_MAX_H + 50U) / 100U);
+                    if (bar_px < 4) {
+                        bar_px = 4;
+                    }
                 }
-                lv_obj_remove_flag(vis_peaks[i], LV_OBJ_FLAG_HIDDEN);
-                lv_obj_set_pos(vis_peaks[i], x, py);
-                if (vis_drawn_peak_hot[i] != hot) {
-                    uint32_t peak_hex = hot == 2U ? UI_CORAL_TEXT :
-                                        hot == 1U ? UI_GOLD_TEXT : 0xEAF8FAU;
-                    vis_drawn_peak_hot[i] = hot;
-                    lv_obj_set_style_bg_color(vis_peaks[i], lv_color_hex(peak_hex), 0);
+                if (vis_peak_level[i] > 0U) {
+                    peak_px = (int16_t)(((uint32_t)vis_peak_level[i] * VIS_BAR_MAX_H + 50U) / 100U);
+                    if (peak_px < bar_px) {
+                        peak_px = bar_px;
+                    }
+                    if (peak_px < 4) {
+                        peak_px = 4;
+                    }
+                }
+                if (vis_drawn_bar_px[i] != bar_px) {
+                    vis_drawn_bar_px[i] = bar_px;
+                    lv_obj_set_pos(vis_bars[i], x, VIS_BAR_BOTTOM_Y - bar_px);
+                    lv_obj_set_size(vis_bars[i], VIS_BAR_W, bar_px);
+                    lv_obj_set_style_bg_opa(vis_bars[i], bar_px > 0 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+                }
+                if (vis_drawn_peak_px[i] != peak_px) {
+                    vis_drawn_peak_px[i] = peak_px;
+                    if (peak_px <= 0) {
+                        lv_obj_add_flag(vis_peaks[i], LV_OBJ_FLAG_HIDDEN);
+                    } else {
+                        int32_t py = VIS_BAR_BOTTOM_Y - peak_px - 3;
+                        uint8_t hot = vis_peak_level[i] >= 88U ? 2U : (vis_peak_level[i] >= 74U ? 1U : 0U);
+                        if (py < 4) {
+                            py = 4;
+                        }
+                        lv_obj_remove_flag(vis_peaks[i], LV_OBJ_FLAG_HIDDEN);
+                        lv_obj_set_pos(vis_peaks[i], x, py);
+                        if (vis_drawn_peak_hot[i] != hot) {
+                            uint32_t peak_hex = hot == 2U ? UI_CORAL_TEXT :
+                                                hot == 1U ? UI_GOLD_TEXT : 0xEAF8FAU;
+                            vis_drawn_peak_hot[i] = hot;
+                            lv_obj_set_style_bg_color(vis_peaks[i], lv_color_hex(peak_hex), 0);
+                        }
+                    }
                 }
             }
         }
-    }
-    if (vis_drawn_vu_l != (int16_t)vis_vu_left) {
-        vis_drawn_vu_l = (int16_t)vis_vu_left;
-        lv_bar_set_value(vu_bar_left, (int32_t)vis_vu_left, LV_ANIM_OFF);
-        lv_obj_set_style_bg_grad_color(vu_bar_left,
-                                       lv_color_hex(vis_vu_left >= 85U ? UI_CORAL_TEXT : active_palette.accent_glow),
+        if (vis_drawn_vu_l != (int16_t)vis_vu_left) {
+            vis_drawn_vu_l = (int16_t)vis_vu_left;
+            lv_bar_set_value(vu_bar_left, (int32_t)vis_vu_left, LV_ANIM_OFF);
+            lv_obj_set_style_bg_grad_color(vu_bar_left,
+                                           lv_color_hex(vis_vu_left >= 85U ? UI_CORAL_TEXT : active_palette.accent_glow),
+                                           LV_PART_INDICATOR);
+        }
+        if (vis_drawn_vu_r != (int16_t)vis_vu_right) {
+            vis_drawn_vu_r = (int16_t)vis_vu_right;
+            lv_bar_set_value(vu_bar_right, (int32_t)vis_vu_right, LV_ANIM_OFF);
+            lv_obj_set_style_bg_grad_color(vu_bar_right,
+                                           lv_color_hex(vis_vu_right >= 85U ? UI_CORAL_TEXT : active_palette.accent_glow),
+                                           LV_PART_INDICATOR);
+        }
+    } else if (vis_mode == VIS_MODE_OSCILLOSCOPE) {
+        if (!vis_wave_drawn_valid ||
+            memcmp(vis_drawn_wave, spec.wave, sizeof vis_drawn_wave) != 0) {
+            vis_wave_drawn_valid = true;
+            memcpy(vis_drawn_wave, spec.wave, sizeof vis_drawn_wave);
+            ui_vis_map_waveform(spec.wave, VIS_SCOPE_X0, VIS_SCOPE_Y_MID,
+                                VIS_SCOPE_WIDTH, VIS_SCOPE_HALF_AMP, vis_wave_pts);
+            lv_line_set_points(vis_wave_line, vis_wave_pts, SPECTRUM_WAVE_SAMPLES);
+        }
+    } else if (vis_mode == VIS_MODE_ANALOG_VU) {
+        if (vis_drawn_vu_bal_l != (int16_t)vis_vu_bal_left) {
+            int32_t tx = VIS_VU_PIVOT_L_X;
+            int32_t ty = VIS_VU_PIVOT_Y - VIS_VU_NEEDLE_R;
+            vis_drawn_vu_bal_l = (int16_t)vis_vu_bal_left;
+            lv_arc_set_value(vu_arc_left, (int32_t)vis_vu_bal_left);
+            lv_obj_set_style_arc_color(vu_arc_left,
+                                       lv_color_hex(vis_vu_bal_left >= 80U ? UI_CORAL_TEXT : UI_GOLD_TEXT),
                                        LV_PART_INDICATOR);
-    }
-    if (vis_drawn_vu_r != (int16_t)vis_vu_right) {
-        vis_drawn_vu_r = (int16_t)vis_vu_right;
-        lv_bar_set_value(vu_bar_right, (int32_t)vis_vu_right, LV_ANIM_OFF);
-        lv_obj_set_style_bg_grad_color(vu_bar_right,
-                                       lv_color_hex(vis_vu_right >= 85U ? UI_CORAL_TEXT : active_palette.accent_glow),
+            ui_vu_needle_endpoint(VIS_VU_PIVOT_L_X, VIS_VU_PIVOT_Y, VIS_VU_NEEDLE_R,
+                                  vis_vu_bal_left, &tx, &ty);
+            vu_needle_l_pts[0].x = VIS_VU_PIVOT_L_X;
+            vu_needle_l_pts[0].y = VIS_VU_PIVOT_Y;
+            vu_needle_l_pts[1].x = tx;
+            vu_needle_l_pts[1].y = ty;
+            lv_line_set_points(vu_needle_left, vu_needle_l_pts, 2U);
+            lv_obj_set_style_line_color(vu_needle_left,
+                                        lv_color_hex(vis_vu_bal_left >= 85U ? UI_CORAL_TEXT : UI_GOLD_TEXT), 0);
+        }
+        if (vis_drawn_vu_bal_r != (int16_t)vis_vu_bal_right) {
+            int32_t tx = VIS_VU_PIVOT_R_X;
+            int32_t ty = VIS_VU_PIVOT_Y - VIS_VU_NEEDLE_R;
+            vis_drawn_vu_bal_r = (int16_t)vis_vu_bal_right;
+            lv_arc_set_value(vu_arc_right, (int32_t)vis_vu_bal_right);
+            lv_obj_set_style_arc_color(vu_arc_right,
+                                       lv_color_hex(vis_vu_bal_right >= 80U ? UI_CORAL_TEXT : UI_GOLD_TEXT),
                                        LV_PART_INDICATOR);
+            ui_vu_needle_endpoint(VIS_VU_PIVOT_R_X, VIS_VU_PIVOT_Y, VIS_VU_NEEDLE_R,
+                                  vis_vu_bal_right, &tx, &ty);
+            vu_needle_r_pts[0].x = VIS_VU_PIVOT_R_X;
+            vu_needle_r_pts[0].y = VIS_VU_PIVOT_Y;
+            vu_needle_r_pts[1].x = tx;
+            vu_needle_r_pts[1].y = ty;
+            lv_line_set_points(vu_needle_right, vu_needle_r_pts, 2U);
+            lv_obj_set_style_line_color(vu_needle_right,
+                                        lv_color_hex(vis_vu_bal_right >= 85U ? UI_CORAL_TEXT : UI_GOLD_TEXT), 0);
+        }
     }
     lv_obj_update_layout(vis_curtain);
 }
@@ -1490,6 +2813,7 @@ static void notify_result(PlayerControlResult result)
         (void)snprintf(notice, sizeof notice, "%s",
                        result == PLAYER_CONTROL_BUSY ? "Player busy; try again" : "Command unavailable");
         notice_until = lv_tick_get() + 2000U;
+        show_toast(notice, -1, 2000U);
     }
 }
 
@@ -1597,14 +2921,324 @@ static bool can_step_next(void)
            (removed_queue_slot < active_queue_count);
 }
 
+static void start_cover_fade_in(bool animate)
+{
+    if (cover == NULL) {
+        return;
+    }
+    lv_anim_delete(cover, anim_set_img_opa);
+    if (animate && initialized && !boot_active && active_screen == SCREEN_NOW) {
+        lv_obj_set_style_image_opa(cover, LV_OPA_TRANSP, 0);
+        start_eased_anim(cover, anim_set_img_opa, LV_OPA_TRANSP, LV_OPA_COVER,
+                         COVER_FADE_MS, NULL);
+    } else {
+        lv_obj_set_style_image_opa(cover, LV_OPA_COVER, 0);
+    }
+}
+
+static void set_cover_progress_arc(int32_t permille)
+{
+    if (permille < 0) permille = 0;
+    if (permille > 1000) permille = 1000;
+    if (drawn_cover_arc_val != permille) {
+        drawn_cover_arc_val = (int16_t)permille;
+        if (cover_progress_arc != NULL) {
+            lv_arc_set_value(cover_progress_arc, permille);
+        }
+        if (ambient_progress_arc != NULL) {
+            lv_arc_set_value(ambient_progress_arc, permille);
+        }
+        if (ambient_progress_bar != NULL) {
+            lv_bar_set_value(ambient_progress_bar, permille, LV_ANIM_OFF);
+        }
+    }
+}
+
+static void set_track_title_text(const char *text)
+{
+    set_text(track_title, text);
+    if (ambient_title != NULL) {
+        set_text(ambient_title, text);
+    }
+}
+
+static void set_track_artist_text(const char *text)
+{
+    set_text(track_artist, text);
+    if (ambient_artist != NULL) {
+        set_text(ambient_artist, text);
+    }
+}
+
+static void release_ambient_vinyl(void)
+{
+    if (ambient_cover != NULL &&
+        lv_image_get_src(ambient_cover) == &ambient_vinyl_descriptor) {
+        lv_image_set_src(ambient_cover, &default_cover_descriptor);
+        lv_obj_set_pos(ambient_cover, 30, 46);
+        lv_obj_set_size(ambient_cover, AMBIENT_VINYL_SIZE, AMBIENT_VINYL_SIZE);
+        lv_image_set_inner_align(ambient_cover, LV_IMAGE_ALIGN_CENTER);
+        lv_image_set_scale(ambient_cover,
+                           (AMBIENT_VINYL_SIZE * LV_SCALE_NONE) / BOOT_SPLASH_COVER_SIZE);
+        lv_image_set_pivot(ambient_cover, (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U),
+                           (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U));
+        lv_image_set_rotation(ambient_cover, (int32_t)last_vinyl_angle);
+    }
+    if (ambient_vinyl_buf != NULL) {
+        lv_image_cache_drop(&ambient_vinyl_descriptor);
+        lv_draw_buf_destroy(ambient_vinyl_buf);
+        ambient_vinyl_buf = NULL;
+        memset(&ambient_vinyl_descriptor, 0, sizeof ambient_vinyl_descriptor);
+    }
+}
+
+static void release_ambient_art_caches(void)
+{
+    if (ambient_cover != NULL &&
+        lv_image_get_src(ambient_cover) == &ambient_cover_thumb_descriptor) {
+        lv_image_set_src(ambient_cover, &default_cover_descriptor);
+    }
+    if (ambient_cover_thumb != NULL) {
+        lv_image_cache_drop(&ambient_cover_thumb_descriptor);
+        lv_draw_buf_destroy(ambient_cover_thumb);
+        ambient_cover_thumb = NULL;
+        memset(&ambient_cover_thumb_descriptor, 0, sizeof ambient_cover_thumb_descriptor);
+    }
+    if (ambient_backdrop_img != NULL) {
+        lv_obj_add_flag(ambient_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+        if (lv_image_get_src(ambient_backdrop_img) == &ambient_backdrop_full_descriptor) {
+            lv_image_set_src(ambient_backdrop_img, &ambient_backdrop_descriptor);
+        }
+    }
+    if (ambient_backdrop_buf != NULL) {
+        lv_image_cache_drop(&ambient_backdrop_full_descriptor);
+        lv_draw_buf_destroy(ambient_backdrop_buf);
+        ambient_backdrop_buf = NULL;
+        memset(&ambient_backdrop_full_descriptor, 0, sizeof ambient_backdrop_full_descriptor);
+    }
+}
+
+static void release_now_art_caches(void)
+{
+    if (cover != NULL && lv_image_get_src(cover) == &cover_thumb_descriptor) {
+        lv_image_set_src(cover, &default_cover_descriptor);
+    }
+    if (cover_thumb_pixels != NULL) {
+        lv_image_cache_drop(&cover_thumb_descriptor);
+        lv_draw_buf_destroy(cover_thumb_pixels);
+        cover_thumb_pixels = NULL;
+        memset(&cover_thumb_descriptor, 0, sizeof cover_thumb_descriptor);
+    }
+    if (now_backdrop_img != NULL) {
+        lv_obj_add_flag(now_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+        if (lv_image_get_src(now_backdrop_img) == &now_backdrop_descriptor) {
+            lv_image_set_src(now_backdrop_img, &ambient_backdrop_descriptor);
+        }
+    }
+    if (now_backdrop_buf != NULL) {
+        lv_image_cache_drop(&now_backdrop_descriptor);
+        lv_draw_buf_destroy(now_backdrop_buf);
+        now_backdrop_buf = NULL;
+        memset(&now_backdrop_descriptor, 0, sizeof now_backdrop_descriptor);
+    }
+}
+
+static bool build_upscaled_backdrop(lv_draw_buf_t **buf_slot, lv_image_dsc_t *dsc_slot,
+                                    uint32_t dst_w, uint32_t dst_h, uint8_t opa)
+{
+    lv_draw_buf_t *buf;
+    if (!ambient_backdrop_valid) {
+        return false;
+    }
+    buf = lv_draw_buf_create(dst_w, dst_h, LV_COLOR_FORMAT_RGB565, dst_w * sizeof(uint16_t));
+    if (buf == NULL) {
+        return false;
+    }
+    if (!ui_artwork_upscale_backdrop(ambient_backdrop_pixels,
+                                     UI_AMBIENT_BACKDROP_W, UI_AMBIENT_BACKDROP_H,
+                                     (uint16_t *)buf->data, buf->header.stride / sizeof(uint16_t),
+                                     dst_w, dst_h, UI_BG_DEEP, opa)) {
+        lv_draw_buf_destroy(buf);
+        return false;
+    }
+    *buf_slot = buf;
+    memset(dsc_slot, 0, sizeof *dsc_slot);
+    dsc_slot->header = buf->header;
+    dsc_slot->data_size = buf->data_size;
+    dsc_slot->data = buf->data;
+    return true;
+}
+
+static void ensure_ambient_vinyl_ready(void)
+{
+    if (ambient_vinyl_buf != NULL) {
+        return;
+    }
+    ambient_vinyl_buf = lv_draw_buf_create(AMBIENT_VINYL_SIZE, AMBIENT_VINYL_SIZE,
+                                           LV_COLOR_FORMAT_RGB565A8,
+                                           AMBIENT_VINYL_SIZE * sizeof(uint16_t));
+    if (ambient_vinyl_buf == NULL) {
+        return;
+    }
+    boot_splash_render_vinyl((uint16_t *)ambient_vinyl_buf->data, AMBIENT_VINYL_SIZE, 0U, false);
+    fill_vinyl_circular_alpha(ambient_vinyl_buf->data +
+                              (size_t)AMBIENT_VINYL_SIZE * AMBIENT_VINYL_SIZE * sizeof(uint16_t),
+                              AMBIENT_VINYL_SIZE);
+    memset(&ambient_vinyl_descriptor, 0, sizeof ambient_vinyl_descriptor);
+    ambient_vinyl_descriptor.header = ambient_vinyl_buf->header;
+    ambient_vinyl_descriptor.data_size = ambient_vinyl_buf->data_size;
+    ambient_vinyl_descriptor.data = ambient_vinyl_buf->data;
+}
+
+static void start_ambient_cover_fade_in(bool animate)
+{
+    if (ambient_cover == NULL) {
+        return;
+    }
+    lv_anim_delete(ambient_cover, anim_set_img_opa);
+    if (animate && initialized && !boot_active && active_screen == SCREEN_AMBIENT) {
+        lv_obj_set_style_image_opa(ambient_cover, LV_OPA_TRANSP, 0);
+        start_eased_anim(ambient_cover, anim_set_img_opa, LV_OPA_TRANSP, LV_OPA_COVER,
+                         COVER_FADE_MS, NULL);
+    } else {
+        lv_obj_set_style_image_opa(ambient_cover, LV_OPA_COVER, 0);
+    }
+}
+
+static void sync_ambient_cover(bool animate)
+{
+    if (ambient_cover == NULL) {
+        return;
+    }
+    if (cover_pixels != NULL) {
+        uint32_t max_dim = cover_pixels->header.w > cover_pixels->header.h ?
+                           cover_pixels->header.w : cover_pixels->header.h;
+        release_ambient_vinyl();
+        if (ambient_backdrop_img != NULL) {
+            if (ambient_backdrop_valid) {
+                if (active_screen == SCREEN_AMBIENT && !decoding_cover &&
+                    ambient_backdrop_buf == NULL) {
+                    (void)build_upscaled_backdrop(&ambient_backdrop_buf,
+                                                  &ambient_backdrop_full_descriptor,
+                                                  DISPLAY_WIDTH, DISPLAY_HEIGHT, 180U);
+                }
+                if (ambient_backdrop_buf != NULL) {
+                    lv_image_set_src(ambient_backdrop_img, &ambient_backdrop_full_descriptor);
+                    lv_image_set_scale_x(ambient_backdrop_img, LV_SCALE_NONE);
+                    lv_image_set_scale_y(ambient_backdrop_img, LV_SCALE_NONE);
+                    lv_image_set_antialias(ambient_backdrop_img, false);
+                    lv_obj_set_style_image_opa(ambient_backdrop_img, LV_OPA_COVER, 0);
+                } else {
+                    lv_image_set_src(ambient_backdrop_img, &ambient_backdrop_descriptor);
+                    lv_image_set_scale_x(ambient_backdrop_img,
+                                         (DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W);
+                    lv_image_set_scale_y(ambient_backdrop_img,
+                                         (DISPLAY_HEIGHT * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H);
+                    lv_image_set_antialias(ambient_backdrop_img, true);
+                    lv_obj_set_style_image_opa(ambient_backdrop_img, 180, 0);
+                }
+                lv_obj_remove_flag(ambient_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_invalidate(ambient_backdrop_img);
+            } else {
+                lv_obj_add_flag(ambient_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        if (ambient_cover_glow != NULL) {
+            lv_obj_set_pos(ambient_cover_glow, 18, 34);
+            lv_obj_set_size(ambient_cover_glow, 204, 204);
+            lv_obj_set_style_radius(ambient_cover_glow, 16, 0);
+            lv_obj_set_style_bg_color(ambient_cover_glow,
+                                      lv_color_hex(active_palette.surface_tint), 0);
+        }
+        if (active_screen == SCREEN_AMBIENT && !decoding_cover && ambient_cover_thumb == NULL) {
+            ambient_cover_thumb = ui_artwork_downscale_cover(cover_pixels, AMBIENT_COVER_SIZE);
+            if (ambient_cover_thumb != NULL) {
+                uint32_t min_d = ambient_cover_thumb->header.w < ambient_cover_thumb->header.h ?
+                                 ambient_cover_thumb->header.w : ambient_cover_thumb->header.h;
+                uint32_t rad = (min_d * COVER_CORNER_RADIUS_PX) / BOOT_SPLASH_COVER_SIZE;
+                if (rad >= 2U) {
+                    ui_artwork_apply_rounded_mask(ambient_cover_thumb, rad);
+                }
+                memset(&ambient_cover_thumb_descriptor, 0, sizeof ambient_cover_thumb_descriptor);
+                ambient_cover_thumb_descriptor.header = ambient_cover_thumb->header;
+                ambient_cover_thumb_descriptor.data_size = ambient_cover_thumb->data_size;
+                ambient_cover_thumb_descriptor.data = ambient_cover_thumb->data;
+            }
+        }
+        if (ambient_cover_thumb != NULL) {
+            lv_image_set_src(ambient_cover, &ambient_cover_thumb_descriptor);
+            lv_image_set_scale(ambient_cover, LV_SCALE_NONE);
+            lv_image_set_antialias(ambient_cover, false);
+        } else {
+            lv_image_set_src(ambient_cover, &cover_descriptor);
+            lv_image_set_scale(ambient_cover, (AMBIENT_COVER_SIZE * LV_SCALE_NONE) / max_dim);
+            lv_image_set_antialias(ambient_cover, true);
+        }
+        lv_obj_set_pos(ambient_cover, 20, 36);
+        lv_obj_set_size(ambient_cover, AMBIENT_COVER_SIZE, AMBIENT_COVER_SIZE);
+        lv_image_set_inner_align(ambient_cover, LV_IMAGE_ALIGN_CENTER);
+        lv_image_set_rotation(ambient_cover, 0);
+        lv_image_set_pivot(ambient_cover, LV_PCT(50), LV_PCT(50));
+        start_ambient_cover_fade_in(animate);
+        return;
+    }
+
+    release_ambient_art_caches();
+    if (ambient_cover_glow != NULL) {
+        lv_obj_set_pos(ambient_cover_glow, 28, 44);
+        lv_obj_set_size(ambient_cover_glow, 184, 184);
+        lv_obj_set_style_radius(ambient_cover_glow, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(ambient_cover_glow, lv_color_hex(0x101B27U), 0);
+    }
+    if (active_screen == SCREEN_AMBIENT && !decoding_cover) {
+        ensure_ambient_vinyl_ready();
+        if (ambient_vinyl_buf != NULL) {
+            lv_image_set_src(ambient_cover, &ambient_vinyl_descriptor);
+            lv_obj_set_pos(ambient_cover, 30, 46);
+            lv_obj_set_size(ambient_cover, AMBIENT_VINYL_SIZE, AMBIENT_VINYL_SIZE);
+            lv_image_set_inner_align(ambient_cover, LV_IMAGE_ALIGN_CENTER);
+            lv_image_set_scale(ambient_cover, LV_SCALE_NONE);
+            lv_image_set_pivot(ambient_cover, (int32_t)(AMBIENT_VINYL_SIZE / 2U),
+                               (int32_t)(AMBIENT_VINYL_SIZE / 2U));
+            lv_image_set_rotation(ambient_cover, (int32_t)last_vinyl_angle);
+            lv_image_set_antialias(ambient_cover, false);
+            start_ambient_cover_fade_in(animate);
+            return;
+        }
+    } else {
+        release_ambient_vinyl();
+    }
+    lv_image_set_src(ambient_cover, &default_cover_descriptor);
+    lv_obj_set_pos(ambient_cover, 30, 46);
+    lv_obj_set_size(ambient_cover, AMBIENT_VINYL_SIZE, AMBIENT_VINYL_SIZE);
+    lv_image_set_inner_align(ambient_cover, LV_IMAGE_ALIGN_CENTER);
+    lv_image_set_scale(ambient_cover,
+                       (AMBIENT_VINYL_SIZE * LV_SCALE_NONE) / BOOT_SPLASH_COVER_SIZE);
+    lv_image_set_pivot(ambient_cover, (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U),
+                       (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U));
+    lv_image_set_rotation(ambient_cover, (int32_t)last_vinyl_angle);
+    lv_image_set_antialias(ambient_cover, false);
+    start_ambient_cover_fade_in(animate);
+}
+
 static void bind_default_cover(bool update_palette)
 {
+    ambient_backdrop_valid = false;
+    release_now_art_caches();
+    last_vinyl_angle = 0U;
+    last_vinyl_tick = lv_tick_get();
     lv_image_set_src(cover, &default_cover_descriptor);
     lv_obj_set_size(cover, BOOT_SPLASH_COVER_SIZE, BOOT_SPLASH_COVER_SIZE);
     lv_image_set_inner_align(cover, LV_IMAGE_ALIGN_CENTER);
     lv_image_set_scale(cover, LV_SCALE_NONE);
-    lv_obj_set_style_radius(cover, 9, 0);
-    lv_obj_set_style_clip_corner(cover, true, 0);
+    lv_image_set_pivot(cover, (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U),
+                       (int32_t)(BOOT_SPLASH_COVER_SIZE / 2U));
+    lv_image_set_rotation(cover, 0);
+    lv_image_set_antialias(cover, false);
+    lv_obj_set_style_radius(cover, 0, 0);
+    lv_obj_set_style_clip_corner(cover, false, 0);
+    start_cover_fade_in(true);
+    sync_ambient_cover(true);
     if (update_palette) {
         transition_dynamic_palette(NULL);
     }
@@ -1615,7 +3249,13 @@ static void clear_visuals(bool preserve_palette)
     if (decoding_cover) {
         cancel_cover_decode = true;
     }
+    release_now_art_caches();
+    release_ambient_art_caches();
     lv_image_set_src(cover, &default_cover_descriptor);
+    if (ambient_cover != NULL &&
+        lv_image_get_src(ambient_cover) == &cover_descriptor) {
+        lv_image_set_src(ambient_cover, &default_cover_descriptor);
+    }
     lv_image_cache_drop(&cover_descriptor);
     if (cover_pixels != NULL) {
         lv_draw_buf_destroy(cover_pixels);
@@ -1632,10 +3272,17 @@ static void clear_visuals(bool preserve_palette)
     persisted_meta_generation = UINT32_MAX;
     preserve_resumed_meta = false;
     seek_in_flight = false;
+    seek_snap_until_ms = 0U;
     lv_label_set_text(lyric_preview, "");
     lv_label_set_text(lyric_prev, "");
     lv_label_set_text(lyric_curr, "");
     lv_label_set_text(lyric_next, "");
+    if (ambient_lyric_curr != NULL) {
+        lv_label_set_text(ambient_lyric_curr, "");
+    }
+    if (ambient_lyric_next != NULL) {
+        lv_label_set_text(ambient_lyric_next, "");
+    }
 }
 
 static uint32_t screen_timeout_ms(uint8_t mode)
@@ -1645,6 +3292,9 @@ static uint32_t screen_timeout_ms(uint8_t mode)
     }
     if (mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_OFF) {
         return 0U;
+    }
+    if (mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_AMBIENT) {
+        return AMBIENT_TIMEOUT_MS;
     }
     return 60000U;
 }
@@ -1656,6 +3306,9 @@ static const char *screen_timeout_caption(uint8_t mode)
     }
     if (mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_OFF) {
         return "Sleep: Off";
+    }
+    if (mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_AMBIENT) {
+        return "Sleep: Amb";
     }
     return "Sleep: 60s";
 }
@@ -1669,12 +3322,52 @@ static void refresh_sleep_button(void)
 
 static void show_screen(ActiveScreen screen)
 {
+    ActiveScreen prev_screen = active_screen;
+    bool animate = initialized && !boot_active && (screen != prev_screen);
+    lv_obj_t *target;
+
+    if (prev_screen == SCREEN_LIBRARY && screen != SCREEN_LIBRARY && track_list != NULL) {
+        list_win.saved_scroll_y[active_tab] =
+            ui_list_clamp_scroll(list_win.total_items, lv_obj_get_scroll_y(track_list));
+    }
+    if (prev_screen == SCREEN_AMBIENT && screen != SCREEN_AMBIENT) {
+        release_ambient_vinyl();
+        release_ambient_art_caches();
+        hide_ambient_controls_immediate();
+    }
+
     active_screen = screen;
+
+    lv_anim_delete(library_view, NULL);
+    lv_anim_delete(now_view, NULL);
+    lv_anim_delete(stats_view, NULL);
+    lv_anim_delete(usb_view, NULL);
+    if (ambient_view != NULL) {
+        lv_anim_delete(ambient_view, NULL);
+        lv_obj_add_flag(ambient_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_x(ambient_view, 0);
+        lv_obj_set_style_opa(ambient_view, LV_OPA_COVER, 0);
+    }
 
     lv_obj_add_flag(library_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(now_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(stats_view, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(usb_view, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_set_x(library_view, 0);
+    lv_obj_set_style_opa(library_view, LV_OPA_COVER, 0);
+    lv_obj_set_x(now_view, 0);
+    lv_obj_set_style_opa(now_view, LV_OPA_COVER, 0);
+    lv_obj_set_x(stats_view, 0);
+    lv_obj_set_style_opa(stats_view, LV_OPA_COVER, 0);
+    lv_obj_set_x(usb_view, 0);
+    lv_obj_set_style_opa(usb_view, LV_OPA_COVER, 0);
+
+    if (screen == SCREEN_AMBIENT) {
+        lv_obj_add_flag(header_bar, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(header_bar, LV_OBJ_FLAG_HIDDEN);
+    }
 
     lv_obj_add_flag(tab_all, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(tab_folders, LV_OBJ_FLAG_HIDDEN);
@@ -1695,8 +3388,19 @@ static void show_screen(ActiveScreen screen)
     lv_obj_add_flag(stats_back_button, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(usb_exit_hdr_button, LV_OBJ_FLAG_HIDDEN);
 
-    if (screen == SCREEN_NOW) {
+    if (screen == SCREEN_AMBIENT && ambient_view != NULL) {
+        target = ambient_view;
+        lv_obj_remove_flag(ambient_view, LV_OBJ_FLAG_HIDDEN);
+        hide_ambient_controls_immediate();
+        last_vinyl_tick = lv_tick_get();
+        sync_ambient_cover(false);
+    } else if (screen == SCREEN_NOW) {
+        target = now_view;
         lv_obj_remove_flag(now_view, LV_OBJ_FLAG_HIDDEN);
+        if (cover_pixels == NULL && cover != NULL) {
+            lv_image_set_rotation(cover, (int32_t)last_vinyl_angle);
+            last_vinyl_tick = lv_tick_get();
+        }
         lv_obj_set_pos(screen_title, 10, 10);
         lv_obj_set_size(screen_title, 118, 20);
         set_text(screen_title, "Now playing");
@@ -1712,6 +3416,7 @@ static void show_screen(ActiveScreen screen)
         lv_obj_remove_flag(navigation, LV_OBJ_FLAG_HIDDEN);
         refresh_header_fav_button();
     } else if (screen == SCREEN_STATS) {
+        target = stats_view;
         lv_obj_remove_flag(stats_view, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_pos(screen_title, 10, 10);
         lv_obj_set_size(screen_title, 184, 20);
@@ -1723,6 +3428,7 @@ static void show_screen(ActiveScreen screen)
         lv_obj_remove_flag(stats_back_button, LV_OBJ_FLAG_HIDDEN);
         stats_force_refresh = true;
     } else if (screen == SCREEN_USB) {
+        target = usb_view;
         lv_obj_remove_flag(usb_view, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_pos(screen_title, 10, 10);
         lv_obj_set_size(screen_title, 220, 20);
@@ -1730,6 +3436,7 @@ static void show_screen(ActiveScreen screen)
         lv_obj_remove_flag(screen_title, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(usb_exit_hdr_button, LV_OBJ_FLAG_HIDDEN);
     } else {
+        target = library_view;
         lv_obj_remove_flag(library_view, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(tab_all, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(tab_folders, LV_OBJ_FLAG_HIDDEN);
@@ -1744,6 +3451,21 @@ static void show_screen(ActiveScreen screen)
         lv_obj_remove_flag(navigation, LV_OBJ_FLAG_HIDDEN);
         update_tab_accents();
     }
+
+    if (animate) {
+        if (screen == SCREEN_AMBIENT || prev_screen == SCREEN_AMBIENT) {
+            lv_obj_set_x(target, 0);
+            lv_obj_set_style_opa(target, LV_OPA_COVER, 0);
+        } else {
+            int32_t start_x = ((int)screen > (int)prev_screen) ? SCREEN_SLIDE_PX : -SCREEN_SLIDE_PX;
+            lv_obj_set_x(target, start_x);
+            lv_obj_set_style_opa(target, LV_OPA_COVER, 0);
+            start_eased_anim(target, anim_set_x, start_x, 0, SCREEN_ANIM_MS, NULL);
+        }
+    } else {
+        lv_obj_set_x(target, 0);
+        lv_obj_set_style_opa(target, LV_OPA_COVER, 0);
+    }
 }
 
 static void show_now(bool value)
@@ -1752,6 +3474,7 @@ static void show_now(bool value)
 }
 
 static void rebuild_library(const PlayerLibrary *library);
+static void sync_list_window(int32_t scroll_y, bool force_rebind);
 
 static void navigation_event(lv_event_t *event)
 {
@@ -1870,9 +3593,8 @@ static void start_queue_slot(uint32_t slot)
     }
 }
 
-static void container_row_event(lv_event_t *event)
+static void handle_container_item_click(const RowItem *item)
 {
-    const RowItem *item = lv_event_get_user_data(event);
     PlayerLibrary library;
     if (item == NULL) {
         return;
@@ -1884,7 +3606,7 @@ static void container_row_event(lv_event_t *event)
                            &scratch_subfolder, 1U, NULL, NULL, 0U);
         if (item->item_index < total_subs && scratch_subfolder.path[0] != '\0') {
             copy_utf8_clean(current_folder, sizeof current_folder, scratch_subfolder.path);
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
             rebuild_library(&library);
         }
     } else if (item->kind == ROW_KIND_PLAYLIST) {
@@ -1893,15 +3615,14 @@ static void container_row_event(lv_event_t *event)
             opened_playlist = (int32_t)item->item_index;
             copy_utf8_clean(opened_playlist_name, sizeof opened_playlist_name, info.name);
             opened_playlist_hash = info.path_hash;
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
             rebuild_library(&library);
         }
     }
 }
 
-static void track_event(lv_event_t *event)
+static void handle_track_item_click(const RowItem *item)
 {
-    const RowItem *item = lv_event_get_user_data(event);
     uint32_t track_index;
     uint32_t queue_offset;
     if (item == NULL || item->kind != ROW_KIND_TRACK) {
@@ -1912,7 +3633,26 @@ static void track_event(lv_event_t *event)
     if (!start_track_core(track_index, 0U)) {
         return;
     }
-    if (active_tab == BROWSER_TAB_FOLDERS) {
+    if (list_win.filter != UI_FORMAT_FILTER_ALL) {
+        uint32_t count = view_track_count <= LIBRARY_MAX_TRACKS ? view_track_count : LIBRARY_MAX_TRACKS;
+        if (count > 0U) {
+            memcpy(active_queue, view_tracks, count * sizeof active_queue[0]);
+        }
+        active_queue_count = count;
+        if (active_tab == BROWSER_TAB_FOLDERS) {
+            active_queue_kind = PERSIST_QUEUE_FOLDER;
+            active_queue_hash = playlist_path_hash(current_folder);
+        } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
+            active_queue_kind = PERSIST_QUEUE_PLAYLIST;
+            active_queue_hash = opened_playlist_hash;
+        } else if (active_tab == BROWSER_TAB_FAVS) {
+            active_queue_kind = PERSIST_QUEUE_FAVORITES;
+            active_queue_hash = 0ULL;
+        } else {
+            active_queue_kind = PERSIST_QUEUE_ALL;
+            active_queue_hash = 0ULL;
+        }
+    } else if (active_tab == BROWSER_TAB_FOLDERS) {
         uint32_t count = 0U;
         player_list_folder(current_folder, NULL, 0U, NULL, 0U,
                            active_queue, &count, LIBRARY_MAX_TRACKS);
@@ -1955,14 +3695,28 @@ static void track_event(lv_event_t *event)
     }
 }
 
+static void list_row_event(lv_event_t *event)
+{
+    const ListRowSlot *slot = lv_event_get_user_data(event);
+    if (slot == NULL || !slot->active) {
+        return;
+    }
+    if (slot->item.kind == ROW_KIND_TRACK) {
+        handle_track_item_click(&slot->item);
+    } else {
+        handle_container_item_click(&slot->item);
+    }
+}
+
 static void toggle_favorite_by_hash(uint64_t track_hash)
 {
     PlayerDiagnostics player;
     PlayerLibrary library;
+    bool now_favorite = false;
     if (track_hash == 0ULL) {
         return;
     }
-    if (!persist_toggle_favorite(&persist_state, track_hash, NULL)) {
+    if (!persist_toggle_favorite(&persist_state, track_hash, &now_favorite)) {
         return;
     }
     persist_dirty_bkp = true;
@@ -1976,6 +3730,13 @@ static void toggle_favorite_by_hash(uint64_t track_hash)
     player_get_diagnostics(&player);
     enabled(previous_button, can_step_prev());
     enabled(next_button, can_step_next());
+    if (ambient_prev_btn != NULL) {
+        enabled(ambient_prev_btn, can_step_prev());
+    }
+    if (ambient_next_btn != NULL) {
+        enabled(ambient_next_btn, can_step_next());
+    }
+    show_toast(now_favorite ? "Added to Favs" : "Removed from Favs", -1, TOAST_DEFAULT_MS);
     (void)player;
 }
 
@@ -1987,9 +3748,9 @@ static void header_fav_event(lv_event_t *event)
 
 static void row_fav_event(lv_event_t *event)
 {
-    const RowItem *item = lv_event_get_user_data(event);
-    if (item != NULL && item->kind == ROW_KIND_TRACK) {
-        toggle_favorite_by_hash(item->track_hash);
+    const ListRowSlot *slot = lv_event_get_user_data(event);
+    if (slot != NULL && slot->active && slot->item.kind == ROW_KIND_TRACK) {
+        toggle_favorite_by_hash(slot->item.track_hash);
     }
 }
 
@@ -2005,21 +3766,24 @@ static void tab_event(lv_event_t *event)
     } else if (target == tab_favs) {
         next_tab = BROWSER_TAB_FAVS;
     }
+    if (track_list != NULL) {
+        list_win.saved_scroll_y[active_tab] =
+            ui_list_clamp_scroll(list_win.total_items, lv_obj_get_scroll_y(track_list));
+    }
     if (next_tab == active_tab) {
         if (active_tab == BROWSER_TAB_FOLDERS && strcmp(current_folder, "0:") != 0) {
             copy_utf8_clean(current_folder, sizeof current_folder, "0:");
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
         } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
             opened_playlist = -1;
             opened_playlist_name[0] = '\0';
             opened_playlist_hash = 0ULL;
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
         } else {
             return;
         }
     } else {
         active_tab = next_tab;
-        page = 0U;
     }
     update_tab_accents();
     player_get_library(&library);
@@ -2034,16 +3798,49 @@ static void up_event(lv_event_t *event)
     if (active_tab == BROWSER_TAB_FOLDERS) {
         if (playlist_parent_folder(current_folder, scratch_path, sizeof scratch_path)) {
             copy_utf8_clean(current_folder, sizeof current_folder, scratch_path);
-            page = 0U;
+            list_win.saved_scroll_y[active_tab] = 0;
             rebuild_library(&library);
+            return;
         }
     } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0) {
         opened_playlist = -1;
         opened_playlist_name[0] = '\0';
         opened_playlist_hash = 0ULL;
-        page = 0U;
+        list_win.saved_scroll_y[active_tab] = 0;
         rebuild_library(&library);
+        return;
     }
+    if (!view_library_scanning && list_win.scroll_y > 0 && track_list != NULL) {
+        list_scroll_sync_guard = true;
+        lv_anim_delete(track_list, NULL);
+        lv_obj_scroll_to_y(track_list, 0, LV_ANIM_OFF);
+        list_scroll_sync_guard = false;
+        list_win.saved_scroll_y[active_tab] = 0;
+        sync_list_window(0, false);
+    }
+}
+
+static void filter_event(lv_event_t *event)
+{
+    PlayerLibrary library;
+    char toast_buf[24];
+    (void)event;
+    list_win.filter = (UiFormatFilter)(((unsigned int)list_win.filter + 1U) %
+                                       (unsigned int)UI_FORMAT_FILTER_COUNT);
+    list_win.saved_scroll_y[active_tab] = 0;
+    player_get_library(&library);
+    rebuild_library(&library);
+    (void)snprintf(toast_buf, sizeof toast_buf, "Filter: %s",
+                   ui_list_filter_caption(list_win.filter));
+    show_toast(toast_buf, -1, TOAST_DEFAULT_MS);
+}
+
+static const char *mode_toast_text(PlayMode mode)
+{
+    if (mode == PLAY_MODE_REPEAT_ALL) return "Repeat All";
+    if (mode == PLAY_MODE_REPEAT_ONE) return "Repeat One";
+    if (mode == PLAY_MODE_SHUFFLE) return "Shuffle: On";
+    return "Sequential";
 }
 
 static void mode_event(lv_event_t *event)
@@ -2059,6 +3856,7 @@ static void mode_event(lv_event_t *event)
     persist_state.play_mode = (uint8_t)play_mode;
     persist_dirty_bkp = true;
     persist_dirty_flash = true;
+    show_toast(mode_toast_text(play_mode), -1, TOAST_DEFAULT_MS);
 }
 
 static void step_previous_track(void)
@@ -2185,6 +3983,53 @@ static void control_event(lv_event_t *event)
     }
 }
 
+static void cover_ambient_event(lv_event_t *event)
+{
+    (void)event;
+    if (!boot_active && active_screen == SCREEN_NOW && active_curtain == CURTAIN_NONE) {
+        show_screen(SCREEN_AMBIENT);
+    }
+}
+
+static void ambient_tap_event(lv_event_t *event)
+{
+    (void)event;
+    show_ambient_controls();
+}
+
+static void ambient_control_event(lv_event_t *event)
+{
+    lv_obj_t *target = lv_event_get_target(event);
+    if (target == ambient_exit_btn) {
+        show_screen(SCREEN_NOW);
+        return;
+    }
+    show_ambient_controls();
+    if (target == ambient_prev_btn) {
+        step_previous_track();
+    } else if (target == ambient_next_btn) {
+        step_next_track();
+    } else if (target == ambient_play_btn) {
+        PlayerDiagnostics player;
+        player_get_diagnostics(&player);
+        toggle_play_pause_action(&player);
+    }
+}
+
+static void snap_seek_slider_back(const PlayerDiagnostics *player)
+{
+    int32_t actual_permille = 0;
+    if (!pending_switch && player->duration_ms != 0U && player->sample_rate != 0U) {
+        uint64_t elapsed_ms = (player->consumed_frames * 1000ULL) / player->sample_rate;
+        uint64_t permille = (elapsed_ms * 1000ULL) / player->duration_ms;
+        if (permille > 1000ULL) permille = 1000ULL;
+        actual_permille = (int32_t)permille;
+    }
+    lv_slider_set_value(seek_slider, actual_permille, LV_ANIM_ON);
+    set_cover_progress_arc(actual_permille);
+    seek_snap_until_ms = lv_tick_get() + SLIDER_ANIM_MS;
+}
+
 static void seek_event(lv_event_t *event)
 {
     lv_event_code_t code = lv_event_get_code(event);
@@ -2197,16 +4042,21 @@ static void seek_event(lv_event_t *event)
     player_get_diagnostics(&player);
     duration_ms = preloaded_resume ? resume_duration_ms : player.duration_ms;
     if (duration_ms == 0U) {
+        if (code == LV_EVENT_RELEASED) {
+            snap_seek_slider_back(&player);
+        }
         return;
     }
     target_ms = (uint32_t)(((uint64_t)(uint32_t)permille * duration_ms) / 1000ULL);
     if (code == LV_EVENT_VALUE_CHANGED) {
         char text[16];
+        seek_snap_until_ms = 0U;
         if (preloaded_resume) {
             resume_position_ms = target_ms;
         }
         format_mmss(text, sizeof text, target_ms / 1000U);
         set_text(time_elapsed, text);
+        set_cover_progress_arc(permille);
     } else if (code == LV_EVENT_RELEASED) {
         bool active = player.state == PLAYER_PLAYING ||
                       player.state == PLAYER_PAUSED ||
@@ -2227,8 +4077,12 @@ static void seek_event(lv_event_t *event)
                 if (player.state == PLAYER_PAUSED) {
                     persist_dirty_flash = true;
                 }
+            } else {
+                snap_seek_slider_back(&player);
             }
             notify_result(result);
+        } else {
+            snap_seek_slider_back(&player);
         }
     }
 }
@@ -2239,6 +4093,7 @@ static void volume_event(lv_event_t *event)
     int32_t value = lv_slider_get_value(lv_event_get_target(event));
     if (value < 0) value = 0;
     if (value > 100) value = 100;
+    edge_vol_active = false;
     if (code == LV_EVENT_VALUE_CHANGED) {
         notify_result(player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)value));
         persist_state.volume = (uint8_t)value;
@@ -2313,55 +4168,99 @@ static void track_format_badge(const char *filename, const char **tag,
     *txt_hex = 0x7EDCE8U;
 }
 
-static void add_container_row(uint32_t row, RowKind kind, uint32_t item_index,
-                              const char *prefix, const char *name, uint32_t count)
+static uint8_t name_az_initial(const char *name)
 {
-    lv_obj_t *entry;
-    lv_obj_t *entry_label;
-    lv_obj_t *rail;
-    lv_obj_t *chevron;
-    int32_t row_y = (int32_t)(row * 54U);
-    row_items[row].kind = kind;
-    row_items[row].item_index = item_index;
-    row_items[row].queue_offset = 0U;
-    row_items[row].track_hash = 0ULL;
-    (void)snprintf(scratch_caption, sizeof scratch_caption, "[%s] %s  (%lu)",
-                   prefix, name, (unsigned long)count);
-    entry = button(track_list, 0, row_y, 446, 48, "",
-                   container_row_event, &row_items[row]);
-    lv_obj_set_style_radius(entry, 10, 0);
-    lv_obj_set_style_bg_color(entry, lv_color_hex(UI_INDIGO_BG), LV_STATE_DEFAULT);
-    lv_obj_set_style_border_color(entry, lv_color_hex(UI_INDIGO_BORDER), LV_STATE_DEFAULT);
-    lv_obj_set_style_pad_all(entry, 0, 0);
-
-    entry_label = lv_obj_get_child(entry, 0);
-    lv_obj_set_size(entry_label, 398, LV_SIZE_CONTENT);
-    lv_obj_set_style_text_font(entry_label, list_text_font, 0);
-    lv_obj_set_style_text_color(entry_label, lv_color_hex(UI_TEXT_PRIMARY), 0);
-    lv_obj_set_style_anim_duration(entry_label, lv_anim_speed(62), 0);
-    lv_obj_align(entry_label, LV_ALIGN_LEFT_MID, 14, 0);
-    lv_label_set_long_mode(entry_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_label_set_text(entry_label, scratch_caption);
-
-    chevron = lv_label_create(entry);
-    lv_obj_set_style_text_font(chevron, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(chevron, lv_color_hex(UI_INDIGO_ACCENT), 0);
-    lv_label_set_text(chevron, LV_SYMBOL_RIGHT);
-    lv_obj_align(chevron, LV_ALIGN_RIGHT_MID, -12, 0);
-
-    rail = lv_obj_create(entry);
-    lv_obj_set_pos(rail, 3, 10);
-    lv_obj_set_size(rail, 3, 28);
-    lv_obj_set_style_radius(rail, 2, 0);
-    lv_obj_set_style_bg_color(rail, lv_color_hex(UI_INDIGO_ACCENT), 0);
-    lv_obj_set_style_bg_opa(rail, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(rail, 0, 0);
-    lv_obj_set_style_pad_all(rail, 0, 0);
-    lv_obj_remove_flag(rail, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE);
+    unsigned char ch;
+    if (name == NULL || name[0] == '\0') {
+        return 0U;
+    }
+    ch = (unsigned char)name[0];
+    if (ch >= 'a' && ch <= 'z') {
+        return (uint8_t)(ch - ('a' - 'A'));
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+        return (uint8_t)ch;
+    }
+    return 0U;
 }
 
-static void add_track_row(uint32_t row, uint32_t track_index, uint32_t queue_offset)
+static uint32_t az_bucket_of(uint8_t initial)
+{
+    if (initial >= (uint8_t)'A' && initial <= (uint8_t)'Z') {
+        return (uint32_t)(initial - (uint8_t)'A') + 1U;
+    }
+    return 0U;
+}
+
+static uint32_t filter_view_tracks(uint32_t count)
+{
+    uint32_t read_idx;
+    uint32_t write_idx = 0U;
+    if (count > LIBRARY_MAX_TRACKS) {
+        count = LIBRARY_MAX_TRACKS;
+    }
+    if (list_win.filter == UI_FORMAT_FILTER_ALL) {
+        return count;
+    }
+    for (read_idx = 0U; read_idx < count; ++read_idx) {
+        uint16_t track_idx = view_tracks[read_idx];
+        if (player_library_path(track_idx, scratch_path, sizeof scratch_path) &&
+            ui_list_format_matches(list_win.filter, scratch_path)) {
+            view_tracks[write_idx++] = track_idx;
+        }
+    }
+    return write_idx;
+}
+
+static void hide_list_slot(ListRowSlot *slot)
+{
+    slot->active = false;
+    slot->item.track_hash = 0ULL;
+    lv_obj_add_flag(slot->entry, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(slot->fav_btn, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void bind_container_slot(ListRowSlot *slot, uint32_t row_idx, RowKind kind,
+                                uint32_t item_index, const char *prefix,
+                                const char *name, uint32_t count)
+{
+    int32_t row_y = (int32_t)(row_idx * UI_LIST_ROW_PITCH);
+    slot->item.kind = kind;
+    slot->item.item_index = item_index;
+    slot->item.queue_offset = 0U;
+    slot->item.track_hash = 0ULL;
+    slot->active = true;
+    slot->bound_row_idx = row_idx;
+
+    (void)snprintf(scratch_caption, sizeof scratch_caption, "[%s] %s  (%lu)",
+                   prefix, name, (unsigned long)count);
+
+    lv_obj_remove_flag(slot->entry, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(slot->entry, 0, row_y);
+    lv_obj_set_size(slot->entry, 422, (int32_t)UI_LIST_ROW_HEIGHT);
+    lv_obj_set_style_bg_color(slot->entry, lv_color_hex(UI_INDIGO_BG), LV_STATE_DEFAULT);
+    lv_obj_set_style_border_color(slot->entry, lv_color_hex(UI_INDIGO_BORDER), LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(slot->entry, LV_OPA_COVER, LV_STATE_DEFAULT);
+
+    lv_obj_set_size(slot->title_label, 374, LV_SIZE_CONTENT);
+    lv_obj_set_style_text_color(slot->title_label, lv_color_hex(UI_TEXT_PRIMARY), LV_STATE_DEFAULT);
+    lv_obj_align(slot->title_label, LV_ALIGN_LEFT_MID, 14, 0);
+    set_text(slot->title_label, scratch_caption);
+
+    if (slot->sub_label != NULL) {
+        lv_obj_add_flag(slot->sub_label, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_add_flag(slot->badge, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(slot->chevron, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(slot->rail, 3, 10);
+    lv_obj_set_size(slot->rail, 3, 28);
+    lv_obj_set_style_bg_color(slot->rail, lv_color_hex(UI_INDIGO_ACCENT), 0);
+    lv_obj_remove_flag(slot->rail, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(slot->fav_btn, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void bind_track_slot(ListRowSlot *slot, uint32_t row_idx,
+                            uint32_t track_index, uint32_t queue_offset)
 {
     char *separator;
     const char *filename;
@@ -2374,12 +4273,10 @@ static void add_track_row(uint32_t row, uint32_t track_index, uint32_t queue_off
     bool is_fav;
     bool is_current;
     bool has_cjk;
-    int32_t row_y = (int32_t)(row * 54U);
-    lv_obj_t *entry;
-    lv_obj_t *entry_label;
-    lv_obj_t *badge;
-    lv_obj_t *fav_btn;
+    int32_t row_y = (int32_t)(row_idx * UI_LIST_ROW_PITCH);
+
     if (!player_library_path(track_index, scratch_path, sizeof scratch_path)) {
+        hide_list_slot(slot);
         return;
     }
     hash = playlist_path_hash(scratch_path);
@@ -2393,128 +4290,226 @@ static void add_track_row(uint32_t row, uint32_t track_index, uint32_t queue_off
     }
     folder = separator != NULL ? scratch_path : "SD";
     track_format_badge(filename, &fmt_tag, &fmt_bg, &fmt_bd, &fmt_txt);
-    row_items[row].kind = ROW_KIND_TRACK;
-    row_items[row].item_index = track_index;
-    row_items[row].queue_offset = queue_offset;
-    row_items[row].track_hash = hash;
 
-    entry = button(track_list, 0, row_y, 390, 48, "",
-                   track_event, &row_items[row]);
-    lv_obj_set_style_radius(entry, 10, 0);
-    lv_obj_set_style_pad_all(entry, 0, 0);
-    lv_obj_set_style_bg_color(entry,
+    slot->item.kind = ROW_KIND_TRACK;
+    slot->item.item_index = track_index;
+    slot->item.queue_offset = queue_offset;
+    slot->item.track_hash = hash;
+    slot->active = true;
+    slot->bound_row_idx = row_idx;
+
+    lv_obj_remove_flag(slot->entry, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(slot->entry, 0, row_y);
+    lv_obj_set_size(slot->entry, 368, (int32_t)UI_LIST_ROW_HEIGHT);
+    lv_obj_set_style_bg_color(slot->entry,
                               lv_color_hex(is_current ? active_palette.surface_tint : UI_CARD_TOP),
                               LV_STATE_DEFAULT);
-    lv_obj_set_style_border_color(entry,
+    lv_obj_set_style_border_color(slot->entry,
                                   lv_color_hex(is_current ? active_palette.accent : UI_BTN_BORDER),
                                   LV_STATE_DEFAULT);
-    lv_obj_set_style_border_opa(entry, is_current ? 210 : 160, LV_STATE_DEFAULT);
+    lv_obj_set_style_border_opa(slot->entry, is_current ? 210 : 160, LV_STATE_DEFAULT);
 
-    entry_label = lv_obj_get_child(entry, 0);
-    lv_obj_set_size(entry_label, 314, LV_SIZE_CONTENT);
-    lv_obj_set_style_text_font(entry_label, list_text_font, 0);
-    lv_obj_set_style_text_color(entry_label,
+    lv_obj_set_size(slot->title_label, 294, LV_SIZE_CONTENT);
+    lv_obj_set_style_text_color(slot->title_label,
                                 lv_color_hex(is_current ? active_palette.accent_glow : UI_TEXT_PRIMARY),
                                 LV_STATE_DEFAULT);
-    lv_obj_set_style_anim_duration(entry_label, lv_anim_speed(62), 0);
-    lv_label_set_long_mode(entry_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    if (has_cjk) {
-        lv_obj_align(entry_label, LV_ALIGN_LEFT_MID, 14, 0);
-        lv_label_set_text(entry_label, filename);
+    if (has_cjk || slot->sub_label == NULL) {
+        lv_obj_align(slot->title_label, LV_ALIGN_LEFT_MID, 14, 0);
+        set_text(slot->title_label, filename);
     } else {
-        lv_obj_t *sub_label;
-        lv_obj_align(entry_label, LV_ALIGN_TOP_LEFT, 14, 5);
-        lv_label_set_text(entry_label, filename);
-
+        lv_obj_align(slot->title_label, LV_ALIGN_TOP_LEFT, 14, 5);
+        set_text(slot->title_label, filename);
         (void)snprintf(scratch_caption, sizeof scratch_caption,
                        LV_SYMBOL_DIRECTORY "  %s", folder);
-        sub_label = lv_label_create(entry);
-        lv_obj_set_pos(sub_label, 14, 27);
-        lv_obj_set_size(sub_label, 314, 16);
-        lv_obj_set_style_text_font(sub_label, &lv_font_montserrat_12, 0);
-        lv_obj_set_style_text_color(sub_label,
+        lv_obj_remove_flag(slot->sub_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_text_color(slot->sub_label,
                                     lv_color_hex(is_current ? UI_TEXT_SECONDARY : UI_TEXT_MUTED),
                                     0);
-        lv_label_set_long_mode(sub_label, LV_LABEL_LONG_CLIP);
-        lv_label_set_text(sub_label, scratch_caption);
+        set_text(slot->sub_label, scratch_caption);
     }
 
-    badge = lv_label_create(entry);
-    lv_obj_set_pos(badge, 334, 14);
-    lv_obj_set_size(badge, 46, 20);
-    lv_obj_set_style_text_font(badge, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_align(badge, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(badge, lv_color_hex(fmt_txt), 0);
-    lv_obj_set_style_bg_color(badge, lv_color_hex(fmt_bg), 0);
-    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(badge, 1, 0);
-    lv_obj_set_style_border_color(badge, lv_color_hex(fmt_bd), 0);
-    lv_obj_set_style_radius(badge, 10, 0);
-    lv_obj_set_style_pad_top(badge, 2, 0);
-    lv_label_set_text(badge, fmt_tag);
+    lv_obj_remove_flag(slot->badge, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_text_color(slot->badge, lv_color_hex(fmt_txt), 0);
+    lv_obj_set_style_bg_color(slot->badge, lv_color_hex(fmt_bg), 0);
+    lv_obj_set_style_border_color(slot->badge, lv_color_hex(fmt_bd), 0);
+    set_text(slot->badge, fmt_tag);
 
+    lv_obj_add_flag(slot->chevron, LV_OBJ_FLAG_HIDDEN);
     if (is_current) {
-        lv_obj_t *rail = lv_obj_create(entry);
-        lv_obj_set_pos(rail, 3, 9);
-        lv_obj_set_size(rail, 3, 30);
-        lv_obj_set_style_radius(rail, 2, 0);
-        lv_obj_set_style_bg_color(rail, lv_color_hex(active_palette.accent), 0);
-        lv_obj_set_style_bg_opa(rail, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(rail, 0, 0);
-        lv_obj_set_style_pad_all(rail, 0, 0);
-        lv_obj_remove_flag(rail, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(slot->rail, 3, 9);
+        lv_obj_set_size(slot->rail, 3, 30);
+        lv_obj_set_style_bg_color(slot->rail, lv_color_hex(active_palette.accent), 0);
+        lv_obj_remove_flag(slot->rail, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(slot->rail, LV_OBJ_FLAG_HIDDEN);
     }
 
-    fav_btn = button(track_list, 396, row_y, 50, 48,
-                     is_fav ? "Fav*" : "Fav", row_fav_event, &row_items[row]);
-    style_glass_button(fav_btn, &lv_font_montserrat_12, 10);
-    lv_obj_set_style_pad_hor(fav_btn, 2, 0);
-    set_button_warm(fav_btn, is_fav);
+    lv_obj_remove_flag(slot->fav_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(slot->fav_btn, 374, row_y);
+    set_button_text(slot->fav_btn, is_fav ? "Fav*" : "Fav");
+    set_button_warm(slot->fav_btn, is_fav);
 }
 
-static uint32_t current_view_total_items(const PlayerLibrary *library)
+static void bind_row_item_to_slot(ListRowSlot *slot, uint32_t row_idx)
 {
-    if (library->status == LIBRARY_SCANNING) {
-        return 0U;
-    }
     if (active_tab == BROWSER_TAB_FOLDERS) {
-        uint32_t subs = 0U;
-        uint32_t tracks = 0U;
-        player_list_folder(current_folder, &subs, 0U, NULL, 0U, NULL, &tracks, 0U);
-        return subs + tracks;
-    }
-    if (active_tab == BROWSER_TAB_PLAYLISTS) {
-        if (opened_playlist < 0) {
-            return player_playlist_count();
+        if (row_idx < view_sub_count) {
+            player_list_folder(current_folder, NULL, row_idx, &scratch_subfolder, 1U,
+                               NULL, NULL, 0U);
+            bind_container_slot(slot, row_idx, ROW_KIND_FOLDER, row_idx, "Folder",
+                                scratch_subfolder.name, scratch_subfolder.track_count);
+        } else {
+            uint32_t offset = row_idx - view_sub_count;
+            if (offset < view_track_count) {
+                bind_track_slot(slot, row_idx, view_tracks[offset], offset);
+            } else {
+                hide_list_slot(slot);
+            }
         }
-        return player_playlist_tracks((uint32_t)opened_playlist, view_tracks, LIBRARY_MAX_TRACKS);
+    } else if (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist < 0) {
+        PlaylistInfo info;
+        if (player_playlist_info(row_idx, &info)) {
+            bind_container_slot(slot, row_idx, ROW_KIND_PLAYLIST, row_idx, "List",
+                                info.name, info.count);
+        } else {
+            hide_list_slot(slot);
+        }
+    } else {
+        if (row_idx < view_track_count) {
+            bind_track_slot(slot, row_idx, view_tracks[row_idx], row_idx);
+        } else {
+            hide_list_slot(slot);
+        }
     }
-    if (active_tab == BROWSER_TAB_FAVS) {
-        return collect_favorite_tracks(view_tracks, LIBRARY_MAX_TRACKS);
+}
+
+static void sync_list_window(int32_t scroll_y, bool force_rebind)
+{
+    uint32_t total = view_library_scanning ? 0U : list_win.total_items;
+    uint32_t i;
+    bool slot_used[UI_LIST_POOL_SLOTS];
+    int32_t max_scroll;
+    char pos_buf[32];
+
+    ui_list_compute_window(&list_win, total, scroll_y);
+    memset(slot_used, 0, sizeof slot_used);
+
+    for (i = 0U; i < list_win.visible_count; ++i) {
+        uint32_t row_idx = list_win.first_item + i;
+        uint32_t slot_idx = row_idx % UI_LIST_POOL_SLOTS;
+        ListRowSlot *slot = &list_slots[slot_idx];
+        slot_used[slot_idx] = true;
+        if (!force_rebind && slot->active && slot->bound_row_idx == row_idx) {
+            continue;
+        }
+        bind_row_item_to_slot(slot, row_idx);
     }
-    return library->count;
+
+    for (i = 0U; i < UI_LIST_POOL_SLOTS; ++i) {
+        if (!slot_used[i] && (force_rebind || list_slots[i].active)) {
+            hide_list_slot(&list_slots[i]);
+        }
+    }
+
+    if (total == 0U) {
+        (void)snprintf(pos_buf, sizeof pos_buf, "0 / 0");
+    } else {
+        uint32_t vis_first = (uint32_t)list_win.scroll_y / UI_LIST_ROW_PITCH;
+        uint32_t vis_last = (uint32_t)(list_win.scroll_y + (int32_t)UI_LIST_VIEWPORT_H - 1) /
+                            UI_LIST_ROW_PITCH;
+        if (vis_last >= total) {
+            vis_last = total - 1U;
+        }
+        if (vis_first > vis_last) {
+            vis_first = vis_last;
+        }
+        (void)snprintf(pos_buf, sizeof pos_buf, "%lu-%lu / %lu",
+                       (unsigned long)(vis_first + 1U),
+                       (unsigned long)(vis_last + 1U),
+                       (unsigned long)total);
+    }
+    set_text(page_text, pos_buf);
+
+    max_scroll = ui_list_content_height(total) - (int32_t)UI_LIST_VIEWPORT_H;
+    enabled(up_button, !view_library_scanning && (view_can_go_up || list_win.scroll_y > 0));
+    enabled(previous_page, !view_library_scanning && list_win.scroll_y > 0);
+    enabled(next_page, !view_library_scanning && list_win.scroll_y < max_scroll);
+    lv_obj_update_layout(track_list);
+}
+
+static void populate_az_index(uint32_t total_items)
+{
+    uint32_t idx;
+    uint32_t prev_bucket = 0U;
+    uint32_t limit = total_items <= LIBRARY_MAX_TRACKS ? total_items : LIBRARY_MAX_TRACKS;
+
+    view_az_sorted = false;
+    if (view_library_scanning || limit == 0U ||
+        active_tab == BROWSER_TAB_FAVS ||
+        (active_tab == BROWSER_TAB_PLAYLISTS && opened_playlist >= 0)) {
+        return;
+    }
+
+    view_az_sorted = true;
+    for (idx = 0U; idx < limit; ++idx) {
+        uint8_t init = 0U;
+        uint32_t bucket;
+        if (active_tab == BROWSER_TAB_FOLDERS) {
+            if (idx < view_sub_count) {
+                player_list_folder(current_folder, NULL, idx, &scratch_subfolder, 1U,
+                                   NULL, NULL, 0U);
+                init = name_az_initial(scratch_subfolder.name);
+            } else {
+                uint32_t offset = idx - view_sub_count;
+                if (offset < view_track_count &&
+                    player_library_path(view_tracks[offset], scratch_path, sizeof scratch_path)) {
+                    const char *sep = strrchr(scratch_path, '/');
+                    init = name_az_initial(sep != NULL ? sep + 1 : scratch_path);
+                }
+            }
+        } else if (active_tab == BROWSER_TAB_PLAYLISTS) {
+            PlaylistInfo info;
+            if (player_playlist_info(idx, &info)) {
+                init = name_az_initial(info.name);
+            }
+        } else if (idx < view_track_count &&
+                   player_library_path(view_tracks[idx], scratch_path, sizeof scratch_path)) {
+            const char *sep = strrchr(scratch_path, '/');
+            init = name_az_initial(sep != NULL ? sep + 1 : scratch_path);
+        }
+        view_first_chars[idx] = init;
+        bucket = az_bucket_of(init);
+        if (bucket < prev_bucket) {
+            view_az_sorted = false;
+        }
+        prev_bucket = bucket;
+    }
+    if (total_items > LIBRARY_MAX_TRACKS) {
+        view_az_sorted = false;
+    }
 }
 
 static void rebuild_library(const PlayerLibrary *library)
 {
-    uint32_t row;
+    uint32_t i;
     uint32_t total_items = 0U;
     uint32_t sub_count = 0U;
     uint32_t direct_count = 0U;
     uint32_t playlist_count = 0U;
     bool can_go_up = false;
+    int32_t target_y;
     const char *font_prefix = diagnostics.font_result != FONT_PACK_OK ? "CJK font missing | " : "";
     const char *scan_suffix = library->status == LIBRARY_SCANNING ? " | scanning..." :
                               library->status == LIBRARY_LIMIT ? " | library limit reached" :
                               library->status == LIBRARY_ERROR ? " | SD scan error" :
                               library->status == LIBRARY_EMPTY ? " | no MP3 files" : "";
-    char page_buf[48];
 
-    lv_obj_clean(track_list);
+    view_library_scanning = (library->status == LIBRARY_SCANNING);
+    view_sub_count = 0U;
+    view_track_count = 0U;
 
     if (active_tab == BROWSER_TAB_FOLDERS) {
-        if (library->status != LIBRARY_SCANNING) {
+        if (!view_library_scanning) {
             player_list_folder(current_folder, &sub_count, 0U, NULL, 0U,
                                view_tracks, &direct_count, LIBRARY_MAX_TRACKS);
             if (sub_count == 0U && direct_count == 0U && strcmp(current_folder, "0:") != 0) {
@@ -2522,9 +4517,9 @@ static void rebuild_library(const PlayerLibrary *library)
                 player_list_folder(current_folder, &sub_count, 0U, NULL, 0U,
                                    view_tracks, &direct_count, LIBRARY_MAX_TRACKS);
             }
-            if (direct_count > LIBRARY_MAX_TRACKS) {
-                direct_count = LIBRARY_MAX_TRACKS;
-            }
+            direct_count = filter_view_tracks(direct_count);
+            view_sub_count = sub_count;
+            view_track_count = direct_count;
             total_items = sub_count + direct_count;
             can_go_up = playlist_parent_folder(current_folder, scratch_path, sizeof scratch_path);
         }
@@ -2532,16 +4527,19 @@ static void rebuild_library(const PlayerLibrary *library)
                        font_prefix, current_folder,
                        (unsigned long)sub_count, (unsigned long)direct_count, scan_suffix);
     } else if (active_tab == BROWSER_TAB_PLAYLISTS) {
-        if (library->status != LIBRARY_SCANNING) {
+        if (!view_library_scanning) {
             playlist_count = player_playlist_count();
             if (opened_playlist >= 0) {
                 PlaylistInfo info;
                 if ((uint32_t)opened_playlist < playlist_count &&
                     player_playlist_info((uint32_t)opened_playlist, &info)) {
+                    uint32_t raw_count;
                     copy_utf8_clean(opened_playlist_name, sizeof opened_playlist_name, info.name);
                     opened_playlist_hash = info.path_hash;
-                    total_items = player_playlist_tracks((uint32_t)opened_playlist,
-                                                         view_tracks, LIBRARY_MAX_TRACKS);
+                    raw_count = player_playlist_tracks((uint32_t)opened_playlist,
+                                                       view_tracks, LIBRARY_MAX_TRACKS);
+                    view_track_count = filter_view_tracks(raw_count);
+                    total_items = view_track_count;
                     can_go_up = true;
                 } else {
                     opened_playlist = -1;
@@ -2550,6 +4548,7 @@ static void rebuild_library(const PlayerLibrary *library)
                 }
             }
             if (opened_playlist < 0) {
+                view_sub_count = playlist_count;
                 total_items = playlist_count;
             }
         }
@@ -2562,85 +4561,149 @@ static void rebuild_library(const PlayerLibrary *library)
                            font_prefix, (unsigned long)playlist_count, scan_suffix);
         }
     } else if (active_tab == BROWSER_TAB_FAVS) {
-        if (library->status != LIBRARY_SCANNING) {
-            total_items = collect_favorite_tracks(view_tracks, LIBRARY_MAX_TRACKS);
+        if (!view_library_scanning) {
+            uint32_t raw_count = collect_favorite_tracks(view_tracks, LIBRARY_MAX_TRACKS);
+            view_track_count = filter_view_tracks(raw_count);
+            total_items = view_track_count;
         }
         (void)snprintf(status_scratch, sizeof status_scratch, "%sFavorites | %lu tracks%s",
                        font_prefix, (unsigned long)total_items, scan_suffix);
     } else {
-        if (library->status != LIBRARY_SCANNING) {
-            total_items = library->count;
+        if (!view_library_scanning) {
+            uint32_t limit = library->count <= LIBRARY_MAX_TRACKS ? library->count : LIBRARY_MAX_TRACKS;
+            for (i = 0U; i < limit; ++i) {
+                view_tracks[i] = (uint16_t)i;
+            }
+            view_track_count = filter_view_tracks(limit);
+            total_items = view_track_count;
         }
-        (void)snprintf(status_scratch, sizeof status_scratch, "%s%lu tracks%s",
-                       font_prefix, (unsigned long)library->count, scan_suffix);
+        if (list_win.filter == UI_FORMAT_FILTER_ALL) {
+            (void)snprintf(status_scratch, sizeof status_scratch, "%s%lu tracks%s",
+                           font_prefix, (unsigned long)library->count, scan_suffix);
+        } else {
+            (void)snprintf(status_scratch, sizeof status_scratch, "%s%lu %s tracks%s",
+                           font_prefix, (unsigned long)total_items,
+                           ui_list_filter_caption(list_win.filter), scan_suffix);
+        }
     }
 
     set_text(library_status, status_scratch);
+    list_win.total_items = total_items;
+    view_can_go_up = can_go_up;
+    populate_az_index(total_items);
 
-    if (total_items == 0U) {
-        page = 0U;
-    } else if (page >= total_items) {
-        page = ((total_items - 1U) / PAGE_TRACKS) * PAGE_TRACKS;
+    list_scroll_sync_guard = true;
+    lv_anim_delete(track_list, NULL);
+    for (i = 0U; i < UI_LIST_POOL_SLOTS; ++i) {
+        hide_list_slot(&list_slots[i]);
+    }
+    lv_obj_set_height(list_spacer, ui_list_content_height(total_items));
+    lv_obj_update_layout(track_list);
+
+    target_y = view_library_scanning ?
+               0 : ui_list_clamp_scroll(total_items, list_win.saved_scroll_y[active_tab]);
+    list_win.saved_scroll_y[active_tab] = target_y;
+    lv_obj_scroll_to_y(track_list, target_y, LV_ANIM_OFF);
+    list_scroll_sync_guard = false;
+
+    sync_list_window(target_y, true);
+    enabled(up_button, !view_library_scanning && (view_can_go_up || list_win.scroll_y > 0));
+    enabled(filter_button, !view_library_scanning);
+    set_button_text(filter_button, ui_list_filter_caption(list_win.filter));
+    set_button_accent(filter_button, list_win.filter != UI_FORMAT_FILTER_ALL);
+}
+
+static void track_list_scroll_event(lv_event_t *event)
+{
+    int32_t sy;
+    (void)event;
+    if (list_scroll_sync_guard) {
+        return;
+    }
+    sy = ui_list_clamp_scroll(list_win.total_items, lv_obj_get_scroll_y(track_list));
+    list_win.saved_scroll_y[active_tab] = sy;
+    list_scroll_sync_guard = true;
+    sync_list_window(sy, false);
+    list_scroll_sync_guard = false;
+}
+
+static void az_rail_event(lv_event_t *event)
+{
+    lv_indev_t *indev;
+    lv_point_t pt;
+    lv_area_t area;
+    int32_t rail_h;
+    int32_t rel_y;
+    uint32_t target_idx;
+    int32_t target_scroll_y;
+    char pill_buf[24];
+
+    (void)event;
+    if (view_library_scanning || list_win.total_items == 0U) {
+        return;
+    }
+    indev = lv_indev_active();
+    if (indev == NULL) {
+        return;
+    }
+    lv_indev_get_point(indev, &pt);
+    lv_obj_get_coords(az_rail, &area);
+    rail_h = area.y2 - area.y1 + 1;
+    if (rail_h <= 0) {
+        return;
+    }
+    rel_y = pt.y - area.y1;
+    if (rel_y < 0) {
+        rel_y = 0;
+    } else if (rel_y >= rail_h) {
+        rel_y = rail_h - 1;
     }
 
-    if (library->status != LIBRARY_SCANNING) {
-        for (row = 0U; row < PAGE_TRACKS && page + row < total_items; ++row) {
-            uint32_t idx = page + row;
-            if (active_tab == BROWSER_TAB_FOLDERS) {
-                if (idx < sub_count) {
-                    player_list_folder(current_folder, NULL, idx, &scratch_subfolder, 1U,
-                                       NULL, NULL, 0U);
-                    add_container_row(row, ROW_KIND_FOLDER, idx, "Folder",
-                                      scratch_subfolder.name, scratch_subfolder.track_count);
-                } else {
-                    uint32_t offset = idx - sub_count;
-                    add_track_row(row, view_tracks[offset], offset);
-                }
-            } else if (active_tab == BROWSER_TAB_PLAYLISTS) {
-                if (opened_playlist < 0) {
-                    PlaylistInfo info;
-                    if (player_playlist_info(idx, &info)) {
-                        add_container_row(row, ROW_KIND_PLAYLIST, idx, "List",
-                                          info.name, info.count);
-                    }
-                } else {
-                    add_track_row(row, view_tracks[idx], idx);
-                }
-            } else if (active_tab == BROWSER_TAB_FAVS) {
-                add_track_row(row, view_tracks[idx], idx);
-            } else {
-                add_track_row(row, idx, idx);
-            }
+    target_idx = ui_list_az_jump_index(rel_y, rail_h, list_win.total_items,
+                                       view_az_sorted ? view_first_chars : NULL);
+    target_scroll_y = ui_list_clamp_scroll(list_win.total_items,
+                                           (int32_t)(target_idx * UI_LIST_ROW_PITCH));
+
+    list_scroll_sync_guard = true;
+    lv_anim_delete(track_list, NULL);
+    lv_obj_scroll_to_y(track_list, target_scroll_y, LV_ANIM_OFF);
+    list_scroll_sync_guard = false;
+    list_win.saved_scroll_y[active_tab] = target_scroll_y;
+    sync_list_window(target_scroll_y, false);
+
+    if (view_az_sorted) {
+        uint32_t bucket = (uint32_t)(((uint64_t)(uint32_t)rel_y * 27U) / (uint64_t)(uint32_t)rail_h);
+        if (bucket > 26U) {
+            bucket = 26U;
         }
+        pill_buf[0] = (bucket == 0U) ? '#' : (char)('A' + (bucket - 1U));
+        pill_buf[1] = '\0';
+    } else {
+        (void)snprintf(pill_buf, sizeof pill_buf, "%lu / %lu",
+                       (unsigned long)(target_idx + 1U),
+                       (unsigned long)list_win.total_items);
     }
-
-    (void)snprintf(page_buf, sizeof page_buf, "%lu / %lu",
-                   (unsigned long)(page / PAGE_TRACKS + 1U),
-                   (unsigned long)(total_items == 0U ? 1U :
-                                   (total_items + PAGE_TRACKS - 1U) / PAGE_TRACKS));
-    set_text(page_text, page_buf);
-    enabled(up_button, can_go_up && library->status != LIBRARY_SCANNING);
-    enabled(previous_page, page != 0U && library->status != LIBRARY_SCANNING);
-    enabled(next_page, page + PAGE_TRACKS < total_items && library->status != LIBRARY_SCANNING);
-    lv_obj_scroll_to_y(track_list, 0, LV_ANIM_OFF);
+    show_toast(pill_buf, -1, 900U);
 }
 
 static void page_event(lv_event_t *event)
 {
-    PlayerLibrary library;
-    uint32_t total;
-    player_get_library(&library);
-    total = current_view_total_items(&library);
-    if (lv_event_get_target(event) == previous_page) {
-        if (page >= PAGE_TRACKS) page -= PAGE_TRACKS;
-    } else if (page + PAGE_TRACKS < total) {
-        page += PAGE_TRACKS;
+    int32_t step = (int32_t)(LIST_PAGE_STEP_ROWS * UI_LIST_ROW_PITCH);
+    int32_t cur_y;
+    int32_t next_y;
+    if (view_library_scanning || list_win.total_items == 0U) {
+        return;
     }
-    rebuild_library(&library);
+    cur_y = lv_obj_get_scroll_y(track_list);
+    next_y = (lv_event_get_target(event) == previous_page) ? (cur_y - step) : (cur_y + step);
+    next_y = ui_list_clamp_scroll(list_win.total_items, next_y);
+    list_win.saved_scroll_y[active_tab] = next_y;
+    lv_obj_scroll_to_y(track_list, next_y, LV_ANIM_ON);
 }
 
 static void reset_selection_for_rescan(void)
 {
+    uint32_t tab_i;
     selected = -1;
     preloaded_resume = false;
     preserve_resumed_meta = false;
@@ -2649,7 +4712,17 @@ static void reset_selection_for_rescan(void)
     track_qspi_deadline = 0U;
     resume_position_ms = 0U;
     resume_duration_ms = 0U;
-    page = 0U;
+    for (tab_i = 0U; tab_i < 4U; ++tab_i) {
+        list_win.saved_scroll_y[tab_i] = 0;
+    }
+    list_win.scroll_y = 0;
+    if (track_list != NULL) {
+        list_scroll_sync_guard = true;
+        lv_anim_delete(track_list, NULL);
+        lv_obj_scroll_to_y(track_list, 0, LV_ANIM_OFF);
+        list_scroll_sync_guard = false;
+        sync_list_window(0, false);
+    }
     current_path[0] = '\0';
     current_track_hash = 0ULL;
     active_queue_count = 0U;
@@ -2660,8 +4733,8 @@ static void reset_selection_for_rescan(void)
     active_queue_revision++;
     clear_visuals(false);
     refresh_header_fav_button();
-    set_text(track_title, "Select a track");
-    set_text(track_artist, "");
+    set_track_title_text("Select a track");
+    set_track_artist_text("");
 }
 
 static void rescan_event(lv_event_t *event)
@@ -2690,7 +4763,7 @@ static void stats_back_event(lv_event_t *event)
 static void stats_sleep_event(lv_event_t *event)
 {
     (void)event;
-    persist_state.screen_timeout_mode = (uint8_t)((persist_state.screen_timeout_mode + 1U) % 3U);
+    persist_state.screen_timeout_mode = (uint8_t)((persist_state.screen_timeout_mode + 1U) % 4U);
     refresh_sleep_button();
     last_activity_ms = lv_tick_get();
     persist_dirty_bkp = true;
@@ -2700,7 +4773,10 @@ static void stats_sleep_event(lv_event_t *event)
 static void stats_off_event(lv_event_t *event)
 {
     (void)event;
-    display_set_backlight(false);
+    hide_toast_immediate();
+    reset_gesture_state();
+    screen_fade_state = SCREEN_FADE_IDLE;
+    set_backlight_enabled(false);
     swallow_wake_touch = false;
 }
 
@@ -2764,6 +4840,8 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
     set_text(stats_audio_label, status_scratch);
 
     display_get_diagnostics(&disp);
+    diagnostics.dma2d_ops = disp.dma2d_ops;
+    diagnostics.vsync_waits = disp.vsync_waits;
     control_bus_get_diagnostics(&bus);
     console_get_diagnostics(&con);
     (void)snprintf(status_scratch, sizeof status_scratch,
@@ -2775,6 +4853,14 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
                    (unsigned long)con.failures,
                    fault);
     set_text(stats_bus_label, status_scratch);
+
+    (void)snprintf(status_scratch, sizeof status_scratch,
+                   "GFX: avg %lums max %lums | DMA2D:%lu VSYNC:%lu",
+                   (unsigned long)diagnostics.avg_frame_ms,
+                   (unsigned long)diagnostics.max_frame_ms,
+                   (unsigned long)disp.dma2d_ops,
+                   (unsigned long)disp.vsync_waits);
+    set_text(stats_gfx_label, status_scratch);
 
     count = os_stack_count();
     for (i = 0U; i < count; ++i) {
@@ -2816,7 +4902,7 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
                 pct = 100U;
             }
             tier = pct >= 80U ? 3U : (pct >= 65U ? 2U : 1U);
-            lv_bar_set_value(stack_bars[i], (int32_t)pct, LV_ANIM_OFF);
+            lv_bar_set_value(stack_bars[i], (int32_t)pct, LV_ANIM_ON);
             if (drawn_stack_tier[i] != tier) {
                 drawn_stack_tier[i] = tier;
                 if (tier == 3U) {
@@ -2917,6 +5003,7 @@ static void handle_button_short_press(uint32_t now)
         return;
     }
     if (display_backlight_enabled()) {
+        cancel_screen_dim();
         last_activity_ms = now;
     }
     toggle_play_pause_action(&player);
@@ -2933,6 +5020,7 @@ static void handle_button_double_press(uint32_t now)
         return;
     }
     if (display_backlight_enabled()) {
+        cancel_screen_dim();
         last_activity_ms = now;
     }
     step_next_track();
@@ -2979,10 +5067,14 @@ static void poll_user_button(void)
         btn_long_handled = true;
         btn_pending_single = false;
         btn_second_in_window = false;
-        display_set_backlight(next_on);
-        swallow_wake_touch = false;
         if (next_on) {
-            last_activity_ms = now;
+            wake_screen_fade(now, false);
+        } else {
+            hide_toast_immediate();
+            reset_gesture_state();
+            screen_fade_state = SCREEN_FADE_IDLE;
+            set_backlight_enabled(false);
+            swallow_wake_touch = false;
         }
     }
 
@@ -3178,9 +5270,9 @@ static void restore_boot_state(const PlayerLibrary *library)
         memcpy(scratch_path, current_path, folder_bytes);
         scratch_path[folder_bytes] = '\0';
 
-        set_text(track_title, filename);
-        set_text(track_artist, persist_state.last_artist[0] != '\0' ?
-                               persist_state.last_artist : scratch_path);
+        set_track_title_text(filename);
+        set_track_artist_text(persist_state.last_artist[0] != '\0' ?
+                              persist_state.last_artist : scratch_path);
         show_now(true);
     } else {
         show_now(false);
@@ -3243,6 +5335,16 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     enabled(stop_button, active && !player->command_pending);
     enabled(previous_button, can_step_prev());
     enabled(next_button, can_step_next());
+    if (ambient_play_btn != NULL) {
+        enabled(ambient_play_btn, selected >= 0 && !player->command_pending &&
+                                  player->state != PLAYER_STARTING && !player->usb_msc.active);
+    }
+    if (ambient_prev_btn != NULL) {
+        enabled(ambient_prev_btn, can_step_prev());
+    }
+    if (ambient_next_btn != NULL) {
+        enabled(ambient_next_btn, can_step_next());
+    }
     enabled(seek_slider, (preloaded_resume && !active && resume_duration_ms != 0U) ||
                          (active && !pending_switch && player->seekable && player->duration_ms != 0U));
     {
@@ -3251,6 +5353,9 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
             lv_obj_t *play_cap = lv_obj_get_child(play_button, 0);
             drawn_play_is_pause = is_pause;
             set_button_text(play_button, is_pause ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+            if (ambient_play_btn != NULL) {
+                set_button_text(ambient_play_btn, is_pause ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+            }
             if (play_cap != NULL) {
                 /* Visually center asymmetric play triangle 2px right of bounding box center. */
                 lv_obj_set_style_translate_x(play_cap, is_pause ? 0 : 2, 0);
@@ -3268,6 +5373,7 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
             resume_position_ms = preview_ms;
             format_mmss(time_buf, sizeof time_buf, preview_ms / 1000U);
             set_text(time_elapsed, time_buf);
+            set_cover_progress_arc(permille);
         } else {
             format_mmss(time_buf, sizeof time_buf, resume_position_ms / 1000U);
             set_text(time_elapsed, time_buf);
@@ -3275,8 +5381,10 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
                 uint64_t permille = ((uint64_t)resume_position_ms * 1000ULL) / resume_duration_ms;
                 if (permille > 1000ULL) permille = 1000ULL;
                 lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
+                set_cover_progress_arc((int32_t)permille);
             } else {
                 lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+                set_cover_progress_arc(0);
             }
         }
         if (resume_duration_ms != 0U) {
@@ -3296,18 +5404,24 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
             preview_ms = (uint32_t)(((uint64_t)(uint32_t)permille * player->duration_ms) / 1000ULL);
             format_mmss(time_buf, sizeof time_buf, preview_ms / 1000U);
             set_text(time_elapsed, time_buf);
+            set_cover_progress_arc(permille);
         } else {
             uint32_t seconds = (!pending_switch && player->sample_rate != 0U) ?
                                (uint32_t)(player->consumed_frames / player->sample_rate) : 0U;
             format_mmss(time_buf, sizeof time_buf, seconds);
             set_text(time_elapsed, time_buf);
-            if (!pending_switch && player->duration_ms != 0U && player->sample_rate != 0U) {
-                uint64_t elapsed_ms = (player->consumed_frames * 1000ULL) / player->sample_rate;
-                uint64_t permille = (elapsed_ms * 1000ULL) / player->duration_ms;
-                if (permille > 1000ULL) permille = 1000ULL;
-                lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
-            } else {
-                lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+            if (seek_snap_until_ms == 0U || (int32_t)(seek_snap_until_ms - lv_tick_get()) <= 0) {
+                seek_snap_until_ms = 0U;
+                if (!pending_switch && player->duration_ms != 0U && player->sample_rate != 0U) {
+                    uint64_t elapsed_ms = (player->consumed_frames * 1000ULL) / player->sample_rate;
+                    uint64_t permille = (elapsed_ms * 1000ULL) / player->duration_ms;
+                    if (permille > 1000ULL) permille = 1000ULL;
+                    lv_slider_set_value(seek_slider, (int32_t)permille, LV_ANIM_OFF);
+                    set_cover_progress_arc((int32_t)permille);
+                } else {
+                    lv_slider_set_value(seek_slider, 0, LV_ANIM_OFF);
+                    set_cover_progress_arc(0);
+                }
             }
         }
         if (!pending_switch && player->duration_ms != 0U) {
@@ -3318,22 +5432,34 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
         }
     }
 
+    if (ambient_time_label != NULL) {
+        char amb_time[24];
+        (void)snprintf(amb_time, sizeof amb_time, "%s / %s",
+                       lv_label_get_text(time_elapsed), lv_label_get_text(time_total));
+        set_text(ambient_time_label, amb_time);
+    }
+
     {
-        const char *vol_icon = (player->muted || player->volume == 0U) ? LV_SYMBOL_MUTE :
-                               player->volume < 50U ? LV_SYMBOL_VOLUME_MID : LV_SYMBOL_VOLUME_MAX;
+        uint32_t display_vol;
+        const char *vol_icon;
         int8_t muted_color = player->muted ? 1 : 0;
+        sync_edge_vol_state(player);
+        display_vol = edge_vol_active ? (uint32_t)edge_vol_target : player->volume;
+        vol_icon = (player->muted || display_vol == 0U) ? LV_SYMBOL_MUTE :
+                   display_vol < 50U ? LV_SYMBOL_VOLUME_MID : LV_SYMBOL_VOLUME_MAX;
         (void)snprintf(status, sizeof status, "%s Vol %lu",
                        vol_icon,
-                       (unsigned long)player->volume);
+                       (unsigned long)display_vol);
         set_text(volume_text, status);
         if (drawn_vol_muted_color != muted_color) {
             drawn_vol_muted_color = muted_color;
             lv_obj_set_style_text_color(volume_text,
                                         lv_color_hex(player->muted ? UI_CORAL_TEXT : UI_TEXT_SECONDARY), 0);
         }
-    }
-    if (!lv_obj_has_state(volume_slider, LV_STATE_PRESSED)) {
-        lv_slider_set_value(volume_slider, (int32_t)player->volume, LV_ANIM_OFF);
+        if (!lv_obj_has_state(volume_slider, LV_STATE_PRESSED)) {
+            lv_slider_set_value(volume_slider, (int32_t)display_vol,
+                                (boot_active || gesture_tracker.dragging_edge_vol) ? LV_ANIM_OFF : LV_ANIM_ON);
+        }
     }
     if (visuals != NULL && !preloaded_resume) {
         if (visuals->lyrics_result == LYRICS_OK) {
@@ -3350,6 +5476,12 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
                 set_text(lyric_prev, prev);
                 set_text(lyric_curr, curr);
                 set_text(lyric_next, next);
+                if (ambient_lyric_curr != NULL) {
+                    set_text(ambient_lyric_curr, curr);
+                }
+                if (ambient_lyric_next != NULL) {
+                    set_text(ambient_lyric_next, next);
+                }
             } else {
                 const char *upcoming = visuals->lyrics.count > 0U ?
                                        visuals->lyrics.text + visuals->lyrics.lines[0].offset : "";
@@ -3357,6 +5489,12 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
                 set_text(lyric_prev, "");
                 set_text(lyric_curr, "");
                 set_text(lyric_next, upcoming);
+                if (ambient_lyric_curr != NULL) {
+                    set_text(ambient_lyric_curr, "");
+                }
+                if (ambient_lyric_next != NULL) {
+                    set_text(ambient_lyric_next, upcoming);
+                }
             }
         } else {
             const char *fallback = visuals->lyrics_result == LYRICS_EMPTY ?
@@ -3365,6 +5503,12 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
             set_text(lyric_prev, "");
             set_text(lyric_curr, fallback);
             set_text(lyric_next, "");
+            if (ambient_lyric_curr != NULL) {
+                set_text(ambient_lyric_curr, fallback);
+            }
+            if (ambient_lyric_next != NULL) {
+                set_text(ambient_lyric_next, "");
+            }
         }
     }
     refresh_audio_curtain_state(player);
@@ -3374,30 +5518,33 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
 static bool artwork_yield(void *context)
 {
     uint32_t now;
-    uint32_t elapsed;
     (void)context;
     if (cancel_cover_decode) {
         return false;
     }
     now = os_time_ms();
-    elapsed = now - last_step_ms;
-    if (elapsed >= 16U) {
+    if ((int32_t)(now - artwork_yield_next_ms) >= 0) {
+        uint32_t elapsed = now - last_step_ms;
         PlayerDiagnostics player;
         PlayerLibrary library;
-        last_step_ms = now;
         lv_tick_inc(elapsed);
         (void)lv_timer_handler();
         diagnostics.frames++;
         if (cancel_cover_decode) {
+            last_step_ms = os_time_ms();
             return false;
         }
         player_get_diagnostics(&player);
         if (player.generation != cover_generation) {
             cancel_cover_decode = true;
+            last_step_ms = os_time_ms();
             return false;
         }
         player_get_library(&library);
         refresh_live_status(&player, &library);
+        /* Measure next decode window AFTER lv_timer_handler finishes so VSYNC waits never starve decode. */
+        last_step_ms = os_time_ms();
+        artwork_yield_next_ms = last_step_ms + ARTWORK_YIELD_INTERVAL_MS;
     }
     return true;
 }
@@ -3408,13 +5555,20 @@ static void bind_cover(uint32_t generation, const TrackMetadata *metadata)
     uint32_t error = 0;
     cover_generation = generation;
     diagnostics.image_error = 0;
+    release_now_art_caches();
+    release_ambient_vinyl();
+    release_ambient_art_caches();
     decoding_cover = true;
     cancel_cover_decode = false;
+    artwork_yield_next_ms = os_time_ms() + ARTWORK_YIELD_INTERVAL_MS;
     decoded = ui_artwork_decode(metadata, &error, artwork_yield, NULL);
     decoding_cover = false;
     if (cancel_cover_decode) {
         if (decoded != NULL) {
             lv_draw_buf_destroy(decoded);
+        }
+        if (active_screen == SCREEN_AMBIENT && cover_pixels == NULL) {
+            sync_ambient_cover(false);
         }
         return;
     }
@@ -3426,6 +5580,50 @@ static void bind_cover(uint32_t generation, const TrackMetadata *metadata)
                            cover_pixels->header.w : cover_pixels->header.h;
         uint32_t radius_px = (min_dim * COVER_CORNER_RADIUS_PX) / BOOT_SPLASH_COVER_SIZE;
         ui_artwork_extract_palette(cover_pixels, &extracted);
+        ambient_backdrop_valid = ui_artwork_make_ambient_backdrop(
+            cover_pixels, ambient_backdrop_pixels,
+            UI_AMBIENT_BACKDROP_W, UI_AMBIENT_BACKDROP_H);
+        if (ambient_backdrop_valid) {
+            lv_image_cache_drop(&ambient_backdrop_descriptor);
+            if (now_backdrop_img != NULL) {
+                if (build_upscaled_backdrop(&now_backdrop_buf, &now_backdrop_descriptor,
+                                            DISPLAY_WIDTH, 234U, 140U)) {
+                    lv_image_set_src(now_backdrop_img, &now_backdrop_descriptor);
+                    lv_image_set_scale_x(now_backdrop_img, LV_SCALE_NONE);
+                    lv_image_set_scale_y(now_backdrop_img, LV_SCALE_NONE);
+                    lv_image_set_antialias(now_backdrop_img, false);
+                    lv_obj_set_style_image_opa(now_backdrop_img, LV_OPA_COVER, 0);
+                } else {
+                    lv_image_set_src(now_backdrop_img, &ambient_backdrop_descriptor);
+                    lv_image_set_scale_x(now_backdrop_img,
+                                         (DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W);
+                    lv_image_set_scale_y(now_backdrop_img,
+                                         (234U * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H);
+                    lv_image_set_antialias(now_backdrop_img, true);
+                    lv_obj_set_style_image_opa(now_backdrop_img, 140, 0);
+                }
+                lv_obj_remove_flag(now_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_invalidate(now_backdrop_img);
+            }
+        } else {
+            if (now_backdrop_img != NULL) {
+                lv_obj_add_flag(now_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        /* Pre-scale 1:1 96x96 thumbnail so LVGL 9 DMA2D draw unit blits/blends cover in hardware. */
+        cover_thumb_pixels = ui_artwork_downscale_cover(cover_pixels, BOOT_SPLASH_COVER_SIZE);
+        if (cover_thumb_pixels != NULL) {
+            uint32_t thumb_min = cover_thumb_pixels->header.w < cover_thumb_pixels->header.h ?
+                                 cover_thumb_pixels->header.w : cover_thumb_pixels->header.h;
+            uint32_t thumb_rad = (thumb_min * COVER_CORNER_RADIUS_PX) / BOOT_SPLASH_COVER_SIZE;
+            if (thumb_rad >= 2U) {
+                ui_artwork_apply_rounded_mask(cover_thumb_pixels, thumb_rad);
+            }
+            memset(&cover_thumb_descriptor, 0, sizeof cover_thumb_descriptor);
+            cover_thumb_descriptor.header = cover_thumb_pixels->header;
+            cover_thumb_descriptor.data_size = cover_thumb_pixels->data_size;
+            cover_thumb_descriptor.data = cover_thumb_pixels->data;
+        }
         if (radius_px >= 2U) {
             ui_artwork_apply_rounded_mask(cover_pixels, radius_px);
         }
@@ -3433,14 +5631,25 @@ static void bind_cover(uint32_t generation, const TrackMetadata *metadata)
         cover_descriptor.header = cover_pixels->header;
         cover_descriptor.data_size = cover_pixels->data_size;
         cover_descriptor.data = cover_pixels->data;
-        lv_image_set_src(cover, &cover_descriptor);
+        if (cover_thumb_pixels != NULL) {
+            lv_image_set_src(cover, &cover_thumb_descriptor);
+            lv_image_set_scale(cover, LV_SCALE_NONE);
+            lv_image_set_antialias(cover, false);
+        } else {
+            lv_image_set_src(cover, &cover_descriptor);
+            lv_image_set_scale(cover, BOOT_SPLASH_COVER_SIZE * LV_SCALE_NONE /
+                                (cover_pixels->header.w > cover_pixels->header.h ?
+                                 cover_pixels->header.w : cover_pixels->header.h));
+            lv_image_set_antialias(cover, true);
+        }
         lv_obj_set_size(cover, BOOT_SPLASH_COVER_SIZE, BOOT_SPLASH_COVER_SIZE);
         lv_image_set_inner_align(cover, LV_IMAGE_ALIGN_CENTER);
-        lv_image_set_scale(cover, BOOT_SPLASH_COVER_SIZE * LV_SCALE_NONE /
-                            (cover_pixels->header.w > cover_pixels->header.h ?
-                             cover_pixels->header.w : cover_pixels->header.h));
+        lv_image_set_rotation(cover, 0);
+        lv_image_set_pivot(cover, LV_PCT(50), LV_PCT(50));
         lv_obj_set_style_radius(cover, 0, 0);
         lv_obj_set_style_clip_corner(cover, false, 0);
+        start_cover_fade_in(true);
+        sync_ambient_cover(true);
         transition_dynamic_palette(&extracted);
     } else {
         bind_default_cover(true);
@@ -3464,11 +5673,10 @@ static void update_boot_overlay(const PlayerLibrary *library)
         lv_obj_add_flag(boot_view, LV_OBJ_FLAG_HIDDEN);
         return;
     }
-    angle = ((elapsed * 180U) / 1000U) % 360U;
+    angle = (uint32_t)((((uint64_t)elapsed * 1800ULL) / 1000ULL) % 3600ULL);
     if (angle != last_boot_angle) {
-        boot_splash_render_vinyl(boot_vinyl_pixels, BOOT_SPLASH_VINYL_SIZE, angle, false);
+        lv_image_set_rotation(boot_vinyl, (int32_t)angle);
         last_boot_angle = angle;
-        lv_obj_invalidate(boot_vinyl);
     }
     phase = elapsed % 800U;
     pulse_size = 76U + 2U * ((phase * 18U) / 800U);
@@ -3524,6 +5732,7 @@ static void update(void)
         if (volume_restore_pending &&
             player_request(PLAYER_COMMAND_VOLUME, NULL, persist_state.volume) == PLAYER_CONTROL_OK) {
             volume_restore_pending = false;
+            edge_vol_active = false;
             refreshed = true;
         }
         if (eq_restore_pending &&
@@ -3564,6 +5773,17 @@ static void update(void)
 
     if (library.generation != last_library_generation || library.status != last_library_status ||
         (library.status != LIBRARY_SCANNING && library.count != last_library_count)) {
+        if (library.status == LIBRARY_SCANNING ||
+            (last_library_generation != UINT32_MAX && library.generation != last_library_generation)) {
+            uint32_t tab_i;
+            for (tab_i = 0U; tab_i < 4U; ++tab_i) {
+                list_win.saved_scroll_y[tab_i] = 0;
+            }
+            list_win.scroll_y = 0;
+            if (track_list != NULL) {
+                lv_anim_delete(track_list, NULL);
+            }
+        }
         if (boot_restored && library.status != LIBRARY_SCANNING &&
             active_queue_count == 0U && selected < 0 &&
             active_queue_kind == PERSIST_QUEUE_ALL) {
@@ -3599,7 +5819,7 @@ static void update(void)
             persist_dirty_bkp = true;
             persist_dirty_flash = true;
             refresh_sleep_timer_button();
-            display_set_backlight(false);
+            start_screen_dim(lv_tick_get());
             return;
         }
         if (play_mode == PLAY_MODE_REPEAT_ONE) {
@@ -3663,12 +5883,12 @@ static void update(void)
             }
 
             if (holding_resumed_meta) {
-                set_text(track_title, filename);
-                set_text(track_artist, persist_state.last_artist[0] != '\0' ?
-                                       persist_state.last_artist : scratch_path);
+                set_track_title_text(filename);
+                set_track_artist_text(persist_state.last_artist[0] != '\0' ?
+                                      persist_state.last_artist : scratch_path);
             } else {
                 chosen_title = filename;
-                set_text(track_title, chosen_title);
+                set_track_title_text(chosen_title);
 
                 if (selected >= 0 && active_meta != NULL &&
                     (active_meta->artist[0] != '\0' || active_meta->album[0] != '\0')) {
@@ -3684,7 +5904,7 @@ static void update(void)
                 } else {
                     chosen_artist = scratch_path;
                 }
-                set_text(track_artist, chosen_artist);
+                set_track_artist_text(chosen_artist);
 
                 if (selected >= 0) {
                     copy_utf8_clean(persist_state.last_title, sizeof persist_state.last_title,
@@ -3754,16 +5974,27 @@ static void update(void)
     refresh_live_status(&player, &library);
     update_boot_overlay(&library);
 
-    if (!boot_active && active_screen == SCREEN_NOW && active_curtain == CURTAIN_NONE &&
-        cover_pixels == NULL && player.state == PLAYER_PLAYING && !pending_switch &&
-        display_backlight_enabled()) {
+    if (!boot_active && cover_pixels == NULL && player.state == PLAYER_PLAYING && !pending_switch &&
+        display_backlight_enabled() &&
+        ((active_screen == SCREEN_NOW && active_curtain == CURTAIN_NONE) ||
+         active_screen == SCREEN_AMBIENT)) {
         uint32_t now_tick = lv_tick_get();
-        if ((uint32_t)(now_tick - last_vinyl_tick) >= NOW_VINYL_STEP_MS) {
+        uint32_t dt = now_tick - last_vinyl_tick;
+        if (dt >= NOW_VINYL_STEP_MS) {
+            uint32_t step_ms = dt > 100U ? 100U : dt;
+            uint32_t delta = (step_ms * NOW_VINYL_DEG10_PER_SEC) / 1000U;
+            if (delta == 0U) {
+                delta = 1U;
+            }
             last_vinyl_tick = now_tick;
-            last_vinyl_angle = (last_vinyl_angle + 4U) % 360U;
-            boot_splash_render_vinyl(default_cover_pixels, BOOT_SPLASH_COVER_SIZE,
-                                     last_vinyl_angle, true);
-            lv_obj_invalidate(cover);
+            last_vinyl_angle = (last_vinyl_angle + delta) % 3600U;
+            if (active_screen == SCREEN_AMBIENT) {
+                if (ambient_cover != NULL) {
+                    lv_image_set_rotation(ambient_cover, (int32_t)last_vinyl_angle);
+                }
+            } else {
+                lv_image_set_rotation(cover, (int32_t)last_vinyl_angle);
+            }
         }
     }
 
@@ -3783,15 +6014,43 @@ static void update(void)
             refresh_stats_view(&player);
         }
     }
-    if (boot_active || player.usb_msc.active) {
-        last_activity_ms = lv_tick_get();
-    } else {
-        uint32_t timeout_ms = screen_timeout_ms(persist_state.screen_timeout_mode);
-        if (timeout_ms != 0U && display_backlight_enabled() &&
-            (uint32_t)(lv_tick_get() - last_activity_ms) >= timeout_ms) {
-            display_set_backlight(false);
+    {
+        uint32_t now_ms = lv_tick_get();
+        bool backlight_on = display_backlight_enabled();
+        if (backlight_on && !prev_backlight_enabled) {
+            last_activity_ms = now_ms;
             swallow_wake_touch = false;
+            if (screen_layer0_alpha < SCREEN_ALPHA_FULL) {
+                screen_fade_state = SCREEN_FADE_WAKING;
+                screen_fade_start_ms = now_ms;
+                screen_fade_from_alpha = screen_layer0_alpha;
+            }
         }
+        prev_backlight_enabled = backlight_on;
+
+        if (boot_active || player.usb_msc.active) {
+            last_activity_ms = now_ms;
+            cancel_screen_dim();
+        } else if (persist_state.screen_timeout_mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_AMBIENT) {
+            if (backlight_on &&
+                screen_fade_state != SCREEN_FADE_DIMMING &&
+                player.state == PLAYER_PLAYING &&
+                active_screen != SCREEN_AMBIENT &&
+                (uint32_t)(now_ms - last_activity_ms) >= AMBIENT_TIMEOUT_MS) {
+                show_screen(SCREEN_AMBIENT);
+                last_activity_ms = now_ms;
+            }
+        } else {
+            uint32_t timeout_ms = screen_timeout_ms(persist_state.screen_timeout_mode);
+            if (timeout_ms != 0U && backlight_on &&
+                screen_fade_state != SCREEN_FADE_DIMMING &&
+                (uint32_t)(now_ms - last_activity_ms) >= timeout_ms) {
+                start_screen_dim(now_ms);
+            }
+        }
+        step_screen_fade(now_ms);
+        step_toast(now_ms);
+        step_ambient_controls(now_ms);
     }
 
     if (!preloaded_resume && !pending_switch && !player.command_pending && selected >= 0) {
@@ -3811,10 +6070,33 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     memset(&diagnostics, 0, sizeof diagnostics);
     memset(&cjk_font, 0, sizeof cjk_font);
     memset(&cover_descriptor, 0, sizeof cover_descriptor);
+    memset(&ambient_vinyl_descriptor, 0, sizeof ambient_vinyl_descriptor);
     cover_pixels = NULL;
+    cover_thumb_pixels = NULL;
+    now_backdrop_buf = NULL;
+    ambient_vinyl_buf = NULL;
+    ambient_cover_thumb = NULL;
+    ambient_backdrop_buf = NULL;
+    memset(&cover_thumb_descriptor, 0, sizeof cover_thumb_descriptor);
+    memset(&now_backdrop_descriptor, 0, sizeof now_backdrop_descriptor);
+    memset(&ambient_cover_thumb_descriptor, 0, sizeof ambient_cover_thumb_descriptor);
+    memset(&ambient_backdrop_full_descriptor, 0, sizeof ambient_backdrop_full_descriptor);
+    ambient_backdrop_valid = false;
+    ambient_controls_visible = false;
+    ambient_controls_hiding = false;
+    ambient_controls_expire_ms = 0U;
     notice[0] = '\0';
     notice_until = 0U;
-    page = 0U;
+    memset(list_slots, 0, sizeof list_slots);
+    ui_list_window_init(&list_win);
+    view_sub_count = 0U;
+    view_track_count = 0U;
+    memset(view_first_chars, 0, sizeof view_first_chars);
+    view_az_sorted = false;
+    view_can_go_up = false;
+    view_library_scanning = false;
+    list_scroll_sync_guard = false;
+    pending_long_press_fav_hash = 0ULL;
     last_library_generation = UINT32_MAX;
     last_library_status = LIBRARY_IDLE;
     last_library_count = UINT32_MAX;
@@ -3828,7 +6110,17 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     decoding_cover = false;
     cancel_cover_decode = false;
     active_curtain = CURTAIN_NONE;
+    last_applied_curtain = CURTAIN_NONE;
     seek_in_flight = false;
+    seek_snap_until_ms = 0U;
+    eq_curve_dirty = false;
+    reset_gesture_state();
+    toast_pill = NULL;
+    toast_label = NULL;
+    toast_active = false;
+    toast_hiding = false;
+    toast_hud_active = false;
+    toast_expire_ms = 0U;
     active_tab = BROWSER_TAB_ALL;
     copy_utf8_clean(current_folder, sizeof current_folder, "0:");
     opened_playlist = -1;
@@ -3852,20 +6144,35 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     memset(drawn_custom_eq, 0, sizeof drawn_custom_eq);
     drawn_stereo_balance = INT8_MAX;
     drawn_custom_eq_valid = false;
+    audio_eq_curve_view = false;
+    eq_curve_active_band = -1;
+    memset(drawn_eq_curve_bands, 0, sizeof drawn_eq_curve_bands);
+    drawn_eq_curve_active_band = -2;
+    drawn_eq_curve_valid = false;
+    drawn_vol_arc_val = -1;
+    drawn_vol_arc_muted = -1;
+    drawn_cover_arc_val = -1;
     sleep_timer_init(&sleep_timer);
     sleep_timer_caption[0] = '\0';
     lyric_offset_ms = 0;
     current_lyric_line = -1;
+    vis_mode = VIS_MODE_BARS;
     memset(vis_bar_level, 0, sizeof vis_bar_level);
     memset(vis_peak_level, 0, sizeof vis_peak_level);
     memset(vis_peak_hold, 0, sizeof vis_peak_hold);
     vis_vu_left = 0U;
     vis_vu_right = 0U;
+    vis_vu_bal_left = 0U;
+    vis_vu_bal_right = 0U;
     memset(vis_drawn_bar_px, 0xFF, sizeof vis_drawn_bar_px);
     memset(vis_drawn_peak_px, 0xFF, sizeof vis_drawn_peak_px);
     memset(vis_drawn_peak_hot, 0xFF, sizeof vis_drawn_peak_hot);
     vis_drawn_vu_l = -1;
     vis_drawn_vu_r = -1;
+    vis_drawn_vu_bal_l = -1;
+    vis_drawn_vu_bal_r = -1;
+    memset(vis_drawn_wave, 0, sizeof vis_drawn_wave);
+    vis_wave_drawn_valid = false;
     drawn_status_dot_hex = UINT32_MAX;
     drawn_status_txt_hex = UINT32_MAX;
     drawn_vol_muted_color = -1;
@@ -3897,6 +6204,13 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     active_screen = SCREEN_LIBRARY;
     last_activity_ms = 0U;
     swallow_wake_touch = false;
+    prev_backlight_enabled = true;
+    screen_fade_state = SCREEN_FADE_IDLE;
+    screen_fade_start_ms = 0U;
+    screen_fade_from_alpha = SCREEN_ALPHA_FULL;
+    screen_layer0_alpha = SCREEN_ALPHA_FULL;
+    frame_ms_sum = 0ULL;
+    frame_ms_samples = 0U;
     btn_raw_prev = false;
     btn_debounced = false;
     btn_edge_ms = 0U;
@@ -3908,13 +6222,15 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     last_stats_refresh_ms = 0U;
     stats_force_refresh = true;
     usb_exit_requested = false;
-    last_vinyl_angle = 45U;
+    last_vinyl_angle = 0U;
     last_vinyl_tick = 0U;
     ui_artwork_default_palette(&active_palette);
     palette_from = active_palette;
     palette_target = active_palette;
     header_bar = NULL;
     lib_dock = NULL;
+    now_backdrop_img = NULL;
+    cover_progress_arc = NULL;
     hero_card = NULL;
     hero_rim = NULL;
     cover_glow = NULL;
@@ -3927,20 +6243,62 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     now_view = NULL;
     library_view = NULL;
     stats_view = NULL;
+    stats_gfx_label = NULL;
     usb_view = NULL;
+    ambient_view = NULL;
+    ambient_backdrop_img = NULL;
+    ambient_cover_glow = NULL;
+    ambient_progress_arc = NULL;
+    ambient_cover = NULL;
+    ambient_title = NULL;
+    ambient_artist = NULL;
+    ambient_codec_pill = NULL;
+    ambient_time_label = NULL;
+    ambient_lyric_curr = NULL;
+    ambient_lyric_next = NULL;
+    ambient_progress_bar = NULL;
+    ambient_controls = NULL;
+    ambient_prev_btn = NULL;
+    ambient_play_btn = NULL;
+    ambient_next_btn = NULL;
+    ambient_exit_btn = NULL;
     track_list = NULL;
+    list_spacer = NULL;
+    az_rail = NULL;
+    filter_button = NULL;
     lyric_preview = NULL;
     seek_slider = NULL;
     volume_slider = NULL;
     play_button = NULL;
     mode_button = NULL;
     vis_curtain = NULL;
+    vis_grid_hi = NULL;
+    vis_grid_lo = NULL;
     vis_floor = NULL;
+    vu_label_l = NULL;
+    vu_label_r = NULL;
+    vis_wave_line = NULL;
+    vis_mode_badge = NULL;
+    vu_arc_left = NULL;
+    vu_arc_right = NULL;
+    vu_needle_left = NULL;
+    vu_needle_right = NULL;
+    vu_pivot_left = NULL;
+    vu_pivot_right = NULL;
+    vu_title_left = NULL;
+    vu_title_right = NULL;
+    memset(vu_scale_labels, 0, sizeof vu_scale_labels);
     audio_curtain = NULL;
     lyrics_curtain = NULL;
     lyric_offset_label = NULL;
     codec_info_label = NULL;
-    bal_indicator = NULL;
+    eq_view_button = NULL;
+    vol_arc = NULL;
+    bal_arc = NULL;
+    eq_curve_panel = NULL;
+    eq_zero_line = NULL;
+    eq_curve_line = NULL;
+    memset(eq_curve_nodes, 0, sizeof eq_curve_nodes);
     vu_bar_left = NULL;
     vu_bar_right = NULL;
     vis_button = NULL;
@@ -3960,13 +6318,29 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
 
     has_persisted_state = persist_load(&persist_state);
     play_mode = (PlayMode)persist_state.play_mode;
-    display_set_backlight(true);
+    set_backlight_enabled(true);
+    (void)display_set_alpha(SCREEN_ALPHA_FULL);
+    display_hud_hide();
 
     lv_init();
+    display_dma2d_register_draw_unit();
     lv_log_register_print_cb(library_log);
     display = lv_display_create(DISPLAY_WIDTH, DISPLAY_HEIGHT);
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
+#if DISPLAY_RENDER_MODE_DIRECT
+    {
+        uint16_t *fb0 = display_framebuffer(0U);
+        uint16_t *fb1 = display_framebuffer(1U);
+        if (fb0 == NULL || fb1 == NULL) {
+            diagnostics.fault = 1;
+            lv_deinit();
+            return false;
+        }
+        lv_display_set_buffers(display, fb0, fb1, DISPLAY_FB_BYTES, LV_DISPLAY_RENDER_MODE_DIRECT);
+    }
+#else
     lv_display_set_buffers(display, draw_pixels, NULL, sizeof draw_pixels, LV_DISPLAY_RENDER_MODE_PARTIAL);
+#endif
     lv_display_set_flush_cb(display, flush);
     input = lv_indev_create();
     lv_indev_set_type(input, LV_INDEV_TYPE_POINTER);
@@ -3990,6 +6364,8 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     latin_font_16.fallback = &dot_font_md;
     latin_font_20 = lv_font_montserrat_20;
     latin_font_20.fallback = &dot_font_md;
+    latin_font_24 = lv_font_montserrat_24;
+    latin_font_24.fallback = &dot_font_md;
 
     text_font = &latin_font_20;
     sub_text_font = &latin_font_16;
@@ -4094,18 +6470,15 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_radius(now_view, 0, 0);
     lv_obj_set_style_radius(stats_view, 0, 0);
     lv_obj_set_style_radius(usb_view, 0, 0);
+    /* Solid screen fills let LVGL 9's DMA2D_R2M draw unit clear 480x234 in hardware. */
     lv_obj_set_style_bg_color(library_view, lv_color_hex(UI_BG_DEEP), 0);
-    lv_obj_set_style_bg_grad_color(library_view, lv_color_hex(UI_BG_BASE), 0);
-    lv_obj_set_style_bg_grad_dir(library_view, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_grad_dir(library_view, LV_GRAD_DIR_NONE, 0);
     lv_obj_set_style_bg_color(now_view, lv_color_hex(UI_BG_DEEP), 0);
-    lv_obj_set_style_bg_grad_color(now_view, lv_color_hex(UI_BG_BASE), 0);
-    lv_obj_set_style_bg_grad_dir(now_view, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_grad_dir(now_view, LV_GRAD_DIR_NONE, 0);
     lv_obj_set_style_bg_color(stats_view, lv_color_hex(UI_BG_DEEP), 0);
-    lv_obj_set_style_bg_grad_color(stats_view, lv_color_hex(UI_BG_BASE), 0);
-    lv_obj_set_style_bg_grad_dir(stats_view, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_grad_dir(stats_view, LV_GRAD_DIR_NONE, 0);
     lv_obj_set_style_bg_color(usb_view, lv_color_hex(UI_BG_DEEP), 0);
-    lv_obj_set_style_bg_grad_color(usb_view, lv_color_hex(UI_BG_BASE), 0);
-    lv_obj_set_style_bg_grad_dir(usb_view, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_grad_dir(usb_view, LV_GRAD_DIR_NONE, 0);
     lv_obj_remove_flag(library_view, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(now_view, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(stats_view, LV_OBJ_FLAG_SCROLLABLE);
@@ -4138,18 +6511,30 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         lv_obj_set_style_pad_top(stats_bus_label, 4, 0);
         lv_label_set_long_mode(stats_bus_label, LV_LABEL_LONG_CLIP);
 
+        stats_gfx_label = label(stats_view, 10, 66, 460, 24, "", &lv_font_montserrat_14);
+        lv_obj_set_style_text_color(stats_gfx_label, lv_color_hex(UI_INDIGO_ACCENT), 0);
+        lv_obj_set_style_bg_color(stats_gfx_label, lv_color_hex(UI_CARD_TOP), 0);
+        lv_obj_set_style_bg_opa(stats_gfx_label, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(stats_gfx_label, 1, 0);
+        lv_obj_set_style_border_color(stats_gfx_label, lv_color_hex(UI_BORDER_SUBTLE), 0);
+        lv_obj_set_style_radius(stats_gfx_label, 8, 0);
+        lv_obj_set_style_pad_left(stats_gfx_label, 10, 0);
+        lv_obj_set_style_pad_top(stats_gfx_label, 3, 0);
+        lv_label_set_long_mode(stats_gfx_label, LV_LABEL_LONG_CLIP);
+
         for (i = 0U; i < STATS_STACK_ROWS; ++i) {
-            int32_t row_y = 70 + (int32_t)i * 26;
-            stack_name_labels[i] = label(stats_view, 14, row_y, 66, 20,
+            int32_t row_y = 94 + (int32_t)i * 22;
+            stack_name_labels[i] = label(stats_view, 14, row_y, 66, 18,
                                          stack_titles[i], &lv_font_montserrat_14);
             lv_obj_set_style_text_color(stack_name_labels[i], lv_color_hex(UI_TEXT_PRIMARY), 0);
             lv_label_set_long_mode(stack_name_labels[i], LV_LABEL_LONG_CLIP);
 
             stack_bars[i] = lv_bar_create(stats_view);
-            lv_obj_set_pos(stack_bars[i], 84, row_y + 5);
+            lv_obj_set_pos(stack_bars[i], 84, row_y + 4);
             lv_obj_set_size(stack_bars[i], 226, 10);
             lv_bar_set_range(stack_bars[i], 0, 100);
             lv_bar_set_value(stack_bars[i], 0, LV_ANIM_OFF);
+            lv_obj_set_style_anim_duration(stack_bars[i], SLIDER_ANIM_MS, 0);
             lv_obj_set_style_radius(stack_bars[i], 5, LV_PART_MAIN);
             lv_obj_set_style_bg_color(stack_bars[i], lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
             lv_obj_set_style_bg_opa(stack_bars[i], LV_OPA_COVER, LV_PART_MAIN);
@@ -4158,7 +6543,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
             lv_obj_set_style_bg_grad_color(stack_bars[i], lv_color_hex(UI_EMERALD_LIGHT), LV_PART_INDICATOR);
             lv_obj_set_style_bg_grad_dir(stack_bars[i], LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
 
-            stack_val_labels[i] = label(stats_view, 316, row_y, 150, 20, "--/--",
+            stack_val_labels[i] = label(stats_view, 316, row_y, 150, 18, "--/--",
                                         &lv_font_montserrat_14);
             lv_obj_set_style_text_color(stack_val_labels[i], lv_color_hex(UI_TEXT_SECONDARY), 0);
             lv_obj_set_style_text_align(stack_val_labels[i], LV_TEXT_ALIGN_RIGHT, 0);
@@ -4220,8 +6605,9 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
 
     track_list = lv_obj_create(library_view);
     lv_obj_set_pos(track_list, 8, 23);
-    lv_obj_set_size(track_list, 464, 168);
-    lv_obj_set_style_pad_all(track_list, 4, 0);
+    lv_obj_set_size(track_list, 438, 168);
+    lv_obj_set_style_pad_hor(track_list, 4, 0);
+    lv_obj_set_style_pad_ver(track_list, 3, 0);
     lv_obj_set_style_radius(track_list, 12, 0);
     lv_obj_set_style_bg_color(track_list, lv_color_hex(UI_CARD_BOT), 0);
     lv_obj_set_style_bg_opa(track_list, LV_OPA_COVER, 0);
@@ -4231,6 +6617,103 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_radius(track_list, 2, LV_PART_SCROLLBAR);
     lv_obj_set_style_bg_opa(track_list, 160, LV_PART_SCROLLBAR);
     lv_obj_set_scroll_dir(track_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(track_list, LV_SCROLLBAR_MODE_ACTIVE);
+    lv_obj_add_flag(track_list, LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    lv_obj_add_event_cb(track_list, track_list_scroll_event, LV_EVENT_SCROLL, NULL);
+
+    list_spacer = lv_obj_create(track_list);
+    lv_obj_set_pos(list_spacer, 0, 0);
+    lv_obj_set_size(list_spacer, 428, (int32_t)UI_LIST_VIEWPORT_H);
+    lv_obj_set_style_pad_all(list_spacer, 0, 0);
+    lv_obj_set_style_border_width(list_spacer, 0, 0);
+    lv_obj_set_style_radius(list_spacer, 0, 0);
+    lv_obj_set_style_bg_opa(list_spacer, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(list_spacer, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(list_spacer, LV_OBJ_FLAG_SCROLLABLE);
+
+    {
+        uint32_t s;
+        bool has_cjk = (diagnostics.font_result == FONT_PACK_OK);
+        for (s = 0U; s < UI_LIST_POOL_SLOTS; ++s) {
+            ListRowSlot *slot = &list_slots[s];
+            slot->entry = button(track_list, 0, 0, 368, (int32_t)UI_LIST_ROW_HEIGHT, "",
+                                 list_row_event, slot);
+            lv_obj_set_style_radius(slot->entry, 10, 0);
+            lv_obj_set_style_pad_all(slot->entry, 0, 0);
+
+            slot->title_label = lv_obj_get_child(slot->entry, 0);
+            lv_obj_set_size(slot->title_label, 294, LV_SIZE_CONTENT);
+            lv_obj_set_style_text_font(slot->title_label, list_text_font, 0);
+            lv_obj_set_style_text_color(slot->title_label, lv_color_hex(UI_TEXT_PRIMARY), 0);
+            lv_obj_set_style_anim_duration(slot->title_label, lv_anim_speed(62), 0);
+            lv_label_set_long_mode(slot->title_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
+
+            if (!has_cjk) {
+                slot->sub_label = lv_label_create(slot->entry);
+                lv_obj_set_pos(slot->sub_label, 14, 27);
+                lv_obj_set_size(slot->sub_label, 294, 16);
+                lv_obj_set_style_text_font(slot->sub_label, &lv_font_montserrat_12, 0);
+                lv_obj_set_style_text_color(slot->sub_label, lv_color_hex(UI_TEXT_MUTED), 0);
+                lv_label_set_long_mode(slot->sub_label, LV_LABEL_LONG_CLIP);
+                lv_label_set_text(slot->sub_label, "");
+            } else {
+                slot->sub_label = NULL;
+            }
+
+            slot->badge = lv_label_create(slot->entry);
+            lv_obj_set_pos(slot->badge, 314, 14);
+            lv_obj_set_size(slot->badge, 46, 20);
+            lv_obj_set_style_text_font(slot->badge, &lv_font_montserrat_12, 0);
+            lv_obj_set_style_text_align(slot->badge, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_bg_opa(slot->badge, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(slot->badge, 1, 0);
+            lv_obj_set_style_radius(slot->badge, 10, 0);
+            lv_obj_set_style_pad_top(slot->badge, 2, 0);
+            lv_label_set_text(slot->badge, "");
+
+            slot->chevron = lv_label_create(slot->entry);
+            lv_obj_set_style_text_font(slot->chevron, &lv_font_montserrat_14, 0);
+            lv_obj_set_style_text_color(slot->chevron, lv_color_hex(UI_INDIGO_ACCENT), 0);
+            lv_label_set_text(slot->chevron, LV_SYMBOL_RIGHT);
+            lv_obj_align(slot->chevron, LV_ALIGN_RIGHT_MID, -12, 0);
+
+            slot->rail = lv_obj_create(slot->entry);
+            lv_obj_set_pos(slot->rail, 3, 9);
+            lv_obj_set_size(slot->rail, 3, 30);
+            lv_obj_set_style_radius(slot->rail, 2, 0);
+            lv_obj_set_style_bg_opa(slot->rail, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(slot->rail, 0, 0);
+            lv_obj_set_style_pad_all(slot->rail, 0, 0);
+            lv_obj_remove_flag(slot->rail, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(slot->rail, LV_OBJ_FLAG_SCROLLABLE);
+
+            slot->fav_btn = button(track_list, 374, 0, 48, (int32_t)UI_LIST_ROW_HEIGHT,
+                                   "Fav", row_fav_event, slot);
+            style_glass_button(slot->fav_btn, &lv_font_montserrat_12, 10);
+            lv_obj_set_style_pad_hor(slot->fav_btn, 2, 0);
+
+            hide_list_slot(slot);
+        }
+    }
+
+    az_rail = lv_obj_create(library_view);
+    lv_obj_set_pos(az_rail, 448, 23);
+    lv_obj_set_size(az_rail, 24, 168);
+    style_glass_panel(az_rail, UI_CARD_TOP, UI_CARD_BOT, UI_BORDER_SUBTLE, 10);
+    lv_obj_add_flag(az_rail, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(az_rail, LV_OBJ_FLAG_SCROLL_CHAIN);
+    lv_obj_add_event_cb(az_rail, az_rail_event, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(az_rail, az_rail_event, LV_EVENT_PRESSING, NULL);
+    {
+        lv_obj_t *rail_lbl = lv_label_create(az_rail);
+        lv_obj_set_style_text_font(rail_lbl, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(rail_lbl, lv_color_hex(UI_TEXT_MUTED), 0);
+        lv_obj_set_style_text_align(rail_lbl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_line_space(rail_lbl, 6, 0);
+        lv_label_set_text(rail_lbl, "#\nA\nE\nI\nM\nQ\nU\nZ");
+        lv_obj_center(rail_lbl);
+        lv_obj_remove_flag(rail_lbl, LV_OBJ_FLAG_CLICKABLE);
+    }
 
     lib_dock = lv_obj_create(library_view);
     lv_obj_set_pos(lib_dock, 8, 195);
@@ -4238,38 +6721,69 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     style_glass_panel(lib_dock, UI_CARD_TOP, UI_CARD_BOT, UI_BORDER_SUBTLE, 10);
     lv_obj_remove_flag(lib_dock, LV_OBJ_FLAG_CLICKABLE);
 
-    up_button = button(library_view, 14, 199, 62, 26, LV_SYMBOL_UP " Up", up_event, NULL);
-    rescan = button(library_view, 82, 199, 88, 26, LV_SYMBOL_REFRESH " Rescan", rescan_event, NULL);
-    previous_page = button(library_view, 224, 199, 78, 26, LV_SYMBOL_LEFT " Back", page_event, NULL);
-    page_text = label(library_view, 306, 204, 72, 18, "", &lv_font_montserrat_14);
+    up_button = button(library_view, 14, 199, 58, 26, LV_SYMBOL_UP " Up", up_event, NULL);
+    rescan = button(library_view, 76, 199, 82, 26, LV_SYMBOL_REFRESH " Rescan", rescan_event, NULL);
+    filter_button = button(library_view, 162, 199, 88, 26, "All", filter_event, NULL);
+    page_text = label(library_view, 254, 204, 90, 18, "0 / 0", &lv_font_montserrat_12);
     lv_obj_set_style_text_color(page_text, lv_color_hex(UI_TEXT_SECONDARY), 0);
     lv_obj_set_style_text_align(page_text, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(page_text, LV_LABEL_LONG_CLIP);
-    next_page = button(library_view, 384, 199, 78, 26, "More " LV_SYMBOL_RIGHT, page_event, NULL);
+    previous_page = button(library_view, 348, 199, 52, 26, LV_SYMBOL_LEFT, page_event, NULL);
+    next_page = button(library_view, 404, 199, 58, 26, LV_SYMBOL_RIGHT, page_event, NULL);
     style_glass_button(up_button, &lv_font_montserrat_12, 13);
     style_glass_button(rescan, &lv_font_montserrat_12, 13);
+    style_glass_button(filter_button, &lv_font_montserrat_12, 13);
     style_glass_button(previous_page, &lv_font_montserrat_12, 13);
     style_glass_button(next_page, &lv_font_montserrat_12, 13);
+    lv_obj_set_style_pad_hor(up_button, 2, 0);
+    lv_obj_set_style_pad_hor(rescan, 2, 0);
+    lv_obj_set_style_pad_hor(filter_button, 2, 0);
 
-    boot_splash_render_vinyl(default_cover_pixels, BOOT_SPLASH_COVER_SIZE, 45U, true);
+    boot_splash_render_vinyl(default_cover_pixels.rgb, BOOT_SPLASH_COVER_SIZE, 0U, false);
+    fill_vinyl_circular_alpha(default_cover_pixels.alpha, BOOT_SPLASH_COVER_SIZE);
     memset(&default_cover_descriptor, 0, sizeof default_cover_descriptor);
     default_cover_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
-    default_cover_descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+    default_cover_descriptor.header.cf = LV_COLOR_FORMAT_RGB565A8;
     default_cover_descriptor.header.w = BOOT_SPLASH_COVER_SIZE;
     default_cover_descriptor.header.h = BOOT_SPLASH_COVER_SIZE;
     default_cover_descriptor.header.stride = BOOT_SPLASH_COVER_SIZE * sizeof(uint16_t);
     default_cover_descriptor.data_size = sizeof default_cover_pixels;
-    default_cover_descriptor.data = (const uint8_t *)default_cover_pixels;
+    default_cover_descriptor.data = (const uint8_t *)&default_cover_pixels;
 
-    boot_splash_render_vinyl(boot_vinyl_pixels, BOOT_SPLASH_VINYL_SIZE, 0U, false);
+    boot_splash_render_vinyl(boot_vinyl_pixels.rgb, BOOT_SPLASH_VINYL_SIZE, 0U, false);
+    fill_vinyl_circular_alpha(boot_vinyl_pixels.alpha, BOOT_SPLASH_VINYL_SIZE);
     memset(&boot_vinyl_descriptor, 0, sizeof boot_vinyl_descriptor);
     boot_vinyl_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
-    boot_vinyl_descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+    boot_vinyl_descriptor.header.cf = LV_COLOR_FORMAT_RGB565A8;
     boot_vinyl_descriptor.header.w = BOOT_SPLASH_VINYL_SIZE;
     boot_vinyl_descriptor.header.h = BOOT_SPLASH_VINYL_SIZE;
     boot_vinyl_descriptor.header.stride = BOOT_SPLASH_VINYL_SIZE * sizeof(uint16_t);
     boot_vinyl_descriptor.data_size = sizeof boot_vinyl_pixels;
-    boot_vinyl_descriptor.data = (const uint8_t *)boot_vinyl_pixels;
+    boot_vinyl_descriptor.data = (const uint8_t *)&boot_vinyl_pixels;
+
+    memset(ambient_backdrop_pixels, 0, sizeof ambient_backdrop_pixels);
+    memset(&ambient_backdrop_descriptor, 0, sizeof ambient_backdrop_descriptor);
+    ambient_backdrop_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
+    ambient_backdrop_descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
+    ambient_backdrop_descriptor.header.w = UI_AMBIENT_BACKDROP_W;
+    ambient_backdrop_descriptor.header.h = UI_AMBIENT_BACKDROP_H;
+    ambient_backdrop_descriptor.header.stride = UI_AMBIENT_BACKDROP_W * sizeof(uint16_t);
+    ambient_backdrop_descriptor.data_size = sizeof ambient_backdrop_pixels;
+    ambient_backdrop_descriptor.data = (const uint8_t *)ambient_backdrop_pixels;
+
+    now_backdrop_img = lv_image_create(now_view);
+    lv_obj_set_pos(now_backdrop_img, 0, 0);
+    lv_obj_set_size(now_backdrop_img, DISPLAY_WIDTH, 234);
+    lv_image_set_src(now_backdrop_img, &ambient_backdrop_descriptor);
+    lv_image_set_inner_align(now_backdrop_img, LV_IMAGE_ALIGN_TOP_LEFT);
+    lv_image_set_pivot(now_backdrop_img, 0, 0);
+    lv_image_set_scale_x(now_backdrop_img, (DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W);
+    lv_image_set_scale_y(now_backdrop_img, (234U * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H);
+    lv_image_set_antialias(now_backdrop_img, true);
+    lv_obj_set_style_image_opa(now_backdrop_img, 140, 0);
+    lv_obj_remove_flag(now_backdrop_img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(now_backdrop_img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(now_backdrop_img, LV_OBJ_FLAG_HIDDEN);
 
     hero_card = lv_obj_create(now_view);
     lv_obj_set_pos(hero_card, 8, 4);
@@ -4295,18 +6809,36 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_radius(cover_glow, 12, 0);
     lv_obj_set_style_bg_color(cover_glow, lv_color_hex(0x101B27U), 0);
     lv_obj_set_style_bg_opa(cover_glow, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(cover_glow, 1, 0);
+    lv_obj_set_style_border_width(cover_glow, 2, 0);
     lv_obj_set_style_border_color(cover_glow, lv_color_hex(active_palette.accent), 0);
-    lv_obj_set_style_border_opa(cover_glow, 140, 0);
-    lv_obj_set_style_shadow_width(cover_glow, 14, 0);
-    lv_obj_set_style_shadow_spread(cover_glow, 2, 0);
-    lv_obj_set_style_shadow_color(cover_glow, lv_color_hex(active_palette.accent), 0);
-    lv_obj_set_style_shadow_opa(cover_glow, 90, 0);
+    lv_obj_set_style_border_opa(cover_glow, 170, 0);
+    lv_obj_set_style_shadow_width(cover_glow, 0, 0);
     lv_obj_remove_flag(cover_glow, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(cover_glow, LV_OBJ_FLAG_SCROLLABLE);
 
+    cover_progress_arc = lv_arc_create(now_view);
+    lv_obj_set_pos(cover_progress_arc, 14, 7);
+    lv_obj_set_size(cover_progress_arc, 104, 104);
+    lv_arc_set_range(cover_progress_arc, 0, 1000);
+    lv_arc_set_rotation(cover_progress_arc, 270);
+    lv_arc_set_bg_angles(cover_progress_arc, 0, 360);
+    lv_arc_set_mode(cover_progress_arc, LV_ARC_MODE_NORMAL);
+    lv_arc_set_value(cover_progress_arc, 0);
+    lv_obj_remove_style(cover_progress_arc, NULL, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(cover_progress_arc, 0, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(cover_progress_arc, 2, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(cover_progress_arc, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(cover_progress_arc, 120, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(cover_progress_arc, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(cover_progress_arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(cover_progress_arc, lv_color_hex(active_palette.accent), LV_PART_INDICATOR);
+    lv_obj_remove_flag(cover_progress_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(cover_progress_arc, LV_OBJ_FLAG_SCROLLABLE);
+
     cover = lv_image_create(now_view);
     lv_obj_set_pos(cover, 18, 11);
+    lv_obj_add_flag(cover, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(cover, cover_ambient_event, LV_EVENT_CLICKED, NULL);
     bind_default_cover(false);
     {
         bool has_cjk = diagnostics.font_result == FONT_PACK_OK;
@@ -4393,30 +6925,41 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_size(vis_curtain, 464, 110);
     style_glass_panel(vis_curtain, 0x0A101BU, 0x070B12U, active_palette.border_tint, 14);
     lv_obj_add_flag(vis_curtain, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(vis_curtain, vis_toggle_event, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(vis_curtain, vis_mode_cycle_event, LV_EVENT_CLICKED, NULL);
     {
+        static const struct {
+            int32_t x;
+            int32_t y;
+            int32_t w;
+            const char *text;
+        } vu_scale_defs[6] = {
+            {  36, 46, 28, "-20" },
+            { 104,  8, 28, "0dB" },
+            { 174, 46, 24, "+3"  },
+            { 264, 46, 28, "-20" },
+            { 332,  8, 28, "0dB" },
+            { 402, 46, 24, "+3"  }
+        };
         uint32_t i;
-        lv_obj_t *lbl_l;
-        lv_obj_t *lbl_r;
-        lv_obj_t *grid_hi = lv_obj_create(vis_curtain);
-        lv_obj_t *grid_lo = lv_obj_create(vis_curtain);
-        lv_obj_set_pos(grid_hi, 16, 34);
-        lv_obj_set_size(grid_hi, 432, 1);
-        lv_obj_set_style_pad_all(grid_hi, 0, 0);
-        lv_obj_set_style_border_width(grid_hi, 0, 0);
-        lv_obj_set_style_bg_color(grid_hi, lv_color_hex(0x1B293DU), 0);
-        lv_obj_set_style_bg_opa(grid_hi, 140, 0);
-        lv_obj_remove_flag(grid_hi, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_remove_flag(grid_hi, LV_OBJ_FLAG_SCROLLABLE);
+        vis_grid_hi = lv_obj_create(vis_curtain);
+        vis_grid_lo = lv_obj_create(vis_curtain);
+        lv_obj_set_pos(vis_grid_hi, 16, 34);
+        lv_obj_set_size(vis_grid_hi, 432, 1);
+        lv_obj_set_style_pad_all(vis_grid_hi, 0, 0);
+        lv_obj_set_style_border_width(vis_grid_hi, 0, 0);
+        lv_obj_set_style_bg_color(vis_grid_hi, lv_color_hex(0x1B293DU), 0);
+        lv_obj_set_style_bg_opa(vis_grid_hi, 140, 0);
+        lv_obj_remove_flag(vis_grid_hi, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(vis_grid_hi, LV_OBJ_FLAG_SCROLLABLE);
 
-        lv_obj_set_pos(grid_lo, 16, 56);
-        lv_obj_set_size(grid_lo, 432, 1);
-        lv_obj_set_style_pad_all(grid_lo, 0, 0);
-        lv_obj_set_style_border_width(grid_lo, 0, 0);
-        lv_obj_set_style_bg_color(grid_lo, lv_color_hex(0x1B293DU), 0);
-        lv_obj_set_style_bg_opa(grid_lo, 140, 0);
-        lv_obj_remove_flag(grid_lo, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_remove_flag(grid_lo, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_pos(vis_grid_lo, 16, 56);
+        lv_obj_set_size(vis_grid_lo, 432, 1);
+        lv_obj_set_style_pad_all(vis_grid_lo, 0, 0);
+        lv_obj_set_style_border_width(vis_grid_lo, 0, 0);
+        lv_obj_set_style_bg_color(vis_grid_lo, lv_color_hex(0x1B293DU), 0);
+        lv_obj_set_style_bg_opa(vis_grid_lo, 140, 0);
+        lv_obj_remove_flag(vis_grid_lo, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(vis_grid_lo, LV_OBJ_FLAG_SCROLLABLE);
 
         vis_floor = lv_obj_create(vis_curtain);
         lv_obj_set_pos(vis_floor, 16, VIS_BAR_BOTTOM_Y);
@@ -4455,8 +6998,9 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
             lv_obj_remove_flag(vis_peaks[i], LV_OBJ_FLAG_CLICKABLE);
             lv_obj_add_flag(vis_peaks[i], LV_OBJ_FLAG_HIDDEN);
         }
-        lbl_l = label(vis_curtain, 16, 84, 14, 18, "L", &lv_font_montserrat_14);
-        lv_obj_set_style_text_color(lbl_l, lv_color_hex(UI_TEXT_SECONDARY), 0);
+        vu_label_l = label(vis_curtain, 16, 84, 14, 18, "L", &lv_font_montserrat_14);
+        lv_obj_set_style_text_color(vu_label_l, lv_color_hex(UI_TEXT_SECONDARY), 0);
+        lv_obj_remove_flag(vu_label_l, LV_OBJ_FLAG_CLICKABLE);
         vu_bar_left = lv_bar_create(vis_curtain);
         lv_obj_set_pos(vu_bar_left, 34, 89);
         lv_obj_set_size(vu_bar_left, 190, 8);
@@ -4469,9 +7013,11 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         lv_obj_set_style_bg_color(vu_bar_left, lv_color_hex(active_palette.accent_deep), LV_PART_INDICATOR);
         lv_obj_set_style_bg_grad_color(vu_bar_left, lv_color_hex(active_palette.accent_glow), LV_PART_INDICATOR);
         lv_obj_set_style_bg_grad_dir(vu_bar_left, LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
+        lv_obj_remove_flag(vu_bar_left, LV_OBJ_FLAG_CLICKABLE);
 
-        lbl_r = label(vis_curtain, 238, 84, 14, 18, "R", &lv_font_montserrat_14);
-        lv_obj_set_style_text_color(lbl_r, lv_color_hex(UI_TEXT_SECONDARY), 0);
+        vu_label_r = label(vis_curtain, 238, 84, 14, 18, "R", &lv_font_montserrat_14);
+        lv_obj_set_style_text_color(vu_label_r, lv_color_hex(UI_TEXT_SECONDARY), 0);
+        lv_obj_remove_flag(vu_label_r, LV_OBJ_FLAG_CLICKABLE);
         vu_bar_right = lv_bar_create(vis_curtain);
         lv_obj_set_pos(vu_bar_right, 256, 89);
         lv_obj_set_size(vu_bar_right, 190, 8);
@@ -4484,6 +7030,142 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         lv_obj_set_style_bg_color(vu_bar_right, lv_color_hex(active_palette.accent_deep), LV_PART_INDICATOR);
         lv_obj_set_style_bg_grad_color(vu_bar_right, lv_color_hex(active_palette.accent_glow), LV_PART_INDICATOR);
         lv_obj_set_style_bg_grad_dir(vu_bar_right, LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
+        lv_obj_remove_flag(vu_bar_right, LV_OBJ_FLAG_CLICKABLE);
+
+        ui_vis_map_waveform(NULL, VIS_SCOPE_X0, VIS_SCOPE_Y_MID,
+                            VIS_SCOPE_WIDTH, VIS_SCOPE_HALF_AMP, vis_wave_pts);
+        vis_wave_line = lv_line_create(vis_curtain);
+        lv_obj_set_pos(vis_wave_line, 0, 0);
+        lv_obj_set_size(vis_wave_line, 462, 108);
+        lv_line_set_points(vis_wave_line, vis_wave_pts, SPECTRUM_WAVE_SAMPLES);
+        lv_obj_set_style_line_width(vis_wave_line, 2, 0);
+        lv_obj_set_style_line_rounded(vis_wave_line, true, 0);
+        lv_obj_set_style_line_color(vis_wave_line, lv_color_hex(active_palette.accent_glow), 0);
+        lv_obj_remove_flag(vis_wave_line, LV_OBJ_FLAG_CLICKABLE);
+
+        vu_arc_left = lv_arc_create(vis_curtain);
+        lv_obj_set_pos(vu_arc_left, VIS_VU_PIVOT_L_X - VIS_VU_ARC_R, VIS_VU_PIVOT_Y - VIS_VU_ARC_R);
+        lv_obj_set_size(vu_arc_left, VIS_VU_ARC_R * 2, VIS_VU_ARC_R * 2);
+        lv_arc_set_range(vu_arc_left, 0, 100);
+        lv_arc_set_bg_angles(vu_arc_left, 220, 320);
+        lv_arc_set_mode(vu_arc_left, LV_ARC_MODE_NORMAL);
+        lv_arc_set_value(vu_arc_left, 0);
+        lv_obj_remove_style(vu_arc_left, NULL, LV_PART_KNOB);
+        lv_obj_set_style_pad_all(vu_arc_left, 0, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(vu_arc_left, 6, LV_PART_MAIN);
+        lv_obj_set_style_arc_rounded(vu_arc_left, true, LV_PART_MAIN);
+        lv_obj_set_style_arc_color(vu_arc_left, lv_color_hex(UI_GOLD_BG), LV_PART_MAIN);
+        lv_obj_set_style_arc_width(vu_arc_left, 6, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(vu_arc_left, true, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(vu_arc_left, lv_color_hex(UI_GOLD_TEXT), LV_PART_INDICATOR);
+        lv_obj_remove_flag(vu_arc_left, LV_OBJ_FLAG_CLICKABLE);
+
+        vu_arc_right = lv_arc_create(vis_curtain);
+        lv_obj_set_pos(vu_arc_right, VIS_VU_PIVOT_R_X - VIS_VU_ARC_R, VIS_VU_PIVOT_Y - VIS_VU_ARC_R);
+        lv_obj_set_size(vu_arc_right, VIS_VU_ARC_R * 2, VIS_VU_ARC_R * 2);
+        lv_arc_set_range(vu_arc_right, 0, 100);
+        lv_arc_set_bg_angles(vu_arc_right, 220, 320);
+        lv_arc_set_mode(vu_arc_right, LV_ARC_MODE_NORMAL);
+        lv_arc_set_value(vu_arc_right, 0);
+        lv_obj_remove_style(vu_arc_right, NULL, LV_PART_KNOB);
+        lv_obj_set_style_pad_all(vu_arc_right, 0, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(vu_arc_right, 6, LV_PART_MAIN);
+        lv_obj_set_style_arc_rounded(vu_arc_right, true, LV_PART_MAIN);
+        lv_obj_set_style_arc_color(vu_arc_right, lv_color_hex(UI_GOLD_BG), LV_PART_MAIN);
+        lv_obj_set_style_arc_width(vu_arc_right, 6, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(vu_arc_right, true, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(vu_arc_right, lv_color_hex(UI_GOLD_TEXT), LV_PART_INDICATOR);
+        lv_obj_remove_flag(vu_arc_right, LV_OBJ_FLAG_CLICKABLE);
+
+        for (i = 0U; i < 6U; ++i) {
+            vu_scale_labels[i] = label(vis_curtain, vu_scale_defs[i].x, vu_scale_defs[i].y,
+                                       vu_scale_defs[i].w, 14, vu_scale_defs[i].text,
+                                       &lv_font_montserrat_12);
+            lv_obj_set_style_text_color(vu_scale_labels[i],
+                                        lv_color_hex((i == 2U || i == 5U) ? UI_CORAL_TEXT : UI_GOLD_TEXT), 0);
+            lv_obj_set_style_text_align(vu_scale_labels[i], LV_TEXT_ALIGN_CENTER, 0);
+            lv_label_set_long_mode(vu_scale_labels[i], LV_LABEL_LONG_CLIP);
+            lv_obj_remove_flag(vu_scale_labels[i], LV_OBJ_FLAG_CLICKABLE);
+        }
+        vu_title_left = label(vis_curtain, 96, 68, 44, 14, "VU L", &lv_font_montserrat_12);
+        lv_obj_set_style_text_color(vu_title_left, lv_color_hex(UI_TEXT_SECONDARY), 0);
+        lv_obj_set_style_text_align(vu_title_left, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(vu_title_left, LV_LABEL_LONG_CLIP);
+        lv_obj_remove_flag(vu_title_left, LV_OBJ_FLAG_CLICKABLE);
+
+        vu_title_right = label(vis_curtain, 324, 68, 44, 14, "VU R", &lv_font_montserrat_12);
+        lv_obj_set_style_text_color(vu_title_right, lv_color_hex(UI_TEXT_SECONDARY), 0);
+        lv_obj_set_style_text_align(vu_title_right, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(vu_title_right, LV_LABEL_LONG_CLIP);
+        lv_obj_remove_flag(vu_title_right, LV_OBJ_FLAG_CLICKABLE);
+
+        {
+            int32_t tx = VIS_VU_PIVOT_L_X;
+            int32_t ty = VIS_VU_PIVOT_Y;
+            ui_vu_needle_endpoint(VIS_VU_PIVOT_L_X, VIS_VU_PIVOT_Y, VIS_VU_NEEDLE_R, 0U, &tx, &ty);
+            vu_needle_l_pts[0].x = VIS_VU_PIVOT_L_X;
+            vu_needle_l_pts[0].y = VIS_VU_PIVOT_Y;
+            vu_needle_l_pts[1].x = tx;
+            vu_needle_l_pts[1].y = ty;
+            ui_vu_needle_endpoint(VIS_VU_PIVOT_R_X, VIS_VU_PIVOT_Y, VIS_VU_NEEDLE_R, 0U, &tx, &ty);
+            vu_needle_r_pts[0].x = VIS_VU_PIVOT_R_X;
+            vu_needle_r_pts[0].y = VIS_VU_PIVOT_Y;
+            vu_needle_r_pts[1].x = tx;
+            vu_needle_r_pts[1].y = ty;
+        }
+        vu_needle_left = lv_line_create(vis_curtain);
+        lv_obj_set_pos(vu_needle_left, 0, 0);
+        lv_obj_set_size(vu_needle_left, 462, 108);
+        lv_line_set_points(vu_needle_left, vu_needle_l_pts, 2U);
+        lv_obj_set_style_line_width(vu_needle_left, 2, 0);
+        lv_obj_set_style_line_rounded(vu_needle_left, true, 0);
+        lv_obj_set_style_line_color(vu_needle_left, lv_color_hex(UI_GOLD_TEXT), 0);
+        lv_obj_remove_flag(vu_needle_left, LV_OBJ_FLAG_CLICKABLE);
+
+        vu_needle_right = lv_line_create(vis_curtain);
+        lv_obj_set_pos(vu_needle_right, 0, 0);
+        lv_obj_set_size(vu_needle_right, 462, 108);
+        lv_line_set_points(vu_needle_right, vu_needle_r_pts, 2U);
+        lv_obj_set_style_line_width(vu_needle_right, 2, 0);
+        lv_obj_set_style_line_rounded(vu_needle_right, true, 0);
+        lv_obj_set_style_line_color(vu_needle_right, lv_color_hex(UI_GOLD_TEXT), 0);
+        lv_obj_remove_flag(vu_needle_right, LV_OBJ_FLAG_CLICKABLE);
+
+        vu_pivot_left = lv_obj_create(vis_curtain);
+        lv_obj_set_pos(vu_pivot_left, VIS_VU_PIVOT_L_X - 4, VIS_VU_PIVOT_Y - 4);
+        lv_obj_set_size(vu_pivot_left, 8, 8);
+        lv_obj_set_style_pad_all(vu_pivot_left, 0, 0);
+        lv_obj_set_style_border_width(vu_pivot_left, 1, 0);
+        lv_obj_set_style_border_color(vu_pivot_left, lv_color_hex(UI_GOLD_TEXT), 0);
+        lv_obj_set_style_radius(vu_pivot_left, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(vu_pivot_left, lv_color_hex(active_palette.accent), 0);
+        lv_obj_set_style_bg_opa(vu_pivot_left, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(vu_pivot_left, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(vu_pivot_left, LV_OBJ_FLAG_SCROLLABLE);
+
+        vu_pivot_right = lv_obj_create(vis_curtain);
+        lv_obj_set_pos(vu_pivot_right, VIS_VU_PIVOT_R_X - 4, VIS_VU_PIVOT_Y - 4);
+        lv_obj_set_size(vu_pivot_right, 8, 8);
+        lv_obj_set_style_pad_all(vu_pivot_right, 0, 0);
+        lv_obj_set_style_border_width(vu_pivot_right, 1, 0);
+        lv_obj_set_style_border_color(vu_pivot_right, lv_color_hex(UI_GOLD_TEXT), 0);
+        lv_obj_set_style_radius(vu_pivot_right, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(vu_pivot_right, lv_color_hex(active_palette.accent), 0);
+        lv_obj_set_style_bg_opa(vu_pivot_right, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(vu_pivot_right, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(vu_pivot_right, LV_OBJ_FLAG_SCROLLABLE);
+
+        vis_mode_badge = label(vis_curtain, 404, 4, 52, 18, "Bars", &lv_font_montserrat_12);
+        lv_obj_set_style_text_align(vis_mode_badge, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_bg_color(vis_mode_badge, lv_color_hex(UI_CARD_TOP), 0);
+        lv_obj_set_style_bg_opa(vis_mode_badge, 200, 0);
+        lv_obj_set_style_border_width(vis_mode_badge, 1, 0);
+        lv_obj_set_style_border_color(vis_mode_badge, lv_color_hex(active_palette.border_tint), 0);
+        lv_obj_set_style_radius(vis_mode_badge, 8, 0);
+        lv_obj_set_style_pad_top(vis_mode_badge, 1, 0);
+        lv_obj_set_style_text_color(vis_mode_badge, lv_color_hex(active_palette.accent_glow), 0);
+        lv_label_set_long_mode(vis_mode_badge, LV_LABEL_LONG_CLIP);
+        lv_obj_remove_flag(vis_mode_badge, LV_OBJ_FLAG_CLICKABLE);
     }
 
     audio_curtain = lv_obj_create(now_view);
@@ -4506,53 +7188,74 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         for (b = 0U; b < 5U; ++b) {
             style_glass_button(eq_buttons[b], &lv_font_montserrat_14, 10);
         }
-        route_buttons[0] = button(audio_curtain, 40, 40, 50, 28, "HP", output_route_event, (void *)(uintptr_t)0U);
-        route_buttons[1] = button(audio_curtain, 94, 40, 54, 28, "Spk", output_route_event, (void *)(uintptr_t)1U);
-        route_buttons[2] = button(audio_curtain, 152, 40, 60, 28, "Both", output_route_event, (void *)(uintptr_t)2U);
+        route_buttons[0] = button(audio_curtain, 40, 40, 44, 28, "HP", output_route_event, (void *)(uintptr_t)0U);
+        route_buttons[1] = button(audio_curtain, 88, 40, 46, 28, "Spk", output_route_event, (void *)(uintptr_t)1U);
+        route_buttons[2] = button(audio_curtain, 138, 40, 52, 28, "Both", output_route_event, (void *)(uintptr_t)2U);
         for (b = 0U; b < 3U; ++b) {
             style_glass_button(route_buttons[b], &lv_font_montserrat_12, 10);
+            lv_obj_set_style_pad_hor(route_buttons[b], 2, 0);
         }
-        sleep_timer_button = button(audio_curtain, 216, 40, 118, 28, "Timer: Off", sleep_timer_cycle_event, NULL);
+        sleep_timer_button = button(audio_curtain, 194, 40, 100, 28, "Timer: Off", sleep_timer_cycle_event, NULL);
         style_glass_button(sleep_timer_button, &lv_font_montserrat_12, 10);
-        codec_info_label = label(audio_curtain, 338, 45, 116, 20, "MP3 --.- kHz", &lv_font_montserrat_12);
+        lv_obj_set_style_pad_hor(sleep_timer_button, 2, 0);
+        eq_view_button = button(audio_curtain, 298, 40, 56, 28, "Curve", eq_view_toggle_event, NULL);
+        style_glass_button(eq_view_button, &lv_font_montserrat_12, 10);
+        lv_obj_set_style_pad_hor(eq_view_button, 2, 0);
+
+        vol_arc = lv_arc_create(audio_curtain);
+        lv_obj_set_pos(vol_arc, 358, 41);
+        lv_obj_set_size(vol_arc, 26, 26);
+        lv_arc_set_range(vol_arc, 0, 100);
+        lv_arc_set_bg_angles(vol_arc, 135, 45);
+        lv_arc_set_mode(vol_arc, LV_ARC_MODE_NORMAL);
+        lv_arc_set_value(vol_arc, 0);
+        lv_obj_remove_style(vol_arc, NULL, LV_PART_KNOB);
+        lv_obj_set_style_pad_all(vol_arc, 0, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(vol_arc, 3, LV_PART_MAIN);
+        lv_obj_set_style_arc_rounded(vol_arc, true, LV_PART_MAIN);
+        lv_obj_set_style_arc_color(vol_arc, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
+        lv_obj_set_style_arc_width(vol_arc, 3, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(vol_arc, true, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(vol_arc, lv_color_hex(active_palette.accent), LV_PART_INDICATOR);
+        lv_obj_remove_flag(vol_arc, LV_OBJ_FLAG_CLICKABLE);
+
+        codec_info_label = label(audio_curtain, 388, 45, 68, 20, "MP3 --.- kHz", &lv_font_montserrat_12);
         lv_obj_set_style_text_color(codec_info_label, lv_color_hex(active_palette.accent_glow), 0);
         lv_obj_set_style_text_align(codec_info_label, LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(codec_info_label, LV_LABEL_LONG_CLIP);
+
         bal_l = button(audio_curtain, 10, 74, 32, 28, "L", balance_step_event,
                        (void *)(intptr_t)-STEREO_BALANCE_STEP_DB);
         style_glass_button(bal_l, &lv_font_montserrat_12, 10);
-        balance_label = label(audio_curtain, 44, 75, 64, 16, "Bal 0", &lv_font_montserrat_12);
+
+        bal_arc = lv_arc_create(audio_curtain);
+        lv_obj_set_pos(bal_arc, 44, 74);
+        lv_obj_set_size(bal_arc, 28, 28);
+        lv_arc_set_range(bal_arc, AUDIO_BALANCE_MIN_DB, AUDIO_BALANCE_MAX_DB);
+        lv_arc_set_bg_angles(bal_arc, 135, 45);
+        lv_arc_set_mode(bal_arc, LV_ARC_MODE_SYMMETRICAL);
+        lv_arc_set_value(bal_arc, 0);
+        lv_obj_remove_style(bal_arc, NULL, LV_PART_KNOB);
+        lv_obj_set_style_pad_all(bal_arc, 0, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(bal_arc, 3, LV_PART_MAIN);
+        lv_obj_set_style_arc_rounded(bal_arc, true, LV_PART_MAIN);
+        lv_obj_set_style_arc_color(bal_arc, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
+        lv_obj_set_style_arc_width(bal_arc, 3, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_rounded(bal_arc, true, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(bal_arc, lv_color_hex(active_palette.accent), LV_PART_INDICATOR);
+        lv_obj_remove_flag(bal_arc, LV_OBJ_FLAG_CLICKABLE);
+
+        balance_label = label(audio_curtain, 74, 80, 34, 16, "0dB", &lv_font_montserrat_12);
         lv_obj_set_style_text_color(balance_label, lv_color_hex(UI_TEXT_SECONDARY), 0);
         lv_obj_set_style_text_align(balance_label, LV_TEXT_ALIGN_CENTER, 0);
-        {
-            lv_obj_t *bal_track = lv_obj_create(audio_curtain);
-            lv_obj_set_pos(bal_track, 48, 95);
-            lv_obj_set_size(bal_track, 56, 3);
-            lv_obj_set_style_pad_all(bal_track, 0, 0);
-            lv_obj_set_style_border_width(bal_track, 0, 0);
-            lv_obj_set_style_radius(bal_track, 2, 0);
-            lv_obj_set_style_bg_color(bal_track, lv_color_hex(UI_TRACK_GROOVE), 0);
-            lv_obj_set_style_bg_opa(bal_track, LV_OPA_COVER, 0);
-            lv_obj_remove_flag(bal_track, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_remove_flag(bal_track, LV_OBJ_FLAG_SCROLLABLE);
+        lv_label_set_long_mode(balance_label, LV_LABEL_LONG_CLIP);
 
-            bal_indicator = lv_obj_create(bal_track);
-            lv_obj_set_pos(bal_indicator, 24, 0);
-            lv_obj_set_size(bal_indicator, 8, 3);
-            lv_obj_set_style_pad_all(bal_indicator, 0, 0);
-            lv_obj_set_style_border_width(bal_indicator, 0, 0);
-            lv_obj_set_style_radius(bal_indicator, 2, 0);
-            lv_obj_set_style_bg_color(bal_indicator, lv_color_hex(active_palette.accent), 0);
-            lv_obj_set_style_bg_opa(bal_indicator, LV_OPA_COVER, 0);
-            lv_obj_remove_flag(bal_indicator, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_remove_flag(bal_indicator, LV_OBJ_FLAG_SCROLLABLE);
-        }
         bal_r = button(audio_curtain, 110, 74, 32, 28, "R", balance_step_event,
                        (void *)(intptr_t)STEREO_BALANCE_STEP_DB);
         style_glass_button(bal_r, &lv_font_montserrat_12, 10);
         for (b = 0U; b < AUDIO_EQ_BANDS; ++b) {
             lv_obj_t *band_cap;
-            eq_band_buttons[b] = button(audio_curtain, 152 + (int32_t)b * 61, 74, 57, 28, "B:+0",
+            eq_band_buttons[b] = button(audio_curtain, 152 + (int32_t)b * 61, 74, 57, 28, "80:+0",
                                         eq_band_step_event, (void *)(uintptr_t)b);
             style_glass_button(eq_band_buttons[b], &lv_font_montserrat_12, 10);
             lv_obj_set_style_pad_hor(eq_band_buttons[b], 2, 0);
@@ -4571,6 +7274,59 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
             lv_obj_remove_flag(eq_band_meters[b], LV_OBJ_FLAG_CLICKABLE);
             lv_obj_remove_flag(eq_band_meters[b], LV_OBJ_FLAG_SCROLLABLE);
         }
+
+        eq_curve_panel = lv_obj_create(audio_curtain);
+        lv_obj_set_pos(eq_curve_panel, 152, 70);
+        lv_obj_set_size(eq_curve_panel, 304, 36);
+        style_glass_panel(eq_curve_panel, 0x0A121EU, 0x070C14U, active_palette.border_tint, 8);
+        lv_obj_add_flag(eq_curve_panel, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(eq_curve_panel, LV_OBJ_FLAG_SCROLL_CHAIN);
+        lv_obj_add_event_cb(eq_curve_panel, eq_curve_touch_event, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(eq_curve_panel, eq_curve_touch_event, LV_EVENT_PRESSING, NULL);
+        lv_obj_add_event_cb(eq_curve_panel, eq_curve_touch_event, LV_EVENT_RELEASED, NULL);
+        lv_obj_add_event_cb(eq_curve_panel, eq_curve_touch_event, LV_EVENT_PRESS_LOST, NULL);
+
+        eq_zero_pts[0].x = 8;
+        eq_zero_pts[0].y = EQ_CURVE_Y_MID;
+        eq_zero_pts[1].x = 294;
+        eq_zero_pts[1].y = EQ_CURVE_Y_MID;
+        eq_zero_line = lv_line_create(eq_curve_panel);
+        lv_obj_set_pos(eq_zero_line, 0, 0);
+        lv_obj_set_size(eq_zero_line, 302, 34);
+        lv_line_set_points(eq_zero_line, eq_zero_pts, 2U);
+        lv_obj_set_style_line_width(eq_zero_line, 1, 0);
+        lv_obj_set_style_line_dash_width(eq_zero_line, 4, 0);
+        lv_obj_set_style_line_dash_gap(eq_zero_line, 4, 0);
+        lv_obj_set_style_line_color(eq_zero_line, lv_color_hex(0x2B4058U), 0);
+        lv_obj_set_style_line_opa(eq_zero_line, 180, 0);
+        lv_obj_remove_flag(eq_zero_line, LV_OBJ_FLAG_CLICKABLE);
+
+        ui_eq_build_curve_points(NULL, EQ_CURVE_X0, EQ_CURVE_Y_MID,
+                                 EQ_CURVE_W, EQ_CURVE_HALF_H, eq_curve_pts);
+        eq_curve_line = lv_line_create(eq_curve_panel);
+        lv_obj_set_pos(eq_curve_line, 0, 0);
+        lv_obj_set_size(eq_curve_line, 302, 34);
+        lv_line_set_points(eq_curve_line, eq_curve_pts, UI_EQ_CURVE_POINTS);
+        lv_obj_set_style_line_width(eq_curve_line, 2, 0);
+        lv_obj_set_style_line_rounded(eq_curve_line, true, 0);
+        lv_obj_set_style_line_color(eq_curve_line, lv_color_hex(active_palette.accent_glow), 0);
+        lv_obj_remove_flag(eq_curve_line, LV_OBJ_FLAG_CLICKABLE);
+
+        for (b = 0U; b < AUDIO_EQ_BANDS; ++b) {
+            int32_t px = (int32_t)eq_curve_pts[b * 4U].x;
+            int32_t py = (int32_t)eq_curve_pts[b * 4U].y;
+            eq_curve_nodes[b] = lv_obj_create(eq_curve_panel);
+            lv_obj_set_pos(eq_curve_nodes[b], px - 4, py - 4);
+            lv_obj_set_size(eq_curve_nodes[b], 8, 8);
+            lv_obj_set_style_pad_all(eq_curve_nodes[b], 0, 0);
+            lv_obj_set_style_radius(eq_curve_nodes[b], LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(eq_curve_nodes[b], lv_color_hex(active_palette.accent), 0);
+            lv_obj_set_style_bg_opa(eq_curve_nodes[b], LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(eq_curve_nodes[b], 1, 0);
+            lv_obj_set_style_border_color(eq_curve_nodes[b], lv_color_hex(0xFFFFFFU), 0);
+            lv_obj_remove_flag(eq_curve_nodes[b], LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_remove_flag(eq_curve_nodes[b], LV_OBJ_FLAG_SCROLLABLE);
+        }
     }
 
     time_elapsed = label(now_view, 10, 120, 50, 18, "00:00", &lv_font_montserrat_14);
@@ -4580,6 +7336,8 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_pos(seek_slider, 64, 126);
     lv_obj_set_size(seek_slider, 352, 6);
     lv_slider_set_range(seek_slider, 0, 1000);
+    lv_obj_set_style_anim_duration(seek_slider, SLIDER_ANIM_MS, 0);
+    lv_obj_set_ext_click_area(seek_slider, SLIDER_EXT_CLICK_PX);
     lv_obj_set_style_radius(seek_slider, 3, LV_PART_MAIN);
     lv_obj_set_style_bg_color(seek_slider, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(seek_slider, LV_OPA_COVER, LV_PART_MAIN);
@@ -4665,6 +7423,8 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_pos(volume_slider, 200, 207);
     lv_obj_set_size(volume_slider, 200, 6);
     lv_slider_set_range(volume_slider, 0, 100);
+    lv_obj_set_style_anim_duration(volume_slider, SLIDER_ANIM_MS, 0);
+    lv_obj_set_ext_click_area(volume_slider, SLIDER_EXT_CLICK_PX);
     lv_obj_set_style_radius(volume_slider, 3, LV_PART_MAIN);
     lv_obj_set_style_bg_color(volume_slider, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(volume_slider, LV_OPA_COVER, LV_PART_MAIN);
@@ -4683,7 +7443,185 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     style_glass_button(mute_button, &lv_font_montserrat_12, 13);
     lv_obj_set_style_pad_hor(mute_button, 2, 0);
 
+    ambient_view = lv_obj_create(root);
+    lv_obj_set_pos(ambient_view, 0, 0);
+    lv_obj_set_size(ambient_view, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    lv_obj_set_style_pad_all(ambient_view, 0, 0);
+    lv_obj_set_style_border_width(ambient_view, 0, 0);
+    lv_obj_set_style_radius(ambient_view, 0, 0);
+    lv_obj_set_style_bg_color(ambient_view, lv_color_hex(active_palette.surface_deep), 0);
+    lv_obj_set_style_bg_grad_dir(ambient_view, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_bg_opa(ambient_view, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(ambient_view, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ambient_view, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(ambient_view, ambient_tap_event, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(ambient_view, LV_OBJ_FLAG_HIDDEN);
+
+    ambient_backdrop_img = lv_image_create(ambient_view);
+    lv_obj_set_pos(ambient_backdrop_img, 0, 0);
+    lv_obj_set_size(ambient_backdrop_img, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    lv_image_set_src(ambient_backdrop_img, &ambient_backdrop_descriptor);
+    lv_image_set_inner_align(ambient_backdrop_img, LV_IMAGE_ALIGN_TOP_LEFT);
+    lv_image_set_pivot(ambient_backdrop_img, 0, 0);
+    lv_image_set_scale_x(ambient_backdrop_img, (DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W);
+    lv_image_set_scale_y(ambient_backdrop_img, (DISPLAY_HEIGHT * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H);
+    lv_image_set_antialias(ambient_backdrop_img, true);
+    lv_obj_set_style_image_opa(ambient_backdrop_img, 180, 0);
+    lv_obj_remove_flag(ambient_backdrop_img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(ambient_backdrop_img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ambient_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+
+    ambient_cover_glow = lv_obj_create(ambient_view);
+    lv_obj_set_pos(ambient_cover_glow, 28, 44);
+    lv_obj_set_size(ambient_cover_glow, 184, 184);
+    lv_obj_set_style_pad_all(ambient_cover_glow, 0, 0);
+    lv_obj_set_style_radius(ambient_cover_glow, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(ambient_cover_glow, lv_color_hex(0x101B27U), 0);
+    lv_obj_set_style_bg_opa(ambient_cover_glow, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(ambient_cover_glow, 2, 0);
+    lv_obj_set_style_border_color(ambient_cover_glow, lv_color_hex(active_palette.accent), 0);
+    lv_obj_set_style_border_opa(ambient_cover_glow, 170, 0);
+    lv_obj_set_style_shadow_width(ambient_cover_glow, 0, 0);
+    lv_obj_remove_flag(ambient_cover_glow, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(ambient_cover_glow, LV_OBJ_FLAG_SCROLLABLE);
+
+    ambient_progress_arc = lv_arc_create(ambient_view);
+    lv_obj_set_pos(ambient_progress_arc, 16, 32);
+    lv_obj_set_size(ambient_progress_arc, 208, 208);
+    lv_arc_set_range(ambient_progress_arc, 0, 1000);
+    lv_arc_set_rotation(ambient_progress_arc, 270);
+    lv_arc_set_bg_angles(ambient_progress_arc, 0, 360);
+    lv_arc_set_mode(ambient_progress_arc, LV_ARC_MODE_NORMAL);
+    lv_arc_set_value(ambient_progress_arc, 0);
+    lv_obj_remove_style(ambient_progress_arc, NULL, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(ambient_progress_arc, 0, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(ambient_progress_arc, 3, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(ambient_progress_arc, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(ambient_progress_arc, 110, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(ambient_progress_arc, 3, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(ambient_progress_arc, true, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(ambient_progress_arc, lv_color_hex(active_palette.accent), LV_PART_INDICATOR);
+    lv_obj_remove_flag(ambient_progress_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(ambient_progress_arc, LV_OBJ_FLAG_SCROLLABLE);
+
+    ambient_cover = lv_image_create(ambient_view);
+    lv_obj_set_pos(ambient_cover, 30, 46);
+    lv_obj_set_size(ambient_cover, AMBIENT_VINYL_SIZE, AMBIENT_VINYL_SIZE);
+    lv_obj_remove_flag(ambient_cover, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(ambient_cover, LV_OBJ_FLAG_SCROLLABLE);
+    sync_ambient_cover(false);
+
+    {
+        bool has_cjk = (diagnostics.font_result == FONT_PACK_OK);
+        ambient_title = label(ambient_view, 232, 36, 236, 34, "Select a track",
+                              has_cjk ? text_font : &latin_font_24);
+        lv_obj_set_style_text_color(ambient_title, lv_color_hex(UI_TEXT_PRIMARY), 0);
+        lv_obj_remove_flag(ambient_title, LV_OBJ_FLAG_CLICKABLE);
+
+        ambient_artist = label(ambient_view, 232, 74, 236, has_cjk ? 30 : 24,
+                               "", sub_text_font);
+        lv_obj_set_style_text_color(ambient_artist, lv_color_hex(UI_TEXT_SECONDARY), 0);
+        lv_obj_remove_flag(ambient_artist, LV_OBJ_FLAG_CLICKABLE);
+
+        ambient_codec_pill = label(ambient_view, 232, 108, 136, 24, "IDLE", &latin_font_12);
+        lv_obj_set_style_text_align(ambient_codec_pill, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_bg_color(ambient_codec_pill, lv_color_hex(active_palette.surface_deep), 0);
+        lv_obj_set_style_bg_opa(ambient_codec_pill, 220, 0);
+        lv_obj_set_style_border_width(ambient_codec_pill, 1, 0);
+        lv_obj_set_style_border_color(ambient_codec_pill, lv_color_hex(active_palette.border_tint), 0);
+        lv_obj_set_style_radius(ambient_codec_pill, 12, 0);
+        lv_obj_set_style_pad_top(ambient_codec_pill, 4, 0);
+        lv_obj_set_style_text_color(ambient_codec_pill, lv_color_hex(active_palette.accent_glow), 0);
+        lv_label_set_long_mode(ambient_codec_pill, LV_LABEL_LONG_CLIP);
+        lv_obj_remove_flag(ambient_codec_pill, LV_OBJ_FLAG_CLICKABLE);
+
+        ambient_time_label = label(ambient_view, 372, 112, 96, 18, "00:00 / --:--",
+                                   &lv_font_montserrat_12);
+        lv_obj_set_style_text_color(ambient_time_label, lv_color_hex(UI_TEXT_SECONDARY), 0);
+        lv_obj_set_style_text_align(ambient_time_label, LV_TEXT_ALIGN_RIGHT, 0);
+        lv_label_set_long_mode(ambient_time_label, LV_LABEL_LONG_CLIP);
+        lv_obj_remove_flag(ambient_time_label, LV_OBJ_FLAG_CLICKABLE);
+
+        ambient_lyric_curr = label(ambient_view, 232, 144, 236, has_cjk ? 32 : 28,
+                                   "", text_font);
+        lv_obj_set_style_text_color(ambient_lyric_curr, lv_color_hex(active_palette.accent_glow), 0);
+        lv_obj_remove_flag(ambient_lyric_curr, LV_OBJ_FLAG_CLICKABLE);
+
+        ambient_lyric_next = label(ambient_view, 232, 180, 236, has_cjk ? 28 : 22,
+                                   "", sub_text_font);
+        lv_obj_set_style_text_color(ambient_lyric_next, lv_color_hex(UI_TEXT_MUTED), 0);
+        lv_label_set_long_mode(ambient_lyric_next, LV_LABEL_LONG_CLIP);
+        lv_obj_remove_flag(ambient_lyric_next, LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    ambient_progress_bar = lv_bar_create(ambient_view);
+    lv_obj_set_pos(ambient_progress_bar, 0, 269);
+    lv_obj_set_size(ambient_progress_bar, DISPLAY_WIDTH, 3);
+    lv_bar_set_range(ambient_progress_bar, 0, 1000);
+    lv_bar_set_value(ambient_progress_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_radius(ambient_progress_bar, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(ambient_progress_bar, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ambient_progress_bar, 140, LV_PART_MAIN);
+    lv_obj_set_style_radius(ambient_progress_bar, 0, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(ambient_progress_bar, lv_color_hex(active_palette.accent_deep),
+                              LV_PART_INDICATOR);
+    lv_obj_set_style_bg_grad_color(ambient_progress_bar, lv_color_hex(active_palette.accent_glow),
+                                   LV_PART_INDICATOR);
+    lv_obj_set_style_bg_grad_dir(ambient_progress_bar, LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
+    lv_obj_remove_flag(ambient_progress_bar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(ambient_progress_bar, LV_OBJ_FLAG_SCROLLABLE);
+
+    ambient_controls = lv_obj_create(ambient_view);
+    lv_obj_set_pos(ambient_controls, 76, 216);
+    lv_obj_set_size(ambient_controls, 328, 40);
+    style_glass_panel(ambient_controls, 0x101C2AU, 0x09111BU, active_palette.border_tint, 20);
+    lv_obj_set_style_bg_opa(ambient_controls, 225, 0);
+    lv_obj_set_style_shadow_width(ambient_controls, 14, 0);
+    lv_obj_set_style_shadow_color(ambient_controls, lv_color_hex(0x000000U), 0);
+    lv_obj_set_style_shadow_opa(ambient_controls, 160, 0);
+    lv_obj_add_flag(ambient_controls, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(ambient_controls, ambient_tap_event, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(ambient_controls, LV_OBJ_FLAG_HIDDEN);
+
+    ambient_prev_btn = button(ambient_controls, 12, 5, 68, 30, LV_SYMBOL_PREV,
+                              ambient_control_event, NULL);
+    ambient_play_btn = button(ambient_controls, 88, 5, 76, 30, LV_SYMBOL_PLAY,
+                              ambient_control_event, NULL);
+    ambient_next_btn = button(ambient_controls, 172, 5, 68, 30, LV_SYMBOL_NEXT,
+                              ambient_control_event, NULL);
+    ambient_exit_btn = button(ambient_controls, 248, 5, 68, 30, "Exit",
+                              ambient_control_event, NULL);
+    style_glass_button(ambient_prev_btn, &lv_font_montserrat_14, 15);
+    style_glass_button(ambient_play_btn, &lv_font_montserrat_16, 15);
+    style_glass_button(ambient_next_btn, &lv_font_montserrat_14, 15);
+    style_glass_button(ambient_exit_btn, &lv_font_montserrat_12, 15);
+    set_button_accent(ambient_play_btn, true);
+
+    toast_pill = lv_obj_create(root);
+    lv_obj_set_pos(toast_pill, 110, TOAST_Y_SHOWN);
+    lv_obj_set_size(toast_pill, 260, 28);
+    style_glass_panel(toast_pill, UI_CARD_TOP, UI_CARD_BOT, active_palette.accent, 14);
+    lv_obj_set_style_bg_opa(toast_pill, 235, 0);
+    lv_obj_set_style_shadow_width(toast_pill, 12, 0);
+    lv_obj_set_style_shadow_color(toast_pill, lv_color_hex(0x000000U), 0);
+    lv_obj_set_style_shadow_opa(toast_pill, 140, 0);
+    lv_obj_remove_flag(toast_pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(toast_pill, LV_OBJ_FLAG_HIDDEN);
+
+    toast_label = lv_label_create(toast_pill);
+    lv_obj_set_width(toast_label, 244);
+    lv_obj_set_style_text_font(toast_label,
+                               diagnostics.font_result == FONT_PACK_OK ? sub_text_font : &lv_font_montserrat_14,
+                               0);
+    lv_obj_set_style_text_color(toast_label, lv_color_hex(UI_TEXT_PRIMARY), 0);
+    lv_obj_set_style_text_align(toast_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(toast_label, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(toast_label, "");
+    lv_obj_center(toast_label);
+
     apply_dynamic_palette(NULL);
+    apply_vis_mode();
+    apply_audio_eq_view();
     apply_curtains();
     set_button_accent(mode_button, play_mode != PLAY_MODE_SEQUENTIAL);
     refresh_header_fav_button();
@@ -4703,6 +7641,10 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
                    (int32_t)(86U - BOOT_SPLASH_VINYL_SIZE / 2U));
     lv_obj_set_size(boot_vinyl, BOOT_SPLASH_VINYL_SIZE, BOOT_SPLASH_VINYL_SIZE);
     lv_image_set_src(boot_vinyl, &boot_vinyl_descriptor);
+    lv_image_set_pivot(boot_vinyl, (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U),
+                       (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U));
+    lv_image_set_rotation(boot_vinyl, 0);
+    lv_image_set_antialias(boot_vinyl, false);
     boot_pulse = lv_obj_create(boot_view);
     lv_obj_set_style_bg_opa(boot_pulse, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(boot_pulse, 2, 0);
@@ -4744,15 +7686,137 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     initialized = true;
     update();
     flush_pending_persistence();
+    {
+        DisplayDiagnostics disp;
+        display_get_diagnostics(&disp);
+        diagnostics.dma2d_ops = disp.dma2d_ops;
+        diagnostics.vsync_waits = disp.vsync_waits;
+    }
     return true;
+}
+
+static void animate_cover_slide_in(int32_t from_x)
+{
+    if (cover == NULL || active_curtain != CURTAIN_NONE) {
+        return;
+    }
+    lv_anim_delete(cover, anim_set_x);
+    lv_obj_set_x(cover, from_x);
+    start_eased_anim(cover, anim_set_x, from_x, COVER_X_BASE,
+                     COVER_SWIPE_ANIM_MS, NULL);
+}
+
+static void process_pending_gestures(void)
+{
+    if (boot_active) {
+        pending_gesture_event = UI_GESTURE_NONE;
+        pending_edge_vol_delta = 0;
+        pending_long_press_fav_hash = 0ULL;
+        edge_vol_active = false;
+        return;
+    }
+
+    if (pending_long_press_fav_hash != 0ULL) {
+        uint64_t hash = pending_long_press_fav_hash;
+        pending_long_press_fav_hash = 0ULL;
+        if (active_screen == SCREEN_LIBRARY) {
+            toggle_favorite_by_hash(hash);
+        }
+    }
+
+    if (pending_edge_vol_delta != 0) {
+        PlayerDiagnostics snap;
+        PlayerControlResult result;
+        int32_t base_vol;
+        int32_t next_vol;
+        char vol_msg[24];
+
+        player_get_diagnostics(&snap);
+        if (edge_vol_active && !gesture_tracker.dragging_edge_vol &&
+            ((int32_t)snap.volume == edge_vol_target ||
+             (int32_t)(lv_tick_get() - edge_vol_settle_deadline_ms) >= 0)) {
+            edge_vol_active = false;
+        }
+        base_vol = edge_vol_active ? edge_vol_target : (int32_t)snap.volume;
+        next_vol = base_vol + pending_edge_vol_delta;
+        pending_edge_vol_delta = 0;
+        if (next_vol < 0) next_vol = 0;
+        if (next_vol > 100) next_vol = 100;
+
+        result = player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)next_vol);
+        if (result == PLAYER_CONTROL_OK) {
+            edge_vol_active = true;
+            edge_vol_target = next_vol;
+            edge_vol_settle_deadline_ms = lv_tick_get() + EDGE_VOL_SETTLE_MS;
+            persist_state.volume = (uint8_t)next_vol;
+            sleep_timer_update_base_volume(&sleep_timer, (uint8_t)next_vol);
+            persist_dirty_bkp = true;
+            (void)snprintf(vol_msg, sizeof vol_msg, "Vol %ld%%", (long)next_vol);
+            show_toast(vol_msg, next_vol, TOAST_DEFAULT_MS);
+        } else {
+            notify_result(result);
+        }
+    }
+
+    if (pending_gesture_event != UI_GESTURE_NONE) {
+        UiGestureEvent ev = pending_gesture_event;
+        pending_gesture_event = UI_GESTURE_NONE;
+
+        if (active_screen == SCREEN_AMBIENT) {
+            if (ev == UI_GESTURE_SWIPE_LEFT) {
+                if (can_step_next()) {
+                    step_next_track();
+                }
+            } else if (ev == UI_GESTURE_SWIPE_RIGHT) {
+                if (can_step_prev()) {
+                    step_previous_track();
+                }
+            } else if (ev == UI_GESTURE_SWIPE_UP) {
+                show_screen(SCREEN_NOW);
+            }
+        } else if (active_screen == SCREEN_NOW &&
+                   pending_gesture_start_y >= NOW_UPPER_DECK_MIN_Y &&
+                   pending_gesture_start_y <= NOW_UPPER_DECK_MAX_Y) {
+            if (ev == UI_GESTURE_SWIPE_LEFT) {
+                if (can_step_next()) {
+                    step_next_track();
+                    animate_cover_slide_in(COVER_X_SWIPE_LEFT);
+                }
+            } else if (ev == UI_GESTURE_SWIPE_RIGHT) {
+                if (can_step_prev()) {
+                    step_previous_track();
+                    animate_cover_slide_in(COVER_X_SWIPE_RIGHT);
+                }
+            } else if (ev == UI_GESTURE_SWIPE_DOWN) {
+                if (active_curtain == CURTAIN_NONE) {
+                    active_curtain = CURTAIN_LYRICS;
+                } else if (active_curtain == CURTAIN_LYRICS) {
+                    active_curtain = CURTAIN_VIS;
+                } else if (active_curtain == CURTAIN_VIS) {
+                    active_curtain = CURTAIN_AUDIO;
+                } else {
+                    active_curtain = CURTAIN_LYRICS;
+                }
+                apply_curtains();
+            } else if (ev == UI_GESTURE_SWIPE_UP) {
+                if (active_curtain != CURTAIN_NONE) {
+                    active_curtain = CURTAIN_NONE;
+                    apply_curtains();
+                }
+            }
+        }
+    }
 }
 
 void player_ui_step(uint32_t elapsed_ms)
 {
+    uint32_t frame_ms;
+    DisplayDiagnostics disp;
     assert(initialized);
     last_step_ms = os_time_ms();
     lv_tick_inc(elapsed_ms);
-    (void)lv_timer_handler();
+    last_lvgl_wait_ms = lv_timer_handler();
+    process_pending_gestures();
     poll_user_button();
     if (sleep_timer.mode != SLEEP_TIMER_OFF) {
         PlayerDiagnostics snap;
@@ -4761,18 +7825,34 @@ void player_ui_step(uint32_t elapsed_ms)
         player_get_diagnostics(&snap);
         action = sleep_timer_tick(&sleep_timer, elapsed_ms, snap.state == PLAYER_PLAYING, &target_vol);
         if (action == SLEEP_ACTION_SET_VOLUME) {
+            edge_vol_active = false;
             (void)player_request(PLAYER_COMMAND_VOLUME, NULL, target_vol);
         } else if (action == SLEEP_ACTION_STOP_AND_SLEEP) {
+            edge_vol_active = false;
             persist_state.volume = target_vol;
             volume_restore_pending = true;
             (void)player_request(PLAYER_COMMAND_STOP, NULL, 0U);
             persist_dirty_bkp = true;
             persist_dirty_flash = true;
-            display_set_backlight(false);
+            start_screen_dim(lv_tick_get());
         }
     }
     update();
+    frame_ms = os_time_ms() - last_step_ms;
+    if (frame_ms > diagnostics.max_frame_ms) {
+        diagnostics.max_frame_ms = frame_ms;
+    }
+    if (frame_ms_samples >= 64U) {
+        frame_ms_sum = 0ULL;
+        frame_ms_samples = 0U;
+    }
+    frame_ms_sum += frame_ms;
+    frame_ms_samples++;
+    diagnostics.avg_frame_ms = (uint32_t)(frame_ms_sum / frame_ms_samples);
     flush_pending_persistence();
+    display_get_diagnostics(&disp);
+    diagnostics.dma2d_ops = disp.dma2d_ops;
+    diagnostics.vsync_waits = disp.vsync_waits;
     diagnostics.frames++;
 }
 
@@ -4790,11 +7870,26 @@ void player_ui_task(void *argument)
     previous = os_time_ms();
     for (;;) {
         uint32_t now = os_time_ms();
+        uint32_t vsync_before = diagnostics.vsync_waits;
         uint32_t frame_ms;
+        uint32_t delay_ms;
         player_ui_step(now - previous);
         previous = last_step_ms;
         frame_ms = os_time_ms() - last_step_ms;
-        os_delay_ms(frame_ms < 16U ? 16U - frame_ms : 2U);
+        if (diagnostics.vsync_waits != vsync_before) {
+            if (frame_ms >= 14U) {
+                continue;
+            }
+            os_delay_ms(14U - frame_ms);
+            continue;
+        }
+        delay_ms = last_lvgl_wait_ms;
+        if (delay_ms < 1U) {
+            delay_ms = 1U;
+        } else if (delay_ms > 14U) {
+            delay_ms = 14U;
+        }
+        os_delay_ms(delay_ms);
     }
 }
 

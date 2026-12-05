@@ -100,32 +100,42 @@ static void test_reset_and_silence(void)
     for (b = 0U; b < SPECTRUM_BANDS; ++b) {
         assert(snap.bands[b] == 0U);
     }
+    for (b = 0U; b < SPECTRUM_WAVE_SAMPLES; ++b) {
+        assert(snap.wave[b] == 0);
+    }
 
     memset(silence, 0, sizeof silence);
     for (r = 0U; r < sizeof rates / sizeof rates[0]; ++r) {
+        memset(snap.wave, 42, sizeof snap.wave);
         spectrum_analyze_block(silence, PLAYER_PCM_FRAMES, rates[r], &snap);
         assert(snap.vu_left == 0U && snap.vu_right == 0U);
         assert(snap.sequence == (uint32_t)(r + 1U));
         for (b = 0U; b < SPECTRUM_BANDS; ++b) {
             assert(snap.bands[b] == 0U);
         }
+        for (b = 0U; b < SPECTRUM_WAVE_SAMPLES; ++b) {
+            assert(snap.wave[b] == 0);
+        }
     }
 
     /* Defensive handling of NULL / zero-length / unsupported rates. */
     spectrum_analyze_block(silence, PLAYER_PCM_FRAMES, 44100U, NULL);
     memset(snap.bands, 55, sizeof snap.bands);
+    memset(snap.wave, 55, sizeof snap.wave);
     snap.vu_left = 55U;
     snap.vu_right = 55U;
     spectrum_analyze_block(NULL, PLAYER_PCM_FRAMES, 44100U, &snap);
-    assert(snap.vu_left == 0U && snap.vu_right == 0U && snap.bands[0] == 0U);
+    assert(snap.vu_left == 0U && snap.vu_right == 0U && snap.bands[0] == 0U && snap.wave[0] == 0);
 
     snap.vu_left = 55U;
+    snap.wave[0] = 55;
     spectrum_analyze_block(silence, 0U, 44100U, &snap);
-    assert(snap.vu_left == 0U && snap.vu_right == 0U);
+    assert(snap.vu_left == 0U && snap.vu_right == 0U && snap.wave[0] == 0);
 
     snap.vu_left = 55U;
+    snap.wave[0] = 55;
     spectrum_analyze_block(silence, PLAYER_PCM_FRAMES, 22050U, &snap);
-    assert(snap.vu_left == 0U && snap.vu_right == 0U);
+    assert(snap.vu_left == 0U && snap.vu_right == 0U && snap.wave[0] == 0);
 }
 
 static void test_band_selectivity(void)
@@ -221,11 +231,55 @@ static void test_vu_isolation_and_scaling(void)
     assert(snap.vu_left == 100U && snap.vu_right == 0U);
 }
 
+static void test_waveform_capture(void)
+{
+    int16_t pcm[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+    int16_t silence[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+    SpectrumSnapshot snap;
+    int8_t min_w = 127;
+    int8_t max_w = -128;
+    size_t i;
+
+    spectrum_reset(&snap);
+    fill_tone(pcm, PLAYER_PCM_FRAMES, 1000U, 48000U, 24000, false, true, true);
+    spectrum_analyze_block(pcm, PLAYER_PCM_FRAMES, 48000U, &snap);
+    for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+        assert(snap.wave[i] >= -100 && snap.wave[i] <= 100);
+        if (snap.wave[i] < min_w) {
+            min_w = snap.wave[i];
+        }
+        if (snap.wave[i] > max_w) {
+            max_w = snap.wave[i];
+        }
+    }
+    assert(max_w >= 50 && min_w <= -50);
+
+    /* Short frame count (< SPECTRUM_WAVE_SAMPLES) must still populate safely in [-100, +100]. */
+    memset(pcm, 0, sizeof pcm);
+    for (i = 0U; i < 16U; ++i) {
+        int16_t v = (i < 8U) ? INT16_MAX : INT16_MIN;
+        pcm[i * 2U + 0U] = v;
+        pcm[i * 2U + 1U] = v;
+    }
+    spectrum_analyze_block(pcm, 16U, 48000U, &snap);
+    assert(snap.wave[0] >= 90 && snap.wave[0] <= 100);
+    assert(snap.wave[SPECTRUM_WAVE_SAMPLES - 1U] >= -100 &&
+           snap.wave[SPECTRUM_WAVE_SAMPLES - 1U] <= -90);
+
+    /* Silence must zero all waveform samples. */
+    memset(silence, 0, sizeof silence);
+    spectrum_analyze_block(silence, PLAYER_PCM_FRAMES, 48000U, &snap);
+    for (i = 0U; i < SPECTRUM_WAVE_SAMPLES; ++i) {
+        assert(snap.wave[i] == 0);
+    }
+}
+
 int main(void)
 {
     test_reset_and_silence();
     test_band_selectivity();
     test_vu_isolation_and_scaling();
+    test_waveform_capture();
     printf("PASS: spectrum\n");
     return 0;
 }

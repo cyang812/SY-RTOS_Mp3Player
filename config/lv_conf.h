@@ -16,7 +16,7 @@
 #else
 #define LV_MEM_ADR 0
 #endif
-#define LV_DEF_REFR_PERIOD 16
+#define LV_DEF_REFR_PERIOD 14
 #define LV_DRAW_BUF_ALIGN 32
 #define LV_DRAW_SW_DRAW_UNIT_CNT 1
 #define LV_DRAW_SW_COMPLEX 1
@@ -39,7 +39,7 @@
 #define LV_FONT_FMT_TXT_LARGE 1
 #define LV_TXT_ENC LV_TXT_ENC_UTF8
 #define LV_USE_ANIMIMG 0
-#define LV_USE_ARC 0
+#define LV_USE_ARC 1
 #define LV_USE_BAR 1
 #define LV_USE_BUTTON 1
 #define LV_USE_BUTTONMATRIX 0
@@ -53,13 +53,13 @@
 #define LV_USE_KEYBOARD 0
 #define LV_USE_LABEL 1
 #define LV_USE_LED 0
-#define LV_USE_LINE 0
+#define LV_USE_LINE 1
 #define LV_USE_LIST 0
 #define LV_USE_LOTTIE 0
 #define LV_USE_MENU 0
 #define LV_USE_MSGBOX 0
 #define LV_USE_ROLLER 0
-#define LV_USE_SCALE 0
+#define LV_USE_SCALE 1
 #define LV_USE_SLIDER 1
 #define LV_USE_SPAN 0
 #define LV_USE_SPINBOX 0
