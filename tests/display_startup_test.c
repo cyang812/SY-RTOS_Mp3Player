@@ -1646,6 +1646,34 @@ static void check_double_buffer_vsync_and_layers(void)
         }
     }
 
+    /* Odd start x1, odd widths (1, 2, 3, 11, 19) verify 32-bit word-pair 180-deg flush parity. */
+    {
+        static const uint32_t widths[] = {1U, 2U, 3U, 11U, 19U};
+        uint16_t odd_buf[19U * 3U];
+        uint32_t wi;
+        for (wi = 0U; wi < sizeof widths / sizeof widths[0]; ++wi) {
+            uint32_t w = widths[wi];
+            uint32_t x0 = 1U + wi * 3U; /* alternates odd and even phys_x1 alignment */
+            uint32_t y0 = 60U + wi * 4U;
+            const uint16_t *active_ptr;
+            for (y = 0U; y < 3U; ++y) {
+                for (x = 0U; x < w; ++x) {
+                    odd_buf[y * w + x] = (uint16_t)(0x1200U + wi * 0x0100U + y * 32U + x);
+                }
+            }
+            assert(display_flush_ex((int32_t)x0, (int32_t)y0,
+                                    (int32_t)(x0 + w - 1U), (int32_t)(y0 + 2U),
+                                    odd_buf, true));
+            display_get_diagnostics(&diag);
+            active_ptr = diag.active_fb == 0U ? fb0 : fb1;
+            for (y = 0U; y < 3U; ++y) {
+                for (x = 0U; x < w; ++x) {
+                    assert(read_logical_pixel(active_ptr, x0 + x, y0 + y) == odd_buf[y * w + x]);
+                }
+            }
+        }
+    }
+
     /* D-Cache range clean rules: Region 5 no-op, D-Cache off no-op, Region 4 aligned clean. */
     dcache_clean_calls = 0U;
     display_dcache_clean_range((const void *)DISPLAY_FB0_ADDR, 64U);

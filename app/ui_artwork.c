@@ -733,3 +733,185 @@ bool ui_artwork_make_ambient_backdrop(const lv_draw_buf_t *src, uint16_t *dst_rg
 
     return true;
 }
+
+bool ui_artwork_upscale_backdrop(const uint16_t *src_rgb565, uint32_t src_w, uint32_t src_h,
+                                 uint16_t *dst_rgb565, uint32_t dst_stride_px,
+                                 uint32_t dst_w, uint32_t dst_h,
+                                 uint32_t bg_hex, uint8_t opa)
+{
+    uint32_t bg_r;
+    uint32_t bg_g;
+    uint32_t bg_b;
+    uint32_t inv_a;
+    uint32_t dy;
+
+    if (src_rgb565 == NULL || dst_rgb565 == NULL ||
+        src_w == 0U || src_h == 0U || dst_w == 0U || dst_h == 0U ||
+        dst_stride_px < dst_w) {
+        return false;
+    }
+
+    bg_r = (bg_hex >> 16) & 0xFFU;
+    bg_g = (bg_hex >> 8) & 0xFFU;
+    bg_b = bg_hex & 0xFFU;
+    inv_a = 255U - (uint32_t)opa;
+
+    for (dy = 0U; dy < dst_h; ++dy) {
+        uint32_t sy_q8 = (src_h > 1U && dst_h > 1U)
+                             ? (uint32_t)(((uint64_t)dy * (uint64_t)(src_h - 1U) * 256ULL) /
+                                          (uint64_t)(dst_h - 1U))
+                             : 0U;
+        uint32_t sy0 = sy_q8 >> 8;
+        uint32_t sy1 = (sy0 + 1U < src_h) ? (sy0 + 1U) : (src_h - 1U);
+        uint32_t fy = sy_q8 & 0xFFU;
+        uint32_t ify = 256U - fy;
+        const uint16_t *row0 = src_rgb565 + (size_t)sy0 * src_w;
+        const uint16_t *row1 = src_rgb565 + (size_t)sy1 * src_w;
+        uint16_t *dst_row = dst_rgb565 + (size_t)dy * dst_stride_px;
+        uint32_t dx;
+
+        for (dx = 0U; dx < dst_w; ++dx) {
+            uint32_t sx_q8 = (src_w > 1U && dst_w > 1U)
+                                 ? (uint32_t)(((uint64_t)dx * (uint64_t)(src_w - 1U) * 256ULL) /
+                                              (uint64_t)(dst_w - 1U))
+                                 : 0U;
+            uint32_t sx0 = sx_q8 >> 8;
+            uint32_t sx1 = (sx0 + 1U < src_w) ? (sx0 + 1U) : (src_w - 1U);
+            uint32_t fx = sx_q8 & 0xFFU;
+            uint32_t ifx = 256U - fx;
+            uint16_t p00 = row0[sx0];
+            uint16_t p10 = row0[sx1];
+            uint16_t p01 = row1[sx0];
+            uint16_t p11 = row1[sx1];
+            uint32_t w00 = (ifx * ify) >> 8;
+            uint32_t w10 = (fx * ify) >> 8;
+            uint32_t w01 = (ifx * fy) >> 8;
+            uint32_t w11 = 256U - w00 - w10 - w01;
+            uint32_t r = ((((p00 >> 11) & 0x1FU) * w00 +
+                           ((p10 >> 11) & 0x1FU) * w10 +
+                           ((p01 >> 11) & 0x1FU) * w01 +
+                           ((p11 >> 11) & 0x1FU) * w11) >> 5) & 0xFFU;
+            uint32_t g = ((((p00 >> 5) & 0x3FU) * w00 +
+                           ((p10 >> 5) & 0x3FU) * w10 +
+                           ((p01 >> 5) & 0x3FU) * w01 +
+                           ((p11 >> 5) & 0x3FU) * w11) >> 6) & 0xFFU;
+            uint32_t b = (((p00 & 0x1FU) * w00 +
+                           (p10 & 0x1FU) * w10 +
+                           (p01 & 0x1FU) * w01 +
+                           (p11 & 0x1FU) * w11) >> 5) & 0xFFU;
+            r = (r * (uint32_t)opa + bg_r * inv_a + 127U) / 255U;
+            g = (g * (uint32_t)opa + bg_g * inv_a + 127U) / 255U;
+            b = (b * (uint32_t)opa + bg_b * inv_a + 127U) / 255U;
+            dst_row[dx] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+    }
+    return true;
+}
+
+lv_draw_buf_t *ui_artwork_downscale_cover(const lv_draw_buf_t *src, uint32_t max_side)
+{
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t longest;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    lv_draw_buf_t *out;
+    uint32_t dy;
+
+    if (src == NULL || src->data == NULL ||
+        src->header.cf != LV_COLOR_FORMAT_ARGB8888 ||
+        src->header.w == 0U || src->header.h == 0U ||
+        src->header.stride < src->header.w * 4U ||
+        max_side == 0U) {
+        return NULL;
+    }
+
+    src_w = src->header.w;
+    src_h = src->header.h;
+    longest = src_w > src_h ? src_w : src_h;
+    if (longest <= max_side) {
+        dst_w = src_w;
+        dst_h = src_h;
+    } else if (src_w >= src_h) {
+        dst_w = max_side;
+        dst_h = (uint32_t)(((uint64_t)src_h * max_side + (src_w / 2U)) / src_w);
+        if (dst_h == 0U) {
+            dst_h = 1U;
+        }
+    } else {
+        dst_h = max_side;
+        dst_w = (uint32_t)(((uint64_t)src_w * max_side + (src_h / 2U)) / src_h);
+        if (dst_w == 0U) {
+            dst_w = 1U;
+        }
+    }
+
+    out = lv_draw_buf_create(dst_w, dst_h, LV_COLOR_FORMAT_ARGB8888, LV_STRIDE_AUTO);
+    if (out == NULL) {
+        return NULL;
+    }
+
+    if (dst_w == src_w && dst_h == src_h) {
+        for (dy = 0U; dy < dst_h; ++dy) {
+            memcpy(out->data + (size_t)dy * out->header.stride,
+                   src->data + (size_t)dy * src->header.stride,
+                   (size_t)dst_w * 4U);
+        }
+        return out;
+    }
+
+    for (dy = 0U; dy < dst_h; ++dy) {
+        uint32_t sy0 = (uint32_t)(((uint64_t)dy * src_h) / dst_h);
+        uint32_t sy1 = (uint32_t)(((uint64_t)(dy + 1U) * src_h) / dst_h);
+        uint8_t *dst_row = out->data + (size_t)dy * out->header.stride;
+        uint32_t dx;
+        if (sy1 <= sy0) {
+            sy1 = sy0 + 1U;
+        }
+        if (sy1 > src_h) {
+            sy1 = src_h;
+        }
+        for (dx = 0U; dx < dst_w; ++dx) {
+            uint32_t sx0 = (uint32_t)(((uint64_t)dx * src_w) / dst_w);
+            uint32_t sx1 = (uint32_t)(((uint64_t)(dx + 1U) * src_w) / dst_w);
+            uint32_t sum_b = 0U;
+            uint32_t sum_g = 0U;
+            uint32_t sum_r = 0U;
+            uint32_t sum_a = 0U;
+            uint32_t count = 0U;
+            uint32_t sy;
+            uint8_t *dst_px = dst_row + (size_t)dx * 4U;
+            if (sx1 <= sx0) {
+                sx1 = sx0 + 1U;
+            }
+            if (sx1 > src_w) {
+                sx1 = src_w;
+            }
+            for (sy = sy0; sy < sy1; ++sy) {
+                const uint8_t *srow = src->data + (size_t)sy * src->header.stride;
+                uint32_t sx;
+                for (sx = sx0; sx < sx1; ++sx) {
+                    const uint8_t *spx = srow + (size_t)sx * 4U;
+                    sum_b += spx[0];
+                    sum_g += spx[1];
+                    sum_r += spx[2];
+                    sum_a += spx[3];
+                    count++;
+                }
+            }
+            if (count > 0U) {
+                dst_px[0] = (uint8_t)(sum_b / count);
+                dst_px[1] = (uint8_t)(sum_g / count);
+                dst_px[2] = (uint8_t)(sum_r / count);
+                dst_px[3] = (uint8_t)(sum_a / count);
+            } else {
+                dst_px[0] = 0U;
+                dst_px[1] = 0U;
+                dst_px[2] = 0U;
+                dst_px[3] = 255U;
+            }
+        }
+    }
+
+    return out;
+}

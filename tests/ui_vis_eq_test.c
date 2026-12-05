@@ -271,6 +271,66 @@ static void test_ambient_backdrop(void)
     lv_draw_buf_destroy(src);
 }
 
+static void test_backdrop_upscale_and_cover_downscale(void)
+{
+    uint16_t src16[UI_AMBIENT_BACKDROP_W * UI_AMBIENT_BACKDROP_H];
+    uint16_t dst16[64U * 36U];
+    lv_draw_buf_t *big;
+    lv_draw_buf_t *wide;
+    lv_draw_buf_t *thumb;
+    uint32_t x;
+    uint32_t y;
+
+    /* Solid bright red 32x18 upscaled to 64x36 with opa=140 over dark navy 0x0C1521. */
+    for (y = 0U; y < UI_AMBIENT_BACKDROP_W * UI_AMBIENT_BACKDROP_H; ++y) {
+        src16[y] = 0xF800U;
+    }
+    assert(!ui_artwork_upscale_backdrop(NULL, 32U, 18U, dst16, 64U, 64U, 36U, 0x0C1521U, 140U));
+    assert(!ui_artwork_upscale_backdrop(src16, 32U, 18U, dst16, 32U, 64U, 36U, 0x0C1521U, 140U));
+    assert(ui_artwork_upscale_backdrop(src16, 32U, 18U, dst16, 64U, 64U, 36U, 0x0C1521U, 140U));
+    for (y = 0U; y < 36U; ++y) {
+        for (x = 0U; x < 64U; ++x) {
+            uint16_t px = dst16[y * 64U + x];
+            uint32_t r5 = (px >> 11) & 0x1FU;
+            uint32_t g6 = (px >> 5) & 0x3FU;
+            uint32_t b5 = px & 0x1FU;
+            assert(r5 >= 15U && r5 <= 20U);
+            assert(g6 <= 4U);
+            assert(b5 <= 3U);
+        }
+    }
+
+    /* Square 192x192 ARGB8888 red -> exact 96x96 red thumbnail. */
+    big = lv_draw_buf_create(192U, 192U, LV_COLOR_FORMAT_ARGB8888, LV_STRIDE_AUTO);
+    assert(big != NULL);
+    for (y = 0U; y < 192U; ++y) {
+        uint32_t *row = (uint32_t *)(void *)(big->data + (size_t)y * big->header.stride);
+        for (x = 0U; x < 192U; ++x) {
+            row[x] = UINT32_C(0xFFFF0000);
+        }
+    }
+    assert(ui_artwork_downscale_cover(NULL, 96U) == NULL);
+    assert(ui_artwork_downscale_cover(big, 0U) == NULL);
+    thumb = ui_artwork_downscale_cover(big, 96U);
+    assert(thumb != NULL && thumb->header.w == 96U && thumb->header.h == 96U &&
+           thumb->header.cf == LV_COLOR_FORMAT_ARGB8888);
+    {
+        const uint8_t *px = thumb->data + (size_t)48U * thumb->header.stride + 48U * 4U;
+        assert(px[0] == 0U && px[1] == 0U && px[2] == 255U && px[3] == 255U);
+    }
+    lv_draw_buf_destroy(thumb);
+    lv_draw_buf_destroy(big);
+
+    /* Non-square 200x100 -> aspect-preserving 96x48 thumbnail. */
+    wide = lv_draw_buf_create(200U, 100U, LV_COLOR_FORMAT_ARGB8888, LV_STRIDE_AUTO);
+    assert(wide != NULL);
+    memset(wide->data, 0x80, wide->data_size);
+    thumb = ui_artwork_downscale_cover(wide, 96U);
+    assert(thumb != NULL && thumb->header.w == 96U && thumb->header.h == 48U);
+    lv_draw_buf_destroy(thumb);
+    lv_draw_buf_destroy(wide);
+}
+
 int main(void)
 {
     lv_init();
@@ -279,6 +339,7 @@ int main(void)
     test_vu_needle_endpoint();
     test_eq_curve_and_y_to_db();
     test_ambient_backdrop();
+    test_backdrop_upscale_and_cover_downscale();
     printf("PASS: ui-vis-eq\n");
     return 0;
 }

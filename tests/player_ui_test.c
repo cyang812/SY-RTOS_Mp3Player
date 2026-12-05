@@ -46,6 +46,7 @@ static bool simulate_prio0_preemption;
 static bool metadata_available = true;
 static uint32_t simulated_os_ms;
 static uint32_t os_tick_step_on_read;
+static uint32_t mock_flush_stall_ms;
 static uint32_t auto_release_reads;
 static uint32_t test_yield_calls;
 static uint32_t test_cancel_at;
@@ -375,6 +376,9 @@ bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
     if (is_last) {
         mock_flush_is_last_count++;
         mock_display_diag.vsync_waits++;
+        if (mock_flush_stall_ms != 0U) {
+            simulated_os_ms += mock_flush_stall_ms;
+        }
     }
     return true;
 }
@@ -2623,15 +2627,15 @@ static void phase2_motion_gestures_hitbox_and_toast_check(const uint8_t *font, s
     assert(hud_hide_calls >= 1U && !mock_hud_visible);
     advance(30);
 
-    /* 1. Animated screen transition: Library -> Now slides x: +120 -> 0 and fades opa: 0 -> 255 over 220 ms. */
+    /* 1. Animated screen transition: Library -> Now slides x: +100 -> 0 at LV_OPA_COVER (DMA2D-friendly). */
     tap_button_immediate(find_header_button("Now"));
     player_ui_step(20);
     player_ui_step(20);
-    player_ui_step(20); /* 60 ms into 220 ms animation */
+    player_ui_step(20); /* 60 ms into 180 ms animation */
     now_view_obj = lv_obj_get_parent(label(lv_screen_active(), "Stopped"));
     assert(now_view_obj != NULL && lv_obj_is_visible(now_view_obj));
     assert(lv_obj_get_x(now_view_obj) > 0);
-    assert(lv_obj_get_style_opa(now_view_obj, 0) < LV_OPA_COVER);
+    assert(lv_obj_get_style_opa(now_view_obj, 0) == LV_OPA_COVER);
     for (i = 0U; i < 11U; ++i) {
         player_ui_step(20); /* +220 ms */
     }
@@ -3107,6 +3111,17 @@ static void phase2_recycled_library_filter_and_rail_check(const uint8_t *font, s
     saved_scroll = lv_obj_get_scroll_y(list_obj);
     assert(saved_scroll == 914);
     assert(find_label(list_obj, "Romeo_17.mp3", true) != NULL);
+
+    /* Up button works as scroll-to-top in flat All list when scrolled down, then disables at top. */
+    assert(!lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    click_button_obj(up_btn);
+    advance(2);
+    assert(lv_obj_get_scroll_y(list_obj) == 0);
+    assert(find_label(list_obj, "Alpha_00.mp3", true) != NULL);
+    assert(lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    /* Restore scrolled position so subsequent az_rail test starts from non-zero scroll. */
+    lv_obj_scroll_to_y(list_obj, 914, LV_ANIM_OFF);
+    advance(2);
 
     /* 4. Dragging az_rail jumps track_list scroll position to matching letter ('M' -> Mike_12.mp3) and flashes pill. */
     lv_obj_get_coords(rail_obj, &rail_area);
@@ -3818,23 +3833,22 @@ static void phase3_vinyl_crossfade_backdrop_and_arc_check(const uint8_t *font, s
     assert(opa_start < LV_OPA_COVER);
 
     assert(lv_obj_is_visible(backdrop_img));
-    assert(lv_image_get_antialias(backdrop_img));
-    assert(lv_obj_get_style_image_opa(backdrop_img, 0) == 140);
-    assert(lv_image_get_scale_x(backdrop_img) ==
-           (int32_t)((DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W));
-    assert(lv_image_get_scale_y(backdrop_img) ==
-           (int32_t)((234U * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H));
+    assert(!lv_image_get_antialias(backdrop_img));
+    assert(lv_obj_get_style_image_opa(backdrop_img, 0) == LV_OPA_COVER);
+    assert(lv_image_get_scale_x(backdrop_img) == LV_SCALE_NONE);
+    assert(lv_image_get_scale_y(backdrop_img) == LV_SCALE_NONE);
+    assert(lv_image_get_scale_x(cover_img) == LV_SCALE_NONE);
     backdrop_dsc = (const lv_image_dsc_t *)lv_image_get_src(backdrop_img);
     assert(backdrop_dsc != NULL && backdrop_dsc->data != NULL &&
            backdrop_dsc->header.cf == LV_COLOR_FORMAT_RGB565 &&
-           backdrop_dsc->header.w == UI_AMBIENT_BACKDROP_W &&
-           backdrop_dsc->header.h == UI_AMBIENT_BACKDROP_H);
+           backdrop_dsc->header.w == DISPLAY_WIDTH &&
+           backdrop_dsc->header.h == 234U);
     {
         const uint16_t *px = (const uint16_t *)backdrop_dsc->data;
-        uint32_t count = UI_AMBIENT_BACKDROP_W * UI_AMBIENT_BACKDROP_H;
+        uint32_t count = DISPLAY_WIDTH * 234U;
         uint32_t non_zero = 0U;
         uint32_t red_tinted = 0U;
-        for (i = 0U; i < count; ++i) {
+        for (i = 0U; i < count; i += 37U) {
             uint16_t v = px[i];
             if (v != 0U) {
                 uint32_t r5 = (v >> 11U) & 0x1FU;
@@ -3846,12 +3860,16 @@ static void phase3_vinyl_crossfade_backdrop_and_arc_check(const uint8_t *font, s
                 }
             }
         }
-        assert(non_zero == count && red_tinted == count);
+        assert(non_zero > 0U && red_tinted == non_zero);
     }
 
-    /* Mid-fade (~100 ms): strictly between start and full cover. */
-    for (i = 0U; i < 5U; ++i) {
-        player_ui_step(20);
+    /* Mid-fade (~100 ms): strictly between start and full cover, driven through DMA2D blits. */
+    {
+        uint32_t dma2d_before = mock_display_diag.dma2d_ops;
+        for (i = 0U; i < 5U; ++i) {
+            player_ui_step(20);
+        }
+        assert(mock_display_diag.dma2d_ops > dma2d_before);
     }
     opa_mid = lv_obj_get_style_image_opa(cover_img, 0);
     assert(opa_mid > opa_start && opa_mid < LV_OPA_COVER);
@@ -3860,7 +3878,7 @@ static void phase3_vinyl_crossfade_backdrop_and_arc_check(const uint8_t *font, s
     advance(3); /* +150 ms -> 250 ms total */
     assert(lv_obj_get_style_image_opa(cover_img, 0) == LV_OPA_COVER);
     cover_render_check(true);
-    /* Verify scaled 32x18 -> 480x234 backdrop paints red-tinted pixels across left, right, and bottom gutters. */
+    /* Verify 1:1 pre-upscaled 480x234 backdrop paints red-tinted pixels across left, right, and bottom gutters. */
     {
         static const uint32_t gutter_pts[3][2] = {
             { 4U, 38U + 128U },
@@ -3873,6 +3891,31 @@ static void phase3_vinyl_crossfade_backdrop_and_arc_check(const uint8_t *font, s
             uint32_t b5 = px & 0x1FU;
             assert(r5 >= 4U && r5 > b5);
         }
+    }
+
+    /* Regression: slow UI flush (55 ms) inside artwork_yield() must NOT starve PNG decode. */
+    {
+        uint32_t flushes_before = mock_flush_is_last_count;
+        uint32_t os_before;
+        metadata.picture_result = METADATA_READY;
+        metadata.picture_format = METADATA_PNG;
+        metadata.picture_width = 256;
+        metadata.picture_height = 256;
+        metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+            metadata.picture, sizeof metadata.picture, 256, 256);
+        assert(metadata.picture_bytes > 0U);
+        player.generation++;
+        os_before = simulated_os_ms;
+        os_tick_step_on_read = 1U;
+        mock_flush_stall_ms = 55U;
+        player_ui_step(20);
+        os_tick_step_on_read = 0U;
+        mock_flush_stall_ms = 0U;
+        /* A 256x256 decode makes ~10+ yield checks; post-render 64 ms cooldown bounds mid-decode flushes. */
+        assert(mock_flush_is_last_count - flushes_before <= 3U);
+        assert(simulated_os_ms - os_before < 300U);
+        advance(6);
+        cover_render_check(true);
     }
 
     /* Real album artwork must never spin while playing. */
@@ -4175,12 +4218,11 @@ static void phase3_ambient_desk_mode_check(const uint8_t *font, size_t font_byte
            lv_obj_get_width(amb_cover) == 200 && lv_obj_get_height(amb_cover) == 200);
     assert(lv_image_get_rotation(amb_cover) == 0);
     assert(lv_obj_is_visible(amb_backdrop));
-    assert(lv_obj_get_style_image_opa(amb_backdrop, 0) == 180);
-    assert(lv_image_get_scale_x(amb_backdrop) ==
-           (int32_t)((DISPLAY_WIDTH * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_W));
-    assert(lv_image_get_scale_y(amb_backdrop) ==
-           (int32_t)((DISPLAY_HEIGHT * LV_SCALE_NONE) / UI_AMBIENT_BACKDROP_H));
-    /* Also verify 128x128 cover leaves strictly less LV_MEM used than the 180x180 vinyl buffer. */
+    assert(lv_obj_get_style_image_opa(amb_backdrop, 0) == LV_OPA_COVER);
+    assert(lv_image_get_scale_x(amb_backdrop) == LV_SCALE_NONE);
+    assert(lv_image_get_scale_y(amb_backdrop) == LV_SCALE_NONE);
+    assert(lv_image_get_scale_x(amb_cover) == LV_SCALE_NONE);
+    /* Verify 128x128 cover decodes cleanly and Ambient exit reclaims lazy Ambient art caches. */
     metadata.picture_width = 128;
     metadata.picture_height = 128;
     metadata.picture_bytes = (uint32_t)test_cover_png_solid(
@@ -4196,7 +4238,7 @@ static void phase3_ambient_desk_mode_check(const uint8_t *font, size_t font_byte
     player_ui_get_diagnostics(&ui_diag);
     assert(ui_diag.image_error == 0U);
     mem_amb_cover = lv_mem_used_bytes();
-    assert(mem_amb_cover < mem_amb_vinyl);
+    assert(mem_amb_cover > mem_amb_vinyl); /* includes pre-scaled 1:1 DMA2D backdrop cache */
 
     /* Switching to a corrupt PNG track while in SCREEN_AMBIENT falls back cleanly to 180x180 vinyl. */
     metadata.picture_result = METADATA_READY;

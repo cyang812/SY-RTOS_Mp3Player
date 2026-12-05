@@ -889,9 +889,38 @@ bool display_flush_ex(int32_t x1, int32_t y1, int32_t x2, int32_t y2,
         const uint16_t *src = pixels + (size_t)(row - y1) * width;
         size_t phys_row = (size_t)(DISPLAY_HEIGHT - 1U) - (size_t)row;
         uint16_t *dst = dst_fb + phys_row * DISPLAY_WIDTH + (size_t)phys_x1;
-        size_t col;
-        for (col = 0U; col < width; ++col) {
-            dst[col] = src[width - 1U - col];
+        size_t rem = width;
+        const uint16_t *src_rev = src + width;
+
+        /* Align destination to 32 bits so Cortex-M7 bursts 2 RGB565 pixels per FMC write. */
+        if (rem != 0U && (((uintptr_t)dst & 2U) != 0U)) {
+            *dst++ = *--src_rev;
+            rem--;
+        }
+        {
+            uint32_t *dst32 = (uint32_t *)(void *)dst;
+            while (rem >= 8U) {
+                uint32_t p0 = (uint32_t)src_rev[-1] | ((uint32_t)src_rev[-2] << 16U);
+                uint32_t p1 = (uint32_t)src_rev[-3] | ((uint32_t)src_rev[-4] << 16U);
+                uint32_t p2 = (uint32_t)src_rev[-5] | ((uint32_t)src_rev[-6] << 16U);
+                uint32_t p3 = (uint32_t)src_rev[-7] | ((uint32_t)src_rev[-8] << 16U);
+                dst32[0] = p0;
+                dst32[1] = p1;
+                dst32[2] = p2;
+                dst32[3] = p3;
+                dst32 += 4;
+                src_rev -= 8;
+                rem -= 8U;
+            }
+            while (rem >= 2U) {
+                *dst32++ = (uint32_t)src_rev[-1] | ((uint32_t)src_rev[-2] << 16U);
+                src_rev -= 2;
+                rem -= 2U;
+            }
+            dst = (uint16_t *)(void *)dst32;
+        }
+        if (rem != 0U) {
+            *dst = *--src_rev;
         }
     }
     if (!curr_dirty.valid) {
