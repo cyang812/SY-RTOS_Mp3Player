@@ -4486,7 +4486,8 @@ static void format_classification_and_persistence_check(const uint8_t *font, siz
     assert(loaded.queue_kind == (uint8_t)PERSIST_QUEUE_FORMAT);
     assert(loaded.queue_format_filter == (uint8_t)UI_FORMAT_FILTER_FLAC);
 
-    /* 4. Review Focus #4: rescan removing all FLAC tracks while drilled in drops back to Formats overview. */
+    /* 4. Review Focus #4 & Final Review #2: external rescan removing all FLAC tracks
+     *    drops opened_format back to overview AND clears stale active_queue / selected indices. */
     click("Library");
     advance(12);
     active_stub_paths = no_flac_paths;
@@ -4497,6 +4498,9 @@ static void format_classification_and_persistence_check(const uint8_t *font, siz
     assert(label(lib_view, "Formats | 2 formats, 3 tracks") != NULL);
     player_ui_get_browse_state(&browse);
     assert(browse.tab == PLAYER_UI_TAB_FORMATS && browse.opened_format == AUDIO_FORMAT_UNKNOWN);
+    assert(browse.queue_kind == PERSIST_QUEUE_ALL &&
+           browse.queue_filter == UI_FORMAT_FILTER_ALL &&
+           browse.queue_count == 3U);
 
     /* Restore full 8-track mixed library. */
     active_stub_paths = mixed_paths;
@@ -4533,31 +4537,45 @@ static void format_classification_and_persistence_check(const uint8_t *font, siz
     click_button_obj(filter_btn); /* FLAC -> M4A */
     assert(label(lib_view, "Playlists [M4A] | 0 lists") != NULL);
 
-    /* 7. Cross-task UART UI bridge (Review Focus #5). */
+    /* 7. Cross-task UART UI bridge (Review Focus #5 & Final Review #1). */
     assert(!player_ui_request_action(PLAYER_UI_ACTION_NONE, 0U));
+    assert(!player_ui_request_action((PlayerUiActionKind)99, 0U));
     assert(!player_ui_request_action(PLAYER_UI_ACTION_TAB, UI_LIST_BROWSER_TABS));
     assert(!player_ui_request_action(PLAYER_UI_ACTION_FORMAT, (uint32_t)AUDIO_FORMAT_COUNT));
     assert(!player_ui_request_action(PLAYER_UI_ACTION_FILTER, (uint32_t)UI_FORMAT_FILTER_COUNT));
 
+    /* Back-to-back queued actions execute in FIFO order without dropping the first command. */
     assert(player_ui_request_action(PLAYER_UI_ACTION_FILTER, (uint32_t)UI_FORMAT_FILTER_ALL));
-    advance(2);
     assert(player_ui_request_action(PLAYER_UI_ACTION_FORMAT, (uint32_t)AUDIO_FORMAT_FLAC));
     advance(2);
     player_ui_get_browse_state(&browse);
     assert(browse.screen == PLAYER_UI_SCREEN_LIBRARY && browse.tab == PLAYER_UI_TAB_FORMATS);
+    assert(browse.filter == UI_FORMAT_FILTER_ALL);
     assert(browse.opened_format == AUDIO_FORMAT_FLAC && browse.total_items == 2U);
 
-    /* Out-of-bounds row play is safely ignored; valid row 0 starts alpha.flac. */
+    /* Out-of-bounds row play is safely ignored; back-to-back FORMAT + PLAY_ROW starts alpha.flac. */
     assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 99U));
     advance(2);
     player_ui_get_browse_state(&browse);
     assert(browse.screen == PLAYER_UI_SCREEN_LIBRARY);
 
+    assert(player_ui_request_action(PLAYER_UI_ACTION_TAB, (uint32_t)PLAYER_UI_TAB_PLAYLISTS));
+    assert(player_ui_request_action(PLAYER_UI_ACTION_FORMAT, (uint32_t)AUDIO_FORMAT_FLAC));
     assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
     advance(4);
     assert(player.state == PLAYER_PLAYING && strcmp(selected_path, mixed_paths[0]) == 0);
     assert(persist_load(&loaded) && loaded.queue_kind == (uint8_t)PERSIST_QUEUE_FORMAT &&
            loaded.queue_format_filter == (uint8_t)UI_FORMAT_FILTER_FLAC);
+
+    /* Actions are rejected during LIBRARY_SCANNING so stale commands never fire after scan ends. */
+    library.status = LIBRARY_SCANNING;
+    library.generation++;
+    advance(2);
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
+    library.status = LIBRARY_READY;
+    library.count = 8U;
+    library.generation++;
+    advance(2);
 
     /* 8. Cold boot persistence restore of PERSIST_QUEUE_FORMAT (FLAC) and dock filter,
      *    matching real hardware startup sequence: LIBRARY_IDLE -> LIBRARY_SCANNING -> LIBRARY_READY. */
@@ -4586,8 +4604,12 @@ static void format_classification_and_persistence_check(const uint8_t *font, siz
     library.status = LIBRARY_IDLE;
     library.count = 0U;
     library.generation = 0U;
+    rescan_calls = 0U;
     assert(player_ui_init(font, font_bytes));
+    /* Final Review #1 & #4: actions rejected during boot splash; idle library retries scan so boot never locks up. */
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
     advance(2);
+    assert(rescan_calls > 0U);
     library.status = LIBRARY_SCANNING;
     library.generation = 1U;
     advance(2);

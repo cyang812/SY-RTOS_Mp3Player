@@ -66,6 +66,7 @@
 #define AMBIENT_COVER_SIZE 200U
 #define AMBIENT_VINYL_SIZE 180U
 #define AMBIENT_TIMEOUT_MS 30000U
+#define UI_ACTION_QUEUE_CAPACITY 8U
 #define AMBIENT_CONTROLS_TIMEOUT_MS 3000U
 #define AMBIENT_CONTROLS_FADE_IN_MS 160U
 #define AMBIENT_CONTROLS_FADE_OUT_MS 220U
@@ -360,8 +361,16 @@ static PersistQueueKind active_queue_kind;
 static UiFormatFilter active_queue_filter;
 static uint64_t active_queue_hash;
 static uint32_t active_queue_revision;
-static PlayerUiActionKind pending_ui_action;
-static uint32_t pending_ui_action_value;
+typedef struct {
+    PlayerUiActionKind kind;
+    uint32_t value;
+} UiPendingAction;
+
+static UiPendingAction ui_action_queue[UI_ACTION_QUEUE_CAPACITY];
+static uint8_t ui_action_head;
+static uint8_t ui_action_tail;
+static uint8_t ui_action_count;
+static bool ui_actions_enabled;
 static PlayerUiBrowseState browse_state_snapshot;
 static uint16_t view_tracks[LIBRARY_MAX_TRACKS];
 static PlaylistFolderEntry scratch_subfolder;
@@ -2886,6 +2895,7 @@ static PlayerUiScreenId current_public_screen(void)
 static void refresh_browse_state_snapshot(void)
 {
     PlayerUiBrowseState next;
+    bool accepting;
     UiCritState state;
     next.screen = current_public_screen();
     next.tab = (PlayerUiTabId)active_tab;
@@ -2895,8 +2905,15 @@ static void refresh_browse_state_snapshot(void)
     next.queue_kind = active_queue_kind;
     next.queue_filter = active_queue_filter;
     next.queue_count = active_queue_count;
+    accepting = !boot_active && active_screen != SCREEN_USB && !view_library_scanning;
     state = ui_crit_enter();
     browse_state_snapshot = next;
+    ui_actions_enabled = accepting;
+    if (!accepting) {
+        ui_action_head = 0U;
+        ui_action_tail = 0U;
+        ui_action_count = 0U;
+    }
     ui_crit_exit(state);
 }
 
@@ -6105,7 +6122,7 @@ static void update_boot_overlay(const PlayerLibrary *library)
     lv_obj_set_style_border_opa(boot_pulse, (lv_opa_t)pulse_opa, 0);
     progress = elapsed < BOOT_DURATION_MS ?
                (int32_t)(8U + (elapsed * 84U) / BOOT_DURATION_MS) :
-               (library->status == LIBRARY_SCANNING ? 92 : 100);
+               ((library->status == LIBRARY_SCANNING || library->status == LIBRARY_IDLE) ? 92 : 100);
     lv_bar_set_value(boot_bar, progress, LV_ANIM_OFF);
 }
 
@@ -6186,43 +6203,56 @@ static void activate_row_by_index(uint32_t row_idx)
 
 static void process_pending_ui_action(const PlayerLibrary *library)
 {
-    PlayerUiActionKind kind;
-    uint32_t value;
-    UiCritState state;
+    uint32_t processed = 0U;
 
-    if (boot_active || active_screen == SCREEN_USB ||
-        library->status == LIBRARY_IDLE || library->status == LIBRARY_SCANNING) {
-        return;
-    }
-    state = ui_crit_enter();
-    kind = pending_ui_action;
-    value = pending_ui_action_value;
-    pending_ui_action = PLAYER_UI_ACTION_NONE;
-    pending_ui_action_value = 0U;
-    ui_crit_exit(state);
+    while (processed < UI_ACTION_QUEUE_CAPACITY) {
+        PlayerUiActionKind kind = PLAYER_UI_ACTION_NONE;
+        uint32_t value = 0U;
+        UiCritState state;
 
-    if (kind == PLAYER_UI_ACTION_NONE) {
-        return;
-    }
-    last_activity_ms = lv_tick_get();
-    if (kind == PLAYER_UI_ACTION_TAB && value < UI_LIST_BROWSER_TABS) {
-        if (active_screen != SCREEN_LIBRARY) {
-            show_screen(SCREEN_LIBRARY);
+        if (boot_active || active_screen == SCREEN_USB ||
+            library->status == LIBRARY_IDLE || library->status == LIBRARY_SCANNING) {
+            state = ui_crit_enter();
+            ui_action_head = 0U;
+            ui_action_tail = 0U;
+            ui_action_count = 0U;
+            ui_actions_enabled = false;
+            ui_crit_exit(state);
+            return;
         }
-        select_browser_tab((BrowserTab)value);
-    } else if (kind == PLAYER_UI_ACTION_FORMAT && value < (uint32_t)AUDIO_FORMAT_COUNT) {
-        if (active_screen != SCREEN_LIBRARY) {
-            show_screen(SCREEN_LIBRARY);
+        state = ui_crit_enter();
+        if (ui_action_count > 0U) {
+            kind = ui_action_queue[ui_action_head].kind;
+            value = ui_action_queue[ui_action_head].value;
+            ui_action_head = (uint8_t)((ui_action_head + 1U) % UI_ACTION_QUEUE_CAPACITY);
+            ui_action_count--;
         }
-        active_tab = BROWSER_TAB_FORMATS;
-        opened_format = (AudioFormat)value;
-        list_win.saved_scroll_y[BROWSER_TAB_FORMATS] = 0;
-        update_tab_accents();
-        rebuild_library(library);
-    } else if (kind == PLAYER_UI_ACTION_FILTER && value < (uint32_t)UI_FORMAT_FILTER_COUNT) {
-        apply_format_filter((UiFormatFilter)value, false);
-    } else if (kind == PLAYER_UI_ACTION_PLAY_ROW) {
-        activate_row_by_index(value);
+        ui_crit_exit(state);
+
+        if (kind == PLAYER_UI_ACTION_NONE) {
+            return;
+        }
+        processed++;
+        last_activity_ms = lv_tick_get();
+        if (kind == PLAYER_UI_ACTION_TAB && value < UI_LIST_BROWSER_TABS) {
+            if (active_screen != SCREEN_LIBRARY) {
+                show_screen(SCREEN_LIBRARY);
+            }
+            select_browser_tab((BrowserTab)value);
+        } else if (kind == PLAYER_UI_ACTION_FORMAT && value < (uint32_t)AUDIO_FORMAT_COUNT) {
+            if (active_screen != SCREEN_LIBRARY) {
+                show_screen(SCREEN_LIBRARY);
+            }
+            active_tab = BROWSER_TAB_FORMATS;
+            opened_format = (AudioFormat)value;
+            list_win.saved_scroll_y[BROWSER_TAB_FORMATS] = 0;
+            update_tab_accents();
+            rebuild_library(library);
+        } else if (kind == PLAYER_UI_ACTION_FILTER && value < (uint32_t)UI_FORMAT_FILTER_COUNT) {
+            apply_format_filter((UiFormatFilter)value, false);
+        } else if (kind == PLAYER_UI_ACTION_PLAY_ROW) {
+            activate_row_by_index(value);
+        }
     }
 }
 
@@ -6243,6 +6273,13 @@ static void update(void)
             synced_generation = player.generation;
             pending_ui_start = false;
         }
+    }
+
+    if (!boot_restored && library.status == LIBRARY_IDLE &&
+        !player.command_pending && !player.usb_msc.active &&
+        (player.state == PLAYER_STOPPED || player.state == PLAYER_ERROR)) {
+        (void)player_scan_library();
+        player_get_library(&library);
     }
 
     if (!boot_restored && library.status != LIBRARY_IDLE && library.status != LIBRARY_SCANNING) {
@@ -6294,8 +6331,9 @@ static void update(void)
 
     if (library.generation != last_library_generation || library.status != last_library_status ||
         (library.status != LIBRARY_SCANNING && library.count != last_library_count)) {
-        if (library.status == LIBRARY_SCANNING ||
-            (last_library_generation != UINT32_MAX && library.generation != last_library_generation)) {
+        bool generation_changed = (last_library_generation != UINT32_MAX &&
+                                   library.generation != last_library_generation);
+        if (library.status == LIBRARY_SCANNING || generation_changed) {
             uint32_t tab_i;
             for (tab_i = 0U; tab_i < UI_LIST_BROWSER_TABS; ++tab_i) {
                 list_win.saved_scroll_y[tab_i] = 0;
@@ -6305,7 +6343,11 @@ static void update(void)
                 lv_anim_delete(track_list, NULL);
             }
         }
-        if (boot_restored && library.status != LIBRARY_SCANNING &&
+        if (boot_restored && generation_changed) {
+            reset_selection_for_rescan();
+        }
+        if (boot_restored && library.status != LIBRARY_IDLE &&
+            library.status != LIBRARY_SCANNING &&
             active_queue_count == 0U && selected < 0 &&
             active_queue_kind == PERSIST_QUEUE_ALL) {
             populate_all_queue(&library);
@@ -6662,8 +6704,11 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     active_queue_filter = UI_FORMAT_FILTER_ALL;
     active_queue_hash = 0ULL;
     active_queue_revision = 0U;
-    pending_ui_action = PLAYER_UI_ACTION_NONE;
-    pending_ui_action_value = 0U;
+    memset(ui_action_queue, 0, sizeof ui_action_queue);
+    ui_action_head = 0U;
+    ui_action_tail = 0U;
+    ui_action_count = 0U;
+    ui_actions_enabled = false;
     memset(&browse_state_snapshot, 0, sizeof browse_state_snapshot);
     boot_restored = false;
     volume_restore_pending = false;
@@ -8439,7 +8484,10 @@ void player_ui_get_diagnostics(PlayerUiDiagnostics *snapshot)
 bool player_ui_request_action(PlayerUiActionKind kind, uint32_t value)
 {
     UiCritState state;
-    if (!initialized || kind == PLAYER_UI_ACTION_NONE) {
+    bool accepted = false;
+    if (!initialized ||
+        (unsigned int)kind < (unsigned int)PLAYER_UI_ACTION_TAB ||
+        (unsigned int)kind > (unsigned int)PLAYER_UI_ACTION_PLAY_ROW) {
         return false;
     }
     if (kind == PLAYER_UI_ACTION_TAB && value >= UI_LIST_BROWSER_TABS) {
@@ -8452,10 +8500,15 @@ bool player_ui_request_action(PlayerUiActionKind kind, uint32_t value)
         return false;
     }
     state = ui_crit_enter();
-    pending_ui_action = kind;
-    pending_ui_action_value = value;
+    if (ui_actions_enabled && ui_action_count < UI_ACTION_QUEUE_CAPACITY) {
+        ui_action_queue[ui_action_tail].kind = kind;
+        ui_action_queue[ui_action_tail].value = value;
+        ui_action_tail = (uint8_t)((ui_action_tail + 1U) % UI_ACTION_QUEUE_CAPACITY);
+        ui_action_count++;
+        accepted = true;
+    }
     ui_crit_exit(state);
-    return true;
+    return accepted;
 }
 
 void player_ui_get_browse_state(PlayerUiBrowseState *snapshot)
