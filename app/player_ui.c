@@ -4746,7 +4746,8 @@ static void rebuild_library(const PlayerLibrary *library)
                               library->status == LIBRARY_ERROR ? " | SD scan error" :
                               library->status == LIBRARY_EMPTY ? " | no MP3 files" : "";
 
-    view_library_scanning = (library->status == LIBRARY_SCANNING);
+    view_library_scanning = (library->status == LIBRARY_SCANNING ||
+                             library->status == LIBRARY_IDLE);
     view_sub_count = 0U;
     view_track_count = 0U;
     view_format_count = 0U;
@@ -6081,9 +6082,12 @@ static void update_boot_overlay(const PlayerLibrary *library)
         return;
     }
     elapsed = lv_tick_get() - boot_started_ms;
-    if (elapsed >= BOOT_DURATION_MS && library->status != LIBRARY_SCANNING) {
+    if (elapsed >= BOOT_DURATION_MS &&
+        library->status != LIBRARY_IDLE &&
+        library->status != LIBRARY_SCANNING) {
         boot_active = false;
         lv_obj_add_flag(boot_view, LV_OBJ_FLAG_HIDDEN);
+        refresh_browse_state_snapshot();
         return;
     }
     angle = (uint32_t)((((uint64_t)elapsed * 1800ULL) / 1000ULL) % 3600ULL);
@@ -6186,7 +6190,8 @@ static void process_pending_ui_action(const PlayerLibrary *library)
     uint32_t value;
     UiCritState state;
 
-    if (boot_active || active_screen == SCREEN_USB || library->status == LIBRARY_SCANNING) {
+    if (boot_active || active_screen == SCREEN_USB ||
+        library->status == LIBRARY_IDLE || library->status == LIBRARY_SCANNING) {
         return;
     }
     state = ui_crit_enter();
@@ -6240,10 +6245,10 @@ static void update(void)
         }
     }
 
-    if (!boot_restored && library.status != LIBRARY_SCANNING) {
+    if (!boot_restored && library.status != LIBRARY_IDLE && library.status != LIBRARY_SCANNING) {
         restore_boot_state(&library);
         player_get_diagnostics(&player);
-    } else if (library.status != LIBRARY_SCANNING) {
+    } else if (boot_restored && library.status != LIBRARY_IDLE && library.status != LIBRARY_SCANNING) {
         bool refreshed = false;
         if (volume_restore_pending &&
             player_request(PLAYER_COMMAND_VOLUME, NULL, persist_state.volume) == PLAYER_CONTROL_OK) {

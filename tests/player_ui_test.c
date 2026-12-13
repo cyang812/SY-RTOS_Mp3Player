@@ -4559,7 +4559,8 @@ static void format_classification_and_persistence_check(const uint8_t *font, siz
     assert(persist_load(&loaded) && loaded.queue_kind == (uint8_t)PERSIST_QUEUE_FORMAT &&
            loaded.queue_format_filter == (uint8_t)UI_FORMAT_FILTER_FLAC);
 
-    /* 8. Cold boot persistence restore of PERSIST_QUEUE_FORMAT (FLAC) and dock filter. */
+    /* 8. Cold boot persistence restore of PERSIST_QUEUE_FORMAT (FLAC) and dock filter,
+     *    matching real hardware startup sequence: LIBRARY_IDLE -> LIBRARY_SCANNING -> LIBRARY_READY. */
     lv_deinit();
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
     memset(mock_qspi, 0xFF, sizeof mock_qspi);
@@ -4582,9 +4583,19 @@ static void format_classification_and_persistence_check(const uint8_t *font, siz
     player.volume = 40U;
     player.generation = 1U;
     selected_path[0] = '\0';
+    library.status = LIBRARY_IDLE;
+    library.count = 0U;
+    library.generation = 0U;
     assert(player_ui_init(font, font_bytes));
+    advance(2);
+    library.status = LIBRARY_SCANNING;
+    library.generation = 1U;
+    advance(2);
+    library.status = LIBRARY_READY;
+    library.count = 8U;
     advance(30);
     player_ui_get_browse_state(&browse);
+    assert(browse.screen == PLAYER_UI_SCREEN_NOW);
     assert(browse.tab == PLAYER_UI_TAB_FORMATS);
     assert(browse.opened_format == AUDIO_FORMAT_FLAC);
     assert(browse.filter == UI_FORMAT_FILTER_M4A);
