@@ -315,5 +315,244 @@ class Task2ScoringTests(unittest.TestCase):
         self.assertEqual(r2.verdict.status, "PASS")
 
 
+def _flac_crc8(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if (crc & 0x80) else (crc << 1) & 0xFF
+    return crc
+
+
+def _flac_crc16(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x8005) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+    return crc
+
+
+def _syncsafe(n: int) -> bytes:
+    return bytes([(n >> 21) & 0x7F, (n >> 14) & 0x7F, (n >> 7) & 0x7F, n & 0x7F])
+
+
+def _make_png_header(w: int, h: int, bit_depth: int = 8) -> bytes:
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\x0dIHDR"
+        + w.to_bytes(4, "big")
+        + h.to_bytes(4, "big")
+        + bytes([bit_depth, 6, 0, 0, 0])
+        + b"\x00\x00\x00\x00"
+    )
+
+
+def _make_jpg_header(w: int, h: int, progressive: bool = False) -> bytes:
+    sof = 0xC2 if progressive else 0xC0
+    return (
+        bytes([0xFF, 0xD8, 0xFF, sof, 0x00, 0x0B, 0x08])
+        + h.to_bytes(2, "big")
+        + w.to_bytes(2, "big")
+        + b"\x03\x01\x11\x00\xff\xd9"
+    )
+
+
+def _build_synthetic_flac(
+    sample_rate: int = 48000,
+    channels: int = 2,
+    bps: int = 24,
+    block_size: int = 4608,
+    frame_sizes: tuple[int, ...] = (12000, 21000),
+    png_bytes: bytes | None = None,
+    png_mime: str = "image/png",
+    include_seektable: bool = True,
+    trailing_bytes: int = 0,
+    id3_prefix: bool = False,
+) -> bytes:
+    out = bytearray()
+    if id3_prefix:
+        out += b"ID3\x03\x00\x00" + _syncsafe(0)
+    out += b"fLaC"
+
+    total_samples = block_size * len(frame_sizes)
+    max_frame = max(frame_sizes) if frame_sizes else 0
+    si = bytearray(34)
+    si[0:2] = block_size.to_bytes(2, "big")
+    si[2:4] = block_size.to_bytes(2, "big")
+    si[4:7] = (min(frame_sizes) if frame_sizes else 0).to_bytes(3, "big")
+    si[7:10] = max_frame.to_bytes(3, "big")
+    packed = (
+        ((sample_rate & 0xFFFFF) << 44)
+        | (((channels - 1) & 0x7) << 41)
+        | (((bps - 1) & 0x1F) << 36)
+        | (total_samples & 0xFFFFFFFFF)
+    )
+    si[10:18] = packed.to_bytes(8, "big")
+
+    blocks: list[tuple[int, bytes]] = [(0, bytes(si))]
+    if include_seektable:
+        sp = (0).to_bytes(8, "big") + (0).to_bytes(8, "big") + block_size.to_bytes(2, "big")
+        blocks.append((3, sp))
+
+    # Vorbis comment
+    vendor = b"test"
+    c0 = "TITLE=那女孩对我说".encode("utf-8")
+    vc = len(vendor).to_bytes(4, "little") + vendor + (1).to_bytes(4, "little") + len(c0).to_bytes(4, "little") + c0
+    blocks.append((4, vc))
+
+    if png_bytes is not None:
+        mime_b = png_mime.encode("ascii")
+        pic = (
+            (3).to_bytes(4, "big")
+            + len(mime_b).to_bytes(4, "big")
+            + mime_b
+            + (0).to_bytes(4, "big")
+            + bytes(16)
+            + len(png_bytes).to_bytes(4, "big")
+            + png_bytes
+        )
+        blocks.append((6, pic))
+
+    for idx, (btype, payload) in enumerate(blocks):
+        last = 0x80 if idx == len(blocks) - 1 else 0x00
+        out += bytes([last | btype]) + len(payload).to_bytes(3, "big") + payload
+
+    bs_code = {4608: 5, 4096: 12, 1152: 3, 192: 1}[block_size]
+    sr_code = {44100: 9, 48000: 10}.get(sample_rate, 0)
+    ss_code = {8: 1, 16: 4, 24: 6}[bps]
+    ch_code = 0 if channels == 1 else 1
+    for fidx, fsize in enumerate(frame_sizes):
+        hdr = bytes([
+            0xFF,
+            0xF8,
+            (bs_code << 4) | sr_code,
+            (ch_code << 4) | (ss_code << 1),
+            fidx & 0x7F,
+        ])
+        hdr += bytes([_flac_crc8(hdr)])
+        # Safe payload avoiding accidental 0xFF 0xF8/F9 sync words + real FLAC CRC-16 footer
+        payload_len = max(2, fsize - len(hdr) - 2)
+        body = hdr + (b"\x55" * payload_len)
+        out += body + _flac_crc16(body).to_bytes(2, "big")
+
+    if trailing_bytes > 0:
+        out += b"\xFD\x0E\x15\xFA" + (b"\x33" * max(0, trailing_bytes - 4))
+    return bytes(out)
+
+
+def _mpeg1_l3_frame(kbps: int, sr: int = 44100, payload_prefix: bytes = b"") -> bytes:
+    br_idx = {128: 9, 192: 11, 256: 13, 320: 14}[kbps]
+    sr_idx = {44100: 0, 48000: 1, 32000: 2}[sr]
+    frame_len = (144 * kbps * 1000) // sr
+    hdr = bytes([0xFF, 0xFB, (br_idx << 4) | (sr_idx << 2), 0x00])
+    body = bytearray(frame_len - 4)
+    if payload_prefix:
+        body[: len(payload_prefix)] = payload_prefix
+    return hdr + bytes(body)
+
+
+class Task3FlacMp3ParserTests(unittest.TestCase):
+    def test_flac_stage1_and_stage2_peak_timestamp_and_trailing_blob(self):
+        from audio_stress.parsers import parse_stage1, run_stage2
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "uu.flac"
+            png = _make_png_header(640, 640) + b"\x00" * 1000
+            p.write_bytes(
+                _build_synthetic_flac(
+                    sample_rate=48000,
+                    channels=2,
+                    bps=24,
+                    block_size=4608,
+                    frame_sizes=(12000, 21000, 11000),
+                    png_bytes=png,
+                    trailing_bytes=1500,
+                )
+            )
+            rep = parse_stage1(p)
+            self.assertEqual(rep.parse_error, "")
+            self.assertEqual(rep.audio.sample_rate, 48000)
+            self.assertEqual(rep.audio.bits_per_sample, 24)
+            self.assertEqual(rep.audio.atomic_decode_block_samples, 4608)
+            self.assertEqual(rep.artwork.format, "png")
+            self.assertEqual((rep.artwork.width, rep.artwork.height), (640, 640))
+            self.assertTrue(rep.edge.has_seek_index)
+            self.assertGreater(rep.edge.leading_metadata_bytes, 1000)
+
+            run_stage2(rep)
+            self.assertTrue(rep.stage2_done)
+            self.assertGreater(rep.audio.peak_bps, rep.audio.avg_bps)
+            self.assertEqual(rep.audio.max_frame_bytes, 21000)
+            self.assertEqual(rep.audio.peak_at_ms, 96)
+            self.assertEqual(rep.edge.trailing_bytes, 1500)
+
+    def test_flac_id3_prefix_and_corrupt_block_bounds(self):
+        from audio_stress.parsers import parse_stage1
+
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "id3.flac"
+            p1.write_bytes(_build_synthetic_flac(id3_prefix=True, frame_sizes=(1000,)))
+            r1 = parse_stage1(p1)
+            self.assertTrue(r1.edge.id3_before_flac)
+
+            # Review Focus #4: block_len > file_size must exit cleanly without hang/OOM
+            p2 = Path(td) / "corrupt.flac"
+            p2.write_bytes(b"fLaC\x80\xFF\xFF\xFF" + b"\x00" * 20)
+            r2 = parse_stage1(p2)
+            self.assertNotEqual(r2.parse_error, "")
+
+    def test_mp3_stage1_and_stage2_id3v24_vbr_xing_apic_uslt_and_trailing(self):
+        from audio_stress.parsers import parse_stage1, run_stage2
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "vbr.mp3"
+            jpg = _make_jpg_header(640, 640)
+            apic_payload = b"\x03image/jpeg\x00\x03\x00" + jpg
+            apic_frame = b"APIC" + _syncsafe(4 + len(apic_payload)) + b"\x00\x01" + _syncsafe(len(apic_payload)) + apic_payload
+            uslt_payload = b"\x03eng\x00[00:02.00]Line\n"
+            uslt_frame = b"USLT" + _syncsafe(len(uslt_payload)) + b"\x00\x00" + uslt_payload
+            tag_body = apic_frame + uslt_frame
+            id3 = b"ID3\x04\x00\x00" + _syncsafe(len(tag_body)) + tag_body
+
+            # Xing header at side-info offset 32 for MPEG-1 stereo (32 bytes after 4-byte header)
+            xing = b"\x00" * 32 + b"Xing" + (3).to_bytes(4, "big") + (3).to_bytes(4, "big") + (2000).to_bytes(4, "big")
+            f0 = _mpeg1_l3_frame(128, 44100, payload_prefix=xing)
+            f1 = _mpeg1_l3_frame(320, 44100)
+            f2 = _mpeg1_l3_frame(128, 44100)
+            trailing = b"\xAA\xBB\xCC" * 200  # 600 B non-audio garbage before ID3v1
+            id3v1 = b"TAG" + b"\x00" * 125
+            p.write_bytes(id3 + f0 + f1 + f2 + trailing + id3v1)
+
+            rep = parse_stage1(p)
+            self.assertEqual(rep.parse_error, "")
+            self.assertEqual((rep.audio.sample_rate, rep.audio.channels), (44100, 2))
+            self.assertTrue(rep.audio.is_vbr)
+            self.assertTrue(rep.edge.has_seek_index)
+            self.assertEqual(rep.artwork.format, "jpeg")
+            self.assertTrue(rep.lyrics.has_embedded)
+            self.assertTrue(rep.edge.id3_dli_used)
+
+            run_stage2(rep)
+            self.assertTrue(rep.stage2_done)
+            self.assertGreaterEqual(rep.audio.peak_bps, 320000)
+            self.assertEqual(rep.audio.peak_at_ms, 26)
+            self.assertEqual(rep.edge.trailing_bytes, 600)
+
+    def test_mp3_id3v22_and_unsync_flag(self):
+        from audio_stress.parsers import parse_stage1
+
+        with tempfile.TemporaryDirectory() as td:
+            p22 = Path(td) / "v22.mp3"
+            p22.write_bytes(b"ID3\x02\x00\x00" + _syncsafe(0) + _mpeg1_l3_frame(128))
+            r22 = parse_stage1(p22)
+            self.assertEqual(r22.edge.id3_version, 2)
+
+            puns = Path(td) / "unsync.mp3"
+            puns.write_bytes(b"ID3\x03\x00\x80" + _syncsafe(0) + _mpeg1_l3_frame(128))
+            runs = parse_stage1(puns)
+            self.assertTrue(runs.edge.id3_unsync_or_ext)
+
+
 if __name__ == "__main__":
     unittest.main()
