@@ -14,7 +14,7 @@ Hardware target: STM32F746G-Discovery running SY-RTOS (`--fpu=None`, integer-onl
   ```
   Matches the default VS Code task `Build + Flash + Reset` in [.vscode/tasks.json](./.vscode/tasks.json); outputs `iar\Debug\Exe\SY-RTOS-MP3Player.out`.
 - **IAR object-name rule:** Every `.c` file in the same `<group>` of [iar/SY-RTOS-MP3Player.ewp](./iar/SY-RTOS-MP3Player.ewp) compiles into one flat `Obj\<Group>\` directory. Give source files in the same group distinct basenames (e.g., `aac_*.c` in `third_party/helix-aac/`) to avoid Ninja `-w dupbuild=err` failures.
-- **IAR Debug optimization rule:** Project-level `Debug` defaults to `-On` (`CCOptLevel=0`); assign `-Oh` (`CCOptLevel=3`, `CCOptStrategy=1`) to any new pixel-loop, decoder, or UI rendering file/group in [iar/SY-RTOS-MP3Player.ewp](./iar/SY-RTOS-MP3Player.ewp).
+- **IAR Debug optimization rule:** Project-level `Debug` defaults to `-On` (`CCOptLevel=0`); assign `-Ohs` (`CCAllowList` version `1` state `11111110`, `CCOptLevel=3`, `CCOptLevelSlave=3`, `CCOptStrategy=2`) to any new speed-critical decoder or hot loop group/file in [iar/SY-RTOS-MP3Player.ewp](./iar/SY-RTOS-MP3Player.ewp) (`CCOptStrategy=1` is `-Ohz`, and omitting `CCAllowList` passes `--no_cse --no_unroll --no_inline --no_code_motion --no_tbaa --no_clustering --no_scheduling`).
 
 ## Monitoring & Controlling UART
 

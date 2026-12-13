@@ -583,6 +583,132 @@ static void test_trailing_blob_after_total_samples(void)
     assert(res == AUDIO_DEC_CORRUPT && flac_last_error() == -40002);
 }
 
+static void test_24bit_lpc_and_seek_fill_target(void)
+{
+    static uint8_t stream[8192];
+    static int16_t out[PLAYER_PCM_FRAMES * 2U];
+    BitWriter bw;
+    size_t frame_start;
+    int32_t left24[32];
+    int32_t right24[32];
+    int32_t mid24[32];
+    int32_t side24[32];
+    int32_t lpc_res[32];
+    const int32_t coeffs[4] = { 300, -100, 75, -19 }; /* sum = 256 (>> 8) */
+    size_t i;
+    AudioPcmInfo info;
+    AudioDecoderResult res;
+
+    /* 1. 24-bit 48 kHz mid-side LPC (order 4, qlp_prec 13, qlp_shift 8) with negative 64-bit sums */
+    for (i = 0U; i < 32U; ++i) {
+        int32_t l = -4000000 + (int32_t)i * 250000 - ((i & 1U) != 0U ? 30000 : -15000);
+        int32_t r =  3200000 - (int32_t)i * 210000 + ((i & 2U) != 0U ? 12345 : -23456);
+        left24[i] = l;
+        right24[i] = r;
+        mid24[i] = (l + r) >= 0 ? ((l + r) >> 1) : -((-(l + r) + 1) >> 1);
+        side24[i] = l - r;
+    }
+    for (i = 4U; i < 32U; ++i) {
+        int64_t sum = (int64_t)coeffs[0] * mid24[i - 1U] +
+                      (int64_t)coeffs[1] * mid24[i - 2U] +
+                      (int64_t)coeffs[2] * mid24[i - 3U] +
+                      (int64_t)coeffs[3] * mid24[i - 4U];
+        int32_t pred = (int32_t)(uint32_t)((uint64_t)sum >> 8U);
+        lpc_res[i - 4U] = mid24[i] - pred;
+    }
+
+    bw_init(&bw, stream, sizeof stream);
+    write_streaminfo(&bw, true, 32U, 48000U, 2U, 24U, 32U);
+    frame_start = bw.byte_pos;
+    bw_write_bits(&bw, 0xFFF8U, 16);
+    bw_write_bits(&bw, 0x6AU, 8); /* bs=6 (8-bit custom), sr=10 (48k) */
+    bw_write_bits(&bw, 0xACU, 8); /* ch=10 (mid-side), ss=6 (24-bit), res=0 */
+    bw_write_bits(&bw, 0U, 8);    /* frame_num = 0 */
+    bw_write_bits(&bw, 31U, 8);   /* block_size = 32 */
+    bw_write_bits(&bw, calc_crc8(stream + frame_start, bw.byte_pos - frame_start), 8);
+
+    /* Subframe 0 (mid, 24-bit): LPC order 4, qlp_prec 13 (stored 12), qlp_shift 8 */
+    bw_write_bits(&bw, (uint32_t)((32U + 3U) << 1), 8);
+    for (i = 0U; i < 4U; ++i) {
+        bw_write_signed(&bw, mid24[i], 24);
+    }
+    bw_write_bits(&bw, 12U, 4); /* qlp_prec = 13 bits */
+    bw_write_signed(&bw, 8, 5); /* qlp_shift = 8 */
+    for (i = 0U; i < 4U; ++i) {
+        bw_write_signed(&bw, coeffs[i], 13);
+    }
+    bw_write_rice_residual(&bw, lpc_res, 28U, 14U);
+
+    /* Subframe 1 (side, 25-bit): VERBATIM */
+    bw_write_bits(&bw, (uint32_t)(1U << 1), 8);
+    for (i = 0U; i < 32U; ++i) {
+        bw_write_signed(&bw, side24[i], 25);
+    }
+    bw_align_zero(&bw);
+    bw_write_bits(&bw, calc_crc16(stream + frame_start, bw.byte_pos - frame_start), 16);
+
+    assert(decode_all(stream, bw.byte_pos, 17U, out, PLAYER_PCM_FRAMES, &info, &res) == PLAYER_PCM_FRAMES);
+    assert(res == AUDIO_DEC_END && info.sample_rate == 48000U && info.input_channels == 2U);
+    for (i = 0U; i < 32U; ++i) {
+        int16_t exp_l = (int16_t)(int32_t)(uint32_t)((uint64_t)(int64_t)left24[i] >> 8U);
+        int16_t exp_r = (int16_t)(int32_t)(uint32_t)((uint64_t)(int64_t)right24[i] >> 8U);
+        assert(out[i * 2U + 0U] == exp_l && out[i * 2U + 1U] == exp_r);
+    }
+
+    /* 2. Boot-resume seek on 4608-sample 24-bit FLAC must retain fill target after resync
+     *    so partial chunks in FLAC_STATE_FRAMES do not trigger repeated speculative decodes. */
+    {
+        static int16_t pcm_blk[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+        uint8_t tiny_bad[32];
+        uint8_t *cur;
+        size_t left;
+        AudioDecoderResult r;
+        int frames_seen = 0;
+
+        /* Build one valid 4608-sample 24-bit 48 kHz CONSTANT frame for resync -> FLAC_STATE_FRAMES */
+        bw_init(&bw, stream, sizeof stream);
+        frame_start = bw.byte_pos;
+        bw_write_bits(&bw, 0xFFF8U, 16);
+        bw_write_bits(&bw, 0x5AU, 8); /* bs=5 (576 << 3 = 4608), sr=10 (48k) */
+        bw_write_bits(&bw, 0x1CU, 8); /* ch=1 (stereo indep), ss=6 (24-bit), res=0 */
+        bw_write_bits(&bw, 0U, 8);    /* frame_num = 0 */
+        bw_write_bits(&bw, calc_crc8(stream + frame_start, bw.byte_pos - frame_start), 8);
+        bw_write_bits(&bw, 0x00U, 8); /* ch0 CONSTANT */
+        bw_write_signed(&bw, 0x123400, 24);
+        bw_write_bits(&bw, 0x00U, 8); /* ch1 CONSTANT */
+        bw_write_signed(&bw, -0x010000, 24);
+        bw_align_zero(&bw);
+        bw_write_bits(&bw, calc_crc16(stream + frame_start, bw.byte_pos - frame_start), 16);
+
+        assert(flac_reset() == AUDIO_DEC_OK);
+        flac_set_stream_bounds(9216ULL, 4608U);
+        assert(flac_prepare_seek(48000U, 2U, 24U) == AUDIO_DEC_OK);
+
+        cur = stream;
+        left = bw.byte_pos;
+        while (frames_seen < 4) {
+            r = flac_decode(&cur, &left, pcm_blk, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+            assert(r == AUDIO_DEC_FRAME_READY);
+            assert(pcm_blk[0] == 0x1234 && pcm_blk[1] == -0x0100);
+            frames_seen++;
+        }
+        /* Now in FLAC_STATE_FRAMES with pcm_count == 0; feed a small 32-byte invalid chunk.
+         * With stream_frame_fill_target populated (24576 B), flac_decode must buffer it and
+         * return AUDIO_DEC_NEED_INPUT instead of immediately attempting try_decode_frame(). */
+        memset(tiny_bad, 0xFFU, sizeof tiny_bad);
+        tiny_bad[0] = 0xFFU;
+        tiny_bad[1] = 0xF8U;
+        tiny_bad[2] = 0x00U; /* invalid bs_code == 0 */
+        cur = tiny_bad;
+        left = sizeof tiny_bad;
+        r = flac_decode(&cur, &left, pcm_blk, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+        assert(r == AUDIO_DEC_NEED_INPUT && left == 0U);
+        /* At EOF, flac_finish() ignores fill target and rejects the corrupt trailing data. */
+        r = flac_finish(pcm_blk, PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS, &info);
+        assert(r == AUDIO_DEC_CORRUPT);
+    }
+}
+
 int main(void)
 {
     test_constant_and_fixed_mono();
@@ -590,6 +716,7 @@ int main(void)
     test_errors();
     test_seek_resync_and_boot_resume();
     test_trailing_blob_after_total_samples();
-    puts("PASS: FLAC STREAMINFO, CONSTANT, FIXED, LPC, VERBATIM, mid-side, CRC-8/16, seek/resync, and errors");
+    test_24bit_lpc_and_seek_fill_target();
+    puts("PASS: FLAC STREAMINFO, CONSTANT, FIXED, LPC, VERBATIM, mid-side, CRC-8/16, seek/resync, 24-bit, and errors");
     return 0;
 }

@@ -928,6 +928,90 @@ static void test_apev2_tags_cover_and_lyrics(void)
     assert(handles == 0);
 }
 
+typedef struct {
+    unsigned int calls;
+    unsigned int abort_at;
+} YieldCounter;
+
+static bool count_yields_cb(void *context)
+{
+    YieldCounter *counter = context;
+    counter->calls++;
+    if (counter->abort_at != 0U && counter->calls >= counter->abort_at) {
+        return false;
+    }
+    return true;
+}
+
+static void test_metadata_load_ex_yield_and_abort(void)
+{
+    static const char mime[] = "image/png";
+    static const uint32_t pic_bytes = 680706U;
+    static TrackMetadata meta;
+    YieldCounter counter;
+    uint32_t pic_len;
+    uint8_t *p = mp3;
+    bool completed;
+
+    memset(mp3, 0, 128U + pic_bytes);
+    memcpy(p, "fLaC", 4U);
+    p += 4U;
+    /* STREAMINFO (type 0, 34 B) */
+    p[0] = 0x00U;
+    p[3] = 34U;
+    p += 4U + 34U;
+    /* Large PICTURE block (type 6, last, 680,706 B PNG) */
+    pic_len = 4U + 4U + (uint32_t)(sizeof mime - 1U) + 4U + 16U + 4U + pic_bytes;
+    p[0] = (uint8_t)(0x80U | 6U);
+    p[1] = (uint8_t)(pic_len >> 16);
+    p[2] = (uint8_t)(pic_len >> 8);
+    p[3] = (uint8_t)pic_len;
+    p += 4U;
+    p[3] = 3U; /* Front cover */
+    p += 4U;
+    p[3] = (uint8_t)(sizeof mime - 1U);
+    p += 4U;
+    memcpy(p, mime, sizeof mime - 1U);
+    p += sizeof mime - 1U;
+    p += 4U; /* desc_len */
+    p += 16U; /* width/height/depth/colors */
+    put_be32_meta(p, pic_bytes);
+    p += 4U;
+    memcpy(p, test_cover_png, sizeof test_cover_png);
+    p[16] = 0U; p[17] = 0U; p[18] = 2U; p[19] = 0x80U; /* 640 */
+    p[20] = 0U; p[21] = 0U; p[22] = 2U; p[23] = 0x80U; /* 640 */
+    p += pic_bytes;
+
+    mp3_data = mp3;
+    mp3_bytes = (size_t)(p - mp3);
+    lrc_missing = false;
+    read_error = false;
+    seek_error = false;
+    open_error = false;
+    noted_fs_errors = 0U;
+
+    /* 1. Full cooperative load yields at least once per 4 KiB slice */
+    read_bytes = 0U;
+    counter.calls = 0U;
+    counter.abort_at = 0U;
+    completed = metadata_load_ex("0:/Music/large.flac", &meta, count_yields_cb, &counter);
+    assert(completed);
+    assert(counter.calls >= 165U);
+    assert(meta.picture_result == METADATA_READY && meta.picture_format == METADATA_PNG);
+    assert(meta.picture_bytes == pic_bytes && meta.picture_width == 640U && meta.picture_height == 640U);
+    assert(meta.lyrics_result == LYRICS_OK && handles == 0 && noted_fs_errors == 0U);
+
+    /* 2. Returning false from yield aborts early, closes all FIL handles, and records no FS fault */
+    read_bytes = 0U;
+    counter.calls = 0U;
+    counter.abort_at = 5U;
+    completed = metadata_load_ex("0:/Music/large.flac", &meta, count_yields_cb, &counter);
+    assert(!completed);
+    assert(counter.calls == 5U);
+    assert(read_bytes < 32768U);
+    assert(handles == 0 && noted_fs_errors == 0U);
+}
+
 int main(int argc, char **argv)
 {
     fixture(sizeof test_cover_png);
@@ -1070,6 +1154,7 @@ int main(int argc, char **argv)
     test_flac_vorbis_comment_and_picture();
     test_m4a_ilst_tags_cover_and_lyrics();
     test_apev2_tags_cover_and_lyrics();
+    test_metadata_load_ex_yield_and_abort();
     assert(argc >= 1 && argc <= 3);
     if (argc >= 2) {
         FILE *file = NULL;
