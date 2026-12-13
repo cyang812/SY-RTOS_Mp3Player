@@ -145,15 +145,22 @@ static uint16_t flac_crc16(const uint8_t *data, size_t length)
     return crc;
 }
 
-static int64_t asr64(int64_t value, unsigned int shift)
+/* For two's-complement 64-bit values and 0 <= shift < 32, the low 32 bits of an
+ * arithmetic right shift equal the low 32 bits of a logical right shift. */
+static int32_t asr64_to_s32(int64_t value, unsigned int shift)
 {
-    if (shift == 0U) {
-        return value;
+    return (int32_t)(uint32_t)((uint64_t)value >> shift);
+}
+
+static size_t default_frame_fill_target(uint16_t max_bs, uint8_t bps, uint32_t max_frame_size)
+{
+    if (max_bs < 2048U) {
+        return 0U;
     }
-    if (value >= 0) {
-        return (int64_t)((uint64_t)value >> shift);
+    if (max_frame_size > 0U) {
+        return max_frame_size <= 24576U ? (size_t)max_frame_size : 24576U;
     }
-    return -(int64_t)((((uint64_t)(-(value + 1))) >> shift) + 1U);
+    return bps >= 24U ? 24576U : 16384U;
 }
 
 static int16_t clamp_s16(int32_t value)
@@ -361,13 +368,7 @@ static AudioDecoderResult parse_streaminfo(void)
     stream_bps = bps;
     stream_max_block_size = max_bs;
     stream_total_samples = total_samples;
-    if (max_bs >= 2048U) {
-        size_t target = (max_frame_size > 0U && max_frame_size <= 24576U) ?
-                        (size_t)max_frame_size : 16384U;
-        stream_frame_fill_target = target;
-    } else {
-        stream_frame_fill_target = 0U;
-    }
+    stream_frame_fill_target = default_frame_fill_target(max_bs, bps, max_frame_size);
     streaminfo_seen = true;
     return AUDIO_DEC_OK;
 }
@@ -570,6 +571,7 @@ static int decode_subframe(BitReader *br, uint32_t block_size, unsigned int bps,
                 out[i] += sum;
             }
         } else {
+            unsigned int shift = (unsigned int)qlp_shift;
             for (i = order; i < block_size; ++i) {
                 int64_t sum = 0;
                 const int32_t *hist = &out[i - 1U];
@@ -577,7 +579,7 @@ static int decode_subframe(BitReader *br, uint32_t block_size, unsigned int bps,
                 for (j = 0; j < order; ++j) {
                     sum += (int64_t)coeffs[j] * (int64_t)hist[-(int32_t)j];
                 }
-                out[i] = (int32_t)((int64_t)out[i] + asr64(sum, (unsigned int)qlp_shift));
+                out[i] = (int32_t)((uint32_t)out[i] + (uint32_t)((uint64_t)sum >> shift));
             }
         }
     } else {
@@ -601,7 +603,7 @@ static int16_t scale_to_pcm16(int32_t sample, uint8_t bps)
         return clamp_s16(sample);
     }
     /* 24-bit */
-    return clamp_s16((int32_t)asr64(sample, 8U));
+    return clamp_s16(asr64_to_s32((int64_t)sample, 8U));
 }
 
 /* Returns: 1 = decoded frame, 0 = need more input, -1 = corrupt, -2 = unsupported */
@@ -790,13 +792,21 @@ static int try_decode_frame(size_t *consumed_out)
     }
 
     /* Enqueue decoded stereo 16-bit PCM */
-    for (i = 0; i < block_size; ++i) {
-        size_t slot = (pcm_head + pcm_count) % FLAC_PCM_QUEUE_CAPACITY;
-        int16_t left = scale_to_pcm16(subframes[0][i], bps);
-        int16_t right = ch == 2U ? scale_to_pcm16(subframes[1][i], bps) : left;
-        pcm_queue[slot * 2U + 0U] = left;
-        pcm_queue[slot * 2U + 1U] = right;
-        pcm_count++;
+    {
+        size_t slot = pcm_head + pcm_count;
+        if (slot >= FLAC_PCM_QUEUE_CAPACITY) {
+            slot -= FLAC_PCM_QUEUE_CAPACITY;
+        }
+        for (i = 0; i < block_size; ++i) {
+            int16_t left = scale_to_pcm16(subframes[0][i], bps);
+            int16_t right = ch == 2U ? scale_to_pcm16(subframes[1][i], bps) : left;
+            pcm_queue[slot * 2U + 0U] = left;
+            pcm_queue[slot * 2U + 1U] = right;
+            if (++slot == FLAC_PCM_QUEUE_CAPACITY) {
+                slot = 0U;
+            }
+        }
+        pcm_count += block_size;
     }
 
     *consumed_out = br_byte_offset(&br);
@@ -823,17 +833,20 @@ static int try_decode_frame(size_t *consumed_out)
 static void emit_queued_frame(int16_t *pcm, AudioPcmInfo *info)
 {
     size_t count = pcm_count < PLAYER_PCM_FRAMES ? pcm_count : PLAYER_PCM_FRAMES;
+    size_t slot = pcm_head;
     size_t i;
     for (i = 0; i < count; ++i) {
-        size_t slot = (pcm_head + i) % FLAC_PCM_QUEUE_CAPACITY;
         pcm[i * 2U + 0U] = pcm_queue[slot * 2U + 0U];
         pcm[i * 2U + 1U] = pcm_queue[slot * 2U + 1U];
+        if (++slot == FLAC_PCM_QUEUE_CAPACITY) {
+            slot = 0U;
+        }
     }
     if (count < PLAYER_PCM_FRAMES) {
         memset(pcm + count * PLAYER_PCM_CHANNELS, 0,
                (PLAYER_PCM_FRAMES - count) * PLAYER_PCM_CHANNELS * sizeof(int16_t));
     }
-    pcm_head = (pcm_head + count) % FLAC_PCM_QUEUE_CAPACITY;
+    pcm_head = slot;
     pcm_count -= count;
     info->sample_rate = stream_sample_rate;
     info->frames = PLAYER_PCM_FRAMES;
@@ -871,6 +884,10 @@ void flac_set_stream_bounds(uint64_t total_samples, uint16_t max_block_size)
     }
     if (max_block_size >= 16U && max_block_size <= FLAC_MAX_BLOCK_SIZE) {
         stream_max_block_size = max_block_size;
+        if (stream_frame_fill_target == 0U && stream_max_block_size >= 2048U) {
+            stream_frame_fill_target =
+                default_frame_fill_target(stream_max_block_size, stream_bps, 0U);
+        }
     }
 }
 
@@ -886,7 +903,8 @@ AudioDecoderResult flac_prepare_seek(uint32_t sample_rate, uint8_t channels, uin
         stream_sample_rate = sample_rate;
         stream_channels = channels;
         stream_bps = bps;
-        stream_frame_fill_target = 0U;
+        stream_frame_fill_target =
+            default_frame_fill_target(stream_max_block_size, bps, 0U);
         streaminfo_seen = true;
     }
     state = FLAC_STATE_RESYNC;

@@ -8,13 +8,30 @@
 #include "track_reader.h"
 #include "player_config.h"
 
+#define METADATA_YIELD_CHUNK 4096U
+
 static TCHAR native_path[PLAYER_PATH_CAPACITY];
 static char lyrics_path[PLAYER_PATH_CAPACITY];
+static MetadataYield active_yield;
+static void *active_yield_context;
+static bool metadata_aborted;
 #ifdef __ICCARM__
 #pragma location = ".sdram"
 __no_init
 #endif
 static char lyrics_input[LYRICS_MAX_BYTES + 1U];
+
+static bool yield_metadata(void)
+{
+    if (metadata_aborted) {
+        return false;
+    }
+    if (active_yield != NULL && !active_yield(active_yield_context)) {
+        metadata_aborted = true;
+        return false;
+    }
+    return true;
+}
 
 static uint32_t big32(const uint8_t *data)
 {
@@ -43,6 +60,10 @@ static MetadataResult read_at(FIL *file, uint32_t offset, uint8_t *data,
 {
     FRESULT result;
     uint32_t used = 0;
+    uint32_t since_yield = 0;
+    if (!yield_metadata()) {
+        return METADATA_INVALID;
+    }
     if (offset > f_size(file) || bytes > f_size(file) - offset) {
         return METADATA_INVALID;
     }
@@ -54,16 +75,32 @@ static MetadataResult read_at(FIL *file, uint32_t offset, uint8_t *data,
     }
     while (used < bytes) {
         UINT got = 0;
-        result = f_read(file, data + used, bytes - used, &got);
+        UINT want = (UINT)(bytes - used);
+        if (active_yield != NULL) {
+            uint32_t slice_left = METADATA_YIELD_CHUNK - since_yield;
+            if (want > slice_left) {
+                want = (UINT)slice_left;
+            }
+        }
+        result = f_read(file, data + used, want, &got);
         if (result != FR_OK) {
             track_note_fs_error((uint32_t)result);
             metadata->fs_error = (uint32_t)result;
             return METADATA_IO;
         }
-        if (got == 0 || got > bytes - used) {
+        if (got == 0 || got > want) {
             return METADATA_INVALID;
         }
         used += got;
+        if (active_yield != NULL && used < bytes) {
+            since_yield += got;
+            if (since_yield >= METADATA_YIELD_CHUNK) {
+                since_yield = 0U;
+                if (!yield_metadata()) {
+                    return METADATA_INVALID;
+                }
+            }
+        }
     }
     return METADATA_READY;
 }
@@ -1850,35 +1887,58 @@ static void load_sidecar_lyrics(const char *path, FIL *file, TrackMetadata *meta
     }
 }
 
-void metadata_load(const char *path, TrackMetadata *metadata)
+bool metadata_load_ex(const char *path, TrackMetadata *metadata,
+                      MetadataYield yield, void *context)
 {
     FIL file;
     FRESULT result;
+    bool completed;
 
     assert(metadata != NULL);
     memset(metadata, 0, sizeof *metadata);
     metadata->lyrics_result = LYRICS_EMPTY;
+    active_yield = yield;
+    active_yield_context = context;
+    metadata_aborted = false;
     if (path == NULL || filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY) != TEXT_OK) {
         metadata->picture_result = METADATA_INVALID;
         metadata->lyrics_result = LYRICS_INVALID;
-        return;
+        active_yield = NULL;
+        active_yield_context = NULL;
+        return true;
     }
     if (track_ensure_mounted() != TRACK_OK) {
         metadata->picture_result = METADATA_IO;
         metadata->lyrics_result = LYRICS_IO;
         metadata->fs_error = track_last_error();
-        return;
+        active_yield = NULL;
+        active_yield_context = NULL;
+        return true;
     }
-    load_sidecar_lyrics(path, &file, metadata);
-    (void)filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY);
-    result = f_open(&file, native_path, FA_READ);
-    if (result == FR_OK) {
-        inspect_track_container(&file, metadata);
-        result = f_close(&file);
+    if (yield_metadata()) {
+        load_sidecar_lyrics(path, &file, metadata);
     }
-    if (result != FR_OK) {
-        track_note_fs_error((uint32_t)result);
-        metadata->picture_result = METADATA_IO;
-        metadata->fs_error = (uint32_t)result;
+    if (yield_metadata()) {
+        (void)filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY);
+        result = f_open(&file, native_path, FA_READ);
+        if (result == FR_OK) {
+            inspect_track_container(&file, metadata);
+            result = f_close(&file);
+        }
+        if (result != FR_OK) {
+            track_note_fs_error((uint32_t)result);
+            metadata->picture_result = METADATA_IO;
+            metadata->fs_error = (uint32_t)result;
+        }
     }
+    completed = !metadata_aborted;
+    active_yield = NULL;
+    active_yield_context = NULL;
+    metadata_aborted = false;
+    return completed;
+}
+
+void metadata_load(const char *path, TrackMetadata *metadata)
+{
+    (void)metadata_load_ex(path, metadata, NULL, NULL);
 }

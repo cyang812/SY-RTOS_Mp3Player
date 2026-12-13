@@ -46,7 +46,7 @@ static size_t scan_sequence_count;
 static unsigned int scans_requested;
 static bool card_missing;
 static bool sd_fault_latched;
-static uint8_t file_data[PLAYER_RING_CAPACITY + 8192];
+static uint8_t file_data[PLAYER_RING_CAPACITY * 2U + 8192U];
 static size_t file_length;
 static size_t file_position;
 static size_t read_chunk = SIZE_MAX;
@@ -81,6 +81,9 @@ static uint32_t paused_played;
 static uint32_t volume;
 static bool terminal_command_sent;
 static uint32_t metadata_calls;
+static uint32_t metadata_slices_completed;
+static uint32_t metadata_yield_calls;
+static bool metadata_aborted_early;
 static bool metadata_waiting;
 static bool metadata_saw_audio_running;
 static uint32_t starts;
@@ -1073,7 +1076,8 @@ void playlist_scan(PlaylistCatalog *catalog, const LibraryIndex *library,
     assert(player_playlist_tracks(0U, tracks, 4U) == 0U);
 }
 
-void metadata_load(const char *path, TrackMetadata *metadata)
+bool metadata_load_ex(const char *path, TrackMetadata *metadata,
+                      MetadataYield yield, void *context)
 {
     assert(current_task == 1 && path != NULL && !mutex_locked);
     metadata_calls++;
@@ -1087,6 +1091,34 @@ void metadata_load(const char *path, TrackMetadata *metadata)
     }
     memset(metadata, 0, sizeof *metadata);
     metadata->lyrics_result = LYRICS_EMPTY;
+    if ((control_scenario == 28 || (control_scenario == 29 && metadata_calls == 1U)) &&
+        audio_running) {
+        unsigned int slice;
+        for (slice = 0U; slice < 16U; ++slice) {
+            if (control_scenario == 29 && slice == 3U && !terminal_command_sent) {
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_OK);
+                terminal_command_sent = true;
+            }
+            if (audio_running) {
+                pump_dma();
+                SwitchToFiber(scheduler);
+            }
+            if (yield != NULL) {
+                metadata_yield_calls++;
+                if (!yield(context)) {
+                    metadata_aborted_early = true;
+                    return false;
+                }
+            }
+            metadata_slices_completed++;
+        }
+    }
+    return true;
+}
+
+void metadata_load(const char *path, TrackMetadata *metadata)
+{
+    (void)metadata_load_ex(path, metadata, NULL, NULL);
 }
 
 #ifndef PLAYER_USE_HELIX
@@ -1105,7 +1137,8 @@ Mp3Result mp3_reset(void)
 Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
                      size_t capacity, Mp3PcmInfo *info)
 {
-    size_t frame_bytes = (control_scenario == 11 || control_scenario == 19) ? 3072U : 4U;
+    size_t frame_bytes = (control_scenario == 11 || control_scenario == 19 ||
+                          control_scenario == 28 || control_scenario == 29) ? 3072U : 4U;
     size_t index;
     assert(current_task == 0 && !mutex_locked && capacity >= 2304);
     memset(info, 0, sizeof *info);
@@ -2034,6 +2067,12 @@ static void scenario(const char *name)
         control_scenario = 26;
     } else if (strcmp(name, "m4a-ape-playback-seek") == 0) {
         control_scenario = 27;
+    } else if (strcmp(name, "metadata-ring-pump") == 0) {
+        control_scenario = 28;
+        file_length = 20U * 3072U;
+    } else if (strcmp(name, "metadata-abort-switch") == 0) {
+        control_scenario = 29;
+        file_length = 20U * 3072U;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -2349,6 +2388,19 @@ static void scenario(const char *name)
             assert(diagnostics.codec == TRACK_CODEC_APE && diagnostics.sample_rate == 44100U);
             assert(seek_calls == 3U && prestart_seek_calls == 1U && reprimes == 2U);
             assert(starts == 3U && stops == 3U);
+        } else if (control_scenario == 28) {
+            assert(metadata_saw_audio_running && metadata_calls == 1U);
+            assert(metadata_yield_calls == 16U && metadata_slices_completed == 16U);
+            assert(!metadata_aborted_early && player_get_metadata() != NULL);
+            assert(diagnostics.completed && diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(diagnostics.underruns == 0U && diagnostics.min_ring_bytes > 0U);
+            assert(played_count == 20U && starts == 1U && stops == 1U);
+        } else if (control_scenario == 29) {
+            assert(metadata_saw_audio_running && metadata_aborted_early);
+            assert(metadata_slices_completed < 6U && metadata_calls == 2U);
+            assert(terminal_command_sent && diagnostics.generation == 2U);
+            assert(diagnostics.completed && diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(player_get_metadata() != NULL && starts == 2U && stops == 2U);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -2467,7 +2519,8 @@ int main(int argc, char **argv)
         "seek-active", "seek-paused", "seek-paused-eof", "seek-paused-resume-mid-io",
         "play-start-offset", "play-start-eof", "play-start-supersede",
         "playlist-rescan-clear", "unsupported-wav", "wav-playback", "audio-controls",
-        "usb-card-reader", "multiformat-playback", "flac-seek", "m4a-ape-playback-seek"
+        "usb-card-reader", "multiformat-playback", "flac-seek", "m4a-ape-playback-seek",
+        "metadata-ring-pump", "metadata-abort-switch"
 #endif
     };
     size_t index;

@@ -1,6 +1,7 @@
 #ifndef TRACK_METADATA_H
 #define TRACK_METADATA_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "lyrics.h"
 
@@ -41,7 +42,11 @@ typedef struct {
     Lyrics lyrics;
 } TrackMetadata;
 
-/* Sole filesystem owner, before audio streaming; missing visuals are nonfatal. */
+typedef bool (*MetadataYield)(void *context);
+
+/* Sole filesystem owner; yield allows cooperative audio-ring pumping and early abort. */
 void metadata_load(const char *path, TrackMetadata *metadata);
+bool metadata_load_ex(const char *path, TrackMetadata *metadata,
+                      MetadataYield yield, void *context);
 
 #endif

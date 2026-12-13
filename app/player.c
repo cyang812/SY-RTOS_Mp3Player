@@ -771,10 +771,122 @@ static void reader_failed(PlayerSource source, uint32_t detail)
     require_os(os_event_set(&events, EVENT_DATA));
 }
 
-static bool load_current_metadata(void)
+typedef struct {
+    bool *stream_info_published;
+    bool eof;
+    bool failed;
+} MetadataPumpState;
+
+static bool publish_stream_info(bool *published);
+static bool service_pending_seek(void);
+
+static bool pump_audio_during_metadata(void *context)
+{
+    MetadataPumpState *pump = context;
+    size_t pumped = 0U;
+
+    if (pump == NULL) {
+        return true;
+    }
+    while (pumped < PLAYER_RING_CAPACITY) {
+        size_t space;
+        size_t count = 0U;
+        size_t written;
+        bool stop;
+        bool had_seek;
+        bool retry_seek;
+        TrackReadResult value;
+
+        lock_shared();
+        had_seek = seek_pending;
+        unlock_shared();
+        if (had_seek) {
+            if (!service_pending_seek()) {
+                lock_shared();
+                pump->failed = reader_error;
+                unlock_shared();
+                return false;
+            }
+            pump->eof = false;
+        }
+        lock_shared();
+        stop = stop_requested;
+        space = stream_buffer_free(&ring);
+        unlock_shared();
+        if (stop) {
+            return false;
+        }
+        if (pump->eof || space == 0U) {
+            return true;
+        }
+        if (space > sizeof read_buffer) {
+            space = sizeof read_buffer;
+        }
+        value = track_read(read_buffer, space, &count);
+        if (value == TRACK_EOF) {
+            if (!publish_stream_info(pump->stream_info_published)) {
+                pump->failed = true;
+                return false;
+            }
+            lock_shared();
+            stop = stop_requested;
+            retry_seek = seek_pending;
+            if (!stop && !retry_seek && !reader_error) {
+                reader_eof = true;
+            }
+            unlock_shared();
+            if (stop || reader_error) {
+                pump->failed = reader_error;
+                return false;
+            }
+            if (retry_seek) {
+                continue;
+            }
+            require_os(os_event_set(&events, EVENT_DATA));
+            pump->eof = true;
+            return true;
+        }
+        if (value != TRACK_OK) {
+            reader_failed(PLAYER_SOURCE_READ, track_last_error());
+            pump->failed = true;
+            return false;
+        }
+        if (count == 0U || count > space) {
+            reader_failed(PLAYER_SOURCE_READ, UINT32_MAX);
+            pump->failed = true;
+            return false;
+        }
+        if (!publish_stream_info(pump->stream_info_published)) {
+            pump->failed = true;
+            return false;
+        }
+        lock_shared();
+        stop = stop_requested;
+        retry_seek = seek_pending;
+        written = (!stop && !retry_seek) ? stream_buffer_write(&ring, read_buffer, count) : count;
+        unlock_shared();
+        if (stop) {
+            return false;
+        }
+        if (retry_seek) {
+            continue;
+        }
+        if (written != count) {
+            reader_failed(PLAYER_SOURCE_READ, UINT32_MAX);
+            pump->failed = true;
+            return false;
+        }
+        pumped += count;
+        require_os(os_event_set(&events, EVENT_DATA));
+    }
+    return true;
+}
+
+static bool load_current_metadata(MetadataPumpState *pump)
 {
     unsigned int slot;
     bool stop;
+    bool loaded;
     lock_shared();
     stop = stop_requested;
     slot = metadata_slot ^ 1U;
@@ -782,15 +894,16 @@ static bool load_current_metadata(void)
     if (stop) {
         return false;
     }
-    metadata_load(track_path, &track_metadata[slot]);
+    loaded = metadata_load_ex(track_path, &track_metadata[slot],
+                              pump != NULL ? pump_audio_during_metadata : NULL, pump);
     lock_shared();
     stop = stop_requested;
-    if (!stop) {
+    if (loaded && !stop) {
         metadata_slot = slot;
         metadata_ready = true;
     }
     unlock_shared();
-    return !stop;
+    return loaded && !stop;
 }
 
 static bool publish_stream_info(bool *published)
@@ -910,11 +1023,30 @@ static void read_track(void)
             break;
         }
         if (space == 0) {
-            /* Stream ring is full and audio task is primed; load metadata now without delaying audio start. */
+            /* Stream ring is full and audio task is primed; load metadata cooperatively while keeping ring full. */
             if (!metadata_loaded) {
+                MetadataPumpState pump = { &stream_info_published, false, false };
                 metadata_loaded = true;
-                if (!load_current_metadata()) {
+                if (!load_current_metadata(&pump) || pump.failed) {
                     break;
+                }
+                if (pump.eof) {
+                    for (;;) {
+                        lock_shared();
+                        stop = stop_requested;
+                        retry_seek = seek_pending;
+                        unlock_shared();
+                        if (stop || retry_seek) {
+                            break;
+                        }
+                        require_os(await_events(EVENT_STOP | EVENT_SEEK, OS_WAIT_FOREVER));
+                    }
+                    if (stop) {
+                        break;
+                    }
+                    if (!service_pending_seek()) {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -931,7 +1063,7 @@ static void read_track(void)
             }
             if (!metadata_loaded && !reader_error) {
                 metadata_loaded = true;
-                if (!load_current_metadata()) {
+                if (!load_current_metadata(NULL)) {
                     break;
                 }
             }
