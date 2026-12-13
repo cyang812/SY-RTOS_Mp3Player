@@ -5,6 +5,7 @@ from pathlib import Path
 from ..models import TrackReport
 from .flac import parse_flac_stage1, scan_flac_stage2
 from .mp3 import parse_mp3_stage1, scan_mp3_stage2
+from .riff_aiff import parse_aiff_stage1, parse_wav_stage1, scan_riff_aiff_stage2
 
 
 def parse_stage1(path: Path) -> TrackReport:
@@ -13,6 +14,10 @@ def parse_stage1(path: Path) -> TrackReport:
         return parse_flac_stage1(path)
     if ext == ".mp3":
         return parse_mp3_stage1(path)
+    if ext == ".wav":
+        return parse_wav_stage1(path)
+    if ext in (".aif", ".aiff", ".aifc"):
+        return parse_aiff_stage1(path)
     report = TrackReport(path=path, format=ext.lstrip("."))
     report.parse_error = f"unsupported_ext:{ext}"
     return report
@@ -25,5 +30,7 @@ def run_stage2(report: TrackReport) -> TrackReport:
         return scan_flac_stage2(report)
     if report.format == "mp3":
         return scan_mp3_stage2(report)
+    if report.format in ("wav", "aiff"):
+        return scan_riff_aiff_stage2(report)
     report.stage2_done = True
     return report

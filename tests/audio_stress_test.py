@@ -554,5 +554,126 @@ class Task3FlacMp3ParserTests(unittest.TestCase):
             self.assertTrue(runs.edge.id3_unsync_or_ext)
 
 
+def _riff_chunk(tag: bytes, payload: bytes) -> bytes:
+    pad = b"\x00" if (len(payload) & 1) else b""
+    return tag + len(payload).to_bytes(4, "little") + payload + pad
+
+
+def _aiff_chunk(tag: bytes, payload: bytes, include_pad: bool = True) -> bytes:
+    pad = b"\x00" if (include_pad and (len(payload) & 1)) else b""
+    return tag + len(payload).to_bytes(4, "big") + payload + pad
+
+
+def _ieee80_rate(rate: int) -> bytes:
+    # Encode positive integer rate into 80-bit big-endian IEEE extended
+    exp = 16383 + 63
+    mant = rate
+    while (mant & (1 << 63)) == 0:
+        mant <<= 1
+        exp -= 1
+    return exp.to_bytes(2, "big") + mant.to_bytes(8, "big")
+
+
+class Task4WavAiffParserTests(unittest.TestCase):
+    def test_wav_pcm24_extensible_id3_and_ieee_float_rejection(self):
+        from audio_stress.parsers import parse_stage1, run_stage2
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        with tempfile.TemporaryDirectory() as td:
+            # 1. 48 kHz 24-bit stereo WAVE_FORMAT_EXTENSIBLE + LIST/INFO + embedded ID3 PNG + 512 B trailing junk
+            p = Path(td) / "studio24.wav"
+            guid = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71"
+            fmt_body = (
+                (0xFFFE).to_bytes(2, "little")
+                + (2).to_bytes(2, "little")
+                + (48000).to_bytes(4, "little")
+                + (48000 * 6).to_bytes(4, "little")
+                + (6).to_bytes(2, "little")
+                + (24).to_bytes(2, "little")
+                + (22).to_bytes(2, "little")
+                + (24).to_bytes(2, "little")
+                + (3).to_bytes(4, "little")
+                + guid
+            )
+            info_body = b"INFO" + _riff_chunk(b"INAM", b"Studio 24\x00")
+            png = _make_png_header(300, 300)
+            apic_p = b"\x03image/png\x00\x03\x00" + png
+            apic_f = b"APIC" + len(apic_p).to_bytes(4, "big") + b"\x00\x00" + apic_p
+            id3_blob = b"ID3\x03\x00\x00" + _syncsafe(len(apic_f)) + apic_f
+            body = (
+                b"WAVE"
+                + _riff_chunk(b"fmt ", fmt_body)
+                + _riff_chunk(b"data", b"\x00" * (48000 * 6 // 10))
+                + _riff_chunk(b"LIST", info_body)
+                + _riff_chunk(b"ID3 ", id3_blob)
+            )
+            riff = b"RIFF" + len(body).to_bytes(4, "little") + body
+            p.write_bytes(riff + b"\xEE" * 512)
+
+            rep = parse_stage1(p)
+            self.assertEqual(rep.parse_error, "")
+            self.assertEqual(rep.audio.codec, "wav_pcm24")
+            self.assertEqual((rep.audio.sample_rate, rep.audio.bits_per_sample), (48000, 24))
+            self.assertEqual(rep.title, "Studio 24")
+            self.assertEqual(rep.artwork.format, "png")
+            run_stage2(rep)
+            self.assertEqual(rep.edge.trailing_bytes, 512)
+            score_track(rep, f746)
+            self.assertEqual(rep.verdict.status, "PASS")
+
+            # 2. IEEE float (tag=3) rejected on stm32f746-disco
+            pf = Path(td) / "float.wav"
+            fmt_f = (
+                (3).to_bytes(2, "little")
+                + (2).to_bytes(2, "little")
+                + (48000).to_bytes(4, "little")
+                + (48000 * 8).to_bytes(4, "little")
+                + (8).to_bytes(2, "little")
+                + (32).to_bytes(2, "little")
+            )
+            bf = b"WAVE" + _riff_chunk(b"fmt ", fmt_f) + _riff_chunk(b"data", b"\x00" * 64)
+            pf.write_bytes(b"RIFF" + len(bf).to_bytes(4, "little") + bf)
+            rf = score_track(parse_stage1(pf), f746)
+            self.assertEqual(rf.audio.codec, "wav_float")
+            self.assertEqual(rf.matrix.tier, "T5")
+            self.assertEqual(rf.verdict.status, "FAIL")
+
+    def test_aiff_aifc_ieee80_rate_odd_eof_and_aifc_extension(self):
+        from audio_stress.parsers import parse_stage1
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        gen = load_profile("generic")
+        with tempfile.TemporaryDirectory() as td:
+            comm = (
+                (2).to_bytes(2, "big")
+                + (4800).to_bytes(4, "big")
+                + (24).to_bytes(2, "big")
+                + _ieee80_rate(48000)
+                + b"sowt\x00"
+            )
+            ssnd = (0).to_bytes(8, "big") + b"\x00" * (4800 * 6)
+            # Review Focus #4: odd-length chunk at EOF without pad byte must not loop or fail
+            odd_eof = _aiff_chunk(b"ANNO", b"abc", include_pad=False)
+            body = b"AIFC" + _aiff_chunk(b"COMM", comm) + _aiff_chunk(b"SSND", ssnd) + odd_eof
+            raw = b"FORM" + len(body).to_bytes(4, "big") + body
+
+            p_aiff = Path(td) / "master.aiff"
+            p_aiff.write_bytes(raw)
+            r_aiff = score_track(parse_stage1(p_aiff), f746)
+            self.assertEqual(r_aiff.parse_error, "")
+            self.assertEqual((r_aiff.audio.sample_rate, r_aiff.audio.bits_per_sample), (48000, 24))
+            self.assertEqual(r_aiff.verdict.status, "PASS")
+
+            p_aifc = Path(td) / "master.aifc"
+            p_aifc.write_bytes(raw)
+            r_f746 = score_track(parse_stage1(p_aifc), f746)
+            self.assertEqual(r_f746.verdict.status, "FAIL")
+            self.assertIn("ext:unscanned", r_f746.verdict.reasons)
+            r_gen = score_track(parse_stage1(p_aifc), gen)
+            self.assertEqual(r_gen.verdict.status, "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()
