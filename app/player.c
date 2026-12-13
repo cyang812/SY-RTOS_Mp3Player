@@ -68,6 +68,7 @@ static bool usb_active;
 static bool usb_start_pending;
 static bool usb_stop_pending;
 static PlayerLibrary library_snapshot;
+static uint32_t library_format_counts[AUDIO_FORMAT_COUNT];
 static PlaylistCatalog playlist_catalog;
 static bool metadata_ready;
 static unsigned int metadata_slot;
@@ -582,6 +583,22 @@ static bool library_ready_locked(void)
            library_snapshot.status == LIBRARY_LIMIT;
 }
 
+void player_library_format_counts(uint32_t counts[AUDIO_FORMAT_COUNT])
+{
+    if (counts == NULL) {
+        return;
+    }
+    memset(counts, 0, AUDIO_FORMAT_COUNT * sizeof counts[0]);
+    if (!initialized) {
+        return;
+    }
+    lock_shared();
+    if (library_ready_locked()) {
+        memcpy(counts, library_format_counts, sizeof library_format_counts);
+    }
+    unlock_shared();
+}
+
 bool player_library_path(uint32_t index, char *path, size_t capacity)
 {
     bool available = false;
@@ -589,10 +606,15 @@ bool player_library_path(uint32_t index, char *path, size_t capacity)
         return false;
     }
     lock_shared();
-    if (library_snapshot.status != LIBRARY_SCANNING && index < library_snapshot.count &&
-        strlen(library_index.paths[index]) < capacity) {
-        memcpy(path, library_index.paths[index], strlen(library_index.paths[index]) + 1U);
-        available = true;
+    if (library_snapshot.status != LIBRARY_SCANNING && index < library_snapshot.count) {
+        const char *src = library_track_path(&library_index, index);
+        if (src != NULL) {
+            size_t len = strlen(src);
+            if (len < capacity) {
+                memcpy(path, src, len + 1U);
+                available = true;
+            }
+        }
     }
     unlock_shared();
     return available;
@@ -612,11 +634,11 @@ int32_t player_find_track_by_hash(uint64_t path_hash)
     return result;
 }
 
-void player_list_folder(const char *folder,
-                        uint32_t *total_subfolders, uint32_t subfolder_offset,
-                        PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
-                        uint16_t *direct_tracks, uint32_t *direct_track_count,
-                        uint32_t direct_track_capacity)
+void player_list_folder_filtered(const char *folder, AudioFormat format_filter,
+                                 uint32_t *total_subfolders, uint32_t subfolder_offset,
+                                 PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                                 uint16_t *direct_tracks, uint32_t *direct_track_count,
+                                 uint32_t direct_track_capacity)
 {
     if (total_subfolders != NULL) {
         *total_subfolders = 0U;
@@ -629,13 +651,26 @@ void player_list_folder(const char *folder,
     }
     lock_shared();
     if (library_ready_locked()) {
-        playlist_list_folder(&library_index, folder,
-                             total_subfolders, subfolder_offset,
-                             subfolders, subfolder_capacity,
-                             direct_tracks, direct_track_count,
-                             direct_track_capacity);
+        playlist_list_folder_filtered(&library_index, folder, format_filter,
+                                      total_subfolders, subfolder_offset,
+                                      subfolders, subfolder_capacity,
+                                      direct_tracks, direct_track_count,
+                                      direct_track_capacity);
     }
     unlock_shared();
+}
+
+void player_list_folder(const char *folder,
+                        uint32_t *total_subfolders, uint32_t subfolder_offset,
+                        PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                        uint16_t *direct_tracks, uint32_t *direct_track_count,
+                        uint32_t direct_track_capacity)
+{
+    player_list_folder_filtered(folder, AUDIO_FORMAT_UNKNOWN,
+                                total_subfolders, subfolder_offset,
+                                subfolders, subfolder_capacity,
+                                direct_tracks, direct_track_count,
+                                direct_track_capacity);
 }
 
 uint32_t player_playlist_count(void)
@@ -987,16 +1022,30 @@ static void usb_notification(void *context)
 static void execute_library_scan(void)
 {
     uint32_t scan_steps = 0;
+    uint32_t format_counts[AUDIO_FORMAT_COUNT];
+    uint32_t i;
+
+    memset(format_counts, 0, sizeof format_counts);
     memset(&playlist_catalog, 0, sizeof playlist_catalog);
     (void)track_unmount();
     sd_diskio_reset();
     (void)library_scan(&library_index, "0:", scan_progress, &scan_steps);
     if (library_index.status == LIBRARY_READY ||
         library_index.status == LIBRARY_LIMIT) {
+        uint32_t limit = library_index.count <= LIBRARY_MAX_TRACKS ?
+                         library_index.count : LIBRARY_MAX_TRACKS;
+        for (i = 0U; i < limit; ++i) {
+            const char *p = library_track_path(&library_index, i);
+            AudioFormat fmt = audio_format_from_path(p);
+            if ((unsigned int)fmt < (unsigned int)AUDIO_FORMAT_COUNT) {
+                format_counts[fmt]++;
+            }
+        }
         playlist_scan(&playlist_catalog, &library_index, "0:",
                       scan_progress, &scan_steps);
     }
     lock_shared();
+    memcpy(library_format_counts, format_counts, sizeof library_format_counts);
     library_snapshot.status = library_index.status;
     library_snapshot.count = library_index.count;
     library_snapshot.error = library_index.error;

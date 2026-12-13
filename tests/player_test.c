@@ -1004,24 +1004,29 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
         return index->status;
     }
     if (control_scenario == 9) {
+        static const char *const seeded[3] = {
+            "0:/Jazz/Blue.mp3",
+            "0:/Rock/Song.flac",
+            "0:/root.m4a"
+        };
         uint32_t step;
         assert(yield != NULL);
-        strcpy_s(index->paths[0], sizeof index->paths[0], "0:/Jazz/Blue.mp3");
-        strcpy_s(index->paths[1], sizeof index->paths[1], "0:/Rock/Song.mp3");
-        strcpy_s(index->paths[2], sizeof index->paths[2], "0:/root.mp3");
         for (step = 1U; step <= 33U; ++step) {
             PlayerLibrary snapshot;
             PlaylistFolderEntry subs[4];
             uint16_t direct[4];
+            uint32_t counts[AUDIO_FORMAT_COUNT];
             uint32_t total_subs = 99U;
             uint32_t direct_count = 99U;
-            index->count = step;
+            assert(library_append_path(index, step <= 3U ? seeded[step - 1U] : ""));
             player_get_library(&snapshot);
             assert(snapshot.status == LIBRARY_SCANNING && snapshot.count == step - 1U);
             assert(player_scan_library() == PLAYER_CONTROL_BUSY);
             assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_BUSY);
             assert(player_playlist_count() == 0U);
             assert(player_find_track_by_hash(playlist_path_hash("0:/Jazz/Blue.mp3")) == -1);
+            player_library_format_counts(counts);
+            assert(counts[AUDIO_FORMAT_MP3] == 0U && counts[AUDIO_FORMAT_FLAC] == 0U);
             player_list_folder("0:", &total_subs, 0U, subs, 4U, direct, &direct_count, 4U);
             assert(total_subs == 0U && direct_count == 0U);
             yield(context);
@@ -1032,11 +1037,9 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
         return index->status;
     }
     index->status = LIBRARY_READY;
-    index->count = 1;
-    memcpy(index->paths[0], "demo.mp3", 9);
+    assert(library_append_path(index, "demo.mp3"));
     if (usb_added_track) {
-        index->count = 2U;
-        memcpy(index->paths[1], "added_over_usb.mp3", 19U);
+        assert(library_append_path(index, "added_over_usb.mp3"));
     }
     if (yield != NULL) {
         yield(context);
@@ -1484,10 +1487,13 @@ static void execute(void)
                 assert(player_playlist_count() == 0U);
                 scans_requested = 1;
             } else if (scans_requested == 1 && library.status == LIBRARY_ERROR && !replay_requested) {
+                uint32_t counts[AUDIO_FORMAT_COUNT];
                 assert(playlist_scans == 1U && player_playlist_count() == 0U);
                 assert(!player_playlist_info(0U, &info));
                 assert(player_playlist_tracks(0U, tracks, 4U) == 0U);
                 assert(player_find_track_by_hash(playlist_path_hash("demo.mp3")) == -1);
+                player_library_format_counts(counts);
+                assert(counts[AUDIO_FORMAT_MP3] == 0U && counts[AUDIO_FORMAT_FLAC] == 0U);
                 player_list_folder("0:", &total_subs, 0U, subs, 4U, tracks, &direct_count, 4U);
                 assert(total_subs == 0U && direct_count == 0U);
                 replay_requested = true;
@@ -2183,8 +2189,16 @@ static void scenario(const char *name)
             {
                 PlaylistFolderEntry subs[4];
                 uint16_t direct[4] = {99U, 99U, 99U, 99U};
+                uint32_t counts[AUDIO_FORMAT_COUNT];
                 uint32_t total_subs = 0U;
                 uint32_t direct_count = 0U;
+                player_library_format_counts(counts);
+                assert(counts[AUDIO_FORMAT_MP3] == 1U);
+                assert(counts[AUDIO_FORMAT_FLAC] == 1U);
+                assert(counts[AUDIO_FORMAT_M4A] == 1U);
+                assert(counts[AUDIO_FORMAT_WAV] == 0U &&
+                       counts[AUDIO_FORMAT_AIFF] == 0U &&
+                       counts[AUDIO_FORMAT_APE] == 0U);
                 assert(player_find_track_by_hash(playlist_path_hash("0:/jazz/blue.mp3")) == 0);
                 player_list_folder("0:", &total_subs, 0U, subs, 4U, direct, &direct_count, 4U);
                 assert(total_subs == 2U && direct_count == 1U && direct[0] == 2U);
@@ -2196,6 +2210,13 @@ static void scenario(const char *name)
                        subs[1].track_count == 1U);
                 player_list_folder("0:/Jazz", &total_subs, 0U, subs, 4U, direct, &direct_count, 4U);
                 assert(total_subs == 0U && direct_count == 1U && direct[0] == 0U);
+                player_list_folder_filtered("0:", AUDIO_FORMAT_FLAC,
+                                            &total_subs, 0U, subs, 4U, direct, &direct_count, 4U);
+                assert(total_subs == 1U && direct_count == 0U);
+                assert(strcmp(subs[0].name, "Rock") == 0 && subs[0].track_count == 1U);
+                player_list_folder_filtered("0:", AUDIO_FORMAT_M4A,
+                                            &total_subs, 0U, subs, 4U, direct, &direct_count, 4U);
+                assert(total_subs == 0U && direct_count == 1U && direct[0] == 2U);
             }
             assert(starts == 0 && stops == 0 && played_count == 0);
         } else if (control_scenario == 10) {
