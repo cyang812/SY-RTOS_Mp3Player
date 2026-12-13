@@ -675,5 +675,239 @@ class Task4WavAiffParserTests(unittest.TestCase):
             self.assertEqual(r_gen.verdict.status, "PASS")
 
 
+def _mp4_box(btype: bytes, payload: bytes) -> bytes:
+    return (8 + len(payload)).to_bytes(4, "big") + btype + payload
+
+
+def _build_synthetic_m4a_alac(
+    sample_rate: int = 48000,
+    bps: int = 24,
+    frame_len: int = 4096,
+    pkt_sizes: tuple[int, ...] = (8000,) * 8 + (22000,) + (8000,) * 3,
+    moov_after_mdat: bool = True,
+    png_bytes: bytes | None = None,
+    lyrics_text: str | None = None,
+) -> bytes:
+    ftyp = _mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00isom")
+    # ALAC magic cookie (24 B inside alac fullbox: 4B ver/flags + 24B cookie)
+    cookie = (
+        frame_len.to_bytes(4, "big")
+        + bytes([0, bps, 40, 10, 14, 2])
+        + (0).to_bytes(2, "big")
+        + max(pkt_sizes).to_bytes(4, "big")
+        + (1200000).to_bytes(4, "big")
+        + sample_rate.to_bytes(4, "big")
+    )
+    alac_sub = _mp4_box(b"alac", b"\x00\x00\x00\x00" + cookie)
+    # SampleEntry: 6B reserved + 2B data_ref + 8B reserved + 2B ch + 2B ss + 4B predef + 4B sr<<16 = 28B
+    entry_hdr = bytes(16) + (2).to_bytes(2, "big") + (bps).to_bytes(2, "big") + bytes(4) + (sample_rate << 16).to_bytes(4, "big")
+    alac_entry = _mp4_box(b"alac", entry_hdr + alac_sub)
+    stsd = _mp4_box(b"stsd", b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + alac_entry)
+    stts = _mp4_box(
+        b"stts",
+        b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + len(pkt_sizes).to_bytes(4, "big") + frame_len.to_bytes(4, "big"),
+    )
+    stsz = _mp4_box(
+        b"stsz",
+        b"\x00\x00\x00\x00"
+        + (0).to_bytes(4, "big")
+        + len(pkt_sizes).to_bytes(4, "big")
+        + b"".join(s.to_bytes(4, "big") for s in pkt_sizes),
+    )
+    stbl = _mp4_box(b"stbl", stsd + stts + stsz)
+    minf = _mp4_box(b"minf", stbl)
+    mdhd = _mp4_box(
+        b"mdhd",
+        b"\x00\x00\x00\x00" + bytes(8) + sample_rate.to_bytes(4, "big") + (frame_len * len(pkt_sizes)).to_bytes(4, "big") + bytes(4),
+    )
+    mdia = _mp4_box(b"mdia", mdhd + minf)
+    trak = _mp4_box(b"trak", mdia)
+
+    ilst_items = bytearray()
+    if png_bytes is not None:
+        data_box = _mp4_box(b"data", (14).to_bytes(4, "big") + (0).to_bytes(4, "big") + png_bytes)
+        ilst_items += _mp4_box(b"covr", data_box)
+    if lyrics_text is not None:
+        data_box = _mp4_box(b"data", (1).to_bytes(4, "big") + (0).to_bytes(4, "big") + lyrics_text.encode("utf-8"))
+        ilst_items += _mp4_box(b"\xa9lyr", data_box)
+    udta = _mp4_box(b"udta", _mp4_box(b"meta", b"\x00\x00\x00\x00" + _mp4_box(b"ilst", bytes(ilst_items))))
+    moov = _mp4_box(b"moov", trak + udta)
+    mdat = _mp4_box(b"mdat", b"\x00" * 64)
+    return ftyp + (mdat + moov if moov_after_mdat else moov + mdat)
+
+
+def _build_synthetic_m4a_aac(sample_rate: int = 44100, channels: int = 2, frame_960: bool = False) -> bytes:
+    ftyp = _mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00isom")
+    sr_idx = {48000: 3, 44100: 4, 32000: 5, 24000: 6, 22050: 7, 16000: 8}[sample_rate]
+    # AudioSpecificConfig: 5b objType=2 (AAC-LC), 4b sr_idx, 4b ch, 1b frame_len_flag, 2b 0
+    asc_val = (2 << 11) | (sr_idx << 7) | (channels << 3) | ((1 if frame_960 else 0) << 2)
+    asc = asc_val.to_bytes(2, "big")
+    # Minimal esds descriptor chain: tag 0x03 -> tag 0x04 -> tag 0x05 (ASC)
+    dec_spec = bytes([0x05, len(asc)]) + asc
+    dec_cfg = bytes([0x04, 13 + len(dec_spec), 0x40, 0x15, 0, 0, 0]) + (128000).to_bytes(4, "big") + (128000).to_bytes(4, "big") + dec_spec
+    es_desc = bytes([0x03, 3 + len(dec_cfg), 0, 0, 0]) + dec_cfg
+    esds = _mp4_box(b"esds", b"\x00\x00\x00\x00" + es_desc)
+    entry_hdr = bytes(16) + channels.to_bytes(2, "big") + (16).to_bytes(2, "big") + bytes(4) + (sample_rate << 16).to_bytes(4, "big")
+    mp4a = _mp4_box(b"mp4a", entry_hdr + esds)
+    stsd = _mp4_box(b"stsd", b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + mp4a)
+    stts = _mp4_box(b"stts", b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + (4).to_bytes(4, "big") + (960 if frame_960 else 1024).to_bytes(4, "big"))
+    stsz = _mp4_box(b"stsz", b"\x00\x00\x00\x00" + (350).to_bytes(4, "big") + (4).to_bytes(4, "big"))
+    moov = _mp4_box(b"moov", _mp4_box(b"trak", _mp4_box(b"mdia", _mp4_box(b"minf", _mp4_box(b"stbl", stsd + stts + stsz)))))
+    return ftyp + moov + _mp4_box(b"mdat", b"\x00" * 64)
+
+
+def _build_synthetic_ape(
+    version: int = 3990,
+    compression: int = 3000,
+    sample_rate: int = 44100,
+    channels: int = 2,
+    bps: int = 16,
+    frame_sizes: tuple[int, ...] = (120000, 260000, 110000),
+    jpg_bytes: bytes | None = None,
+    lyrics_text: str | None = None,
+) -> bytes:
+    blocks_per_frame = 73728
+    final_blocks = 73728
+    total_frames = len(frame_sizes)
+    desc_bytes = 52
+    hdr_bytes = 24
+    seek_bytes = total_frames * 4
+    first_frame_off = desc_bytes + hdr_bytes + seek_bytes
+    seektable = bytearray()
+    cur = first_frame_off
+    for fs in frame_sizes:
+        seektable += cur.to_bytes(4, "little")
+        cur += fs
+
+    desc = (
+        b"MAC "
+        + version.to_bytes(2, "little")
+        + (0).to_bytes(2, "little")
+        + desc_bytes.to_bytes(4, "little")
+        + hdr_bytes.to_bytes(4, "little")
+        + seek_bytes.to_bytes(4, "little")
+        + (0).to_bytes(4, "little")
+        + sum(frame_sizes).to_bytes(4, "little")
+        + (0).to_bytes(4, "little")
+        + (0).to_bytes(4, "little")
+        + bytes(16)
+    )
+    assert len(desc) == desc_bytes
+    ape_hdr = (
+        compression.to_bytes(2, "little")
+        + (0).to_bytes(2, "little")
+        + blocks_per_frame.to_bytes(4, "little")
+        + final_blocks.to_bytes(4, "little")
+        + total_frames.to_bytes(4, "little")
+        + bps.to_bytes(2, "little")
+        + channels.to_bytes(2, "little")
+        + sample_rate.to_bytes(4, "little")
+    )
+    assert len(ape_hdr) == hdr_bytes
+    # Write small audio placeholder (seektable deltas still reflect realistic frame sizes)
+    body = desc + ape_hdr + bytes(seektable) + b"\x00" * 128
+
+    items = bytearray()
+    item_count = 0
+    if jpg_bytes is not None:
+        val = b"front.jpg\x00" + jpg_bytes
+        items += len(val).to_bytes(4, "little") + (0x02).to_bytes(4, "little") + b"Cover Art (Front)\x00" + val
+        item_count += 1
+    if lyrics_text is not None:
+        val = lyrics_text.encode("utf-8")
+        items += len(val).to_bytes(4, "little") + (0).to_bytes(4, "little") + b"Lyrics\x00" + val
+        item_count += 1
+    if item_count > 0:
+        tag_size = len(items) + 32
+        footer = (
+            b"APETAGEX"
+            + (2000).to_bytes(4, "little")
+            + tag_size.to_bytes(4, "little")
+            + item_count.to_bytes(4, "little")
+            + (0).to_bytes(4, "little")
+            + bytes(8)
+        )
+        body += bytes(items) + footer
+    return body
+
+
+class Task5M4aApeParserTests(unittest.TestCase):
+    def test_m4a_alac_aac960_moov_after_mdat_and_malformed_boxes(self):
+        from audio_stress.parsers import parse_stage1, run_stage2
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "alac24.m4a"
+            p.write_bytes(
+                _build_synthetic_m4a_alac(
+                    png_bytes=_make_png_header(512, 512),
+                    lyrics_text="[00:03.00]M4A lyric\n",
+                )
+            )
+            rep = parse_stage1(p)
+            self.assertEqual(rep.parse_error, "")
+            self.assertEqual(rep.audio.codec, "alac")
+            self.assertEqual((rep.audio.sample_rate, rep.audio.bits_per_sample), (48000, 24))
+            self.assertEqual(rep.audio.atomic_decode_block_samples, 4096)
+            self.assertEqual(rep.audio.atomic_frame_bytes, 22000)
+            self.assertTrue(rep.edge.moov_after_mdat)
+            self.assertEqual(rep.artwork.format, "png")
+            self.assertTrue(rep.lyrics.has_embedded)
+
+            run_stage2(rep)
+            self.assertTrue(rep.stage2_done)
+            self.assertGreater(rep.audio.peak_bps, rep.audio.avg_bps)
+            self.assertGreater(rep.audio.peak_at_ms or 0, 0)
+
+            p960 = Path(td) / "aac960.m4a"
+            p960.write_bytes(_build_synthetic_m4a_aac(frame_960=True))
+            r960 = score_track(parse_stage1(p960), f746)
+            self.assertEqual(r960.audio.aac_frame_len, 960)
+            self.assertEqual(r960.verdict.status, "FAIL")
+            self.assertIn("m4a:aac_960", r960.verdict.reasons)
+
+            # Review Focus #4: size==0 box and 64-bit largesize > file_size must terminate cleanly
+            pbad = Path(td) / "weird.m4a"
+            bad_largesize = (1).to_bytes(4, "big") + b"free" + (10**12).to_bytes(8, "big")
+            zero_box = (0).to_bytes(4, "big") + b"mdat" + b"\x00" * 16
+            pbad.write_bytes(_mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00isom") + bad_largesize + zero_box)
+            rbad = parse_stage1(pbad)
+            self.assertNotEqual(rbad.parse_error, "")
+
+    def test_ape_v3990_seektable_peak_and_apev2_cover_lyrics(self):
+        from audio_stress.parsers import parse_stage1, run_stage2
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "high.ape"
+            p.write_bytes(
+                _build_synthetic_ape(
+                    version=3990,
+                    compression=3000,
+                    jpg_bytes=_make_jpg_header(500, 500),
+                    lyrics_text="[00:10.00]APE line\n",
+                )
+            )
+            rep = parse_stage1(p)
+            self.assertEqual(rep.parse_error, "")
+            self.assertEqual(rep.audio.codec, "ape")
+            self.assertEqual((rep.audio.ape_version, rep.audio.ape_compression), (3990, 3000))
+            self.assertEqual(rep.audio.atomic_decode_block_samples, 1152)
+            self.assertEqual(rep.audio.atomic_frame_bytes, 0)
+            self.assertEqual(rep.artwork.format, "jpeg")
+            self.assertTrue(rep.lyrics.has_embedded)
+
+            run_stage2(rep)
+            self.assertTrue(rep.stage2_done)
+            self.assertGreater(rep.audio.peak_bps, 0)
+            self.assertEqual(rep.audio.peak_at_ms, int(73728 * 1000 // 44100))
+
+            score_track(rep, f746)
+            self.assertEqual(rep.matrix.tier, "T4")
+            self.assertEqual(rep.verdict.status, "PASS*")
+
+
 if __name__ == "__main__":
     unittest.main()

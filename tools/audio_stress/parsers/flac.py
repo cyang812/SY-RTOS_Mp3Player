@@ -518,8 +518,12 @@ def scan_flac_stage2(report: TrackReport) -> TrackReport:
 
             report.audio.max_frame_bytes = max_fb
             report.audio.atomic_frame_bytes = max_fb
-            report.audio.peak_bps = max(peak_win_bps, peak_frame_bps)
-            report.audio.peak_at_ms = peak_win_ms if peak_win_bps > 0 else peak_frame_ms
+            if peak_frame_bps >= peak_win_bps:
+                report.audio.peak_bps = peak_frame_bps
+                report.audio.peak_at_ms = peak_frame_ms
+            else:
+                report.audio.peak_bps = peak_win_bps
+                report.audio.peak_at_ms = peak_win_ms
             report.stage2_done = True
     except OSError as exc:
         report.parse_error = f"io:{exc.errno}"
