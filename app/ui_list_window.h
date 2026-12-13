@@ -3,7 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include "audio_format.h"
+#include "decoders/audio_format.h"
 
 #define UI_LIST_POOL_SLOTS   12U
 #define UI_LIST_ROW_PITCH    54U
