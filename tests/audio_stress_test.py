@@ -120,5 +120,200 @@ class Task1FoundationTests(unittest.TestCase):
         self.assertTrue(merged.has_sidecar and merged.has_embedded and merged.has_utf16_or_dli)
 
 
+class Task2ScoringTests(unittest.TestCase):
+    def test_uu_24bit_flac_ranks_t4_pass_star_above_mp3_t1(self):
+        from audio_stress.models import ArtworkMetrics, AudioMetrics, EdgeMetrics, LyricsMetrics, TrackReport
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        uu = TrackReport(
+            path=Path("Uu - 那女孩对我说 (完整版).flac"),
+            file_size=55270000,
+            format="flac",
+            audio=AudioMetrics(
+                container="flac",
+                codec="flac",
+                sample_rate=48000,
+                channels=2,
+                bits_per_sample=24,
+                duration_ms=280555,
+                avg_bps=1575804,
+                peak_bps=1882333,
+                atomic_decode_block_samples=4608,
+                atomic_frame_bytes=23010,
+                max_frame_bytes=23010,
+            ),
+            artwork=ArtworkMetrics(
+                present=True,
+                format="png",
+                bytes=680706,
+                width=640,
+                height=640,
+                bit_depth=8,
+                declared_mime="image/png",
+                valid_header=True,
+            ),
+            lyrics=LyricsMetrics(
+                has_sidecar=True,
+                bytes=3200,
+                lines=60,
+                expanded_entries=65,
+                multi_timestamp_lines=3,
+                max_timestamps_per_line=2,
+                max_line_bytes=80,
+                valid_utf8=True,
+                has_cjk=True,
+            ),
+            edge=EdgeMetrics(
+                has_seek_index=True,
+                leading_metadata_bytes=682000,
+                path_utf8_bytes=45,
+            ),
+        )
+        score_track(uu, f746)
+        self.assertGreaterEqual(uu.matrix.io, 90)
+        self.assertGreaterEqual(uu.matrix.cpu, 82)
+        self.assertGreaterEqual(uu.matrix.art, 90)
+        self.assertGreaterEqual(uu.matrix.total, 88)
+        self.assertEqual(uu.matrix.tier, "T4")
+        self.assertEqual(uu.verdict.status, "PASS*")
+
+        mp3 = TrackReport(
+            path=Path("simple.mp3"),
+            file_size=3000000,
+            format="mp3",
+            audio=AudioMetrics(
+                container="mp3",
+                codec="mp3",
+                sample_rate=44100,
+                channels=2,
+                bits_per_sample=16,
+                duration_ms=180000,
+                avg_bps=128000,
+                atomic_decode_block_samples=1152,
+                atomic_frame_bytes=417,
+                max_frame_bytes=417,
+            ),
+            edge=EdgeMetrics(has_seek_index=True, path_utf8_bytes=10),
+        )
+        score_track(mp3, f746)
+        self.assertEqual(mp3.matrix.tier, "T1")
+        self.assertEqual(mp3.verdict.status, "PASS")
+        self.assertLessEqual(mp3.matrix.total, 25)
+
+    def test_ape_incremental_decode_c2000_t3_c3000_t4_c4000_t5_fail(self):
+        from audio_stress.models import AudioMetrics, TrackReport
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+
+        def make_ape(comp: int) -> TrackReport:
+            r = TrackReport(
+                path=Path(f"monkey_{comp}.ape"),
+                format="ape",
+                audio=AudioMetrics(
+                    container="ape",
+                    codec="ape",
+                    sample_rate=44100,
+                    channels=2,
+                    bits_per_sample=16,
+                    avg_bps=900000,
+                    atomic_decode_block_samples=1152,
+                    atomic_frame_bytes=0,
+                    container_frame_samples=73728,
+                    max_frame_bytes=190000,
+                    ape_version=3990,
+                    ape_compression=comp,
+                ),
+            )
+            return score_track(r, f746)
+
+        c2000 = make_ape(2000)
+        self.assertEqual(c2000.matrix.cpu, 70)
+        self.assertEqual(c2000.matrix.tier, "T3")
+        self.assertEqual(c2000.verdict.status, "PASS")
+
+        c3000 = make_ape(3000)
+        self.assertEqual(c3000.matrix.cpu, 85)
+        self.assertEqual(c3000.matrix.tier, "T4")
+        self.assertEqual(c3000.verdict.status, "PASS*")
+
+        c4000 = make_ape(4000)
+        self.assertEqual(c4000.matrix.tier, "T5")
+        self.assertEqual(c4000.verdict.status, "FAIL")
+        self.assertIn("ape:compression>3000", c4000.verdict.reasons)
+
+    def test_verdict_precedence_and_oversized_cover_synergy(self):
+        from audio_stress.models import ArtworkMetrics, AudioMetrics, TrackReport
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        big_art = TrackReport(
+            path=Path("huge_cover.flac"),
+            format="flac",
+            audio=AudioMetrics(
+                container="flac",
+                codec="flac",
+                sample_rate=48000,
+                channels=2,
+                bits_per_sample=24,
+                avg_bps=1600000,
+                atomic_decode_block_samples=4608,
+                atomic_frame_bytes=22000,
+                max_frame_bytes=22000,
+            ),
+            artwork=ArtworkMetrics(
+                present=True,
+                format="png",
+                bytes=1400000,
+                width=640,
+                height=640,
+                bit_depth=8,
+                declared_mime="image/png",
+                valid_header=True,
+            ),
+        )
+        score_track(big_art, f746)
+        self.assertEqual(big_art.matrix.tier, "T4")
+        self.assertEqual(big_art.verdict.status, "WARN")
+        self.assertIn("art:bytes>limit", big_art.verdict.reasons)
+        self.assertEqual(big_art.matrix.synergy_io_art, 0)
+
+        big_art.audio.sample_rate = 96000
+        score_track(big_art, f746)
+        self.assertEqual(big_art.matrix.tier, "T5")
+        self.assertEqual(big_art.verdict.status, "FAIL")
+
+    def test_generic_vs_f746_universal_tier_invariance(self):
+        from audio_stress.models import AudioMetrics, TrackReport
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        gen = load_profile("generic")
+        r1 = TrackReport(
+            path=Path("32k.flac"),
+            format="flac",
+            audio=AudioMetrics(
+                container="flac",
+                codec="flac",
+                sample_rate=32000,
+                channels=2,
+                bits_per_sample=16,
+                avg_bps=600000,
+                atomic_decode_block_samples=4096,
+                atomic_frame_bytes=8000,
+                max_frame_bytes=8000,
+            ),
+        )
+        r2 = TrackReport(path=r1.path, format=r1.format, audio=AudioMetrics(**r1.audio.__dict__))
+        score_track(r1, f746)
+        score_track(r2, gen)
+        self.assertEqual(r1.matrix, r2.matrix)
+        self.assertEqual(r1.matrix.tier, "T2")
+        self.assertEqual(r1.verdict.status, "FAIL")
+        self.assertIn("flac:rate", r1.verdict.reasons)
+        self.assertEqual(r2.verdict.status, "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()
