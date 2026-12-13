@@ -1027,5 +1027,108 @@ class Task6ExportTests(unittest.TestCase):
             self.assertEqual(data["tracks"][0]["matrix"]["total"], 87)
 
 
+class Task7CliEndToEndTests(unittest.TestCase):
+    def _populate_sample_library(self, lib: Path) -> None:
+        lib.mkdir(parents=True, exist_ok=True)
+        # 1. Playable T4 torture FLAC (Uu-like: 48 kHz 24-bit 4608bs + 640x640 PNG + sidecar .lrc + trailing bytes)
+        png = _make_png_header(640, 640) + b"\x00" * (600 * 1024)
+        (lib / "uu_torture.flac").write_bytes(
+            _build_synthetic_flac(
+                sample_rate=48000,
+                channels=2,
+                bps=24,
+                block_size=4608,
+                frame_sizes=(14000, 22000, 13000),
+                png_bytes=png,
+                trailing_bytes=800,
+            )
+        )
+        (lib / "uu_torture.lrc").write_text("[00:01.00]那女孩对我说\n[00:05.00]副歌\n", encoding="utf-8")
+
+        # 2. T5 / FAIL Hi-Res 96 kHz FLAC (high Stage-1 score, must NOT steal --deep-top 1 slot)
+        (lib / "hires_96k.flac").write_bytes(
+            _build_synthetic_flac(
+                sample_rate=96000,
+                channels=2,
+                bps=24,
+                block_size=4608,
+                frame_sizes=(20000, 25000),
+                png_bytes=png,
+            )
+        )
+
+        # 3. Simple T1 MP3
+        (lib / "simple.mp3").write_bytes(_mpeg1_l3_frame(128) * 3)
+
+        # 4. Playable T4 APE c3000
+        (lib / "monkey_high.ape").write_bytes(_build_synthetic_ape(compression=3000))
+
+        # 5. Review Focus #1: zero-byte + truncated corrupt files must not abort batch scan
+        (lib / "broken_zero.flac").write_bytes(b"")
+        (lib / "broken_trunc.mp3").write_bytes(b"ID3\x03\x00\x00\x00\x00")
+
+    def test_two_stage_excludes_fail_from_deep_top_rescores_and_exports_all(self):
+        from audio_stress.cli import main
+
+        with tempfile.TemporaryDirectory() as td:
+            lib = Path(td) / "lib"
+            out_dir = Path(td) / "staged"
+            m3u_p = out_dir / "test_pack.m3u8"
+            json_p = Path(td) / "report.json"
+            csv_p = Path(td) / "report.csv"
+            self._populate_sample_library(lib)
+
+            rc = main([
+                str(lib),
+                "--deep-top", "1",
+                "--per-format", "2",
+                "--copy-to", str(out_dir),
+                "--m3u8", str(m3u_p),
+                "--json", str(json_p),
+                "--csv", str(csv_p),
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(m3u_p.is_file() and json_p.is_file() and csv_p.is_file())
+
+            data = json.loads(json_p.read_text(encoding="utf-8"))
+            by_name = {Path(t["path"]).name: t for t in data["tracks"]}
+            # Playable Uu-like FLAC won the single Stage-2 slot over 96 kHz FAIL track
+            self.assertIn("uu_torture.flac", by_name)
+            uu = by_name["uu_torture.flac"]
+            self.assertTrue(uu["stage2_done"])
+            self.assertEqual(uu["audio"]["peak_at_ms"], 96)
+            self.assertEqual(uu["edge"]["trailing_bytes"], 800)
+            self.assertEqual(uu["matrix"]["tier"], "T4")
+            self.assertEqual(uu["verdict"]["status"], "PASS*")
+
+            # Sidecar .lrc copied alongside uu_torture.flac
+            self.assertTrue((out_dir / "uu_torture.flac").is_file())
+            self.assertTrue((out_dir / "uu_torture.lrc").is_file())
+            # Broken files were tolerated in the batch (either in per-format selection or skipped cleanly)
+            self.assertIn("uu_torture.flac", m3u_p.read_text(encoding="utf-8"))
+
+    def test_cli_subprocess_entrypoint_and_dry_run(self):
+        import subprocess
+
+        script = Path(__file__).resolve().parents[1] / "tools" / "audio_stress_analyzer.py"
+        with tempfile.TemporaryDirectory() as td:
+            lib = Path(td) / "lib"
+            out_dir = Path(td) / "dry_dest"
+            self._populate_sample_library(lib)
+            proc = subprocess.run(
+                [sys.executable, str(script), str(lib), "--verdict", "PASS*", "--copy-to", str(out_dir), "--dry-run"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("T4", proc.stdout)
+            self.assertIn("PASS*", proc.stdout)
+            self.assertIn("uu_torture.flac", proc.stdout)
+            self.assertFalse(out_dir.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
