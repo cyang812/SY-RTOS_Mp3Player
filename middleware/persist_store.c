@@ -25,7 +25,9 @@ _Static_assert(offsetof(PersistRecord, output_route) == 1960U, "PersistRecord ou
 _Static_assert(offsetof(PersistRecord, screen_timeout_mode) == 1961U, "PersistRecord screen_timeout_mode offset mismatch");
 _Static_assert(offsetof(PersistRecord, custom_eq_bands) == 1962U, "PersistRecord custom_eq_bands offset mismatch");
 _Static_assert(offsetof(PersistRecord, stereo_balance) == 1967U, "PersistRecord stereo_balance offset mismatch");
-_Static_assert(offsetof(PersistRecord, reserved1) == 1968U, "PersistRecord reserved1 offset mismatch");
+_Static_assert(offsetof(PersistRecord, format_filter) == 1968U, "PersistRecord format_filter offset mismatch");
+_Static_assert(offsetof(PersistRecord, queue_format_filter) == 1969U, "PersistRecord queue_format_filter offset mismatch");
+_Static_assert(offsetof(PersistRecord, reserved1) == 1970U, "PersistRecord reserved1 offset mismatch");
 _Static_assert(DISPLAY_QSPI_JOURNAL_BYTES == PERSIST_QSPI_SLOTS * PERSIST_RECORD_BYTES,
                "QSPI journal must hold 4 PersistRecord slots");
 
@@ -148,10 +150,12 @@ static bool state_valid(const PersistState *state)
     if (state == NULL ||
         state->volume > PERSIST_MAX_VOLUME ||
         state->play_mode > PERSIST_MAX_PLAY_MODE ||
-        state->queue_kind > (uint8_t)PERSIST_QUEUE_FAVORITES ||
+        state->queue_kind > (uint8_t)PERSIST_QUEUE_FORMAT ||
         state->eq_preset > PERSIST_MAX_EQ_PRESET ||
         state->output_route > PERSIST_MAX_OUTPUT_ROUTE ||
         state->screen_timeout_mode > PERSIST_MAX_SCREEN_TIMEOUT_MODE ||
+        state->format_filter > PERSIST_MAX_FORMAT_FILTER ||
+        state->queue_format_filter > PERSIST_MAX_FORMAT_FILTER ||
         !audio_tuning_valid(state->custom_eq_bands, state->stereo_balance) ||
         state->fav_count > PERSIST_MAX_FAVORITES ||
         !valid_utf8_field(state->last_title, sizeof state->last_title) ||
@@ -173,10 +177,12 @@ static bool record_valid(const PersistRecord *rec)
         rec->version != PERSIST_VERSION ||
         rec->volume > PERSIST_MAX_VOLUME ||
         rec->play_mode > PERSIST_MAX_PLAY_MODE ||
-        rec->queue_kind > (uint8_t)PERSIST_QUEUE_FAVORITES ||
+        rec->queue_kind > (uint8_t)PERSIST_QUEUE_FORMAT ||
         rec->eq_preset > PERSIST_MAX_EQ_PRESET ||
         rec->output_route > PERSIST_MAX_OUTPUT_ROUTE ||
         rec->screen_timeout_mode > PERSIST_MAX_SCREEN_TIMEOUT_MODE ||
+        rec->format_filter > PERSIST_MAX_FORMAT_FILTER ||
+        rec->queue_format_filter > PERSIST_MAX_FORMAT_FILTER ||
         !audio_tuning_valid(rec->custom_eq_bands, rec->stereo_balance) ||
         rec->fav_count > PERSIST_MAX_FAVORITES ||
         !valid_utf8_field(rec->last_title, sizeof rec->last_title) ||
@@ -216,6 +222,8 @@ static void unpack_record(const PersistRecord *rec, PersistState *state)
     state->eq_preset = rec->eq_preset;
     state->output_route = rec->output_route;
     state->screen_timeout_mode = rec->screen_timeout_mode;
+    state->format_filter = rec->format_filter;
+    state->queue_format_filter = rec->queue_format_filter;
     memcpy(state->custom_eq_bands, rec->custom_eq_bands, sizeof state->custom_eq_bands);
     state->stereo_balance = rec->stereo_balance;
     state->fav_count = rec->fav_count;
@@ -259,6 +267,8 @@ static void pack_record(const PersistState *state, uint32_t sequence, PersistRec
     rec->screen_timeout_mode = state->screen_timeout_mode;
     memcpy(rec->custom_eq_bands, state->custom_eq_bands, sizeof rec->custom_eq_bands);
     rec->stereo_balance = state->stereo_balance;
+    rec->format_filter = state->format_filter;
+    rec->queue_format_filter = state->queue_format_filter;
     rec->crc32 = persist_crc32((const uint8_t *)rec, offsetof(PersistRecord, crc32));
 }
 

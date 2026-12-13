@@ -10,12 +10,14 @@
 #define PERSIST_RECORD_BYTES 2048U
 #define PERSIST_MAX_FAVORITES 208U
 #define PERSIST_EQ_BANDS 5U
+#define PERSIST_MAX_FORMAT_FILTER 6U
 
 typedef enum {
     PERSIST_QUEUE_ALL = 0,
     PERSIST_QUEUE_FOLDER = 1,
     PERSIST_QUEUE_PLAYLIST = 2,
-    PERSIST_QUEUE_FAVORITES = 3
+    PERSIST_QUEUE_FAVORITES = 3,
+    PERSIST_QUEUE_FORMAT = 4
 } PersistQueueKind;
 
 typedef enum {
@@ -45,7 +47,9 @@ typedef struct {
     uint8_t screen_timeout_mode;
     int8_t custom_eq_bands[PERSIST_EQ_BANDS];
     int8_t stereo_balance;
-    uint8_t reserved1[76];
+    uint8_t format_filter;
+    uint8_t queue_format_filter;
+    uint8_t reserved1[74];
     uint32_t crc32;
 } PersistRecord;
 
@@ -56,6 +60,8 @@ typedef struct {
     uint8_t eq_preset;
     uint8_t output_route;
     uint8_t screen_timeout_mode;
+    uint8_t format_filter;
+    uint8_t queue_format_filter;
     int8_t custom_eq_bands[PERSIST_EQ_BANDS];
     int8_t stereo_balance;
     uint16_t fav_count;
