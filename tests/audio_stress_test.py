@@ -909,5 +909,123 @@ class Task5M4aApeParserTests(unittest.TestCase):
             self.assertEqual(rep.verdict.status, "PASS*")
 
 
+class Task6ExportTests(unittest.TestCase):
+    def test_table_renders_cjk_and_gbk_encoding_safely(self):
+        from audio_stress.export import format_table
+        from audio_stress.models import ArtworkMetrics, AudioMetrics, StressMatrix, ProfileVerdict, TrackReport
+
+        # Review Focus #2: CJK + non-GBK symbol (e.g. emoji) must encode cleanly under gbk
+        rep = TrackReport(
+            path=Path("Uu - 那女孩对我说 \U0001F3B5.flac"),
+            format="flac",
+            audio=AudioMetrics(
+                container="flac",
+                codec="flac",
+                sample_rate=48000,
+                channels=2,
+                bits_per_sample=24,
+                avg_bps=1575804,
+                peak_bps=1882333,
+                peak_at_ms=102000,
+                atomic_decode_block_samples=4608,
+            ),
+            artwork=ArtworkMetrics(present=True, format="png", bytes=680706, width=640, height=640),
+            matrix=StressMatrix(io=95, cpu=86, art=93, lyr=45, edge=25, total=95, tier="T4", runway_ms=139),
+            verdict=ProfileVerdict(status="PASS*", reasons=[]),
+        )
+        txt = format_table([rep], limit=10, stream_encoding="gbk")
+        txt.encode("gbk")  # must not raise UnicodeEncodeError
+        self.assertIn("T4", txt)
+        self.assertIn("PASS*", txt)
+        self.assertIn("01:42", txt)
+        self.assertIn("那女孩对我说", txt)
+
+    def test_copy_to_flat_collision_renames_audio_and_lrc_together_and_m3u8_uses_copied_posix_paths(self):
+        from audio_stress.export import copy_selected_tracks, write_m3u8
+        from audio_stress.models import AudioMetrics, LyricsMetrics, ProfileVerdict, StressMatrix, TrackReport
+
+        # Review Focus #3: duplicate basenames across subdirs with sidecar .lrc
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "src"
+            a_dir = root / "AlbumA"
+            b_dir = root / "AlbumB"
+            dest = Path(td) / "pack"
+            a_dir.mkdir(parents=True)
+            b_dir.mkdir(parents=True)
+
+            f_a = a_dir / "01.flac"
+            f_b = b_dir / "01.flac"
+            f_a.write_bytes(b"AUDIO_A")
+            f_b.write_bytes(b"AUDIO_B")
+            (a_dir / "01.lrc").write_text("[00:01.00]Lyric A\n", encoding="utf-8")
+            (b_dir / "01.lrc").write_text("[00:01.00]Lyric B\n", encoding="utf-8")
+
+            r_a = TrackReport(
+                path=f_a,
+                format="flac",
+                audio=AudioMetrics(duration_ms=180000, peak_at_ms=45000),
+                lyrics=LyricsMetrics(has_sidecar=True, sidecar_path=str(a_dir / "01.lrc")),
+                matrix=StressMatrix(io=90, cpu=85, art=80, lyr=40, edge=20, total=88, tier="T4"),
+                verdict=ProfileVerdict(status="PASS*"),
+            )
+            r_b = TrackReport(
+                path=f_b,
+                format="flac",
+                audio=AudioMetrics(duration_ms=200000, peak_at_ms=60000),
+                lyrics=LyricsMetrics(has_sidecar=True, sidecar_path=str(b_dir / "01.lrc")),
+                matrix=StressMatrix(io=80, cpu=75, art=60, lyr=30, edge=10, total=76, tier="T4"),
+                verdict=ProfileVerdict(status="PASS*"),
+            )
+
+            copied = copy_selected_tracks([r_a, r_b], dest, root_dir=root, flat=True)
+            self.assertEqual(copied[f_a], dest / "01.flac")
+            self.assertEqual(copied[f_b], dest / "01_2.flac")
+            self.assertEqual((dest / "01.flac").read_bytes(), b"AUDIO_A")
+            self.assertEqual((dest / "01_2.flac").read_bytes(), b"AUDIO_B")
+            self.assertIn("Lyric A", (dest / "01.lrc").read_text(encoding="utf-8"))
+            self.assertIn("Lyric B", (dest / "01_2.lrc").read_text(encoding="utf-8"))
+
+            m3u = dest / "torture.m3u8"
+            write_m3u8([r_a, r_b], m3u, path_mode="auto", copied_map=copied)
+            lines = m3u.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "#EXTM3U")
+            self.assertTrue(any("#EXTINF:180," in ln and "T4" in ln and "00:45" in ln for ln in lines))
+            path_lines = [ln for ln in lines if not ln.startswith("#")]
+            self.assertEqual(path_lines, ["01.flac", "01_2.flac"])
+            self.assertTrue(all("\\" not in ln for ln in path_lines))
+
+    def test_csv_and_json_export_roundtrip(self):
+        import csv
+        from audio_stress.export import write_csv, write_json
+        from audio_stress.models import AudioMetrics, ProfileVerdict, StressMatrix, TrackReport
+
+        with tempfile.TemporaryDirectory() as td:
+            rep = TrackReport(
+                path=Path(td) / "demo.flac",
+                file_size=12345,
+                format="flac",
+                audio=AudioMetrics(codec="flac", sample_rate=48000, channels=2, bits_per_sample=24, peak_bps=1800000, peak_at_ms=55000),
+                matrix=StressMatrix(io=92, cpu=86, art=70, lyr=40, edge=15, total=87, tier="T4", runway_ms=145),
+                verdict=ProfileVerdict(status="PASS*", reasons=[]),
+            )
+            csv_p = Path(td) / "out.csv"
+            json_p = Path(td) / "out.json"
+            write_csv([rep], csv_p)
+            write_json([rep], json_p, profile_name="stm32f746-disco")
+
+            with csv_p.open("r", encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["tier"], "T4")
+            self.assertEqual(rows[0]["verdict"], "PASS*")
+            self.assertEqual(rows[0]["io"], "92")
+            self.assertEqual(rows[0]["peak_at"], "00:55")
+
+            data = json.loads(json_p.read_text(encoding="utf-8"))
+            self.assertEqual(data["profile"], "stm32f746-disco")
+            self.assertEqual(data["count"], 1)
+            self.assertEqual(data["tracks"][0]["matrix"]["total"], 87)
+
+
 if __name__ == "__main__":
     unittest.main()
