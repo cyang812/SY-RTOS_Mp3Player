@@ -10,6 +10,7 @@
 #include "console.h"
 #include "display.h"
 #include "player.h"
+#include "player_ui.h"
 #include "uart_cmd.h"
 
 static char tx_buf[4096];
@@ -29,11 +30,26 @@ static char last_path[PLAYER_PATH_CAPACITY];
 static uint32_t last_value;
 static uint32_t request_calls;
 static uint32_t scan_calls;
+static PlayerUiBrowseState fake_browse;
+static bool next_ui_action_ok;
+static uint32_t ui_action_calls;
+static PlayerUiActionKind last_ui_action_kind;
+static uint32_t last_ui_action_value;
+static bool use_extended_tracks;
 
 static const char *const fake_tracks[3] = {
     "demo.mp3",
     "dir/second track.mp3",
     "music/third.wav"
+};
+
+static const char *const extended_tracks[6] = {
+    "0:/Lossless/a.flac",
+    "0:/Lossless/b.flac",
+    "0:/Lossless/c.ape",
+    "0:/Apple/d.m4a",
+    "0:/Pop/e.mp3",
+    "0:/Pop/f.wav"
 };
 
 static void reset_env(void)
@@ -70,6 +86,20 @@ static void reset_env(void)
     last_value = 0U;
     request_calls = 0U;
     scan_calls = 0U;
+    use_extended_tracks = false;
+    next_ui_action_ok = true;
+    ui_action_calls = 0U;
+    last_ui_action_kind = PLAYER_UI_ACTION_NONE;
+    last_ui_action_value = 0U;
+    memset(&fake_browse, 0, sizeof fake_browse);
+    fake_browse.screen = PLAYER_UI_SCREEN_LIBRARY;
+    fake_browse.tab = PLAYER_UI_TAB_FORMATS;
+    fake_browse.opened_format = AUDIO_FORMAT_FLAC;
+    fake_browse.filter = UI_FORMAT_FILTER_M4A;
+    fake_browse.total_items = 2U;
+    fake_browse.queue_kind = PERSIST_QUEUE_FORMAT;
+    fake_browse.queue_filter = UI_FORMAT_FILTER_FLAC;
+    fake_browse.queue_count = 2U;
     uart_cmd_reset();
 }
 
@@ -117,16 +147,53 @@ void player_get_library(PlayerLibrary *snapshot)
 
 bool player_library_path(uint32_t index, char *path, size_t capacity)
 {
+    const char *const *table = use_extended_tracks ? extended_tracks : fake_tracks;
+    uint32_t max_count = use_extended_tracks ? 6U : 3U;
     size_t len;
-    if (index >= fake_library.count || path == NULL) {
+    if (index >= fake_library.count || index >= max_count || path == NULL) {
         return false;
     }
-    len = strlen(fake_tracks[index]);
+    len = strlen(table[index]);
     if (len + 1U > capacity) {
         return false;
     }
-    memcpy(path, fake_tracks[index], len + 1U);
+    memcpy(path, table[index], len + 1U);
     return true;
+}
+
+void player_library_format_counts(uint32_t counts[AUDIO_FORMAT_COUNT])
+{
+    const char *const *table = use_extended_tracks ? extended_tracks : fake_tracks;
+    uint32_t max_count = use_extended_tracks ? 6U : 3U;
+    uint32_t i;
+    if (counts == NULL) {
+        return;
+    }
+    memset(counts, 0, AUDIO_FORMAT_COUNT * sizeof counts[0]);
+    if (fake_library.status != LIBRARY_READY && fake_library.status != LIBRARY_LIMIT) {
+        return;
+    }
+    for (i = 0U; i < fake_library.count && i < max_count; ++i) {
+        AudioFormat fmt = audio_format_from_path(table[i]);
+        if ((unsigned int)fmt < (unsigned int)AUDIO_FORMAT_COUNT) {
+            counts[fmt]++;
+        }
+    }
+}
+
+bool player_ui_request_action(PlayerUiActionKind kind, uint32_t value)
+{
+    ui_action_calls++;
+    last_ui_action_kind = kind;
+    last_ui_action_value = value;
+    return next_ui_action_ok;
+}
+
+void player_ui_get_browse_state(PlayerUiBrowseState *snapshot)
+{
+    if (snapshot != NULL) {
+        *snapshot = fake_browse;
+    }
 }
 
 uint32_t player_playlist_count(void)
@@ -343,6 +410,101 @@ static void test_line_framing_and_overflow(void)
     assert(strcmp(tx_buf, "[cmd] err - reason=line_too_long\r\n[cmd] ok ping\r\n") == 0);
 }
 
+static void test_format_and_ui_commands(void)
+{
+    reset_env();
+    uart_cmd_process_line("help");
+    assert(strstr(tx_buf, ",formats,ui,help\r\n") != NULL);
+
+    reset_env();
+    use_extended_tracks = true;
+    fake_library.count = 6U;
+    uart_cmd_process_line("formats");
+    assert(strstr(tx_buf, "[cmd] item format=flac count=2\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] item format=ape count=1\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] item format=wav count=1\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] item format=aiff count=0\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] item format=m4a count=1\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] item format=mp3 count=1\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] ok formats status=2 total=6 flac=2 ape=1 wav=1 aiff=0 m4a=1 mp3=1\r\n") != NULL);
+
+    reset_env();
+    uart_cmd_process_line("formats extra");
+    assert(strcmp(tx_buf, "[cmd] err formats reason=bad_args\r\n") == 0);
+
+    reset_env();
+    use_extended_tracks = true;
+    fake_library.count = 6U;
+    uart_cmd_process_line("tracks flac");
+    assert(strstr(tx_buf, "[cmd] item index=0 path=0:/Lossless/a.flac\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] item index=1 path=0:/Lossless/b.flac\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] ok tracks status=2 total=2 shown=2 offset=0 format=flac\r\n") != NULL);
+
+    reset_env();
+    use_extended_tracks = true;
+    fake_library.count = 6U;
+    uart_cmd_process_line("tracks flac 1 1");
+    assert(strstr(tx_buf, "[cmd] item index=1 path=0:/Lossless/b.flac\r\n") != NULL);
+    assert(strstr(tx_buf, "a.flac") == NULL);
+    assert(strstr(tx_buf, "[cmd] ok tracks status=2 total=2 shown=1 offset=1 format=flac\r\n") != NULL);
+
+    reset_env();
+    use_extended_tracks = true;
+    fake_library.count = 6U;
+    uart_cmd_process_line("tracks m4a");
+    assert(strstr(tx_buf, "[cmd] item index=3 path=0:/Apple/d.m4a\r\n") != NULL);
+    assert(strstr(tx_buf, "[cmd] ok tracks status=2 total=1 shown=1 offset=0 format=m4a\r\n") != NULL);
+
+    reset_env();
+    uart_cmd_process_line("tracks bogus");
+    assert(strcmp(tx_buf, "[cmd] err tracks reason=bad_args\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui status");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok ui screen=lib tab=formats opened_fmt=flac filter=m4a"
+                  " items=2 queue_kind=format queue_fmt=flac queue_len=2\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui tab formats");
+    assert(ui_action_calls == 1U && last_ui_action_kind == PLAYER_UI_ACTION_TAB &&
+           last_ui_action_value == (uint32_t)PLAYER_UI_TAB_FORMATS);
+    assert(strcmp(tx_buf, "[cmd] ok ui tab=formats\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui format flac");
+    assert(ui_action_calls == 1U && last_ui_action_kind == PLAYER_UI_ACTION_FORMAT &&
+           last_ui_action_value == (uint32_t)AUDIO_FORMAT_FLAC);
+    assert(strcmp(tx_buf, "[cmd] ok ui format=flac\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui format all");
+    assert(ui_action_calls == 1U && last_ui_action_kind == PLAYER_UI_ACTION_FORMAT &&
+           last_ui_action_value == (uint32_t)AUDIO_FORMAT_UNKNOWN);
+    assert(strcmp(tx_buf, "[cmd] ok ui format=all\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui filter ape");
+    assert(ui_action_calls == 1U && last_ui_action_kind == PLAYER_UI_ACTION_FILTER &&
+           last_ui_action_value == (uint32_t)UI_FORMAT_FILTER_APE);
+    assert(strcmp(tx_buf, "[cmd] ok ui filter=ape\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui play 0");
+    assert(ui_action_calls == 1U && last_ui_action_kind == PLAYER_UI_ACTION_PLAY_ROW &&
+           last_ui_action_value == 0U);
+    assert(strcmp(tx_buf, "[cmd] ok ui play=0\r\n") == 0);
+
+    reset_env();
+    next_ui_action_ok = false;
+    uart_cmd_process_line("ui tab all");
+    assert(strcmp(tx_buf, "[cmd] err ui reason=invalid\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui nope");
+    assert(strcmp(tx_buf, "[cmd] err ui reason=bad_args\r\n") == 0);
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -352,6 +514,7 @@ int main(void)
 #endif
     test_basic_commands();
     test_playback_and_audio_commands();
+    test_format_and_ui_commands();
     test_line_framing_and_overflow();
     puts("PASS: uart_cmd parser, board controls, and line framing");
     return 0;

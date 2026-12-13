@@ -29,23 +29,18 @@ void ui_list_window_init(UiListWindow *win)
 
 bool ui_list_format_matches(UiFormatFilter filter, const char *path)
 {
+    AudioFormat target;
     if (path == NULL) {
         return false;
     }
-    switch (filter) {
-    case UI_FORMAT_FILTER_ALL:
+    if (filter == UI_FORMAT_FILTER_ALL) {
         return true;
-    case UI_FORMAT_FILTER_FLAC:
-        return audio_format_from_path(path) == AUDIO_FORMAT_FLAC;
-    case UI_FORMAT_FILTER_MP3:
-        return audio_format_from_path(path) == AUDIO_FORMAT_MP3;
-    case UI_FORMAT_FILTER_WAV:
-        return audio_format_from_path(path) == AUDIO_FORMAT_WAV;
-    case UI_FORMAT_FILTER_AIFF:
-        return audio_format_from_path(path) == AUDIO_FORMAT_AIFF;
-    default:
+    }
+    target = ui_list_filter_to_audio_format(filter);
+    if (target == AUDIO_FORMAT_UNKNOWN) {
         return false;
     }
+    return audio_format_from_path(path) == target;
 }
 
 const char *ui_list_filter_caption(UiFormatFilter filter)
@@ -53,15 +48,82 @@ const char *ui_list_filter_caption(UiFormatFilter filter)
     switch (filter) {
     case UI_FORMAT_FILTER_FLAC:
         return "FLAC";
+    case UI_FORMAT_FILTER_M4A:
+        return "M4A";
     case UI_FORMAT_FILTER_MP3:
         return "MP3";
     case UI_FORMAT_FILTER_WAV:
         return "WAV";
+    case UI_FORMAT_FILTER_APE:
+        return "APE";
     case UI_FORMAT_FILTER_AIFF:
         return "AIFF";
     case UI_FORMAT_FILTER_ALL:
     default:
         return "All";
+    }
+}
+
+const char *ui_list_filter_button_caption(UiFormatFilter filter)
+{
+    switch (filter) {
+    case UI_FORMAT_FILTER_FLAC:
+        return "Fmt: FLAC";
+    case UI_FORMAT_FILTER_M4A:
+        return "Fmt: M4A";
+    case UI_FORMAT_FILTER_MP3:
+        return "Fmt: MP3";
+    case UI_FORMAT_FILTER_WAV:
+        return "Fmt: WAV";
+    case UI_FORMAT_FILTER_APE:
+        return "Fmt: APE";
+    case UI_FORMAT_FILTER_AIFF:
+        return "Fmt: AIFF";
+    case UI_FORMAT_FILTER_ALL:
+    default:
+        return "Fmt: All";
+    }
+}
+
+AudioFormat ui_list_filter_to_audio_format(UiFormatFilter filter)
+{
+    switch (filter) {
+    case UI_FORMAT_FILTER_FLAC:
+        return AUDIO_FORMAT_FLAC;
+    case UI_FORMAT_FILTER_M4A:
+        return AUDIO_FORMAT_M4A;
+    case UI_FORMAT_FILTER_MP3:
+        return AUDIO_FORMAT_MP3;
+    case UI_FORMAT_FILTER_WAV:
+        return AUDIO_FORMAT_WAV;
+    case UI_FORMAT_FILTER_APE:
+        return AUDIO_FORMAT_APE;
+    case UI_FORMAT_FILTER_AIFF:
+        return AUDIO_FORMAT_AIFF;
+    case UI_FORMAT_FILTER_ALL:
+    default:
+        return AUDIO_FORMAT_UNKNOWN;
+    }
+}
+
+UiFormatFilter ui_list_filter_from_audio_format(AudioFormat format)
+{
+    switch (format) {
+    case AUDIO_FORMAT_FLAC:
+        return UI_FORMAT_FILTER_FLAC;
+    case AUDIO_FORMAT_M4A:
+        return UI_FORMAT_FILTER_M4A;
+    case AUDIO_FORMAT_MP3:
+        return UI_FORMAT_FILTER_MP3;
+    case AUDIO_FORMAT_WAV:
+        return UI_FORMAT_FILTER_WAV;
+    case AUDIO_FORMAT_APE:
+        return UI_FORMAT_FILTER_APE;
+    case AUDIO_FORMAT_AIFF:
+        return UI_FORMAT_FILTER_AIFF;
+    case AUDIO_FORMAT_UNKNOWN:
+    default:
+        return UI_FORMAT_FILTER_ALL;
     }
 }
 

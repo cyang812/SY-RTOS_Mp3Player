@@ -15,7 +15,9 @@ _Static_assert(offsetof(PersistRecord, output_route) == 1960U, "PersistRecord ou
 _Static_assert(offsetof(PersistRecord, screen_timeout_mode) == 1961U, "PersistRecord screen_timeout_mode must sit at byte 1961");
 _Static_assert(offsetof(PersistRecord, custom_eq_bands) == 1962U, "PersistRecord custom_eq_bands must sit at byte 1962");
 _Static_assert(offsetof(PersistRecord, stereo_balance) == 1967U, "PersistRecord stereo_balance must sit at byte 1967");
-_Static_assert(offsetof(PersistRecord, reserved1) == 1968U, "PersistRecord reserved1 must sit at byte 1968");
+_Static_assert(offsetof(PersistRecord, format_filter) == 1968U, "PersistRecord format_filter must sit at byte 1968");
+_Static_assert(offsetof(PersistRecord, queue_format_filter) == 1969U, "PersistRecord queue_format_filter must sit at byte 1969");
+_Static_assert(offsetof(PersistRecord, reserved1) == 1970U, "PersistRecord reserved1 must sit at byte 1970");
 _Static_assert(offsetof(PersistRecord, crc32) == 2044U, "PersistRecord crc32 must sit at byte 2044");
 
 #define BKPSRAM_WORDS 1024U
@@ -381,7 +383,7 @@ static void test_validation_and_sequence_wrap(void)
     state.play_mode = 4U;
     assert(!persist_save(&state, false));
     state.play_mode = 0U;
-    state.queue_kind = 4U;
+    state.queue_kind = (uint8_t)PERSIST_QUEUE_FORMAT + 1U;
     assert(!persist_save(&state, false));
     state.queue_kind = 0U;
     state.fav_count = PERSIST_MAX_FAVORITES + 1U;
@@ -567,6 +569,85 @@ static void test_screen_timeout_persistence_and_legacy_v1(void)
     assert(loaded.screen_timeout_mode == (uint8_t)PERSIST_SCREEN_TIMEOUT_60S);
 }
 
+static void test_format_filter_persistence_and_legacy_v1(void)
+{
+    PersistState saved;
+    PersistState loaded;
+    PersistRecord raw;
+    uint8_t fmt;
+
+    assert((uint8_t)PERSIST_QUEUE_FORMAT == 4U);
+    assert(PERSIST_MAX_FORMAT_FILTER == 6U);
+
+    /* Round-trip every valid format_filter and queue_format_filter (0..6) plus PERSIST_QUEUE_FORMAT. */
+    for (fmt = 0U; fmt <= PERSIST_MAX_FORMAT_FILTER; ++fmt) {
+        reset_storage_media();
+        persist_defaults(&saved);
+        assert(saved.format_filter == 0U && saved.queue_format_filter == 0U);
+        saved.volume = 62U;
+        saved.queue_kind = (uint8_t)PERSIST_QUEUE_FORMAT;
+        saved.format_filter = fmt;
+        saved.queue_format_filter = (uint8_t)(PERSIST_MAX_FORMAT_FILTER - fmt);
+        assert(persist_save(&saved, true));
+        assert(persist_load(&loaded));
+        assert(loaded.queue_kind == (uint8_t)PERSIST_QUEUE_FORMAT);
+        assert(loaded.format_filter == fmt);
+        assert(loaded.queue_format_filter == (uint8_t)(PERSIST_MAX_FORMAT_FILTER - fmt));
+
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        assert(persist_load(&loaded));
+        assert(loaded.queue_kind == (uint8_t)PERSIST_QUEUE_FORMAT);
+        assert(loaded.format_filter == fmt);
+        assert(loaded.queue_format_filter == (uint8_t)(PERSIST_MAX_FORMAT_FILTER - fmt));
+    }
+
+    /* Review Focus #2: legacy v1 record with zeroed bytes 1968..1969 loads cleanly as (0, 0). */
+    reset_storage_media();
+    memset(&raw, 0, sizeof raw);
+    raw.magic = PERSIST_MAGIC;
+    raw.version = PERSIST_VERSION;
+    raw.volume = 50U;
+    raw.sequence = 19U;
+    raw.queue_kind = (uint8_t)PERSIST_QUEUE_ALL;
+    assert(((const uint8_t *)&raw)[1968] == 0U && ((const uint8_t *)&raw)[1969] == 0U);
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(persist_load(&loaded));
+    assert(loaded.sequence == 19U && loaded.format_filter == 0U && loaded.queue_format_filter == 0U);
+
+    /* Review Focus #2: out-of-range format_filter, queue_format_filter, or queue_kind rejected even with valid CRC. */
+    reset_storage_media();
+    raw.format_filter = PERSIST_MAX_FORMAT_FILTER + 1U;
+    raw.queue_format_filter = 0U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    reset_storage_media();
+    raw.format_filter = 0U;
+    raw.queue_format_filter = PERSIST_MAX_FORMAT_FILTER + 1U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    reset_storage_media();
+    raw.queue_format_filter = 0U;
+    raw.queue_kind = (uint8_t)PERSIST_QUEUE_FORMAT + 1U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+    memcpy(mock_bkpsram, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    persist_defaults(&saved);
+    saved.format_filter = PERSIST_MAX_FORMAT_FILTER + 1U;
+    assert(!persist_save(&saved, false));
+    saved.format_filter = 0U;
+    saved.queue_format_filter = PERSIST_MAX_FORMAT_FILTER + 1U;
+    assert(!persist_save(&saved, false));
+}
+
 int main(void)
 {
     test_defaults_and_blank_media();
@@ -576,6 +657,7 @@ int main(void)
     test_validation_and_sequence_wrap();
     test_eq_and_route_persistence_and_legacy_v1();
     test_screen_timeout_persistence_and_legacy_v1();
+    test_format_filter_persistence_and_legacy_v1();
     puts("PASS: persist_store hybrid BKPSRAM/QSPI journal and favorites verified");
     return 0;
 }

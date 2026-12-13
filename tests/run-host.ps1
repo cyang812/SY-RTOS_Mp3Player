@@ -75,15 +75,15 @@ if ($Suite -eq 'Decoder') {
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c') + $decoderCommon },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $decoderCommon + $core }
+        @{ Name = 'player'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\decoders\audio_format.c','middleware\text_encoding.c') + $decoderCommon },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\decoders\audio_format.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $decoderCommon + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
         @{ Name = 'console'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\console_test.c', 'bsp\console.c') },
         @{ Name = 'os-stack'; Defines = ('/DSTM32F746xx /DTEST_CORE_CONTEXT=1 /DTEST_OS_KERNEL=1 /DOS_MAX_TASKS=4U /DOS_TASK_STACK_WORDS=4096U /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\os_stack_test.c', 'third_party\sy-rtos\kernel\os.c') },
         @{ Name = 'status-report'; Defines = ('/I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\status_report_test.c', 'app\status_report.c') },
-        @{ Name = 'uart-cmd'; Sources = @('tests\uart_cmd_test.c', 'app\uart_cmd.c') }
+        @{ Name = 'uart-cmd'; Sources = @('tests\uart_cmd_test.c', 'app\uart_cmd.c', 'middleware\decoders\audio_format.c') }
     )
 } elseif ($Suite -eq 'Ui') {
     $lvgl = Get-ChildItem -LiteralPath (Join-Path $root 'third_party\lvgl\src') -Recurse -Filter '*.c' |

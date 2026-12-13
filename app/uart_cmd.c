@@ -7,9 +7,11 @@
 #include <stdio.h>
 #include <string.h>
 #include "console.h"
+#include "decoders/audio_format.h"
 #include "display.h"
 #include "player.h"
 #include "player_config.h"
+#include "player_ui.h"
 
 #define UART_CMD_LINE_CAPACITY 256U
 #define UART_CMD_REPLY_CAPACITY 768U
@@ -252,6 +254,183 @@ static void handle_status(void)
         console.rx_bytes, console.rx_overflows, console.rx_errors);
 }
 
+static const char *format_token_name(AudioFormat format)
+{
+    switch (format) {
+    case AUDIO_FORMAT_FLAC:
+        return "flac";
+    case AUDIO_FORMAT_M4A:
+        return "m4a";
+    case AUDIO_FORMAT_MP3:
+        return "mp3";
+    case AUDIO_FORMAT_WAV:
+        return "wav";
+    case AUDIO_FORMAT_APE:
+        return "ape";
+    case AUDIO_FORMAT_AIFF:
+        return "aiff";
+    case AUDIO_FORMAT_UNKNOWN:
+    default:
+        return "none";
+    }
+}
+
+static bool parse_format_token(const char *token, AudioFormat *out_format,
+                               UiFormatFilter *out_filter, const char **out_name)
+{
+    if (equals_ci(token, "all")) {
+        if (out_format != NULL) *out_format = AUDIO_FORMAT_UNKNOWN;
+        if (out_filter != NULL) *out_filter = UI_FORMAT_FILTER_ALL;
+        if (out_name != NULL) *out_name = "all";
+        return true;
+    }
+    if (equals_ci(token, "flac")) {
+        if (out_format != NULL) *out_format = AUDIO_FORMAT_FLAC;
+        if (out_filter != NULL) *out_filter = UI_FORMAT_FILTER_FLAC;
+        if (out_name != NULL) *out_name = "flac";
+        return true;
+    }
+    if (equals_ci(token, "m4a")) {
+        if (out_format != NULL) *out_format = AUDIO_FORMAT_M4A;
+        if (out_filter != NULL) *out_filter = UI_FORMAT_FILTER_M4A;
+        if (out_name != NULL) *out_name = "m4a";
+        return true;
+    }
+    if (equals_ci(token, "mp3")) {
+        if (out_format != NULL) *out_format = AUDIO_FORMAT_MP3;
+        if (out_filter != NULL) *out_filter = UI_FORMAT_FILTER_MP3;
+        if (out_name != NULL) *out_name = "mp3";
+        return true;
+    }
+    if (equals_ci(token, "wav")) {
+        if (out_format != NULL) *out_format = AUDIO_FORMAT_WAV;
+        if (out_filter != NULL) *out_filter = UI_FORMAT_FILTER_WAV;
+        if (out_name != NULL) *out_name = "wav";
+        return true;
+    }
+    if (equals_ci(token, "ape")) {
+        if (out_format != NULL) *out_format = AUDIO_FORMAT_APE;
+        if (out_filter != NULL) *out_filter = UI_FORMAT_FILTER_APE;
+        if (out_name != NULL) *out_name = "ape";
+        return true;
+    }
+    if (equals_ci(token, "aiff") || equals_ci(token, "aif")) {
+        if (out_format != NULL) *out_format = AUDIO_FORMAT_AIFF;
+        if (out_filter != NULL) *out_filter = UI_FORMAT_FILTER_AIFF;
+        if (out_name != NULL) *out_name = "aiff";
+        return true;
+    }
+    return false;
+}
+
+static const char *ui_filter_token_name(UiFormatFilter filter)
+{
+    switch (filter) {
+    case UI_FORMAT_FILTER_FLAC:
+        return "flac";
+    case UI_FORMAT_FILTER_M4A:
+        return "m4a";
+    case UI_FORMAT_FILTER_MP3:
+        return "mp3";
+    case UI_FORMAT_FILTER_WAV:
+        return "wav";
+    case UI_FORMAT_FILTER_APE:
+        return "ape";
+    case UI_FORMAT_FILTER_AIFF:
+        return "aiff";
+    case UI_FORMAT_FILTER_ALL:
+    default:
+        return "all";
+    }
+}
+
+static const char *ui_screen_name(PlayerUiScreenId screen)
+{
+    switch (screen) {
+    case PLAYER_UI_SCREEN_NOW:
+        return "now";
+    case PLAYER_UI_SCREEN_STATS:
+        return "stats";
+    case PLAYER_UI_SCREEN_USB:
+        return "usb";
+    case PLAYER_UI_SCREEN_AMBIENT:
+        return "ambient";
+    case PLAYER_UI_SCREEN_BOOT:
+        return "boot";
+    case PLAYER_UI_SCREEN_LIBRARY:
+    default:
+        return "lib";
+    }
+}
+
+static const char *ui_tab_name(PlayerUiTabId tab)
+{
+    switch (tab) {
+    case PLAYER_UI_TAB_FORMATS:
+        return "formats";
+    case PLAYER_UI_TAB_FOLDERS:
+        return "folders";
+    case PLAYER_UI_TAB_PLAYLISTS:
+        return "lists";
+    case PLAYER_UI_TAB_FAVS:
+        return "favs";
+    case PLAYER_UI_TAB_ALL:
+    default:
+        return "all";
+    }
+}
+
+static const char *queue_kind_name(PersistQueueKind kind)
+{
+    switch (kind) {
+    case PERSIST_QUEUE_FOLDER:
+        return "folder";
+    case PERSIST_QUEUE_PLAYLIST:
+        return "playlist";
+    case PERSIST_QUEUE_FAVORITES:
+        return "favs";
+    case PERSIST_QUEUE_FORMAT:
+        return "format";
+    case PERSIST_QUEUE_ALL:
+    default:
+        return "all";
+    }
+}
+
+static void handle_formats(const char *cursor)
+{
+    static const AudioFormat order[6] = {
+        AUDIO_FORMAT_FLAC,
+        AUDIO_FORMAT_APE,
+        AUDIO_FORMAT_WAV,
+        AUDIO_FORMAT_AIFF,
+        AUDIO_FORMAT_M4A,
+        AUDIO_FORMAT_MP3
+    };
+    PlayerLibrary library;
+    uint32_t counts[AUDIO_FORMAT_COUNT];
+    uint32_t i;
+
+    if (has_more_tokens(cursor)) {
+        send_error("formats", "bad_args");
+        return;
+    }
+    player_get_library(&library);
+    player_library_format_counts(counts);
+    for (i = 0U; i < 6U; ++i) {
+        AudioFormat fmt = order[i];
+        send_reply("[cmd] item format=%s count=%" PRIu32 "\r\n",
+                   format_token_name(fmt), counts[fmt]);
+    }
+    send_reply("[cmd] ok formats status=%u total=%" PRIu32
+               " flac=%" PRIu32 " ape=%" PRIu32 " wav=%" PRIu32
+               " aiff=%" PRIu32 " m4a=%" PRIu32 " mp3=%" PRIu32 "\r\n",
+               (unsigned int)library.status, library.count,
+               counts[AUDIO_FORMAT_FLAC], counts[AUDIO_FORMAT_APE],
+               counts[AUDIO_FORMAT_WAV], counts[AUDIO_FORMAT_AIFF],
+               counts[AUDIO_FORMAT_M4A], counts[AUDIO_FORMAT_MP3]);
+}
+
 static void handle_tracks(const char *cursor)
 {
     PlayerLibrary library;
@@ -260,8 +439,24 @@ static void handle_tracks(const char *cursor)
     uint32_t limit = UART_CMD_DEFAULT_TRACK_LIMIT;
     uint32_t shown = 0U;
     uint32_t index;
+    bool has_format = false;
+    AudioFormat filter_fmt = AUDIO_FORMAT_UNKNOWN;
+    const char *filter_name = "all";
+
     if (has_more_tokens(cursor)) {
-        if (!next_token(&cursor, token, sizeof token) || !parse_u32(token, &offset)) {
+        if (!next_token(&cursor, token, sizeof token)) {
+            send_error("tracks", "bad_args");
+            return;
+        }
+        if (parse_format_token(token, &filter_fmt, NULL, &filter_name)) {
+            has_format = true;
+            if (has_more_tokens(cursor)) {
+                if (!next_token(&cursor, token, sizeof token) || !parse_u32(token, &offset)) {
+                    send_error("tracks", "bad_args");
+                    return;
+                }
+            }
+        } else if (!parse_u32(token, &offset)) {
             send_error("tracks", "bad_args");
             return;
         }
@@ -278,14 +473,130 @@ static void handle_tracks(const char *cursor)
         return;
     }
     player_get_library(&library);
-    for (index = offset; index < library.count && shown < limit; ++index) {
-        if (player_library_path(index, path_buffer, sizeof path_buffer)) {
-            send_reply("[cmd] item index=%" PRIu32 " path=%s\r\n", index, path_buffer);
-            shown++;
+    if (!has_format) {
+        for (index = offset; index < library.count && shown < limit; ++index) {
+            if (player_library_path(index, path_buffer, sizeof path_buffer)) {
+                send_reply("[cmd] item index=%" PRIu32 " path=%s\r\n", index, path_buffer);
+                shown++;
+            }
         }
+        send_reply("[cmd] ok tracks status=%u total=%" PRIu32 " shown=%" PRIu32 " offset=%" PRIu32 "\r\n",
+                   (unsigned int)library.status, library.count, shown, offset);
+        return;
     }
-    send_reply("[cmd] ok tracks status=%u total=%" PRIu32 " shown=%" PRIu32 " offset=%" PRIu32 "\r\n",
-               (unsigned int)library.status, library.count, shown, offset);
+    {
+        uint32_t matched = 0U;
+        for (index = 0U; index < library.count; ++index) {
+            if (!player_library_path(index, path_buffer, sizeof path_buffer)) {
+                continue;
+            }
+            if (filter_fmt != AUDIO_FORMAT_UNKNOWN &&
+                audio_format_from_path(path_buffer) != filter_fmt) {
+                continue;
+            }
+            if (matched >= offset && shown < limit) {
+                send_reply("[cmd] item index=%" PRIu32 " path=%s\r\n", index, path_buffer);
+                shown++;
+            }
+            matched++;
+        }
+        send_reply("[cmd] ok tracks status=%u total=%" PRIu32 " shown=%" PRIu32
+                   " offset=%" PRIu32 " format=%s\r\n",
+                   (unsigned int)library.status, matched, shown, offset, filter_name);
+    }
+}
+
+static void handle_ui(const char *cursor)
+{
+    char sub[32];
+    char arg[32];
+
+    if (!next_token(&cursor, sub, sizeof sub)) {
+        send_error("ui", "bad_args");
+        return;
+    }
+    if (equals_ci(sub, "status")) {
+        PlayerUiBrowseState browse;
+        if (has_more_tokens(cursor)) {
+            send_error("ui", "bad_args");
+            return;
+        }
+        player_ui_get_browse_state(&browse);
+        send_reply("[cmd] ok ui screen=%s tab=%s opened_fmt=%s filter=%s"
+                   " items=%" PRIu32 " queue_kind=%s queue_fmt=%s queue_len=%" PRIu32 "\r\n",
+                   ui_screen_name(browse.screen),
+                   ui_tab_name(browse.tab),
+                   format_token_name(browse.opened_format),
+                   ui_filter_token_name(browse.filter),
+                   browse.total_items,
+                   queue_kind_name(browse.queue_kind),
+                   ui_filter_token_name(browse.queue_filter),
+                   browse.queue_count);
+        return;
+    }
+    if (!next_token(&cursor, arg, sizeof arg) || has_more_tokens(cursor)) {
+        send_error("ui", "bad_args");
+        return;
+    }
+    if (equals_ci(sub, "tab")) {
+        PlayerUiTabId tab;
+        if (equals_ci(arg, "all")) {
+            tab = PLAYER_UI_TAB_ALL;
+        } else if (equals_ci(arg, "formats") || equals_ci(arg, "fmt")) {
+            tab = PLAYER_UI_TAB_FORMATS;
+        } else if (equals_ci(arg, "folders")) {
+            tab = PLAYER_UI_TAB_FOLDERS;
+        } else if (equals_ci(arg, "lists") || equals_ci(arg, "playlists")) {
+            tab = PLAYER_UI_TAB_PLAYLISTS;
+        } else if (equals_ci(arg, "favs") || equals_ci(arg, "favorites")) {
+            tab = PLAYER_UI_TAB_FAVS;
+        } else {
+            send_error("ui", "bad_args");
+            return;
+        }
+        if (!player_ui_request_action(PLAYER_UI_ACTION_TAB, (uint32_t)tab)) {
+            send_error("ui", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok ui tab=%s\r\n", ui_tab_name(tab));
+    } else if (equals_ci(sub, "format")) {
+        AudioFormat fmt = AUDIO_FORMAT_UNKNOWN;
+        const char *name = "all";
+        if (!parse_format_token(arg, &fmt, NULL, &name)) {
+            send_error("ui", "bad_args");
+            return;
+        }
+        if (!player_ui_request_action(PLAYER_UI_ACTION_FORMAT, (uint32_t)fmt)) {
+            send_error("ui", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok ui format=%s\r\n", name);
+    } else if (equals_ci(sub, "filter")) {
+        UiFormatFilter filter = UI_FORMAT_FILTER_ALL;
+        const char *name = "all";
+        if (!parse_format_token(arg, NULL, &filter, &name)) {
+            send_error("ui", "bad_args");
+            return;
+        }
+        if (!player_ui_request_action(PLAYER_UI_ACTION_FILTER, (uint32_t)filter)) {
+            send_error("ui", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok ui filter=%s\r\n", name);
+    } else if (equals_ci(sub, "play")) {
+        uint32_t row = 0U;
+        if (!parse_u32(arg, &row)) {
+            send_error("ui", "bad_args");
+            return;
+        }
+        if (!player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, row)) {
+            send_error("ui", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok ui play=%" PRIu32 "\r\n", row);
+    } else {
+        send_error("ui", "bad_args");
+    }
 }
 
 static void handle_playlists(const char *cursor)
@@ -554,7 +865,7 @@ void uart_cmd_process_line(const char *line)
             send_error("help", "bad_args");
         } else {
             send_reply("[cmd] ok help cmds=ping,status,tracks,playlists,play,pause,resume,"
-                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,help\r\n");
+                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,formats,ui,help\r\n");
         }
     } else if (equals_ci(verb, "status")) {
         if (has_more_tokens(cursor)) {
@@ -562,8 +873,12 @@ void uart_cmd_process_line(const char *line)
         } else {
             handle_status();
         }
+    } else if (equals_ci(verb, "formats")) {
+        handle_formats(cursor);
     } else if (equals_ci(verb, "tracks")) {
         handle_tracks(cursor);
+    } else if (equals_ci(verb, "ui")) {
+        handle_ui(cursor);
     } else if (equals_ci(verb, "playlists")) {
         handle_playlists(cursor);
     } else if (equals_ci(verb, "play")) {

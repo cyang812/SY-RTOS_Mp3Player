@@ -17,7 +17,8 @@ static void test_init_and_zero_items(void)
     assert(win.visible_count == 0U);
     assert(win.scroll_y == 0);
     assert(win.filter == UI_FORMAT_FILTER_ALL);
-    for (i = 0U; i < 4U; ++i) {
+    assert(UI_LIST_BROWSER_TABS == 5U);
+    for (i = 0U; i < UI_LIST_BROWSER_TABS; ++i) {
         assert(win.saved_scroll_y[i] == 0);
     }
 
@@ -95,15 +96,50 @@ static void test_256_item_window_recycling(void)
         top_item = (uint32_t)win.scroll_y / UI_LIST_ROW_PITCH;
         assert(win.first_item <= top_item && top_item < win.first_item + win.visible_count);
     }
+
+    /* 1024-item library window clamping & recycling. */
+    max_scroll = ui_list_content_height(1024U) - (int32_t)UI_LIST_VIEWPORT_H;
+    assert(max_scroll == (int32_t)(1023U * UI_LIST_ROW_PITCH + UI_LIST_ROW_HEIGHT - UI_LIST_VIEWPORT_H));
+    ui_list_compute_window(&win, 1024U, 999999);
+    assert(win.scroll_y == max_scroll);
+    assert(win.visible_count == UI_LIST_POOL_SLOTS);
+    assert(win.first_item + win.visible_count == 1024U);
 }
 
 static void test_format_filter_matching_and_captions(void)
 {
+    assert(UI_FORMAT_FILTER_COUNT == 7U);
     assert(strcmp(ui_list_filter_caption(UI_FORMAT_FILTER_ALL), "All") == 0);
     assert(strcmp(ui_list_filter_caption(UI_FORMAT_FILTER_FLAC), "FLAC") == 0);
+    assert(strcmp(ui_list_filter_caption(UI_FORMAT_FILTER_M4A), "M4A") == 0);
     assert(strcmp(ui_list_filter_caption(UI_FORMAT_FILTER_MP3), "MP3") == 0);
     assert(strcmp(ui_list_filter_caption(UI_FORMAT_FILTER_WAV), "WAV") == 0);
+    assert(strcmp(ui_list_filter_caption(UI_FORMAT_FILTER_APE), "APE") == 0);
     assert(strcmp(ui_list_filter_caption(UI_FORMAT_FILTER_AIFF), "AIFF") == 0);
+
+    assert(strcmp(ui_list_filter_button_caption(UI_FORMAT_FILTER_ALL), "Fmt: All") == 0);
+    assert(strcmp(ui_list_filter_button_caption(UI_FORMAT_FILTER_FLAC), "Fmt: FLAC") == 0);
+    assert(strcmp(ui_list_filter_button_caption(UI_FORMAT_FILTER_M4A), "Fmt: M4A") == 0);
+    assert(strcmp(ui_list_filter_button_caption(UI_FORMAT_FILTER_MP3), "Fmt: MP3") == 0);
+    assert(strcmp(ui_list_filter_button_caption(UI_FORMAT_FILTER_WAV), "Fmt: WAV") == 0);
+    assert(strcmp(ui_list_filter_button_caption(UI_FORMAT_FILTER_APE), "Fmt: APE") == 0);
+    assert(strcmp(ui_list_filter_button_caption(UI_FORMAT_FILTER_AIFF), "Fmt: AIFF") == 0);
+
+    assert(ui_list_filter_to_audio_format(UI_FORMAT_FILTER_ALL) == AUDIO_FORMAT_UNKNOWN);
+    assert(ui_list_filter_to_audio_format(UI_FORMAT_FILTER_FLAC) == AUDIO_FORMAT_FLAC);
+    assert(ui_list_filter_to_audio_format(UI_FORMAT_FILTER_M4A) == AUDIO_FORMAT_M4A);
+    assert(ui_list_filter_to_audio_format(UI_FORMAT_FILTER_MP3) == AUDIO_FORMAT_MP3);
+    assert(ui_list_filter_to_audio_format(UI_FORMAT_FILTER_WAV) == AUDIO_FORMAT_WAV);
+    assert(ui_list_filter_to_audio_format(UI_FORMAT_FILTER_APE) == AUDIO_FORMAT_APE);
+    assert(ui_list_filter_to_audio_format(UI_FORMAT_FILTER_AIFF) == AUDIO_FORMAT_AIFF);
+
+    assert(ui_list_filter_from_audio_format(AUDIO_FORMAT_UNKNOWN) == UI_FORMAT_FILTER_ALL);
+    assert(ui_list_filter_from_audio_format(AUDIO_FORMAT_FLAC) == UI_FORMAT_FILTER_FLAC);
+    assert(ui_list_filter_from_audio_format(AUDIO_FORMAT_M4A) == UI_FORMAT_FILTER_M4A);
+    assert(ui_list_filter_from_audio_format(AUDIO_FORMAT_MP3) == UI_FORMAT_FILTER_MP3);
+    assert(ui_list_filter_from_audio_format(AUDIO_FORMAT_WAV) == UI_FORMAT_FILTER_WAV);
+    assert(ui_list_filter_from_audio_format(AUDIO_FORMAT_APE) == UI_FORMAT_FILTER_APE);
+    assert(ui_list_filter_from_audio_format(AUDIO_FORMAT_AIFF) == UI_FORMAT_FILTER_AIFF);
 
     /* ALL matches every valid audio path including M4A and APE. */
     assert(ui_list_format_matches(UI_FORMAT_FILTER_ALL, "0:/a.flac"));
@@ -124,12 +160,20 @@ static void test_format_filter_matching_and_captions(void)
     assert(!ui_list_format_matches(UI_FORMAT_FILTER_FLAC, "0:/a.ape"));
     assert(!ui_list_format_matches(UI_FORMAT_FILTER_FLAC, NULL));
 
-    /* MP3 / WAV / AIFF match their respective formats cleanly. */
+    /* M4A / MP3 / WAV / APE / AIFF match their respective formats cleanly. */
+    assert(ui_list_format_matches(UI_FORMAT_FILTER_M4A, "0:/live/track.m4a"));
+    assert(ui_list_format_matches(UI_FORMAT_FILTER_M4A, "0:/live/TRACK.M4A"));
+    assert(!ui_list_format_matches(UI_FORMAT_FILTER_M4A, "0:/live/track.mp3"));
+
     assert(ui_list_format_matches(UI_FORMAT_FILTER_MP3, "0:/track.MP3"));
     assert(!ui_list_format_matches(UI_FORMAT_FILTER_MP3, "0:/track.flac"));
 
     assert(ui_list_format_matches(UI_FORMAT_FILTER_WAV, "0:/SFX/chime.wav"));
     assert(!ui_list_format_matches(UI_FORMAT_FILTER_WAV, "0:/SFX/chime.mp3"));
+
+    assert(ui_list_format_matches(UI_FORMAT_FILTER_APE, "0:/lossless/monkey.ape"));
+    assert(ui_list_format_matches(UI_FORMAT_FILTER_APE, "0:/lossless/MONKEY.APE"));
+    assert(!ui_list_format_matches(UI_FORMAT_FILTER_APE, "0:/lossless/monkey.flac"));
 
     assert(ui_list_format_matches(UI_FORMAT_FILTER_AIFF, "0:/studio.aif"));
     assert(ui_list_format_matches(UI_FORMAT_FILTER_AIFF, "0:/studio.AIFF"));

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "audio_format.h"
 #include "library.h"
 
 #define PLAYLIST_MAX_COUNT 32U
@@ -44,6 +45,12 @@ uint64_t playlist_path_hash(const char *path);
 int32_t playlist_find_track_by_hash(const LibraryIndex *library, uint64_t path_hash);
 void playlist_scan(PlaylistCatalog *catalog, const LibraryIndex *library,
                    const char *root, void (*yield)(void *), void *context);
+void playlist_list_folder_filtered(const LibraryIndex *library, const char *folder,
+                                   AudioFormat format_filter,
+                                   uint32_t *total_subfolders, uint32_t subfolder_offset,
+                                   PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                                   uint16_t *direct_tracks, uint32_t *direct_track_count,
+                                   uint32_t direct_track_capacity);
 void playlist_list_folder(const LibraryIndex *library, const char *folder,
                           uint32_t *total_subfolders, uint32_t subfolder_offset,
                           PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,

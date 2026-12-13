@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "audio_format.h"
 #include "audio_out.h"
 #include "sd_diskio.h"
 #include "library.h"
@@ -130,8 +131,14 @@ bool player_init(const char *path);
 PlayerControlResult player_request(PlayerCommand command, const char *path, uint32_t value);
 PlayerControlResult player_scan_library(void);
 void player_get_library(PlayerLibrary *snapshot);
+void player_library_format_counts(uint32_t counts[AUDIO_FORMAT_COUNT]);
 bool player_library_path(uint32_t index, char *path, size_t capacity);
 int32_t player_find_track_by_hash(uint64_t path_hash);
+void player_list_folder_filtered(const char *folder, AudioFormat format_filter,
+                                 uint32_t *total_subfolders, uint32_t subfolder_offset,
+                                 PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                                 uint16_t *direct_tracks, uint32_t *direct_track_count,
+                                 uint32_t direct_track_capacity);
 void player_list_folder(const char *folder,
                         uint32_t *total_subfolders, uint32_t subfolder_offset,
                         PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,

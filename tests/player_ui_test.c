@@ -138,11 +138,12 @@ static bool library_ready_for_queries(void)
 static void build_stub_library_index(LibraryIndex *idx)
 {
     uint32_t i;
+    uint32_t limit;
     memset(idx, 0, sizeof *idx);
     idx->status = library.status;
-    idx->count = library.count <= stub_track_count ? library.count : stub_track_count;
-    for (i = 0U; i < idx->count; ++i) {
-        strcpy_s(idx->paths[i], sizeof idx->paths[i], stub_track_path(i));
+    limit = library.count <= stub_track_count ? library.count : stub_track_count;
+    for (i = 0U; i < limit; ++i) {
+        assert(library_append_path(idx, stub_track_path(i)));
     }
 }
 
@@ -153,6 +154,25 @@ void player_get_spectrum(SpectrumSnapshot *snapshot)
     *snapshot = mock_spectrum;
 }
 void player_get_library(PlayerLibrary *snapshot) { *snapshot = library; }
+void player_library_format_counts(uint32_t counts[AUDIO_FORMAT_COUNT])
+{
+    uint32_t i;
+    uint32_t limit;
+    if (counts == NULL) {
+        return;
+    }
+    memset(counts, 0, AUDIO_FORMAT_COUNT * sizeof counts[0]);
+    if (!library_ready_for_queries()) {
+        return;
+    }
+    limit = library.count <= stub_track_count ? library.count : stub_track_count;
+    for (i = 0U; i < limit; ++i) {
+        AudioFormat fmt = audio_format_from_path(stub_track_path(i));
+        if ((unsigned int)fmt < (unsigned int)AUDIO_FORMAT_COUNT) {
+            counts[fmt]++;
+        }
+    }
+}
 const TrackMetadata *player_get_metadata(void) { return metadata_available ? &metadata : NULL; }
 PlayerControlResult player_scan_library(void)
 {
@@ -176,7 +196,7 @@ bool player_library_path(uint32_t index, char *path, size_t capacity)
 
 int32_t player_find_track_by_hash(uint64_t path_hash)
 {
-    LibraryIndex idx;
+    static LibraryIndex idx;
     if (!library_ready_for_queries() || path_hash == 0ULL) {
         return -1;
     }
@@ -184,13 +204,13 @@ int32_t player_find_track_by_hash(uint64_t path_hash)
     return playlist_find_track_by_hash(&idx, path_hash);
 }
 
-void player_list_folder(const char *folder,
-                        uint32_t *total_subfolders, uint32_t subfolder_offset,
-                        PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
-                        uint16_t *direct_tracks, uint32_t *direct_track_count,
-                        uint32_t direct_track_capacity)
+void player_list_folder_filtered(const char *folder, AudioFormat format_filter,
+                                 uint32_t *total_subfolders, uint32_t subfolder_offset,
+                                 PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                                 uint16_t *direct_tracks, uint32_t *direct_track_count,
+                                 uint32_t direct_track_capacity)
 {
-    LibraryIndex idx;
+    static LibraryIndex idx;
     if (total_subfolders != NULL) {
         *total_subfolders = 0U;
     }
@@ -201,11 +221,24 @@ void player_list_folder(const char *folder,
         return;
     }
     build_stub_library_index(&idx);
-    playlist_list_folder(&idx, folder,
-                         total_subfolders, subfolder_offset,
-                         subfolders, subfolder_capacity,
-                         direct_tracks, direct_track_count,
-                         direct_track_capacity);
+    playlist_list_folder_filtered(&idx, folder, format_filter,
+                                  total_subfolders, subfolder_offset,
+                                  subfolders, subfolder_capacity,
+                                  direct_tracks, direct_track_count,
+                                  direct_track_capacity);
+}
+
+void player_list_folder(const char *folder,
+                        uint32_t *total_subfolders, uint32_t subfolder_offset,
+                        PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                        uint16_t *direct_tracks, uint32_t *direct_track_count,
+                        uint32_t direct_track_capacity)
+{
+    player_list_folder_filtered(folder, AUDIO_FORMAT_UNKNOWN,
+                                total_subfolders, subfolder_offset,
+                                subfolders, subfolder_capacity,
+                                direct_tracks, direct_track_count,
+                                direct_track_capacity);
 }
 
 uint32_t player_playlist_count(void)
@@ -2038,7 +2071,7 @@ static void milestone_2b_visualizer_audio_mute_and_wav_check(const uint8_t *font
 static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font, size_t font_bytes)
 {
     PersistState loaded;
-    lv_obj_t *lib_hdr[7];
+    lv_obj_t *lib_hdr[8];
     lv_obj_t *stats_hdr[4];
     lv_obj_t *usb_hdr[2];
     lv_obj_t *stop_lbl;
@@ -2085,16 +2118,17 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     advance(30);
     assert(display_backlight_enabled());
 
-    /* Verify all 7 Library header buttons are visible and disjoint inside 480x36. */
+    /* Verify all 8 Library header buttons are visible and disjoint inside 480x36. */
     lib_hdr[0] = find_header_button("All");
-    lib_hdr[1] = find_header_button("Folders");
-    lib_hdr[2] = find_header_button("Lists");
-    lib_hdr[3] = find_header_button("Favs");
-    lib_hdr[4] = find_header_button("Stats");
-    lib_hdr[5] = find_header_button("USB");
-    lib_hdr[6] = find_header_button("Now");
-    assert_areas_inside_and_disjoint(lib_hdr, 7U);
-    assert(!lv_obj_has_state(lib_hdr[5], LV_STATE_DISABLED));
+    lib_hdr[1] = find_header_button("Formats");
+    lib_hdr[2] = find_header_button("Folders");
+    lib_hdr[3] = find_header_button("Lists");
+    lib_hdr[4] = find_header_button("Favs");
+    lib_hdr[5] = find_header_button("Stats");
+    lib_hdr[6] = find_header_button("USB");
+    lib_hdr[7] = find_header_button("Now");
+    assert_areas_inside_and_disjoint(lib_hdr, 8U);
+    assert(!lv_obj_has_state(lib_hdr[6], LV_STATE_DISABLED));
 
     /* 1. PI11 Physical Button Gestures (#10): short press, double press, long press, pocket control. */
     click("\xE4\xB8\xAD\xE6\x96\x87.mp3");
@@ -2995,7 +3029,7 @@ static void phase2_recycled_library_filter_and_rail_check(const uint8_t *font, s
     lib_view = lv_obj_get_parent(up_btn);
     list_obj = find_scrollable_child(lib_view);
     rail_obj = find_az_rail_child(lib_view);
-    filter_btn = find_child_button_exact(lib_view, "All");
+    filter_btn = find_child_button_exact(lib_view, "Fmt: All");
     rescan_btn = lv_obj_get_parent(find_label(lv_screen_active(), "Rescan", true));
     prev_btn = find_child_button_exact(lib_view, LV_SYMBOL_LEFT);
     next_btn = find_child_button_exact(lib_view, LV_SYMBOL_RIGHT);
@@ -3014,9 +3048,9 @@ static void phase2_recycled_library_filter_and_rail_check(const uint8_t *font, s
     dock_objs[8] = next_btn;
     assert_areas_inside_and_disjoint(dock_objs, 9U);
 
-    /* 1. Format filter cycle: All -> FLAC (0 tracks) -> MP3 (3 tracks) -> WAV (chime.wav only) -> AIFF (0) -> All. */
+    /* 1. Format filter cycle: All -> FLAC -> M4A -> MP3 (3 tracks) -> WAV (chime.wav) -> APE -> AIFF -> All. */
     click_button_obj(filter_btn);
-    assert(find_child_button_exact(lib_view, "FLAC") == filter_btn);
+    assert(find_child_button_exact(lib_view, "Fmt: FLAC") == filter_btn);
     assert(label(lv_screen_active(), "Filter: FLAC") != NULL);
     assert(label(lib_view, "0 / 0") != NULL);
     assert(lv_obj_get_scroll_y(list_obj) == 0);
@@ -3024,25 +3058,35 @@ static void phase2_recycled_library_filter_and_rail_check(const uint8_t *font, s
     assert(find_label(list_obj, "chime.wav", true) == NULL);
 
     click_button_obj(filter_btn);
-    assert(find_child_button_exact(lib_view, "MP3") == filter_btn);
+    assert(find_child_button_exact(lib_view, "Fmt: M4A") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: M4A") != NULL);
+    assert(label(lib_view, "0 / 0") != NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "Fmt: MP3") == filter_btn);
     assert(label(lv_screen_active(), "Filter: MP3") != NULL);
     assert(find_label(list_obj, "another.mp3", true) != NULL);
     assert(find_label(list_obj, "chime.wav", true) == NULL);
 
     click_button_obj(filter_btn);
-    assert(find_child_button_exact(lib_view, "WAV") == filter_btn);
+    assert(find_child_button_exact(lib_view, "Fmt: WAV") == filter_btn);
     assert(label(lv_screen_active(), "Filter: WAV") != NULL);
     assert(find_label(list_obj, "chime.wav", true) != NULL);
     assert(find_label(list_obj, "another.mp3", true) == NULL);
 
     click_button_obj(filter_btn);
-    assert(find_child_button_exact(lib_view, "AIFF") == filter_btn);
+    assert(find_child_button_exact(lib_view, "Fmt: APE") == filter_btn);
+    assert(label(lv_screen_active(), "Filter: APE") != NULL);
+    assert(label(lib_view, "0 / 0") != NULL);
+
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "Fmt: AIFF") == filter_btn);
     assert(label(lv_screen_active(), "Filter: AIFF") != NULL);
     assert(label(lib_view, "0 / 0") != NULL);
     assert(find_label(list_obj, "chime.wav", true) == NULL);
 
     click_button_obj(filter_btn);
-    assert(find_child_button_exact(lib_view, "All") == filter_btn);
+    assert(find_child_button_exact(lib_view, "Fmt: All") == filter_btn);
     assert(label(lv_screen_active(), "Filter: All") != NULL);
     assert(find_label(list_obj, "another.mp3", true) != NULL);
 
@@ -4340,6 +4384,314 @@ static void write_bmp(const char *path)
     assert(fclose(file) == 0);
 }
 
+static void format_classification_and_persistence_check(const uint8_t *font, size_t font_bytes)
+{
+    static const char *const mixed_paths[8] = {
+        "0:/Lossless/alpha.flac",
+        "0:/Lossless/beta.flac",
+        "0:/Lossless/monkey.ape",
+        "0:/Mixed/live.m4a",
+        "0:/Mixed/sound.wav",
+        "0:/Mixed/tune.mp3",
+        "0:/Mp3Only/pop1.mp3",
+        "0:/Mp3Only/pop2.mp3"
+    };
+    static const char *const no_flac_paths[3] = {
+        "0:/Mixed/live.m4a",
+        "0:/Mixed/tune.mp3",
+        "0:/Mp3Only/pop1.mp3"
+    };
+    lv_obj_t *up_btn;
+    lv_obj_t *lib_view;
+    lv_obj_t *list_obj;
+    lv_obj_t *filter_btn;
+    PlayerUiBrowseState browse;
+    PersistState loaded;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    bkpsram_write_calls = 0U;
+    qspi_write_calls = 0U;
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    player.generation = 1U;
+    active_stub_paths = mixed_paths;
+    stub_track_count = 8U;
+    library.status = LIBRARY_READY;
+    library.count = 8U;
+    library.error = 0U;
+    library.generation = 1U;
+    selected_path[0] = '\0';
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    metadata_available = true;
+    mock_backlight_on = true;
+
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+
+    up_btn = lv_obj_get_parent(find_label(lv_screen_active(), "Up", true));
+    lib_view = lv_obj_get_parent(up_btn);
+    list_obj = find_scrollable_child(lib_view);
+    filter_btn = find_child_button_exact(lib_view, "Fmt: All");
+    assert(up_btn != NULL && lib_view != NULL && list_obj != NULL && filter_btn != NULL);
+
+    /* 1. Formats tab overview: lossless-first order (FLAC first), absent AIFF omitted, filter_btn disabled (RF #5). */
+    click_button_obj(find_header_button("Formats"));
+    assert(label(lib_view, "Formats | 5 formats, 8 tracks") != NULL);
+    assert(find_label(list_obj, "[Format] FLAC  (2)", true) != NULL);
+    assert(find_label(list_obj, "[Format] APE  (1)", true) != NULL);
+    assert(find_label(list_obj, "[Format] WAV  (1)", true) != NULL);
+    assert(find_label(list_obj, "AIFF", true) == NULL);
+    assert(lv_obj_has_state(filter_btn, LV_STATE_DISABLED));
+    assert(find_child_button_exact(lib_view, "Fmt: All") == filter_btn);
+
+    /* 2. Drill into FLAC -> only 2 FLAC tracks; Up returns to overview; re-tap Formats returns to overview. */
+    click("[Format] FLAC  (2)");
+    assert(label(lib_view, "Format: FLAC | 2 tracks") != NULL);
+    assert(find_label(list_obj, "alpha.flac", true) != NULL);
+    assert(find_label(list_obj, "beta.flac", true) != NULL);
+    assert(find_label(list_obj, "live.m4a", true) == NULL);
+    assert(lv_obj_has_state(filter_btn, LV_STATE_DISABLED));
+    assert(find_child_button_exact(lib_view, "Fmt: FLAC") == filter_btn);
+    assert(!lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+
+    click_button_obj(up_btn);
+    assert(label(lib_view, "Formats | 5 formats, 8 tracks") != NULL);
+
+    click("[Format] FLAC  (2)");
+    assert(label(lib_view, "Format: FLAC | 2 tracks") != NULL);
+    click_button_obj(find_header_button("Formats"));
+    assert(label(lib_view, "Formats | 5 formats, 8 tracks") != NULL);
+
+    /* 3. Clicking a FLAC track builds PERSIST_QUEUE_FORMAT queue (2 tracks) and persists it. */
+    click("[Format] FLAC  (2)");
+    click("alpha.flac");
+    advance(4);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, mixed_paths[0]) == 0);
+    player_ui_get_browse_state(&browse);
+    assert(browse.screen == PLAYER_UI_SCREEN_NOW);
+    assert(browse.tab == PLAYER_UI_TAB_FORMATS);
+    assert(browse.opened_format == AUDIO_FORMAT_FLAC);
+    assert(browse.queue_kind == PERSIST_QUEUE_FORMAT);
+    assert(browse.queue_filter == UI_FORMAT_FILTER_FLAC);
+    assert(browse.queue_count == 2U);
+
+    click(LV_SYMBOL_NEXT);
+    advance(4);
+    assert(strcmp(selected_path, mixed_paths[1]) == 0);
+    assert(lv_obj_has_state(lv_obj_get_parent(label(lv_screen_active(), LV_SYMBOL_NEXT)), LV_STATE_DISABLED));
+    assert(persist_load(&loaded));
+    assert(loaded.queue_kind == (uint8_t)PERSIST_QUEUE_FORMAT);
+    assert(loaded.queue_format_filter == (uint8_t)UI_FORMAT_FILTER_FLAC);
+
+    /* 4. Review Focus #4 & Final Review #2: external rescan removing all FLAC tracks
+     *    drops opened_format back to overview AND clears stale active_queue / selected indices. */
+    click("Library");
+    advance(12);
+    active_stub_paths = no_flac_paths;
+    stub_track_count = 3U;
+    library.count = 3U;
+    library.generation++;
+    advance(4);
+    assert(label(lib_view, "Formats | 2 formats, 3 tracks") != NULL);
+    player_ui_get_browse_state(&browse);
+    assert(browse.tab == PLAYER_UI_TAB_FORMATS && browse.opened_format == AUDIO_FORMAT_UNKNOWN);
+    assert(browse.queue_kind == PERSIST_QUEUE_ALL &&
+           browse.queue_filter == UI_FORMAT_FILTER_ALL &&
+           browse.queue_count == 3U);
+
+    /* Restore full 8-track mixed library. */
+    active_stub_paths = mixed_paths;
+    stub_track_count = 8U;
+    library.count = 8U;
+    library.generation++;
+    advance(4);
+
+    /* 5. Filter-aware Folders & Review Focus #3 (stay inside MP3-only folder under Fmt: FLAC). */
+    click_button_obj(find_header_button("Folders"));
+    assert(find_label(list_obj, "[Folder] Lossless  (3)", true) != NULL);
+    assert(find_label(list_obj, "[Folder] Mp3Only  (2)", true) != NULL);
+    click("[Folder] Mp3Only  (2)");
+    assert(find_label(list_obj, "pop1.mp3", true) != NULL);
+
+    /* Enable Fmt: FLAC while inside 0:/Mp3Only -> stays in 0:/Mp3Only with 0 tracks and Up enabled. */
+    click_button_obj(filter_btn);
+    assert(find_child_button_exact(lib_view, "Fmt: FLAC") == filter_btn);
+    assert(label(lib_view, "0:/Mp3Only [FLAC] | 0 folders, 0 tracks") != NULL);
+    assert(!lv_obj_has_state(up_btn, LV_STATE_DISABLED));
+    assert(persist_load(&loaded) && loaded.format_filter == (uint8_t)UI_FORMAT_FILTER_FLAC);
+
+    /* Up returns to 0: where ONLY Lossless (2) appears under FLAC filter. */
+    click_button_obj(up_btn);
+    assert(label(lib_view, "0: [FLAC] | 1 folders, 0 tracks") != NULL);
+    assert(find_label(list_obj, "[Folder] Lossless  (2)", true) != NULL);
+    assert(find_label(list_obj, "Mp3Only", true) == NULL);
+
+    /* 6. Filter-aware Lists overview: Chill Mix tracks {2, 0} -> monkey.ape + alpha.flac.
+     * Under Fmt: FLAC -> Chill Mix (1); under Fmt: M4A -> 0 lists! */
+    click_button_obj(find_header_button("Lists"));
+    assert(label(lib_view, "Playlists [FLAC] | 1 lists") != NULL);
+    assert(find_label(list_obj, "[List] Chill Mix  (1)", true) != NULL);
+    click_button_obj(filter_btn); /* FLAC -> M4A */
+    assert(label(lib_view, "Playlists [M4A] | 0 lists") != NULL);
+
+    /* 7. Cross-task UART UI bridge (Review Focus #5 & Final Review #1). */
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_NONE, 0U));
+    assert(!player_ui_request_action((PlayerUiActionKind)99, 0U));
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_TAB, UI_LIST_BROWSER_TABS));
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_FORMAT, (uint32_t)AUDIO_FORMAT_COUNT));
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_FILTER, (uint32_t)UI_FORMAT_FILTER_COUNT));
+
+    /* Back-to-back queued actions execute in FIFO order without dropping the first command. */
+    assert(player_ui_request_action(PLAYER_UI_ACTION_FILTER, (uint32_t)UI_FORMAT_FILTER_ALL));
+    assert(player_ui_request_action(PLAYER_UI_ACTION_FORMAT, (uint32_t)AUDIO_FORMAT_FLAC));
+    advance(2);
+    player_ui_get_browse_state(&browse);
+    assert(browse.screen == PLAYER_UI_SCREEN_LIBRARY && browse.tab == PLAYER_UI_TAB_FORMATS);
+    assert(browse.filter == UI_FORMAT_FILTER_ALL);
+    assert(browse.opened_format == AUDIO_FORMAT_FLAC && browse.total_items == 2U);
+
+    /* Out-of-bounds row play is safely ignored; back-to-back FORMAT + PLAY_ROW starts alpha.flac. */
+    assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 99U));
+    advance(2);
+    player_ui_get_browse_state(&browse);
+    assert(browse.screen == PLAYER_UI_SCREEN_LIBRARY);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_TAB, (uint32_t)PLAYER_UI_TAB_PLAYLISTS));
+    assert(player_ui_request_action(PLAYER_UI_ACTION_FORMAT, (uint32_t)AUDIO_FORMAT_FLAC));
+    assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
+    advance(4);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, mixed_paths[0]) == 0);
+    assert(persist_load(&loaded) && loaded.queue_kind == (uint8_t)PERSIST_QUEUE_FORMAT &&
+           loaded.queue_format_filter == (uint8_t)UI_FORMAT_FILTER_FLAC);
+
+    /* Actions are rejected during LIBRARY_SCANNING so stale commands never fire after scan ends. */
+    library.status = LIBRARY_SCANNING;
+    library.generation++;
+    advance(2);
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
+    library.status = LIBRARY_READY;
+    library.count = 8U;
+    library.generation++;
+    advance(2);
+
+    /* 8. Cold boot persistence restore of PERSIST_QUEUE_FORMAT (FLAC) and dock filter,
+     *    matching real hardware startup sequence: LIBRARY_IDLE -> LIBRARY_SCANNING -> LIBRARY_READY. */
+    lv_deinit();
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    {
+        PersistState seed;
+        persist_defaults(&seed);
+        seed.volume = 55U;
+        seed.queue_kind = (uint8_t)PERSIST_QUEUE_FORMAT;
+        seed.format_filter = (uint8_t)UI_FORMAT_FILTER_M4A;
+        seed.queue_format_filter = (uint8_t)UI_FORMAT_FILTER_FLAC;
+        seed.last_track_hash = playlist_path_hash(mixed_paths[1]);
+        seed.last_position_ms = 12000U;
+        seed.last_duration_ms = 240000U;
+        strcpy_s(seed.last_title, sizeof seed.last_title, "beta.flac");
+        assert(persist_save(&seed, true));
+    }
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    player.generation = 1U;
+    selected_path[0] = '\0';
+    library.status = LIBRARY_IDLE;
+    library.count = 0U;
+    library.generation = 0U;
+    rescan_calls = 0U;
+    assert(player_ui_init(font, font_bytes));
+    /* Final Review #1 & #4: actions rejected during boot splash; idle library retries scan so boot never locks up. */
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
+    advance(2);
+    assert(rescan_calls > 0U);
+    library.status = LIBRARY_SCANNING;
+    library.generation = 1U;
+    advance(2);
+    library.status = LIBRARY_READY;
+    library.count = 8U;
+    advance(30);
+    player_ui_get_browse_state(&browse);
+    assert(browse.screen == PLAYER_UI_SCREEN_NOW);
+    assert(browse.tab == PLAYER_UI_TAB_FORMATS);
+    assert(browse.opened_format == AUDIO_FORMAT_FLAC);
+    assert(browse.filter == UI_FORMAT_FILTER_M4A);
+    assert(browse.queue_kind == PERSIST_QUEUE_FORMAT);
+    assert(browse.queue_filter == UI_FORMAT_FILTER_FLAC);
+    assert(browse.queue_count == 2U);
+
+    /* 8b. Cold boot restore of filtered PERSIST_QUEUE_FOLDER (0:/Lossless + FLAC excludes monkey.ape). */
+    lv_deinit();
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    {
+        PersistState seed;
+        persist_defaults(&seed);
+        seed.volume = 55U;
+        seed.queue_kind = (uint8_t)PERSIST_QUEUE_FOLDER;
+        seed.queue_hash = playlist_path_hash("0:/Lossless");
+        seed.format_filter = (uint8_t)UI_FORMAT_FILTER_FLAC;
+        seed.queue_format_filter = (uint8_t)UI_FORMAT_FILTER_FLAC;
+        seed.last_track_hash = playlist_path_hash(mixed_paths[0]);
+        seed.last_position_ms = 4000U;
+        seed.last_duration_ms = 180000U;
+        strcpy_s(seed.last_title, sizeof seed.last_title, "alpha.flac");
+        assert(persist_save(&seed, true));
+    }
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    player.generation = 1U;
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    player_ui_get_browse_state(&browse);
+    assert(browse.tab == PLAYER_UI_TAB_FOLDERS);
+    assert(browse.filter == UI_FORMAT_FILTER_FLAC);
+    assert(browse.queue_kind == PERSIST_QUEUE_FOLDER);
+    assert(browse.queue_filter == UI_FORMAT_FILTER_FLAC);
+    assert(browse.queue_count == 2U);
+
+    /* 9. Cold boot fallback when persisted FLAC track disappeared from SD (Review Focus #4). */
+    lv_deinit();
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    {
+        PersistState seed;
+        persist_defaults(&seed);
+        seed.queue_kind = (uint8_t)PERSIST_QUEUE_FORMAT;
+        seed.queue_format_filter = (uint8_t)UI_FORMAT_FILTER_FLAC;
+        seed.last_track_hash = playlist_path_hash(mixed_paths[1]);
+        assert(persist_save(&seed, true));
+    }
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    active_stub_paths = no_flac_paths;
+    stub_track_count = 3U;
+    library.count = 3U;
+    library.generation = 1U;
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    player.generation = 1U;
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+    player_ui_get_browse_state(&browse);
+    assert(browse.tab == PLAYER_UI_TAB_ALL);
+    assert(browse.opened_format == AUDIO_FORMAT_UNKNOWN);
+    assert(browse.queue_kind == PERSIST_QUEUE_ALL);
+    assert(browse.queue_filter == UI_FORMAT_FILTER_ALL);
+    assert(browse.queue_count == 3U);
+
+    /* Restore default stub paths. */
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+}
+
 int main(int argc, char **argv)
 {
     uint8_t *font = NULL;
@@ -5001,6 +5353,8 @@ int main(int argc, char **argv)
     phase3_vinyl_crossfade_backdrop_and_arc_check(font, font_bytes);
     lv_deinit();
     phase3_ambient_desk_mode_check(font, font_bytes);
+    lv_deinit();
+    format_classification_and_persistence_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);

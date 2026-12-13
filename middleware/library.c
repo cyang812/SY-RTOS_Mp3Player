@@ -14,8 +14,7 @@ static TCHAR native_path[PLAYER_PATH_CAPACITY];
 static FILINFO entry;
 static char name[PLAYER_PATH_CAPACITY];
 static char path[PLAYER_PATH_CAPACITY];
-static char sort_path[PLAYER_PATH_CAPACITY];
-static uint16_t order[LIBRARY_MAX_TRACKS];
+static uint16_t playlist_order[PLAYLIST_MAX_COUNT];
 static char playlist_path_pool[PLAYLIST_PATH_POOL_BYTES];
 static uint16_t playlist_path_offsets[PLAYLIST_MAX_COUNT];
 static FIL playlist_file;
@@ -138,12 +137,11 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
             opened++;
             prefixes[depth] = strlen(path);
         } else if (is_supported_audio(name)) {
-            if (index->count == LIBRARY_MAX_TRACKS) {
+            if (!library_append_path(index, path)) {
                 index->error = FR_NOT_ENOUGH_CORE;
                 index->status = LIBRARY_LIMIT;
                 break;
             }
-            memcpy(index->paths[index->count++], path, strlen(path) + 1U);
         }
         if (yield != NULL) {
             yield(context);
@@ -158,38 +156,18 @@ LibraryStatus library_scan(LibraryIndex *index, const char *root,
             index->status = LIBRARY_ERROR;
         }
     }
-    if (index->count != 0) {
-        order[0] = 0;
-    }
     for (row = 1; row < index->count; ++row) {
         uint32_t position = row;
-        uint16_t key_index = (uint16_t)row;
+        uint32_t key_offset = index->path_offsets[row];
+        const char *key_path = &index->path_pool[key_offset];
         while (position != 0 &&
-               compare_paths(index->paths[order[position - 1U]], index->paths[key_index]) > 0) {
-            order[position] = order[position - 1U];
+               compare_paths(&index->path_pool[index->path_offsets[position - 1U]], key_path) > 0) {
+            index->path_offsets[position] = index->path_offsets[position - 1U];
             position--;
         }
-        order[position] = key_index;
+        index->path_offsets[position] = key_offset;
         if (yield != NULL) {
             yield(context);
-        }
-    }
-    for (row = 0; row < index->count; ++row) {
-        uint32_t current;
-        if (order[row] == (uint16_t)row) {
-            continue;
-        }
-        memcpy(sort_path, index->paths[row], sizeof sort_path);
-        current = row;
-        for (;;) {
-            uint32_t source = order[current];
-            order[current] = (uint16_t)current;
-            if (source == row) {
-                memcpy(index->paths[current], sort_path, sizeof sort_path);
-                break;
-            }
-            memcpy(index->paths[current], index->paths[source], sizeof sort_path);
-            current = source;
         }
     }
     if (index->status == LIBRARY_SCANNING) {
@@ -309,18 +287,18 @@ void playlist_scan(PlaylistCatalog *catalog, const LibraryIndex *library,
         return;
     }
 
-    order[0] = 0U;
+    playlist_order[0] = 0U;
     for (row = 1U; row < discovered; ++row) {
         uint32_t position = row;
         uint16_t key_index = (uint16_t)row;
         const char *key_path = playlist_path_pool + playlist_path_offsets[key_index];
         while (position != 0U &&
-               compare_paths(playlist_path_pool + playlist_path_offsets[order[position - 1U]],
+               compare_paths(playlist_path_pool + playlist_path_offsets[playlist_order[position - 1U]],
                              key_path) > 0) {
-            order[position] = order[position - 1U];
+            playlist_order[position] = playlist_order[position - 1U];
             position--;
         }
-        order[position] = key_index;
+        playlist_order[position] = key_index;
         if (yield != NULL) {
             yield(context);
         }
@@ -328,7 +306,7 @@ void playlist_scan(PlaylistCatalog *catalog, const LibraryIndex *library,
 
     catalog->count = discovered;
     for (row = 0U; row < discovered; ++row) {
-        const char *pl_path = playlist_path_pool + playlist_path_offsets[order[row]];
+        const char *pl_path = playlist_path_pool + playlist_path_offsets[playlist_order[row]];
         PlaylistInfo *info = &catalog->items[row];
 
         playlist_extract_name(pl_path, info->name, sizeof info->name);

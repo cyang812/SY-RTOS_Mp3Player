@@ -24,10 +24,13 @@ the firmware update and separate QSPI font programming.
   (`16`/`22.05`/`24 kHz`), and MPEG-2.5 (`8`/`11.025`/`12 kHz`) Layer III MP3
   plus uncompressed 16-bit PCM `.wav` (`8–48 kHz` mono/stereo, RIFF `LIST/INFO`
   and embedded `ID3 ` metadata), rendered as 16-bit stereo at `32`/`44.1`/`48 kHz`.
-- `Music library` provides four top tabs (`All`, `Folders`, `Lists`, `Favs`) plus
-  a bottom `Up` button for stepping out of subfolders or opened playlists.
-  Track rows show the filename and parent path alongside a `Fav`/`Fav*` button;
-  up to eight items are rendered per page (`Back`/`More` paging) to bound GUI memory.
+- `Music library` provides five top tabs (`All`, `Formats`, `Folders`, `Lists`,
+  `Favs`), a bottom `Fmt: <All|FLAC|M4A|MP3|WAV|APE|AIFF>` dock filter (filtering
+  tracks, subfolders, and playlists across `All`/`Folders`/`Lists`/`Favs` and
+  persisting across reboots), plus a bottom `Up` button for stepping out of
+  format categories, subfolders, or opened playlists. Track rows show the
+  filename, format badge, and `Fav`/`Fav*` button using a recycled 12-slot
+  inertial list window with right-edge A–Z quick-jump rail.
 - Starting a track from `All`, a folder, a playlist, or `Favs` snapshots that
   context as the active playback queue (`uint16_t` library indices). `Prev`,
   `Next`, and EOF transitions (`Seq`, `All`, `One`, `Shuf`) iterate within that
@@ -86,9 +89,10 @@ the firmware update and separate QSPI font programming.
 - Unsupported audio profiles (such as Layer I/II MP3, ADPCM/float WAV, or
   changing the sample rate inside one stream) remain explicitly rejected.
 
-The library has explicit limits: 256 tracks, 16 open directory levels, and
-1,023 UTF-8 path bytes plus NUL. A limit or filesystem error is displayed as an
-incomplete scan, not a successful complete library.
+The library has explicit limits: 1,024 tracks (packed into a 252 KiB UTF-8 path
+pool inside `.sdram`), 16 open directory levels, and 1,023 UTF-8 path bytes plus
+NUL. A limit or filesystem error is displayed as an incomplete scan, not a
+successful complete library.
 
 ## Bilingual fonts
 
