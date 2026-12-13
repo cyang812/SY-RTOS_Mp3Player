@@ -683,7 +683,7 @@ def _build_synthetic_m4a_alac(
     sample_rate: int = 48000,
     bps: int = 24,
     frame_len: int = 4096,
-    pkt_sizes: tuple[int, ...] = (8000,) * 8 + (22000,) + (8000,) * 3,
+    pkt_sizes: tuple[int, ...] = (8000,) * 12 + (22000,) * 4 + (8000,) * 8,
     moov_after_mdat: bool = True,
     png_bytes: bytes | None = None,
     lyrics_text: str | None = None,
@@ -1128,6 +1128,308 @@ class Task7CliEndToEndTests(unittest.TestCase):
             self.assertIn("PASS*", proc.stdout)
             self.assertIn("uu_torture.flac", proc.stdout)
             self.assertFalse(out_dir.exists())
+
+
+class Task8FinalReviewFixTests(unittest.TestCase):
+    def test_fix1_stage2_1s_peak_window_beats_short_final_frame_spike(self):
+        from audio_stress.parsers import parse_stage1, run_stage2
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. FLAC >1.1s: 11 full 4608-sample frames (chorus at frames 4..7 = 20 KB, steady = 10 KB)
+            #    + tiny 16-sample final frame (100 B => single-frame ratio = 2.4 Mbps at EOF!)
+            p_flac = Path(td) / "short_tail.flac"
+            # Build custom FLAC with 11x4608 + 1x16 samples
+            out = bytearray(b"fLaC")
+            total_samples = 11 * 4608 + 16
+            si = bytearray(34)
+            si[0:2] = (16).to_bytes(2, "big")
+            si[2:4] = (4608).to_bytes(2, "big")
+            si[4:7] = (100).to_bytes(3, "big")
+            si[7:10] = (20000).to_bytes(3, "big")
+            packed = ((48000 & 0xFFFFF) << 44) | (1 << 41) | (23 << 36) | (total_samples & 0xFFFFFFFFF)
+            si[10:18] = packed.to_bytes(8, "big")
+            out += bytes([0x80 | 0]) + (34).to_bytes(3, "big") + bytes(si)
+            sizes = [10000, 10000, 10000, 10000, 20000, 20000, 20000, 20000, 10000, 10000, 10000]
+            for fidx, fsz in enumerate(sizes):
+                hdr = bytes([0xFF, 0xF8, (5 << 4) | 10, (1 << 4) | (6 << 1), fidx])
+                hdr += bytes([_flac_crc8(hdr)])
+                body = hdr + (b"\x55" * (fsz - len(hdr) - 2))
+                out += body + _flac_crc16(body).to_bytes(2, "big")
+            # Final 16-sample frame (bs_code=6 -> 8-bit custom block_size=15+1=16), 120 B => 2.88 Mbps single-frame spike
+            hdr_last = bytes([0xFF, 0xF8, (6 << 4) | 10, (1 << 4) | (6 << 1), 11, 15])
+            hdr_last += bytes([_flac_crc8(hdr_last)])
+            body_last = hdr_last + (b"\x55" * (120 - len(hdr_last) - 2))
+            out += body_last + _flac_crc16(body_last).to_bytes(2, "big")
+            p_flac.write_bytes(bytes(out))
+
+            rf = run_stage2(parse_stage1(p_flac))
+            self.assertLess(rf.audio.peak_bps, 2_000_000)
+            self.assertIsNotNone(rf.audio.peak_at_ms)
+            self.assertLess(rf.audio.peak_at_ms, 900)
+
+            # 2. M4A ALAC >1.1s with tiny 16-sample final packet
+            p_m4a = Path(td) / "short_tail.m4a"
+            ftyp = _mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00isom")
+            pkt_sizes = [8000] * 4 + [16000] * 4 + [8000] * 5 + [120]
+            cookie = (
+                (4096).to_bytes(4, "big")
+                + bytes([0, 24, 40, 10, 14, 2])
+                + (0).to_bytes(2, "big")
+                + (16000).to_bytes(4, "big")
+                + (1000000).to_bytes(4, "big")
+                + (48000).to_bytes(4, "big")
+            )
+            alac_sub = _mp4_box(b"alac", b"\x00\x00\x00\x00" + cookie)
+            entry_hdr = bytes(16) + (2).to_bytes(2, "big") + (24).to_bytes(2, "big") + bytes(4) + (48000 << 16).to_bytes(4, "big")
+            stsd = _mp4_box(b"stsd", b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + _mp4_box(b"alac", entry_hdr + alac_sub))
+            stts = _mp4_box(
+                b"stts",
+                b"\x00\x00\x00\x00"
+                + (2).to_bytes(4, "big")
+                + (13).to_bytes(4, "big") + (4096).to_bytes(4, "big")
+                + (1).to_bytes(4, "big") + (16).to_bytes(4, "big"),
+            )
+            stsz = _mp4_box(
+                b"stsz",
+                b"\x00\x00\x00\x00" + (0).to_bytes(4, "big") + len(pkt_sizes).to_bytes(4, "big")
+                + b"".join(s.to_bytes(4, "big") for s in pkt_sizes),
+            )
+            moov = _mp4_box(b"moov", _mp4_box(b"trak", _mp4_box(b"mdia", _mp4_box(b"minf", _mp4_box(b"stbl", stsd + stts + stsz)))))
+            p_m4a.write_bytes(ftyp + moov + _mp4_box(b"mdat", b"\x00" * 64))
+
+            rm = run_stage2(parse_stage1(p_m4a))
+            self.assertLess(rm.audio.peak_bps, 2_000_000)
+            self.assertIsNotNone(rm.audio.peak_at_ms)
+            self.assertLess(rm.audio.peak_at_ms, 900)
+
+            # 3. APE with tiny final_blocks=200 + 4000 B trailing garbage must not spike EOF
+            p_ape = Path(td) / "short_tail.ape"
+            raw_ape = bytearray(_build_synthetic_ape(frame_sizes=(120000, 260000, 1000)))
+            # Overwrite final_blocks (at offset 52 + 8 = 60) to 200 samples
+            raw_ape[60:64] = (200).to_bytes(4, "little")
+            p_ape.write_bytes(bytes(raw_ape) + b"\xEE" * 4000)
+            ra = run_stage2(parse_stage1(p_ape))
+            self.assertEqual(ra.audio.peak_at_ms, int(73728 * 1000 // 44100))
+
+    def test_fix2_m4a_huge_fixed_stsz_count_and_short_v1_mdhd_no_oom(self):
+        from audio_stress.parsers import parse_stage1, run_stage2
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "huge_stsz.m4a"
+            ftyp = _mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00isom")
+            # Short 20-byte version-1 mdhd (malformed, previously crashed struct.unpack_from at offset 20)
+            bad_mdhd = _mp4_box(b"mdhd", b"\x01\x00\x00\x00" + bytes(16))
+            entry_hdr = bytes(16) + (2).to_bytes(2, "big") + (16).to_bytes(2, "big") + bytes(4) + (44100 << 16).to_bytes(4, "big")
+            stsd = _mp4_box(b"stsd", b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + _mp4_box(b"mp4a", entry_hdr))
+            stts = _mp4_box(b"stts", b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + (0xFFFFFFFF).to_bytes(4, "big") + (1024).to_bytes(4, "big"))
+            stsz = _mp4_box(b"stsz", b"\x00\x00\x00\x00" + (256).to_bytes(4, "big") + (0xFFFFFFFF).to_bytes(4, "big"))
+            moov = _mp4_box(b"moov", _mp4_box(b"trak", _mp4_box(b"mdia", bad_mdhd + _mp4_box(b"minf", _mp4_box(b"stbl", stsd + stts + stsz)))))
+            p.write_bytes(ftyp + moov + _mp4_box(b"mdat", b"\x00" * 64))
+
+            rep = run_stage2(parse_stage1(p))
+            self.assertTrue(rep.stage2_done)
+            self.assertGreater(rep.audio.peak_bps, 0)
+
+    def test_fix3_copy_to_flat_cross_format_lrc_collision_and_same_file(self):
+        from audio_stress.export import copy_selected_tracks
+        from audio_stress.models import LyricsMetrics, TrackReport
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "src"
+            a_dir, b_dir, dest = root / "A", root / "B", Path(td) / "dest"
+            a_dir.mkdir(parents=True)
+            b_dir.mkdir(parents=True)
+            fa, fb = a_dir / "01.flac", b_dir / "01.mp3"
+            fa.write_bytes(b"FLAC_DATA")
+            fb.write_bytes(b"MP3_DATA")
+            (a_dir / "01.lrc").write_text("FLAC_LRC", encoding="utf-8")
+            (b_dir / "01.lrc").write_text("MP3_LRC", encoding="utf-8")
+
+            ra = TrackReport(path=fa, format="flac", lyrics=LyricsMetrics(has_sidecar=True, sidecar_path=str(a_dir / "01.lrc")))
+            rb = TrackReport(path=fb, format="mp3", lyrics=LyricsMetrics(has_sidecar=True, sidecar_path=str(b_dir / "01.lrc")))
+            copied = copy_selected_tracks([ra, rb], dest, root_dir=root, flat=True)
+            self.assertEqual(copied[fa], dest / "01.flac")
+            self.assertEqual(copied[fb], dest / "01_2.mp3")
+            self.assertEqual((dest / "01.lrc").read_text(encoding="utf-8"), "FLAC_LRC")
+            self.assertEqual((dest / "01_2.lrc").read_text(encoding="utf-8"), "MP3_LRC")
+
+            # Copying into same directory with overwrite=True must not raise SameFileError
+            same = copy_selected_tracks([ra], a_dir, root_dir=a_dir, flat=True, overwrite=True)
+            self.assertEqual(same[fa], fa)
+
+    def test_fix4_custom_generic_partial_codecs_still_fails_t5_and_validates_types(self):
+        from audio_stress.models import AudioMetrics, TrackReport
+        from audio_stress.scoring import score_track
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "custom_m4.json"
+            p.write_text(json.dumps({
+                "name": "custom-m4",
+                "extends": "generic",
+                "codecs": {"flac": {"rates": [44100, 48000], "bps": [8, 16], "max_block_size": 4096}},
+            }), encoding="utf-8")
+            prof = load_profile(str(p))
+
+            wf = score_track(TrackReport(path=Path("f.wav"), format="wav", audio=AudioMetrics(codec="wav_float", sample_rate=96000, channels=6, bits_per_sample=32)), prof)
+            self.assertEqual(wf.verdict.status, "FAIL")
+            ape5 = score_track(TrackReport(path=Path("i.ape"), format="ape", audio=AudioMetrics(codec="ape", sample_rate=44100, channels=2, bits_per_sample=16, ape_version=3990, ape_compression=5000)), prof)
+            self.assertEqual(ape5.verdict.status, "FAIL")
+            fl24 = score_track(TrackReport(path=Path("hi.flac"), format="flac", audio=AudioMetrics(codec="flac", sample_rate=48000, channels=2, bits_per_sample=24, atomic_decode_block_samples=4096)), prof)
+            self.assertEqual(fl24.verdict.status, "FAIL")
+            fl16 = score_track(TrackReport(path=Path("ok.flac"), format="flac", audio=AudioMetrics(codec="flac", sample_rate=44100, channels=2, bits_per_sample=16, atomic_decode_block_samples=4096)), prof)
+            self.assertEqual(fl16.verdict.status, "PASS")
+
+            bad1 = Path(td) / "bad_type.json"
+            bad1.write_text(json.dumps({"artwork": 123}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_profile(str(bad1))
+            bad2 = Path(td) / "bad_ring.json"
+            bad2.write_text(json.dumps({"ring_capacity_bytes": 0}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_profile(str(bad2))
+
+    def test_fix5_jpeg_with_8kb_exif_before_sof2_detected_as_progressive(self):
+        from audio_stress.parsers import parse_stage1
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        with tempfile.TemporaryDirectory() as td:
+            exif_payload = b"Exif\x00\x00" + b"\x00" * 8192
+            app1 = b"\xff\xe1" + (len(exif_payload) + 2).to_bytes(2, "big") + exif_payload
+            sof2 = b"\xff\xc2\x00\x0b\x08" + (640).to_bytes(2, "big") + (640).to_bytes(2, "big") + b"\x03\x01\x11\x00"
+            jpg = b"\xff\xd8" + app1 + sof2 + b"\xff\xd9"
+            p = Path(td) / "exif_prog.flac"
+            p.write_bytes(_build_synthetic_flac(png_bytes=jpg, png_mime="image/jpeg", frame_sizes=(4000,)))
+            rep = score_track(parse_stage1(p), f746)
+            self.assertEqual((rep.artwork.format, rep.artwork.width, rep.artwork.height), ("jpeg", 640, 640))
+            self.assertTrue(rep.artwork.progressive)
+            self.assertEqual(rep.matrix.art, 100)
+            self.assertEqual(rep.verdict.status, "WARN")
+            self.assertIn("art:jpeg_progressive", rep.verdict.reasons)
+
+    def test_fix6_m4a_quicktime_v1_stsd_and_raw_24b_alac_cookie(self):
+        from audio_stress.parsers import parse_stage1
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "qt_v1.m4a"
+            ftyp = _mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00isom")
+            cookie = (
+                (4096).to_bytes(4, "big")
+                + bytes([0, 24, 40, 10, 14, 2])
+                + (0).to_bytes(2, "big")
+                + (12000).to_bytes(4, "big")
+                + (1100000).to_bytes(4, "big")
+                + (48000).to_bytes(4, "big")
+            )
+            # Raw 24-byte alac sub-box (no 4-byte FullBox ver/flags) inside QuickTime SampleEntry v1 (44-byte header)
+            alac_sub = _mp4_box(b"alac", cookie)
+            entry_hdr_v1 = (
+                bytes(8)
+                + (1).to_bytes(2, "big")  # AudioSampleEntry version = 1
+                + bytes(6)
+                + (2).to_bytes(2, "big")
+                + (16).to_bytes(2, "big")
+                + bytes(4)
+                + (48000 << 16).to_bytes(4, "big")
+                + bytes(16)  # v1 extra fields (samplesPerPacket, bytesPerPacket, bytesPerFrame, bytesPerSample)
+            )
+            stsd = _mp4_box(b"stsd", b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + _mp4_box(b"alac", entry_hdr_v1 + alac_sub))
+            stsz = _mp4_box(b"stsz", b"\x00\x00\x00\x00" + (10000).to_bytes(4, "big") + (4).to_bytes(4, "big"))
+            moov = _mp4_box(b"moov", _mp4_box(b"trak", _mp4_box(b"mdia", _mp4_box(b"minf", _mp4_box(b"stbl", stsd + stsz)))))
+            p.write_bytes(ftyp + moov + _mp4_box(b"mdat", b"\x00" * 64))
+
+            rep = parse_stage1(p)
+            self.assertEqual(rep.audio.codec, "alac")
+            self.assertEqual((rep.audio.sample_rate, rep.audio.bits_per_sample, rep.audio.atomic_decode_block_samples), (48000, 24, 4096))
+
+    def test_fix7_flac_large_trailing_blob_over_64kb_bounded_by_max_frame(self):
+        from audio_stress.parsers import parse_stage1, run_stage2
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "big_trail.flac"
+            # 70 KiB trailing blob with a deliberate CRC-16 collision at +40 KiB past last frame start
+            raw = bytearray(_build_synthetic_flac(frame_sizes=(10000, 10000), trailing_bytes=70 * 1024))
+            audio_only = _build_synthetic_flac(frame_sizes=(10000, 10000), trailing_bytes=0)
+            last_start = len(audio_only) - 10000
+            coll_pos = last_start + 40000
+            crc_at_coll = _flac_crc16(bytes(raw[last_start:coll_pos]))
+            raw[coll_pos : coll_pos + 2] = crc_at_coll.to_bytes(2, "big")
+            p.write_bytes(bytes(raw))
+            rep = score_track(run_stage2(parse_stage1(p)), f746)
+            self.assertEqual(rep.edge.trailing_bytes, 70 * 1024)
+            self.assertLessEqual(rep.audio.max_frame_bytes, 10000)
+            self.assertNotEqual(rep.verdict.status, "FAIL")
+
+    def test_fix8_m3u8_cross_drive_fallback_and_cli_gbk_safe_print(self):
+        import io
+        from unittest import mock
+        from audio_stress.cli import main
+        from audio_stress.export import write_m3u8
+        from audio_stress.models import AudioMetrics, TrackReport
+
+        with tempfile.TemporaryDirectory() as td:
+            m3u = Path(td) / "list.m3u8"
+            audio = Path(td) / "song.flac"
+            audio.write_bytes(b"")
+            rep = TrackReport(path=audio, format="flac", audio=AudioMetrics(duration_ms=10000))
+            with mock.patch("audio_stress.export.os.path.relpath", side_effect=ValueError("path is on mount 'E:', start on mount 'C:'")):
+                write_m3u8([rep], m3u, path_mode="relative")
+            text = m3u.read_text(encoding="utf-8")
+            self.assertIn("song.flac", text)
+
+            # Non-GBK character in folder/file path printed to GBK stdout
+            class GbkBuffer(io.StringIO):
+                encoding = "gbk"
+                def write(self, s: str) -> int:
+                    s.encode("gbk")  # raise UnicodeEncodeError if unsanitized
+                    return super().write(s)
+
+            lib = Path(td) / "music_\U0001F3B5"
+            lib.mkdir()
+            (lib / "a.mp3").write_bytes(_mpeg1_l3_frame(128) * 2)
+            out_buf = GbkBuffer()
+            with mock.patch("sys.stdout", out_buf):
+                rc = main([str(lib), "--copy-to", str(Path(td) / "dst_\U0001F3B5"), "--dry-run"])
+            self.assertEqual(rc, 0)
+
+    def test_fix9_wav_embedded_id3v22_is_warn_not_fail_and_mp3_id3v25_is_fail(self):
+        from audio_stress.parsers import parse_stage1
+        from audio_stress.scoring import score_track
+
+        f746 = load_profile("stm32f746-disco")
+        with tempfile.TemporaryDirectory() as td:
+            pw = Path(td) / "id3v22.wav"
+            fmt = (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (48000).to_bytes(4, "little") + (48000 * 4).to_bytes(4, "little") + (4).to_bytes(2, "little") + (16).to_bytes(2, "little")
+            id3v22 = b"ID3\x02\x00\x00" + _syncsafe(0)
+            body = b"WAVE" + _riff_chunk(b"fmt ", fmt) + _riff_chunk(b"data", b"\x00" * 64) + _riff_chunk(b"ID3 ", id3v22)
+            pw.write_bytes(b"RIFF" + len(body).to_bytes(4, "little") + body)
+            rw = score_track(parse_stage1(pw), f746)
+            self.assertEqual(rw.verdict.status, "WARN")
+            self.assertIn("id3:v2.2_metadata_skipped", rw.verdict.reasons)
+
+            pm = Path(td) / "id3v25.mp3"
+            pm.write_bytes(b"ID3\x05\x00\x00" + _syncsafe(0) + _mpeg1_l3_frame(128))
+            rm = score_track(parse_stage1(pm), f746)
+            self.assertEqual(rm.verdict.status, "FAIL")
+
+    def test_fix10_nonexistent_path_returns_2_and_dry_run_skips_m3u8(self):
+        from audio_stress.cli import main
+
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "does_not_exist_dir"
+            self.assertEqual(main([str(missing)]), 2)
+
+            lib = Path(td) / "lib"
+            lib.mkdir()
+            (lib / "a.mp3").write_bytes(_mpeg1_l3_frame(128) * 2)
+            dest = Path(td) / "dry_pack"
+            m3u = dest / "pack.m3u8"
+            rc = main([str(lib), "--copy-to", str(dest), "--m3u8", str(m3u), "--dry-run"])
+            self.assertEqual(rc, 0)
+            self.assertFalse(dest.exists())
+            self.assertFalse(m3u.exists())
 
 
 if __name__ == "__main__":

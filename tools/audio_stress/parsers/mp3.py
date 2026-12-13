@@ -3,7 +3,7 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-from ..image_probe import probe_image
+from ..image_probe import probe_image_from_fp
 from ..lyrics_probe import has_cjk_chars, merge_lyrics, probe_lyrics_bytes, probe_sidecar_lrc
 from ..models import ArtworkMetrics, AudioMetrics, EdgeMetrics, LyricsMetrics, TrackReport
 
@@ -102,9 +102,7 @@ def parse_id3v2_region(
             report.edge.id3_dli_used = True
 
         if fid == b"APIC":
-            fp.seek(payload_off)
-            prefix = fp.read(min(payload_len, 4608))
-            art = _parse_apic_prefix(prefix, payload_len)
+            art = _parse_apic_from_fp(fp, payload_off, payload_len)
             if art is not None and (
                 not report.artwork.present or (art.picture_type == 3 and report.artwork.picture_type != 3)
             ):
@@ -128,7 +126,9 @@ def parse_id3v2_region(
     return tag_total, emb_lyrics
 
 
-def _parse_apic_prefix(prefix: bytes, total_payload: int) -> ArtworkMetrics | None:
+def _parse_apic_from_fp(fp, payload_off: int, total_payload: int) -> ArtworkMetrics | None:
+    fp.seek(payload_off)
+    prefix = fp.read(min(total_payload, 512))
     if len(prefix) < 4:
         return None
     enc = prefix[0]
@@ -151,7 +151,7 @@ def _parse_apic_prefix(prefix: bytes, total_payload: int) -> ArtworkMetrics | No
         p += 2
     if p >= total_payload or p > len(prefix):
         return None
-    return probe_image(prefix[p:], declared_mime=mime, total_bytes=total_payload - p, picture_type=pic_type)
+    return probe_image_from_fp(fp, payload_off + p, total_payload - p, declared_mime=mime, picture_type=pic_type)
 
 
 def _parse_uslt_payload(raw: bytes, dli_used: bool) -> LyricsMetrics | None:
@@ -254,11 +254,11 @@ def _parse_apev2_items(fp, cur: int, footer_pos: int, item_count: int, report: T
                 emb_lyrics = probe_lyrics_bytes(fp.read(min(val_len, 131072)), source="embedded")
         elif item_type == 1 and key in ("cover art (front)", "cover art (other)", "cover art"):
             fp.seek(val_pos)
-            head = fp.read(min(val_len, 4608))
+            head = fp.read(min(val_len, 256))
             fn_nul = head.find(b"\x00")
-            if 0 <= fn_nul < len(head) - 1 and fn_nul + 1 < val_len:
+            if 0 <= fn_nul < len(head) and fn_nul + 1 < val_len:
                 pic_type = 3 if key == "cover art (front)" else 0
-                art = probe_image(head[fn_nul + 1 :], total_bytes=val_len - (fn_nul + 1), picture_type=pic_type)
+                art = probe_image_from_fp(fp, val_pos + fn_nul + 1, val_len - (fn_nul + 1), picture_type=pic_type)
                 if not report.artwork.present or (pic_type == 3 and report.artwork.picture_type != 3):
                     report.artwork = art
         cur = val_pos + val_len

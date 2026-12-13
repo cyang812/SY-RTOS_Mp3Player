@@ -170,9 +170,12 @@ def scan_ape_stage2(report: TrackReport) -> TrackReport:
             offs = struct.unpack(f"<{cnt}I", fp.read(cnt * 4))
             bpf = info["blocks_per_frame"] or 73728
             fb = info["final_blocks"] or bpf
-            base_end = max(audio_end, offs[-1])
-            if info["audio_bytes"] > 0:
-                base_end = max(base_end, offs[0] + info["audio_bytes"])
+            if info["audio_bytes"] > 0 and offs[0] + info["audio_bytes"] <= audio_end:
+                base_end = offs[0] + info["audio_bytes"]
+                if base_end < audio_end:
+                    report.edge.trailing_bytes = audio_end - base_end
+            else:
+                base_end = max(audio_end, offs[-1])
 
             peak_bps = report.audio.avg_bps
             peak_ms = 0
@@ -184,6 +187,9 @@ def scan_ape_stage2(report: TrackReport) -> TrackReport:
                 f_samples = fb if idx == cnt - 1 else bpf
                 if f_bytes > max_fb:
                     max_fb = f_bytes
+                # Skip tiny partial final frames (< 0.5 s) so framing overhead doesn't spike EOF.
+                if idx == cnt - 1 and cnt > 1 and f_samples < sr // 2:
+                    continue
                 bps = int(f_bytes * 8 * sr // max(1, f_samples))
                 if bps > peak_bps:
                     peak_bps = bps

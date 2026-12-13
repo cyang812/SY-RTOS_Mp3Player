@@ -182,6 +182,13 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _safe_print(text: str = "", stream=None) -> None:
+    target = sys.stdout if stream is None else stream
+    enc = getattr(target, "encoding", None) or "utf-8"
+    safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+    print(safe, file=target)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -192,10 +199,15 @@ def main(argv: list[str] | None = None) -> int:
         tiers = _parse_csv_set(args.tier, TIER_ORDER, upper=True)
         verdicts = _parse_csv_set(args.verdict, VERDICT_ORDER, upper=True)
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _safe_print(f"Error: {exc}", stream=sys.stderr)
         return 2
 
     scan_paths = [Path(s) for s in args.paths]
+    missing = [str(p) for p in scan_paths if not p.exists()]
+    if missing:
+        _safe_print(f"Error: path not found: {', '.join(missing)}", stream=sys.stderr)
+        return 2
+
     all_reports, selected = analyze_paths(
         paths=scan_paths,
         profile=profile,
@@ -220,12 +232,13 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
 
-    if args.csv:
-        write_csv(selected, Path(args.csv))
-    if args.json:
-        write_json(selected, Path(args.json), profile_name=profile.name)
-    if args.m3u8:
-        write_m3u8(selected, Path(args.m3u8), path_mode=args.m3u8_paths, copied_map=copied_map)
+    if not args.dry_run:
+        if args.csv:
+            write_csv(selected, Path(args.csv))
+        if args.json:
+            write_json(selected, Path(args.json), profile_name=profile.name)
+        if args.m3u8:
+            write_m3u8(selected, Path(args.m3u8), path_mode=args.m3u8_paths, copied_map=copied_map)
 
     tier_counts = Counter(r.matrix.tier for r in all_reports)
     verdict_counts = Counter(r.verdict.status for r in all_reports)
@@ -234,22 +247,22 @@ def main(argv: list[str] | None = None) -> int:
     verdict_str = " ".join(f"{v}={verdict_counts[v]}" for v in VERDICT_ORDER)
 
     stream_enc = getattr(sys.stdout, "encoding", None) or "utf-8"
-    print(f"Profile: {profile.name} | Scanned: {len(all_reports)} | Deep-scanned: {deep_count} | Selected: {len(selected)}")
-    print(f"Tiers:   {tier_str}")
-    print(f"Verdict: {verdict_str}")
+    _safe_print(f"Profile: {profile.name} | Scanned: {len(all_reports)} | Deep-scanned: {deep_count} | Selected: {len(selected)}")
+    _safe_print(f"Tiers:   {tier_str}")
+    _safe_print(f"Verdict: {verdict_str}")
     if selected:
-        print()
+        _safe_print()
         display_limit = args.top if args.top is not None else 30
-        print(format_table(selected, limit=display_limit, stream_encoding=stream_enc))
-        if len(selected) > display_limit:
-            print(f"... ({len(selected) - display_limit} more selected tracks omitted; use --top to show more)")
+        _safe_print(format_table(selected, limit=display_limit, stream_encoding=stream_enc))
+        if display_limit > 0 and len(selected) > display_limit:
+            _safe_print(f"... ({len(selected) - display_limit} more selected tracks omitted; use --top to show more)")
     if args.copy_to and copied_map is not None:
         prefix = "[DRY-RUN] Would copy" if args.dry_run else "Copied"
-        print(f"\n{prefix} {len(copied_map)} track(s) (+ matching .lrc sidecars) to {args.copy_to}")
+        _safe_print(f"\n{prefix} {len(copied_map)} track(s) (+ matching .lrc sidecars) to {args.copy_to}")
     if args.m3u8:
-        print(f"Wrote M3U8 playlist: {args.m3u8}")
+        _safe_print(f"{'[DRY-RUN] Would write' if args.dry_run else 'Wrote'} M3U8 playlist: {args.m3u8}")
     if args.csv:
-        print(f"Wrote CSV report:    {args.csv}")
+        _safe_print(f"{'[DRY-RUN] Would write' if args.dry_run else 'Wrote'} CSV report:    {args.csv}")
     if args.json:
-        print(f"Wrote JSON report:   {args.json}")
+        _safe_print(f"{'[DRY-RUN] Would write' if args.dry_run else 'Wrote'} JSON report:   {args.json}")
     return 0

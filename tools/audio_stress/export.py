@@ -197,11 +197,16 @@ def copy_selected_tracks(
 ) -> dict[Path, Path]:
     if not dry_run:
         dest_dir.mkdir(parents=True, exist_ok=True)
-    used_destinations: set[Path] = set()
+    used_audio: set[tuple[Path, str]] = set()
+    used_stems: set[tuple[Path, str]] = set()
+    used_lrc_stems: set[tuple[Path, str]] = set()
     mapping: dict[Path, Path] = {}
 
     for rep in reports:
         src = rep.path
+        lrc_src = src.with_suffix(".lrc")
+        has_lrc = lrc_src.is_file()
+
         if flat or root_dir is None:
             candidate = dest_dir / src.name
         else:
@@ -211,27 +216,51 @@ def copy_selected_tracks(
             except ValueError:
                 candidate = dest_dir / src.name
 
-        # Deterministic _2, _3 suffix on collision (applied identically to audio & sidecar .lrc)
+        # Deterministic _2, _3 suffix on collision (checks both audio AND cross-format sidecar .lrc stems)
         stem = candidate.stem
         suffix = candidate.suffix
         parent = candidate.parent
         final_dst = candidate
         counter = 2
-        while final_dst in used_destinations or (not overwrite and final_dst.exists()):
+        while True:
+            audio_key = (parent, final_dst.name.lower())
+            stem_key = (parent, final_dst.stem.lower())
+            lrc_dst = final_dst.with_suffix(".lrc")
+            audio_conflict = audio_key in used_audio or (not overwrite and final_dst.exists())
+            # Prevent cross-format .lrc overwrite OR cross-linking a lyrics-less track to another track's .lrc
+            lrc_conflict = (
+                stem_key in used_lrc_stems
+                or (has_lrc and stem_key in used_stems)
+                or (has_lrc and not overwrite and lrc_dst.exists())
+            )
+            if not audio_conflict and not lrc_conflict:
+                break
             final_dst = parent / f"{stem}_{counter}{suffix}"
             counter += 1
-        used_destinations.add(final_dst)
+
+        used_audio.add((parent, final_dst.name.lower()))
+        used_stems.add((parent, final_dst.stem.lower()))
+        if has_lrc:
+            used_lrc_stems.add((parent, final_dst.stem.lower()))
         mapping[src] = final_dst
 
         if not dry_run:
             final_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, final_dst)
-            lrc_src = src.with_suffix(".lrc")
-            if lrc_src.is_file():
+            if src.resolve() != final_dst.resolve():
+                shutil.copy2(src, final_dst)
+            if has_lrc:
                 lrc_dst = final_dst.with_suffix(".lrc")
-                shutil.copy2(lrc_src, lrc_dst)
+                if lrc_src.resolve() != lrc_dst.resolve():
+                    shutil.copy2(lrc_src, lrc_dst)
 
     return mapping
+
+
+def _safe_relpath(target: Path, base: Path) -> str:
+    try:
+        return os.path.relpath(target, base).replace("\\", "/")
+    except ValueError:
+        return str(target)
 
 
 def write_m3u8(
@@ -250,14 +279,14 @@ def write_m3u8(
         if path_mode == "absolute":
             entry = str(resolved_target)
         elif path_mode == "relative":
-            entry = os.path.relpath(resolved_target, m3u_dir).replace("\\", "/")
+            entry = _safe_relpath(resolved_target, m3u_dir)
         else:  # auto
             try:
                 rel = resolved_target.relative_to(m3u_dir)
                 entry = rel.as_posix()
             except ValueError:
                 if copied_map:
-                    entry = os.path.relpath(resolved_target, m3u_dir).replace("\\", "/")
+                    entry = _safe_relpath(resolved_target, m3u_dir)
                 else:
                     entry = str(resolved_target)
 

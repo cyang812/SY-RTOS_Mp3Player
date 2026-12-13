@@ -9,3 +9,5 @@
 
 tools/fonts/node_modules/
 tools/fonts/.build/
+__pycache__/
+*.pyc

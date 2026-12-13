@@ -4,7 +4,7 @@ import struct
 from pathlib import Path
 from typing import Iterator
 
-from ..image_probe import probe_image
+from ..image_probe import probe_image_from_fp
 from ..lyrics_probe import has_cjk_chars, merge_lyrics, probe_lyrics_bytes, probe_sidecar_lrc
 from ..models import LyricsMetrics, TrackReport
 
@@ -110,8 +110,7 @@ def _parse_ilst(fp, start: int, end: int, report: TrackReport) -> LyricsMetrics 
             plen = dlen - 8
             if itype == b"covr" and not report.artwork.present:
                 mime = "image/jpeg" if type_ind == 13 else ("image/png" if type_ind == 14 else "")
-                prefix = fp.read(min(plen, 4096))
-                report.artwork = probe_image(prefix, declared_mime=mime, total_bytes=plen, picture_type=3)
+                report.artwork = probe_image_from_fp(fp, dpos + 8, plen, declared_mime=mime, picture_type=3)
             elif itype == b"\xa9lyr" and emb_lyrics is None and type_ind in (0, 1):
                 raw = fp.read(min(plen, 131072))
                 emb_lyrics = probe_lyrics_bytes(raw, source="embedded")
@@ -139,7 +138,10 @@ def _read_stsz_sizes(fp, stsz_pos: int, stsz_len: int) -> tuple[int, int, list[i
     if avail <= 0:
         return 0, 0, []
     raw = fp.read(avail * 4)
-    return 0, avail, list(struct.unpack(f">{avail}I", raw))
+    actual = len(raw) // 4
+    if actual <= 0:
+        return 0, 0, []
+    return 0, actual, list(struct.unpack(f">{actual}I", raw[: actual * 4]))
 
 
 def _read_stts(fp, stts_pos: int, stts_len: int) -> list[tuple[int, int]]:
@@ -251,44 +253,48 @@ def parse_m4a_stage1(path: Path) -> TrackReport:
                                             t_stts = (spos, slen)
                                         elif stype == b"stsd" and slen >= 16:
                                             for etype, epos, elen, _ in _iter_boxes(fp, spos + 8, spos + slen):
-                                                if etype == b"alac" and elen >= 28:
+                                                if etype in (b"alac", b"mp4a") and elen >= 28:
                                                     fp.seek(epos)
                                                     eh = fp.read(28)
+                                                    ase_ver = struct.unpack_from(">H", eh, 8)[0]
+                                                    child_off = 28
+                                                    if ase_ver == 1 and elen >= 44:
+                                                        child_off = 44
+                                                    elif ase_ver == 2 and elen >= 64:
+                                                        child_off = 64
                                                     t_ch = struct.unpack_from(">H", eh, 16)[0]
                                                     t_bps = struct.unpack_from(">H", eh, 18)[0]
                                                     t_sr = struct.unpack_from(">I", eh, 24)[0] >> 16
-                                                    t_codec = "alac"
-                                                    for ctype, cpos, clen, _ in _iter_boxes(fp, epos + 28, epos + elen):
-                                                        if ctype == b"alac" and clen >= 28:
-                                                            fp.seek(cpos + 4)
-                                                            ck = fp.read(24)
-                                                            t_block = struct.unpack_from(">I", ck, 0)[0]
-                                                            t_bps = ck[5]
-                                                            t_ch = ck[9]
-                                                            t_sr = struct.unpack_from(">I", ck, 20)[0]
-                                                            break
-                                                elif etype == b"mp4a" and elen >= 28:
-                                                    fp.seek(epos)
-                                                    eh = fp.read(28)
-                                                    t_ch = struct.unpack_from(">H", eh, 16)[0]
-                                                    t_sr = struct.unpack_from(">I", eh, 24)[0] >> 16
-                                                    t_codec = "aac_lc"
-                                                    t_block = 1024
-                                                    for ctype, cpos, clen, _ in _iter_boxes(fp, epos + 28, epos + elen):
-                                                        if ctype == b"esds" and clen >= 8:
-                                                            fp.seek(cpos)
-                                                            asc = _parse_esds_asc(fp.read(min(clen, 512)))
-                                                            if asc is not None:
-                                                                obj_type, asr, ach, flen = asc
-                                                                if obj_type != 2:
-                                                                    t_codec = "m4a_unsupported"
-                                                                if asr:
-                                                                    t_sr = asr
-                                                                if ach:
-                                                                    t_ch = ach
-                                                                t_aac_len = flen
-                                                                t_block = flen
-                                                            break
+                                                    if etype == b"alac":
+                                                        t_codec = "alac"
+                                                        for ctype, cpos, clen, _ in _iter_boxes(fp, epos + child_off, epos + elen):
+                                                            if ctype == b"alac" and clen >= 24:
+                                                                fp.seek(cpos + (4 if clen >= 28 else 0))
+                                                                ck = fp.read(24)
+                                                                if len(ck) == 24:
+                                                                    t_block = struct.unpack_from(">I", ck, 0)[0]
+                                                                    t_bps = ck[5]
+                                                                    t_ch = ck[9]
+                                                                    t_sr = struct.unpack_from(">I", ck, 20)[0]
+                                                                break
+                                                    else:
+                                                        t_codec = "aac_lc"
+                                                        t_block = 1024
+                                                        for ctype, cpos, clen, _ in _iter_boxes(fp, epos + child_off, epos + elen):
+                                                            if ctype == b"esds" and clen >= 8:
+                                                                fp.seek(cpos)
+                                                                asc = _parse_esds_asc(fp.read(min(clen, 512)))
+                                                                if asc is not None:
+                                                                    obj_type, asr, ach, flen = asc
+                                                                    if obj_type != 2:
+                                                                        t_codec = "m4a_unsupported"
+                                                                    if asr:
+                                                                        t_sr = asr
+                                                                    if ach:
+                                                                        t_ch = ach
+                                                                    t_aac_len = flen
+                                                                    t_block = flen
+                                                                break
                     if t_codec:
                         audio_found = True
                         timescale = t_ts or t_sr
@@ -378,7 +384,10 @@ def scan_m4a_stage2(report: TrackReport) -> TrackReport:
                         if dtype == b"mdhd" and dlen >= 20:
                             fp.seek(dpos)
                             md = fp.read(min(dlen, 32))
-                            t_ts = struct.unpack_from(">I", md, 12 if md[0] == 0 else 20)[0] or sr
+                            if md[0] == 0 and len(md) >= 16:
+                                t_ts = struct.unpack_from(">I", md, 12)[0] or sr
+                            elif md[0] == 1 and len(md) >= 24:
+                                t_ts = struct.unpack_from(">I", md, 20)[0] or sr
                         elif dtype == b"minf":
                             for ntype, npos, nlen, _ in _iter_boxes(fp, dpos, dpos + dlen):
                                 if ntype != b"stbl":
@@ -403,12 +412,30 @@ def scan_m4a_stage2(report: TrackReport) -> TrackReport:
                 return report
 
             fixed, count, sizes = _read_stsz_sizes(fp, stsz_span[0], stsz_span[1])
-            if fixed > 0:
-                sizes = [fixed] * count
             stts_entries = _read_stts(fp, stts_span[0], stts_span[1]) if stts_span else []
             default_delta = report.audio.atomic_decode_block_samples or 1024
 
-            # Expand per-packet deltas
+            if fixed > 0:
+                # Constant-size packets: compute directly over stts runs without allocating [fixed] * count.
+                peak_bps = report.audio.avg_bps
+                peak_ms = 0
+                cur_tick = 0
+                for sc, sd in stts_entries:
+                    dt = sd or default_delta
+                    if sc > 0 and dt > 0:
+                        rbps = int(fixed * 8 * timescale // dt)
+                        if rbps > peak_bps:
+                            peak_bps = rbps
+                            peak_ms = int(cur_tick * 1000 // timescale)
+                        cur_tick += sc * dt
+                if peak_bps == 0 and default_delta > 0:
+                    peak_bps = int(fixed * 8 * timescale // default_delta)
+                report.audio.peak_bps = peak_bps
+                report.audio.peak_at_ms = peak_ms
+                report.stage2_done = True
+                return report
+
+            # Expand per-packet deltas bounded by len(sizes)
             deltas: list[int] = []
             for sc, sd in stts_entries:
                 take = min(sc, len(sizes) - len(deltas))
@@ -427,13 +454,16 @@ def scan_m4a_stage2(report: TrackReport) -> TrackReport:
             left = 0
             starts: list[int] = []
             cur_tick = 0
+            total_pkts = len(sizes)
 
             for idx, (sz, dt) in enumerate(zip(sizes, deltas)):
                 starts.append(cur_tick)
-                pbps = int(sz * 8 * timescale // max(1, dt))
-                if pbps > peak_pkt_bps:
-                    peak_pkt_bps = pbps
-                    peak_pkt_ms = int(cur_tick * 1000 // timescale)
+                is_tiny_last = (idx == total_pkts - 1 and total_pkts > 1 and dt < default_delta // 2)
+                if not is_tiny_last:
+                    pbps = int(sz * 8 * timescale // max(1, dt))
+                    if pbps > peak_pkt_bps:
+                        peak_pkt_bps = pbps
+                        peak_pkt_ms = int(cur_tick * 1000 // timescale)
                 w_bytes += sz
                 w_ticks += dt
                 cur_tick += dt
@@ -446,12 +476,12 @@ def scan_m4a_stage2(report: TrackReport) -> TrackReport:
                     w_ticks -= deltas[left]
                     left += 1
 
-            if peak_pkt_bps >= peak_win_bps:
-                report.audio.peak_bps = max(peak_pkt_bps, report.audio.avg_bps)
-                report.audio.peak_at_ms = peak_pkt_ms
-            else:
+            if peak_win_bps > 0:
                 report.audio.peak_bps = max(peak_win_bps, report.audio.avg_bps)
                 report.audio.peak_at_ms = peak_win_ms
+            else:
+                report.audio.peak_bps = max(peak_pkt_bps, report.audio.avg_bps)
+                report.audio.peak_at_ms = peak_pkt_ms
             report.stage2_done = True
     except OSError as exc:
         report.parse_error = f"io:{exc.errno}"

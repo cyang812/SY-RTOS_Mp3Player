@@ -136,6 +136,7 @@ class TrackReport:
 class DeviceProfile:
     name: str
     is_generic: bool
+    fallback_generic_codecs: bool
     ring_capacity_bytes: int
     max_path_bytes: int
     strict_f746_extensions: bool

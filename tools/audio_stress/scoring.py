@@ -257,8 +257,11 @@ def _evaluate_profile(report: TrackReport, profile: DeviceProfile) -> ProfileVer
     if profile.strict_f746_extensions and e.extension_unscanned_f746:
         fails.append("ext:unscanned")
     if profile.strict_id3_v23_v24:
-        if e.id3_version == 2:
-            fails.append("id3:v2.2_unsupported")
+        if e.id3_version not in (0, 3, 4):
+            if report.format in ("mp3", "ape"):
+                fails.append(f"id3:v2.{e.id3_version}_unsupported")
+            else:
+                warns.append(f"id3:v2.{e.id3_version}_metadata_skipped")
         if e.id3_before_flac:
             fails.append("flac:id3_prefix")
 
@@ -267,21 +270,25 @@ def _evaluate_profile(report: TrackReport, profile: DeviceProfile) -> ProfileVer
             fails.append("audio:beyond_mcu")
     elif not report.parse_error:
         codecs = profile.codecs
-        if a.codec == "mp3":
-            cfg = codecs.get("mp3", {})
-            if cfg.get("channels") and a.channels not in cfg["channels"]:
-                fails.append("mp3:channels")
-            if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
-                fails.append("mp3:rate")
-        elif a.codec.startswith("wav_"):
-            if a.codec == "wav_pcm16":
-                cfg = codecs.get("wav_pcm16", {})
+        if a.codec in ("unknown", "wav_float", "wav_unsupported", "aiff_unsupported", "m4a_unsupported"):
+            fails.append(f"audio:unsupported({a.codec})")
+        elif a.codec == "mp3":
+            cfg = codecs.get("mp3")
+            if cfg is None and profile.fallback_generic_codecs:
+                if _is_beyond_mcu_audio(report):
+                    fails.append("audio:beyond_mcu")
+            elif cfg:
                 if cfg.get("channels") and a.channels not in cfg["channels"]:
-                    fails.append("wav:channels")
+                    fails.append("mp3:channels")
                 if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
-                    fails.append("wav:rate")
-            else:
-                cfg = codecs.get("wav_ext", {})
+                    fails.append("mp3:rate")
+        elif a.codec.startswith("wav_"):
+            key = "wav_pcm16" if a.codec == "wav_pcm16" else "wav_ext"
+            cfg = codecs.get(key)
+            if cfg is None and profile.fallback_generic_codecs:
+                if _is_beyond_mcu_audio(report):
+                    fails.append("audio:beyond_mcu")
+            elif cfg:
                 allowed = cfg.get("allowed_codecs", [])
                 if allowed and a.codec not in allowed:
                     fails.append(f"wav:codec({a.codec})")
@@ -290,63 +297,83 @@ def _evaluate_profile(report: TrackReport, profile: DeviceProfile) -> ProfileVer
                 if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
                     fails.append("wav:rate")
         elif a.codec.startswith("aiff_"):
-            cfg = codecs.get("aiff", {})
-            allowed = cfg.get("allowed_codecs", [])
-            norm = "aiff_pcm" if a.codec.startswith("aiff_pcm") else a.codec
-            if allowed and norm not in allowed:
-                fails.append(f"aiff:codec({a.codec})")
-            if cfg.get("channels") and a.channels not in cfg["channels"]:
-                fails.append("aiff:channels")
-            if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
-                fails.append("aiff:rate")
-            if norm == "aiff_pcm" and cfg.get("bps") and a.bits_per_sample not in cfg["bps"]:
-                fails.append("aiff:bps")
+            cfg = codecs.get("aiff")
+            if cfg is None and profile.fallback_generic_codecs:
+                if _is_beyond_mcu_audio(report):
+                    fails.append("audio:beyond_mcu")
+            elif cfg:
+                allowed = cfg.get("allowed_codecs", [])
+                norm = "aiff_pcm" if a.codec.startswith("aiff_pcm") else a.codec
+                if allowed and norm not in allowed:
+                    fails.append(f"aiff:codec({a.codec})")
+                if cfg.get("channels") and a.channels not in cfg["channels"]:
+                    fails.append("aiff:channels")
+                if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
+                    fails.append("aiff:rate")
+                if norm == "aiff_pcm" and cfg.get("bps") and a.bits_per_sample not in cfg["bps"]:
+                    fails.append("aiff:bps")
         elif a.codec == "flac":
-            cfg = codecs.get("flac", {})
-            if cfg.get("channels") and a.channels not in cfg["channels"]:
-                fails.append("flac:channels")
-            if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
-                fails.append("flac:rate")
-            if cfg.get("bps") and a.bits_per_sample not in cfg["bps"]:
-                fails.append("flac:bps")
-            if a.atomic_decode_block_samples < cfg.get("min_block_size", 16) or a.atomic_decode_block_samples > cfg.get("max_block_size", 4608):
-                fails.append("flac:block_size")
-            if cfg.get("max_frame_bytes") and a.max_frame_bytes > cfg["max_frame_bytes"]:
-                fails.append("flac:frame_bytes")
+            cfg = codecs.get("flac")
+            if cfg is None and profile.fallback_generic_codecs:
+                if _is_beyond_mcu_audio(report):
+                    fails.append("audio:beyond_mcu")
+            elif cfg:
+                if cfg.get("channels") and a.channels not in cfg["channels"]:
+                    fails.append("flac:channels")
+                if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
+                    fails.append("flac:rate")
+                if cfg.get("bps") and a.bits_per_sample not in cfg["bps"]:
+                    fails.append("flac:bps")
+                if a.atomic_decode_block_samples < cfg.get("min_block_size", 16) or a.atomic_decode_block_samples > cfg.get("max_block_size", 4608):
+                    fails.append("flac:block_size")
+                if cfg.get("max_frame_bytes") and a.max_frame_bytes > cfg["max_frame_bytes"]:
+                    fails.append("flac:frame_bytes")
         elif a.codec == "aac_lc":
-            cfg = codecs.get("aac_lc", {})
-            if cfg.get("channels") and a.channels not in cfg["channels"]:
-                fails.append("m4a:channels")
-            if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
-                fails.append("m4a:rate")
-            if not cfg.get("allow_960_frame", False) and a.aac_frame_len == 960:
-                fails.append("m4a:aac_960")
-            if cfg.get("max_packet_bytes") and a.max_frame_bytes > cfg["max_packet_bytes"]:
-                fails.append("m4a:packet_bytes")
+            cfg = codecs.get("aac_lc")
+            if cfg is None and profile.fallback_generic_codecs:
+                if _is_beyond_mcu_audio(report):
+                    fails.append("audio:beyond_mcu")
+            elif cfg:
+                if cfg.get("channels") and a.channels not in cfg["channels"]:
+                    fails.append("m4a:channels")
+                if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
+                    fails.append("m4a:rate")
+                if not cfg.get("allow_960_frame", False) and a.aac_frame_len == 960:
+                    fails.append("m4a:aac_960")
+                if cfg.get("max_packet_bytes") and a.max_frame_bytes > cfg["max_packet_bytes"]:
+                    fails.append("m4a:packet_bytes")
         elif a.codec == "alac":
-            cfg = codecs.get("alac", {})
-            if cfg.get("channels") and a.channels not in cfg["channels"]:
-                fails.append("m4a:channels")
-            if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
-                fails.append("m4a:rate")
-            if cfg.get("bps") and a.bits_per_sample not in cfg["bps"]:
-                fails.append("m4a:alac_bps")
-            if cfg.get("max_frame_length") and a.atomic_decode_block_samples > cfg["max_frame_length"]:
-                fails.append("m4a:alac_frame_len")
-            if cfg.get("max_packet_bytes") and a.max_frame_bytes > cfg["max_packet_bytes"]:
-                fails.append("m4a:packet_bytes")
+            cfg = codecs.get("alac")
+            if cfg is None and profile.fallback_generic_codecs:
+                if _is_beyond_mcu_audio(report):
+                    fails.append("audio:beyond_mcu")
+            elif cfg:
+                if cfg.get("channels") and a.channels not in cfg["channels"]:
+                    fails.append("m4a:channels")
+                if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
+                    fails.append("m4a:rate")
+                if cfg.get("bps") and a.bits_per_sample not in cfg["bps"]:
+                    fails.append("m4a:alac_bps")
+                if cfg.get("max_frame_length") and a.atomic_decode_block_samples > cfg["max_frame_length"]:
+                    fails.append("m4a:alac_frame_len")
+                if cfg.get("max_packet_bytes") and a.max_frame_bytes > cfg["max_packet_bytes"]:
+                    fails.append("m4a:packet_bytes")
         elif a.codec == "ape":
-            cfg = codecs.get("ape", {})
-            if cfg.get("min_version") and 0 < a.ape_version < cfg["min_version"]:
-                fails.append("ape:version<3970")
-            if cfg.get("max_compression") and a.ape_compression > cfg["max_compression"]:
-                fails.append(f"ape:compression>{cfg['max_compression']}")
-            if cfg.get("channels") and a.channels not in cfg["channels"]:
-                fails.append("ape:channels")
-            if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
-                fails.append("ape:rate")
-            if cfg.get("bps") and a.bits_per_sample not in cfg["bps"]:
-                fails.append("ape:bps")
+            cfg = codecs.get("ape")
+            if cfg is None and profile.fallback_generic_codecs:
+                if _is_beyond_mcu_audio(report):
+                    fails.append("audio:beyond_mcu")
+            elif cfg:
+                if cfg.get("min_version") and 0 < a.ape_version < cfg["min_version"]:
+                    fails.append("ape:version<3970")
+                if cfg.get("max_compression") and a.ape_compression > cfg["max_compression"]:
+                    fails.append(f"ape:compression>{cfg['max_compression']}")
+                if cfg.get("channels") and a.channels not in cfg["channels"]:
+                    fails.append("ape:channels")
+                if cfg.get("rates") and a.sample_rate not in cfg["rates"]:
+                    fails.append("ape:rate")
+                if cfg.get("bps") and a.bits_per_sample not in cfg["bps"]:
+                    fails.append("ape:bps")
         else:
             fails.append(f"audio:unsupported({a.codec or 'unknown'})")
 

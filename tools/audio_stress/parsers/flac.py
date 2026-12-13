@@ -3,7 +3,7 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-from ..image_probe import probe_image
+from ..image_probe import probe_image_from_fp
 from ..lyrics_probe import has_cjk_chars, probe_sidecar_lrc
 from ..models import ArtworkMetrics, AudioMetrics, EdgeMetrics, LyricsMetrics, TrackReport
 
@@ -279,8 +279,7 @@ def _parse_flac_picture(fp, offset: int, length: int) -> ArtworkMetrics | None:
     pos += 20
     if data_len == 0 or data_len > end - pos:
         return None
-    prefix = fp.read(min(data_len, 4096))
-    return probe_image(prefix, declared_mime=mime, total_bytes=data_len, picture_type=pic_type, from_flac=True)
+    return probe_image_from_fp(fp, pos, data_len, declared_mime=mime, picture_type=pic_type, from_flac=True)
 
 
 def _try_parse_flac_frame_hdr(
@@ -424,7 +423,7 @@ def scan_flac_stage2(report: TrackReport) -> TrackReport:
                                     prev_sample_end = sample_start + bs
                                     i = idx + hdr_len
                                     continue
-                            elif sample_start == prev_sample_end:
+                            elif sample_start >= prev_sample_end:
                                 frames.append((abs_frame, hdr_len, bs, sample_start))
                                 prev_sample_end = sample_start + bs
                                 i = idx + hdr_len
@@ -437,39 +436,40 @@ def scan_flac_stage2(report: TrackReport) -> TrackReport:
                 report.stage2_done = True
                 return report
 
-            # Measure final frame end via FLAC CRC-16 footer to detect exact trailing non-FLAC bytes
+            # Measure pre-tail observed max frame size (excluding any resync gap spans)
+            observed_max_fb = report.audio.max_frame_bytes
+            for idx in range(len(frames) - 1):
+                foff, _hlen, bs, s_start = frames[idx]
+                next_off, _, _, next_start = frames[idx + 1]
+                if next_start == s_start + bs:
+                    fb = max(0, next_off - foff)
+                    if fb > observed_max_fb:
+                        observed_max_fb = fb
+
+            # Measure final frame end via FLAC CRC-16 footer bounded by verbatim/observed max frame size
             last_off, last_hdr, last_bs, last_sample = frames[-1]
             audio_end = file_size
             tail_len = file_size - last_off
-            max_tail_window = min(tail_len, max(report.audio.max_frame_bytes + 4096, 65536))
+            verbatim_upper = last_hdr + 2 + ((last_bs * ch * (bps + 1) + 7) // 8) + 64
+            frame_bound = min(observed_max_fb, verbatim_upper) if observed_max_fb > 0 else verbatim_upper
+            frame_bound = max(frame_bound, last_hdr + 2)
+            read_limit = min(tail_len, max(frame_bound + 2, 65536))
             fp.seek(last_off)
-            tail_buf = fp.read(max_tail_window)
+            tail_buf = fp.read(read_limit)
+
+            eof_valid = False
             if tail_len == len(tail_buf) and tail_len >= last_hdr + 2:
                 expected_eof_crc = (tail_buf[-2] << 8) | tail_buf[-1]
                 if _crc16(memoryview(tail_buf)[:-2]) == expected_eof_crc:
+                    eof_valid = True
                     audio_end = file_size
-                else:
-                    # EOF failed CRC-16: walk running CRC-16 to pinpoint valid frame footer before trailing blob
-                    crc = 0
-                    tbl = _CRC16_TABLE
-                    search_limit = min(len(tail_buf), max(report.audio.max_frame_bytes + 2, last_hdr + 2, 32768))
-                    if report.audio.max_frame_bytes > 0:
-                        search_limit = min(len(tail_buf), report.audio.max_frame_bytes + 2)
-                    best_end = None
-                    for k in range(search_limit - 2):
-                        crc = ((crc << 8) ^ tbl[((crc >> 8) ^ tail_buf[k]) & 0xFF]) & 0xFFFF
-                        if k + 1 >= last_hdr:
-                            cand = (tail_buf[k + 1] << 8) | tail_buf[k + 2]
-                            if crc == cand:
-                                best_end = last_off + k + 3
-                    if best_end is not None:
-                        audio_end = best_end
-            elif tail_len > len(tail_buf):
-                # Huge trailing blob beyond max_tail_window
+
+            if not eof_valid and len(tail_buf) >= last_hdr + 2:
                 crc = 0
                 tbl = _CRC16_TABLE
+                search_limit = min(len(tail_buf), frame_bound)
                 best_end = None
-                for k in range(len(tail_buf) - 2):
+                for k in range(search_limit - 2):
                     crc = ((crc << 8) ^ tbl[((crc >> 8) ^ tail_buf[k]) & 0xFF]) & 0xFFFF
                     if k + 1 >= last_hdr:
                         cand = (tail_buf[k + 1] << 8) | tail_buf[k + 2]
@@ -482,23 +482,27 @@ def scan_flac_stage2(report: TrackReport) -> TrackReport:
                 report.edge.trailing_bytes = file_size - audio_end
                 report.audio.audio_data_end = audio_end
 
-            # Compute per-frame byte sizes, max frame bytes, and peak bitrate/timestamp
+            # Compute per-frame byte sizes, max frame bytes, and 1-second sliding peak bitrate/timestamp
             frame_spans: list[tuple[int, int, int]] = []  # (sample_start, bs, fbytes)
             max_fb = report.audio.max_frame_bytes
             peak_frame_bps = 0
             peak_frame_ms = 0
             for idx, (foff, _hlen, bs, s_start) in enumerate(frames):
-                fend = frames[idx + 1][0] if idx + 1 < len(frames) else audio_end
+                is_last_frame = idx + 1 == len(frames)
+                if not is_last_frame and frames[idx + 1][3] != s_start + bs:
+                    continue
+                fend = audio_end if is_last_frame else frames[idx + 1][0]
                 fb = max(0, fend - foff)
                 frame_spans.append((s_start, bs, fb))
                 if fb > max_fb:
                     max_fb = fb
-                fbps = int(fb * 8 * sr // bs) if bs > 0 else 0
-                if fbps > peak_frame_bps:
-                    peak_frame_bps = fbps
-                    peak_frame_ms = int(s_start * 1000 // sr)
+                # Ignore tiny partial final frames when computing single-frame fallback peak
+                if not (is_last_frame and len(frames) > 1 and bs < max_bs // 2):
+                    fbps = int(fb * 8 * sr // bs) if bs > 0 else 0
+                    if fbps > peak_frame_bps:
+                        peak_frame_bps = fbps
+                        peak_frame_ms = int(s_start * 1000 // sr)
 
-            # 1-second sliding window peak (falls back to single-frame peak for short tracks < 1 s)
             peak_win_bps = 0
             peak_win_ms = peak_frame_ms
             w_bytes = 0
@@ -518,12 +522,12 @@ def scan_flac_stage2(report: TrackReport) -> TrackReport:
 
             report.audio.max_frame_bytes = max_fb
             report.audio.atomic_frame_bytes = max_fb
-            if peak_frame_bps >= peak_win_bps:
-                report.audio.peak_bps = peak_frame_bps
-                report.audio.peak_at_ms = peak_frame_ms
-            else:
+            if peak_win_bps > 0:
                 report.audio.peak_bps = peak_win_bps
                 report.audio.peak_at_ms = peak_win_ms
+            else:
+                report.audio.peak_bps = peak_frame_bps
+                report.audio.peak_at_ms = peak_frame_ms
             report.stage2_done = True
     except OSError as exc:
         report.parse_error = f"io:{exc.errno}"

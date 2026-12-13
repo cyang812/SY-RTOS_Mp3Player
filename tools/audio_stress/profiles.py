@@ -25,6 +25,7 @@ def _stm32f746_disco_profile() -> DeviceProfile:
     return DeviceProfile(
         name="stm32f746-disco",
         is_generic=False,
+        fallback_generic_codecs=False,
         ring_capacity_bytes=32768,
         max_path_bytes=1024,
         strict_f746_extensions=True,
@@ -101,6 +102,7 @@ def _generic_profile() -> DeviceProfile:
     return DeviceProfile(
         name="generic",
         is_generic=True,
+        fallback_generic_codecs=True,
         ring_capacity_bytes=32768,
         max_path_bytes=4096,
         strict_f746_extensions=False,
@@ -161,11 +163,23 @@ def load_profile(name_or_path: str) -> DeviceProfile:
     else:
         raise ValueError(f"Unsupported 'extends' base profile: {extends}")
 
+    for dict_key in ("artwork", "lyrics", "codecs"):
+        if dict_key in raw and not isinstance(raw[dict_key], dict):
+            raise ValueError(f"Profile field '{dict_key}' must be a JSON object")
+
+    ring_cap = int(raw.get("ring_capacity_bytes", base.ring_capacity_bytes))
+    max_path = int(raw.get("max_path_bytes", base.max_path_bytes))
+    if ring_cap <= 0:
+        raise ValueError("ring_capacity_bytes must be > 0")
+    if max_path <= 0:
+        raise ValueError("max_path_bytes must be > 0")
+
     return DeviceProfile(
         name=str(raw.get("name", p.stem)),
         is_generic=base.is_generic and ("codecs" not in raw),
-        ring_capacity_bytes=int(raw.get("ring_capacity_bytes", base.ring_capacity_bytes)),
-        max_path_bytes=int(raw.get("max_path_bytes", base.max_path_bytes)),
+        fallback_generic_codecs=base.fallback_generic_codecs,
+        ring_capacity_bytes=ring_cap,
+        max_path_bytes=max_path,
         strict_f746_extensions=bool(raw.get("strict_f746_extensions", base.strict_f746_extensions)),
         strict_id3_v23_v24=bool(raw.get("strict_id3_v23_v24", base.strict_id3_v23_v24)),
         strict_flac_mime=bool(raw.get("strict_flac_mime", base.strict_flac_mime)),
