@@ -359,7 +359,8 @@ static uint16_t must_find_track(const char *target)
 {
     uint32_t i;
     for (i = 0; i < library.count; ++i) {
-        if (strcmp(library.paths[i], target) == 0) {
+        const char *p = library_track_path(&library, i);
+        if (p != NULL && strcmp(p, target) == 0) {
             return (uint16_t)i;
         }
     }
@@ -395,7 +396,7 @@ static void test_hashing_and_lookup(void)
     }
 
     for (i = 0; i < library.count; ++i) {
-        uint64_t h = playlist_path_hash(library.paths[i]);
+        uint64_t h = playlist_path_hash(library_track_path(&library, i));
         assert(playlist_find_track_by_hash(&library, h) == (int32_t)i);
     }
     assert(playlist_find_track_by_hash(&library, h2) ==
@@ -616,19 +617,56 @@ static void test_folder_tree_and_parent(void)
 
     /* Prefix boundary & hyphenated folder sorting ("Beta" before "Beta-2", no "Jazz-Club" leak) */
     {
-        LibraryIndex synthetic;
+        static LibraryIndex synthetic;
         memset(&synthetic, 0, sizeof synthetic);
         synthetic.status = LIBRARY_READY;
-        synthetic.count = 4U;
-        strcpy_s(synthetic.paths[0], PLAYER_PATH_CAPACITY, "0:/Jazz-Club/night.mp3");
-        strcpy_s(synthetic.paths[1], PLAYER_PATH_CAPACITY, "0:/Jazz/Beta-2/song.mp3");
-        strcpy_s(synthetic.paths[2], PLAYER_PATH_CAPACITY, "0:/Jazz/Beta/a.mp3");
-        strcpy_s(synthetic.paths[3], PLAYER_PATH_CAPACITY, "0:/Jazz/Beta/b.mp3");
+        assert(library_append_path(&synthetic, "0:/Jazz-Club/night.mp3"));
+        assert(library_append_path(&synthetic, "0:/Jazz/Beta-2/song.mp3"));
+        assert(library_append_path(&synthetic, "0:/Jazz/Beta/a.mp3"));
+        assert(library_append_path(&synthetic, "0:/Jazz/Beta/b.mp3"));
         playlist_list_folder(&synthetic, "0:/Jazz", &total_folders, 0U, folders, 4U,
                              direct, &direct_count, 16U);
         assert(total_folders == 2U && direct_count == 0U);
         assert(strcmp(folders[0].name, "Beta") == 0 && folders[0].track_count == 2U);
         assert(strcmp(folders[1].name, "Beta-2") == 0 && folders[1].track_count == 1U);
+    }
+
+    /* Format-filtered folder listing omits non-matching subfolders and reports filtered counts. */
+    {
+        static LibraryIndex mixed;
+        memset(&mixed, 0, sizeof mixed);
+        mixed.status = LIBRARY_READY;
+        assert(library_append_path(&mixed, "0:/Lossless/a.flac"));
+        assert(library_append_path(&mixed, "0:/Lossless/sub/b.flac"));
+        assert(library_append_path(&mixed, "0:/Lossless/c.mp3"));
+        assert(library_append_path(&mixed, "0:/Mp3Only/x.mp3"));
+        assert(library_append_path(&mixed, "0:/Apple/y.m4a"));
+        assert(library_append_path(&mixed, "0:/root.flac"));
+        assert(library_append_path(&mixed, "0:/root.mp3"));
+
+        playlist_list_folder_filtered(&mixed, "0:", AUDIO_FORMAT_FLAC,
+                                      &total_folders, 0U, folders, 4U,
+                                      direct, &direct_count, 16U);
+        assert(total_folders == 1U);
+        assert(strcmp(folders[0].name, "Lossless") == 0 && folders[0].track_count == 2U);
+        assert(direct_count == 1U && direct[0] == 5U);
+
+        playlist_list_folder_filtered(&mixed, "0:/Mp3Only", AUDIO_FORMAT_FLAC,
+                                      &total_folders, 0U, folders, 4U,
+                                      direct, &direct_count, 16U);
+        assert(total_folders == 0U && direct_count == 0U);
+
+        playlist_list_folder_filtered(&mixed, "0:", AUDIO_FORMAT_M4A,
+                                      &total_folders, 0U, folders, 4U,
+                                      direct, &direct_count, 16U);
+        assert(total_folders == 1U);
+        assert(strcmp(folders[0].name, "Apple") == 0 && folders[0].track_count == 1U);
+        assert(direct_count == 0U);
+
+        playlist_list_folder_filtered(&mixed, "0:", AUDIO_FORMAT_UNKNOWN,
+                                      &total_folders, 0U, folders, 4U,
+                                      direct, &direct_count, 16U);
+        assert(total_folders == 3U && direct_count == 2U);
     }
 
     /* playlist_parent_folder() including out-of-place, root boundary, and in-place */

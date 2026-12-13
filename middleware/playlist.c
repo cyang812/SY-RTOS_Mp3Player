@@ -113,7 +113,8 @@ int32_t playlist_find_track_by_hash(const LibraryIndex *library, uint64_t path_h
     }
     limit = library->count <= LIBRARY_MAX_TRACKS ? library->count : LIBRARY_MAX_TRACKS;
     for (i = 0U; i < limit; ++i) {
-        if (playlist_path_hash(library->paths[i]) == path_hash) {
+        const char *p = library_track_path(library, i);
+        if (p != NULL && playlist_path_hash(p) == path_hash) {
             return (int32_t)i;
         }
     }
@@ -314,17 +315,25 @@ static int32_t find_library_track(const LibraryIndex *library, const char *canon
     high = count;
     while (low < high) {
         uint32_t mid = low + (high - low) / 2U;
-        if (compare_folded(library->paths[mid], canonical_path) < 0) {
+        const char *mid_path = library_track_path(library, mid);
+        if (mid_path == NULL || compare_folded(mid_path, canonical_path) < 0) {
             low = mid + 1U;
         } else {
             high = mid;
         }
     }
-    if (low >= count || compare_folded(library->paths[low], canonical_path) != 0) {
-        return -1;
+    {
+        const char *low_path = library_track_path(library, low);
+        if (low >= count || low_path == NULL || compare_folded(low_path, canonical_path) != 0) {
+            return -1;
+        }
     }
-    for (high = low; high < count && compare_folded(library->paths[high], canonical_path) == 0; ++high) {
-        if (strcmp(library->paths[high], canonical_path) == 0) {
+    for (high = low; high < count; ++high) {
+        const char *cand = library_track_path(library, high);
+        if (cand == NULL || compare_folded(cand, canonical_path) != 0) {
+            break;
+        }
+        if (strcmp(cand, canonical_path) == 0) {
             return (int32_t)high;
         }
     }
@@ -440,15 +449,18 @@ static size_t segment_length(const char *rel)
     return len;
 }
 
-void playlist_list_folder(const LibraryIndex *library, const char *folder,
-                          uint32_t *total_subfolders, uint32_t subfolder_offset,
-                          PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
-                          uint16_t *direct_tracks, uint32_t *direct_track_count,
-                          uint32_t direct_track_capacity)
+/* Serialized under player.c's library_mutex on target; keeps 6 KiB off the UI stack. */
+static uint16_t folder_sub_rep[LIBRARY_MAX_TRACKS];
+static uint16_t folder_sub_counts[LIBRARY_MAX_TRACKS];
+static uint16_t folder_direct_indices[LIBRARY_MAX_TRACKS];
+
+void playlist_list_folder_filtered(const LibraryIndex *library, const char *folder,
+                                   AudioFormat format_filter,
+                                   uint32_t *total_subfolders, uint32_t subfolder_offset,
+                                   PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                                   uint16_t *direct_tracks, uint32_t *direct_track_count,
+                                   uint32_t direct_track_capacity)
 {
-    uint16_t sub_rep[LIBRARY_MAX_TRACKS];
-    uint16_t sub_counts[LIBRARY_MAX_TRACKS];
-    uint16_t direct_indices[LIBRARY_MAX_TRACKS];
     uint32_t unique_subs = 0U;
     uint32_t direct_total = 0U;
     uint32_t limit;
@@ -475,10 +487,17 @@ void playlist_list_folder(const LibraryIndex *library, const char *folder,
 
     limit = library->count <= LIBRARY_MAX_TRACKS ? library->count : LIBRARY_MAX_TRACKS;
     for (i = 0U; i < limit; ++i) {
-        const char *p = library->paths[i];
+        const char *p = library_track_path(library, i);
         const char *rel;
         size_t seg_len;
 
+        if (p == NULL) {
+            continue;
+        }
+        if (format_filter != AUDIO_FORMAT_UNKNOWN &&
+            audio_format_from_path(p) != format_filter) {
+            continue;
+        }
         if (!has_folder_prefix(p, folder, folder_len)) {
             continue;
         }
@@ -489,19 +508,23 @@ void playlist_list_folder(const LibraryIndex *library, const char *folder,
         seg_len = segment_length(rel);
         if (rel[seg_len] == '\0') {
             uint32_t pos = direct_total;
-            while (pos > 0U &&
-                   compare_folded(library->paths[direct_indices[pos - 1U]] + folder_len + 1U, rel) > 0) {
-                direct_indices[pos] = direct_indices[pos - 1U];
+            while (pos > 0U) {
+                const char *prev_path = library_track_path(library, folder_direct_indices[pos - 1U]);
+                if (prev_path == NULL || compare_folded(prev_path + folder_len + 1U, rel) <= 0) {
+                    break;
+                }
+                folder_direct_indices[pos] = folder_direct_indices[pos - 1U];
                 pos--;
             }
-            direct_indices[pos] = (uint16_t)i;
+            folder_direct_indices[pos] = (uint16_t)i;
             direct_total++;
         } else if (seg_len > 0U) {
             uint32_t low = 0U;
             uint32_t high = unique_subs;
             while (low < high) {
                 uint32_t mid = low + (high - low) / 2U;
-                const char *mid_seg = library->paths[sub_rep[mid]] + folder_len + 1U;
+                const char *mid_path = library_track_path(library, folder_sub_rep[mid]);
+                const char *mid_seg = mid_path + folder_len + 1U;
                 size_t mid_len = segment_length(mid_seg);
                 int cmp = compare_segment_folded(mid_seg, mid_len, rel, seg_len);
                 if (cmp < 0) {
@@ -511,22 +534,23 @@ void playlist_list_folder(const LibraryIndex *library, const char *folder,
                 }
             }
             if (low < unique_subs) {
-                const char *found_seg = library->paths[sub_rep[low]] + folder_len + 1U;
+                const char *found_path = library_track_path(library, folder_sub_rep[low]);
+                const char *found_seg = found_path + folder_len + 1U;
                 size_t found_len = segment_length(found_seg);
                 if (compare_segment_folded(found_seg, found_len, rel, seg_len) == 0) {
-                    sub_counts[low]++;
+                    folder_sub_counts[low]++;
                     continue;
                 }
             }
             if (unique_subs < LIBRARY_MAX_TRACKS) {
                 uint32_t move = unique_subs;
                 while (move > low) {
-                    sub_rep[move] = sub_rep[move - 1U];
-                    sub_counts[move] = sub_counts[move - 1U];
+                    folder_sub_rep[move] = folder_sub_rep[move - 1U];
+                    folder_sub_counts[move] = folder_sub_counts[move - 1U];
                     move--;
                 }
-                sub_rep[low] = (uint16_t)i;
-                sub_counts[low] = 1U;
+                folder_sub_rep[low] = (uint16_t)i;
+                folder_sub_counts[low] = 1U;
                 unique_subs++;
             }
         }
@@ -541,14 +565,14 @@ void playlist_list_folder(const LibraryIndex *library, const char *folder,
     if (direct_tracks != NULL && direct_track_capacity > 0U) {
         uint32_t copy_tracks = direct_total < direct_track_capacity ? direct_total : direct_track_capacity;
         for (i = 0U; i < copy_tracks; ++i) {
-            direct_tracks[i] = direct_indices[i];
+            direct_tracks[i] = folder_direct_indices[i];
         }
     }
     if (subfolders != NULL && subfolder_capacity > 0U && subfolder_offset < unique_subs) {
         uint32_t avail = unique_subs - subfolder_offset;
         uint32_t copy_subs = avail < subfolder_capacity ? avail : subfolder_capacity;
         for (i = 0U; i < copy_subs; ++i) {
-            const char *rep_path = library->paths[sub_rep[subfolder_offset + i]];
+            const char *rep_path = library_track_path(library, folder_sub_rep[subfolder_offset + i]);
             const char *seg = rep_path + folder_len + 1U;
             size_t seg_len = segment_length(seg);
             size_t full_len = folder_len + 1U + seg_len;
@@ -562,9 +586,22 @@ void playlist_list_folder(const LibraryIndex *library, const char *folder,
                 subfolders[i].path[k] = rep_path[k] == '\\' ? '/' : rep_path[k];
             }
             subfolders[i].path[full_len] = '\0';
-            subfolders[i].track_count = sub_counts[subfolder_offset + i];
+            subfolders[i].track_count = folder_sub_counts[subfolder_offset + i];
         }
     }
+}
+
+void playlist_list_folder(const LibraryIndex *library, const char *folder,
+                          uint32_t *total_subfolders, uint32_t subfolder_offset,
+                          PlaylistFolderEntry *subfolders, uint32_t subfolder_capacity,
+                          uint16_t *direct_tracks, uint32_t *direct_track_count,
+                          uint32_t direct_track_capacity)
+{
+    playlist_list_folder_filtered(library, folder, AUDIO_FORMAT_UNKNOWN,
+                                  total_subfolders, subfolder_offset,
+                                  subfolders, subfolder_capacity,
+                                  direct_tracks, direct_track_count,
+                                  direct_track_capacity);
 }
 
 bool playlist_parent_folder(const char *folder, char *parent, size_t capacity)
