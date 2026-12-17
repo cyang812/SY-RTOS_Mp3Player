@@ -64,7 +64,7 @@ int main(int argc, char **argv)
         assert(fopen_s(&file, argv[1], "rb") == 0);
         assert(fseek(file, 0, SEEK_END) == 0);
         bytes = ftell(file);
-        assert(bytes > 0 && bytes <= 16 * 1024 * 1024);
+        assert(bytes > 0 && bytes <= 8 * 1024 * 1024);
         rewind(file);
         data = malloc((size_t)bytes);
         assert(data != NULL && fread(data, 1, (size_t)bytes, file) == (size_t)bytes);

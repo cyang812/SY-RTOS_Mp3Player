@@ -1087,7 +1087,7 @@ bool display_touch(DisplayTouch *touch)
 const uint8_t *display_font_memory(size_t *capacity)
 {
     assert(capacity != NULL);
-    *capacity = font_mapped ? 0x1000000U : 0U;
+    *capacity = font_mapped ? DISPLAY_QSPI_FONT_BYTES : 0U;
     return font_mapped ? (const uint8_t *)0x90000000U : NULL;
 }
 

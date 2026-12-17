@@ -164,4 +164,23 @@ void test_usb_otg_fs_clk_disable(void);
 #define __HAL_RCC_USB_OTG_FS_CLK_DISABLE() test_usb_otg_fs_clk_disable()
 #endif
 
+#ifdef TEST_SBSFU_QSPI
+extern QUADSPI_TypeDef test_quadspi;
+extern GPIO_TypeDef test_gpio_e;
+#undef QUADSPI
+#define QUADSPI (&test_quadspi)
+#undef GPIOE
+#define GPIOE (&test_gpio_e)
+#undef __HAL_RCC_QSPI_CLK_ENABLE
+#undef __HAL_RCC_QSPI_CLK_DISABLE
+#undef __HAL_RCC_QSPI_FORCE_RESET
+#undef __HAL_RCC_QSPI_RELEASE_RESET
+#undef __HAL_RCC_GPIOE_CLK_ENABLE
+#define __HAL_RCC_QSPI_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_QSPI_CLK_DISABLE() ((void)0)
+#define __HAL_RCC_QSPI_FORCE_RESET() ((void)0)
+#define __HAL_RCC_QSPI_RELEASE_RESET() ((void)0)
+#define __HAL_RCC_GPIOE_CLK_ENABLE() ((void)0)
+#endif
+
 #endif

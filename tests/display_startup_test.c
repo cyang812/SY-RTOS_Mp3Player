@@ -1871,14 +1871,20 @@ static void check_bkpsram_and_qspi_storage(void)
     qspi_cmd_count = 0U;
     assert(!display_qspi_erase_4k(0x00000000U));
     assert(!display_qspi_erase_4k(0x007FB000U));
+    assert(!display_qspi_erase_4k(0x00800000U));
+    assert(!display_qspi_erase_4k(0x009FF000U));
     assert(!display_qspi_erase_4k(0x00FFD000U));
     assert(!display_qspi_erase_4k(0x00FFE800U));
     assert(!display_qspi_erase_4k(0x01000000U));
     assert(!display_qspi_write(0x00000000U, tx_buf, 16U));
+    assert(!display_qspi_write(0x00800000U, tx_buf, 16U));
     assert(!display_qspi_write(0x00FFDFFFU, tx_buf, 2U));
     assert(!display_qspi_write(0x00FFFF00U, tx_buf, 257U));
     assert(!display_qspi_read(0x007BD000U, rx_buf, 16U));
+    assert(!display_qspi_read(0x009FFFFFU, rx_buf, 2U));
     assert(!display_qspi_read(0x00FFFF00U, rx_buf, 257U));
+    assert(!display_qspi_write(0x00FFE000U, tx_buf, SIZE_MAX));
+    assert(!display_qspi_read(UINT32_MAX, rx_buf, 1U));
     assert(qspi_cmd_count == 0U && normal_read(0x90000000U));
 
     /* Erase 4 KB subsector at 0x00FFE000: slows prescaler <= 50 MHz, restores 108 MHz + MMAP + MPU6. */
@@ -1891,7 +1897,7 @@ static void check_bkpsram_and_qspi_storage(void)
     assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
            (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
-    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 8388608U);
     assert(qspi_cmd_count >= 3U && qspi_cmd_log[0] == 0x06U && qspi_cmd_log[1] == 0x20U && qspi_cmd_log[2] == 0x05U);
 
     /* Cross-page write (offset 0x00FFE080, 300 B -> 128 B + 172 B without crossing 256 B boundary) + read back. */
@@ -1932,7 +1938,7 @@ static void check_bkpsram_and_qspi_storage(void)
     assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
            (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
-    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 8388608U);
 
     /* Failure 2: HAL_QSPI_Transmit timeout resets State == HAL_QSPI_STATE_READY (0x01U) with QUADSPI_SR_BUSY == 1! */
     fail_qspi_tx = true;
@@ -1942,7 +1948,7 @@ static void check_bkpsram_and_qspi_storage(void)
     assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
            (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
-    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 8388608U);
 
     /* Failure 3: HAL_QSPI_Receive timeout resets State == HAL_QSPI_STATE_READY (0x01U) with QUADSPI_SR_BUSY == 1! */
     fail_qspi_rx = true;
@@ -1952,7 +1958,7 @@ static void check_bkpsram_and_qspi_storage(void)
     assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
            (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
-    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 8388608U);
 
     /* WIP polling timeout (> 800 ms on erase) returns false and STILL restores prescaler + MMAP + MPU6! */
     qspi_sim_wip_polls = 20U;
@@ -1963,7 +1969,7 @@ static void check_bkpsram_and_qspi_storage(void)
     assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
            (QSPIHandle.Init.ClockPrescaler & 0xFFU));
     assert(!external_bus_stalled && normal_read(0x90000000U));
-    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 8388608U);
 
     /* Subsequent read after all failure recoveries still succeeds at <= 50 MHz and restores custom ClockPrescaler. */
     QSPIHandle.Init.ClockPrescaler = 2U;
@@ -2190,7 +2196,7 @@ int main(void)
     check_running_display();
     assert_sdram_and_framebuffer_regions();
     assert_qspi_region();
-    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 16777216U);
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 8388608U);
     assert(!normal_read(0x60000000U) && !normal_read(0x91000000U));
     assert(normal_read(0xC0000000U) && normal_read(0x90000000U));
     check_bkpsram_and_qspi_storage();

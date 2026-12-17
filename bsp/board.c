@@ -216,6 +216,12 @@ bool board_init(void)
         startup_error = 0x100U;
         return false;
     }
+    if ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSI) {
+        if (HAL_RCC_DeInit() != HAL_OK) {
+            startup_error = 0x106U;
+            return false;
+        }
+    }
     __HAL_RCC_PWR_CLK_ENABLE();
     __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
     oscillator.OscillatorType = RCC_OSCILLATORTYPE_HSE;

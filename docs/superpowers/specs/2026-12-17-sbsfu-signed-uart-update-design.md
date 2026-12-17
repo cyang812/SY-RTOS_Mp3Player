@@ -1,8 +1,14 @@
 # SBSFU Signed UART Update Design
 
 Date: 2026-12-17
-Status: Draft for user approval; no firmware implementation authorized yet
+Status: Software implementation & host/IAR verification complete on 2026-12-18; on-board SWD provisioning and hardware acceptance await separate user confirmation
 Target: STM32F746G-Discovery, IAR EWARM, native SY-RTOS player
+
+The user requested continuation from this design in the original repository,
+without repeating the requirements interview. The
+[implementation preparation plan](../plans/2026-12-17-sbsfu-signed-uart-update.md)
+records the source-acquisition gate and source-independent work. This request
+does not authorize any board programming, reset, or protection changes.
 
 ## 1. Intent
 
@@ -22,8 +28,9 @@ The user selected:
 - Reject older signed versions; permit same-version recovery.
 - Work in the original repository on a feature branch, not in a worktree.
 
-The implementation choices below are the author's proposals for approval,
-not additional requirements attributed to the user.
+The implementation details below are builder-owned choices within that
+direction, not additional requirements attributed to the user. Changes
+covered by section 13 still require a design decision.
 
 ## 2. Goals and Boundaries
 
@@ -116,7 +123,17 @@ swap region, and image-confirmation rollback are deliberately excluded.
 
 Use an exact official X-CUBE-SBSFU release, with its version, archive hash,
 licenses, included cryptographic dependency, and selected reference examples
-recorded before porting. No package is installed or imported by this design.
+recorded before porting. The design alone did not install or import a package;
+the implementation baseline below records the subsequently authorized input.
+
+Implementation baseline: the user supplied X-CUBE-SBSFU 2.9.0. Its exact
+archive, licenses, and component revisions are recorded in
+[the package pin](../../../config/sbsfu-package.json) and
+[upstream provenance](../../../third_party/sbsfu/UPSTREAM.txt).
+The selected F7 example is named `STM32F769I-Discovery/2_Images_OSC` in this
+release. Configured, isolated copies of its SE and SBSFU projects build with
+`--fpu=None`, signature-only clear images, no-swap, and warnings-as-errors.
+These are non-deployable reference builds, not a completed F746 port.
 
 ST's manuals describe IAR support, the `32F769IDISCOVERY` F7 examples, an
 open-source-crypto `2_Images_OSC` variant, and external-flash `SFU_NO_SWAP`
@@ -177,6 +194,11 @@ The 2 MiB reservation is a budget, not the upload length limit. Define
 disjoint candidate, native trailer, and redundant journal erase ranges inside
 it. The candidate must fit the active slot after native format conversion.
 Reject all cross-partition reads/writes and integer-overflowing lengths.
+
+The implemented version-floor journal reserves the last two 4 KiB
+subsectors of the update reservation: `0x009FE000` and `0x009FF000`.
+This does not use or change the player's settings journal. Candidate and
+native-trailer erase mapping still needs to be finalized by the F746 port.
 
 Limit the font loader's capacity and font packaging checks to the font
 partition so a malformed/grown asset cannot extend into update storage.
@@ -277,6 +299,28 @@ they are not cryptographic protection against a person rewriting QSPI.
 If every required version record is invalid, report a recovery error rather
 than silently accepting version zero. Initial floor provisioning is a
 distinct SWD operation, not an uploader command that can reset the floor.
+
+The [boot-local journal](../../../boot/sbsfu_version.h) uses one 40-byte,
+little-endian record per subsector:
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 4 | `SFV1` format magic |
+| 4 | 4 | Generation |
+| 8 | 2 | Native nonzero `uint16_t` minimum version |
+| 10 | 2 | Pending installation (`0` or `1`, not image confirmation) |
+| 12 | 4 | Complemented generation |
+| 16 | 4 | IEEE CRC-32 of bytes 0..15 |
+| 20 | 4 | Complemented CRC |
+| 24 | 8 | `SFVCOM1` plus NUL commit marker |
+| 32 | 8 | Initially erased; cleared to retire the previous record |
+
+Acceptance writes/read-checks the replacement record, then retires the
+previous record before reporting success. Same-version recovery finishes an
+interrupted retirement before authorizing destructive work. IO failures
+invalidate the in-RAM store until it is reopened. There is deliberately no
+firmware API to initialize or reset the floor. The native installer still
+needs to be connected to these acceptance/completion boundaries.
 
 ### Required outcomes
 

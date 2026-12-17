@@ -1,0 +1,44 @@
+{
+  "package": "X-CUBE-SBSFU",
+  "version": "2.9.0",
+  "archive": "x-cube-sbsfu-v2-9-0.zip",
+  "archiveBytes": 757236227,
+  "sha256": "cb9ae12ccf61529defda24d82fef6f9439521e90fe139db9bb88a3180abf6960",
+  "archiveRoot": "STM32CubeExpansion_SBSFU_V2.9.0",
+  "source": "https://www.st.com/en/embedded-software/x-cube-sbsfu.html",
+  "packageLicense": "SLA0048 Rev5/October 2025",
+  "secureEngineVersion": "2.5.6",
+  "crypto": {
+    "component": "mbed TLS",
+    "version": "3.6.6",
+    "stRevision": "20260511",
+    "license": "Apache-2.0"
+  },
+  "bundledF7": {
+    "halVersion": "1.3.0",
+    "cmsisDeviceVersion": "1.2.10"
+  },
+  "references": {
+    "f7Osc": "Projects/STM32F769I-Discovery/Applications/2_Images_OSC",
+    "externalFlash": "Projects/B-L475E-IOT01A/Applications/2_Images_ExtFlash"
+  },
+  "importFiles": [
+    "Package_license.md",
+    "Package_license.html",
+    "Release_Notes.html",
+    "sbom_cdx.json",
+    "SW_Security_Level.md",
+    "Drivers/CMSIS/LICENSE.txt"
+  ],
+  "importDirectories": [
+    "Drivers/CMSIS/Include/",
+    "Drivers/CMSIS/Device/ST/STM32F7xx/",
+    "Drivers/BSP/STM32F769I-Discovery/",
+    "Drivers/BSP/Components/Common/",
+    "Drivers/STM32F7xx_HAL_Driver/",
+    "Middlewares/ST/STM32_Secure_Engine/",
+    "Middlewares/Third_Party/mbedtls/",
+    "Projects/STM32F769I-Discovery/Applications/2_Images_OSC/",
+    "Projects/B-L475E-IOT01A/Applications/2_Images_ExtFlash/"
+  ]
+}
