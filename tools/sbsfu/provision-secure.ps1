@@ -44,7 +44,12 @@ foreach ($item in @(
 $programmer = 'C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgrammer\bin\STM32_Programmer_CLI.exe'
 $loader = 'C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgrammer\bin\ExternalLoader\N25Q128A_STM32F746G-DISCO.stldr'
 
-$actionSummary = "Provision SBSFU v$($manifest.version) (floor v$($manifest.initialFloor), pubkey $($manifest.publicKeySha256.Substring(0,16))...) to STM32F746G-Discovery internal flash 0x08000000 and QSPI metadata 0x909FE000 (preserving fonts 0x90000000..0x907FFFFF and settings 0x90FFE000..0x90FFFFFF; ZERO option-byte changes)"
+$appVerLabel = if ($manifest.PSObject.Properties.Name -contains 'appVersion' -and $manifest.appVersion) {
+    "app v$($manifest.appVersion) / sec v$($manifest.version)"
+} else {
+    "v$($manifest.version)"
+}
+$actionSummary = "Provision SBSFU $appVerLabel (floor v$($manifest.initialFloor), pubkey $($manifest.publicKeySha256.Substring(0,16))...) to STM32F746G-Discovery internal flash 0x08000000 and QSPI metadata 0x909FE000 (preserving fonts 0x90000000..0x907FFFFF and settings 0x90FFE000..0x90FFFFFF; ZERO option-byte changes)"
 if (!$PSCmdlet.ShouldProcess('STM32F746G-Discovery (SWD)', $actionSummary)) {
     return
 }

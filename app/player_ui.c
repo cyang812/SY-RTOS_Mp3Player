@@ -1,3 +1,4 @@
+#include "app_version.h"
 #include "player_ui.h"
 #include <assert.h>
 #include <stdio.h>
@@ -5211,13 +5212,15 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
     control_bus_get_diagnostics(&bus);
     console_get_diagnostics(&con);
     (void)snprintf(status_scratch, sizeof status_scratch,
-                   "SD:%lu QSPI:%lu I2C:%lu/%lu UART:%lu | Fault:%s",
+                   "SD:%lu QSPI:%lu I2C:%lu/%lu UART:%lu | Fault:%s | v%s (s%u)",
                    (unsigned long)player->storage_errors,
                    (unsigned long)disp.qspi_error,
                    (unsigned long)bus.failures,
                    (unsigned long)disp.touch_errors,
                    (unsigned long)con.failures,
-                   fault);
+                   fault,
+                   app_version_string(),
+                   (unsigned)app_version_security_counter());
     set_text(stats_bus_label, status_scratch);
 
     (void)snprintf(status_scratch, sizeof status_scratch,
@@ -8251,6 +8254,13 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     boot_bar = lv_bar_create(boot_view);
     lv_obj_set_pos(boot_bar, (int32_t)(DISPLAY_WIDTH / 2U - 105U), 206);
     lv_obj_set_size(boot_bar, 210, 6);
+    {
+        lv_obj_t *boot_version = lv_label_create(boot_view);
+        lv_obj_set_style_text_font(boot_version, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(boot_version, lv_color_hex(0x7DA2BAU), 0);
+        lv_label_set_text_fmt(boot_version, "v%s", app_version_string());
+        lv_obj_align(boot_version, LV_ALIGN_TOP_MID, 0, 222);
+    }
     lv_bar_set_range(boot_bar, 0, 100);
     lv_obj_set_style_radius(boot_bar, 3, LV_PART_MAIN);
     lv_obj_set_style_bg_color(boot_bar, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);

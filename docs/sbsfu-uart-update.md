@@ -50,24 +50,37 @@ ST's sample `ECCKEY1.txt` is explicitly blocked by `build-secure.ps1`:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\generate-dev-key.ps1
 ```
 
-## 3. Build & Sign Secure Bundles (v1 Initial + v2 UART Upgrade)
+## 3. Build & Sign Secure Bundles (Decoupled Semantic Version + Security Counter)
+
+This project decouples the **human-readable semantic application version** (`-AppVersion MAJOR.MINOR.PATCH`,
+each segment `0..65535`, embedded inside the signed payload as a 36-byte `AppVersionDescriptor` and surfaced in
+the `[boot]` banner, UART `version` command, boot splash, and LVGL `Stats` view) from ST SBSFU's native
+monotonic **anti-downgrade Security Counter** (`-SecurityCounter` / `-Version`, `uint16_t` `1..65535` stored in
+`SE_FwRawHeaderTypeDef.FwVersion` and the QSPI durable floor).
+
+- Bump `-AppVersion` on every release (e.g. `1.0.0 -> 1.0.1 -> 1.1.0 -> 2.0.0`).
+- Bump `-SecurityCounter` whenever downgrade to older builds must be blocked permanently; compatible patch
+  releases (e.g. `1.1.0` and `1.1.1`) may share the same `-SecurityCounter`.
 
 ```powershell
-# Initial v1 provisioning bundle (floor = 1)
+# Initial v1.0.0 provisioning bundle (security counter = 1, floor = 1)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\build-secure.ps1 `
-  -KeyPath .local\sbsfu-keys\dev_ecdsa_p256.pem -Version 1 -InitialFloor 1 -OutputDir iar\Secure\Signed\v1
+  -KeyPath .local\sbsfu-keys\dev_ecdsa_p256.pem -AppVersion 1.0.0 -SecurityCounter 1 -InitialFloor 1 -OutputDir iar\Secure\Signed\v1
 
-# Signed v2 UART update candidate (same verification key)
+# Signed v1.1.0 UART update candidate advancing security counter to 2
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\build-secure.ps1 `
-  -KeyPath .local\sbsfu-keys\dev_ecdsa_p256.pem -Version 2 -InitialFloor 1 -OutputDir iar\Secure\Signed\v2
+  -KeyPath .local\sbsfu-keys\dev_ecdsa_p256.pem -AppVersion 1.1.0 -SecurityCounter 2 -InitialFloor 1 -OutputDir iar\Secure\Signed\v2
+
+# Optional same-security-counter patch release (1.1.1 still at security counter 2)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\build-secure.ps1 `
+  -KeyPath .local\sbsfu-keys\dev_ecdsa_p256.pem -AppVersion 1.1.1 -SecurityCounter 2 -InitialFloor 1 -OutputDir iar\Secure\Signed\v1_1_1
 ```
 
-Each run compiles `SECoreBin`, `SBSFU`, and `SY-RTOS-MP3Player (Secure)` with
-`--fpu=None` and warnings-as-errors, verifies linker maps (including `.sdram`
-headroom `>= 100 KiB` and `.dma` placement), signs `.sfb` via official
-`prepareimage.py`, builds the merged SWD image + 40-byte floor record, runs
-independent ECDSA-P256 + SHA-256 + vector verification, and writes a non-secret
-`manifest.json`.
+Each run writes git-ignored `iar\sbsfu\generated\app_version_gen.h`, compiles `SECoreBin`, `SBSFU`, and
+`SY-RTOS-MP3Player (Secure)` with `--fpu=None` and warnings-as-errors, verifies linker maps (including `.sdram`
+headroom `>= 100 KiB` and `.dma` placement), signs `.sfb` via official `prepareimage.py`, builds the merged SWD
+image + 40-byte floor record, runs independent ECDSA-P256 + SHA-256 + vector + embedded `AppVersionDescriptor`
+verification, and writes a non-secret `manifest.json` (`appVersion` + `securityCounter`).
 
 ## 4. Initial SWD Provisioning (Only After Explicit User Authorization)
 

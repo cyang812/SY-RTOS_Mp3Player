@@ -22,6 +22,46 @@ SRAM_STACK_LIMIT = 0x2004C000
 HEADER_AUTH_LEN = 128
 HEADER_SIG_LEN = 64
 HEADER_TOT_LEN = 320
+APP_VER_MAGIC = b"SYFWVER\x00"
+APP_VER_SIZE = 36
+
+
+def parse_app_version_descriptor(payload: bytes, expected_sec_counter: int, expected_app_version=None):
+    matches = []
+    pos = 0
+    while True:
+        idx = payload.find(APP_VER_MAGIC, pos)
+        if idx < 0:
+            break
+        if idx + APP_VER_SIZE <= len(payload):
+            magic, major, minor, patch, sec_counter, raw_text = struct.unpack(
+                "<8sHHHH20s", payload[idx : idx + APP_VER_SIZE]
+            )
+            nul = raw_text.find(b"\x00")
+            if magic == APP_VER_MAGIC and nul > 0 and all(b == 0 for b in raw_text[nul:]):
+                text = raw_text[:nul].decode("ascii", errors="strict")
+                if text == f"{major}.{minor}.{patch}":
+                    matches.append({"app_version": text, "security_counter": sec_counter})
+        pos = idx + 1
+
+    if expected_app_version is not None:
+        if len(matches) != 1:
+            raise ValueError(f"Expected 1 embedded AppVersionDescriptor in payload, found {len(matches)}")
+    elif not matches:
+        return None
+    elif len(matches) != 1:
+        raise ValueError(f"Ambiguous embedded AppVersionDescriptor count: {len(matches)}")
+
+    desc = matches[0]
+    if desc["security_counter"] != expected_sec_counter:
+        raise ValueError(
+            f"Embedded security_counter={desc['security_counter']} does not match signed header FwVersion={expected_sec_counter}"
+        )
+    if expected_app_version is not None and desc["app_version"] != expected_app_version:
+        raise ValueError(
+            f"Embedded app version mismatch: payload={desc['app_version']}, expected={expected_app_version}"
+        )
+    return desc
 
 
 def load_verifying_key(key_path: str) -> VerifyingKey:
@@ -84,7 +124,7 @@ def verify_vectors(payload: bytes, fw_size: int):
     return sp, pc
 
 
-def verify_sfb(sfb_path: str, vk: VerifyingKey, expected_version=None):
+def verify_sfb(sfb_path: str, vk: VerifyingKey, expected_version=None, expected_app_version=None):
     with open(sfb_path, "rb") as f:
         data = f.read()
     if len(data) < IMAGE_OFFSET + 10:
@@ -98,10 +138,24 @@ def verify_sfb(sfb_path: str, vk: VerifyingKey, expected_version=None):
     if digest != info["fw_tag"]:
         raise ValueError("Payload SHA-256 mismatch against authenticated header FwTag")
     sp, pc = verify_vectors(payload, info["fw_size"])
-    return {**info, "sp": sp, "pc": pc, "total_bytes": len(data)}
+    desc = parse_app_version_descriptor(payload, info["version"], expected_app_version)
+    return {
+        **info,
+        "sp": sp,
+        "pc": pc,
+        "total_bytes": len(data),
+        "app_version": desc["app_version"] if desc else None,
+    }
 
 
-def verify_merged_bin(merged_path: str, sbsfu_bin_path: str, sfb_path: str, vk: VerifyingKey, expected_version=None):
+def verify_merged_bin(
+    merged_path: str,
+    sbsfu_bin_path: str,
+    sfb_path: str,
+    vk: VerifyingKey,
+    expected_version=None,
+    expected_app_version=None,
+):
     with open(merged_path, "rb") as f:
         merged = f.read()
     with open(sbsfu_bin_path, "rb") as f:
@@ -119,7 +173,7 @@ def verify_merged_bin(merged_path: str, sbsfu_bin_path: str, sfb_path: str, vk: 
         raise ValueError("Non-erased bytes between SBSFU.bin end and SLOT_ACTIVE_1 header")
     if merged[slot_off:] != sfb:
         raise ValueError("Merged provisioning active slot does not match exact signed .sfb")
-    return verify_sfb(sfb_path, vk, expected_version)
+    return verify_sfb(sfb_path, vk, expected_version, expected_app_version)
 
 
 def make_floor_record(version: int, generation: int = 1, pending: int = 0) -> bytes:
@@ -198,6 +252,7 @@ def main():
     p_v.add_argument("--sbsfu-bin")
     p_v.add_argument("--floor-bin")
     p_v.add_argument("--expected-version", type=int)
+    p_v.add_argument("--expected-app-version")
     p_v.add_argument("--expected-floor", type=int)
 
     p_m = sub.add_parser("check-maps")
@@ -217,18 +272,26 @@ def main():
         elif args.cmd == "verify":
             vk = load_verifying_key(args.key)
             if args.merged:
-                info = verify_merged_bin(args.merged, args.sbsfu_bin, args.sfb, vk, args.expected_version)
+                info = verify_merged_bin(
+                    args.merged,
+                    args.sbsfu_bin,
+                    args.sfb,
+                    vk,
+                    args.expected_version,
+                    args.expected_app_version,
+                )
             else:
-                info = verify_sfb(args.sfb, vk, args.expected_version)
+                info = verify_sfb(args.sfb, vk, args.expected_version, args.expected_app_version)
+            app_tag = f" app={info['app_version']}" if info.get("app_version") else ""
             if args.floor_bin:
                 fl = verify_floor_record(args.floor_bin, args.expected_floor)
                 print(
-                    f"PASS: v{info['version']} payload={info['fw_size']}B "
+                    f"PASS: sec=v{info['version']}{app_tag} payload={info['fw_size']}B "
                     f"SP=0x{info['sp']:08X} PC=0x{info['pc']:08X} floor=v{fl['version']}"
                 )
             else:
                 print(
-                    f"PASS: v{info['version']} payload={info['fw_size']}B "
+                    f"PASS: sec=v{info['version']}{app_tag} payload={info['fw_size']}B "
                     f"SP=0x{info['sp']:08X} PC=0x{info['pc']:08X}"
                 )
         elif args.cmd == "check-maps":

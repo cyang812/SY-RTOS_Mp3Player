@@ -29,7 +29,7 @@ function Invoke-PsIsolated([string]$Script, [string]$Arguments) {
 }
 
 try {
-    # 1. build-secure.ps1 MUST refuse missing key and ST sample key
+    # 1. build-secure.ps1 MUST refuse missing key, ST sample key, and invalid semantic AppVersion
     $r = Invoke-PsIsolated $builder "-KeyPath `"$work\missing.pem`" -Version 1"
     if ($r.ExitCode -eq 0 -or $r.Output -notmatch 'SBSFU_KEY_MISSING') {
         throw "Expected missing-key failure: $($r.Output)"
@@ -38,27 +38,50 @@ try {
     if ($r.ExitCode -eq 0 -or $r.Output -notmatch 'SBSFU_SAMPLE_KEY_FORBIDDEN') {
         throw "Expected sample-key refusal: $($r.Output)"
     }
-    'PASS: build-secure refuses missing keys and ST sample key.'
-
-    # 2. Generate two independent temporary keys and build real signed v1 + v2 bundles
     $keyA = Join-Path $work 'keyA.pem'
     $keyB = Join-Path $work 'keyB.pem'
     & $py $prep keygen -k $keyA -t ecdsa-p256 | Out-Null
     & $py $prep keygen -k $keyB -t ecdsa-p256 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Temp keygen failed.' }
 
+    foreach ($badVer in @('1.2', '01.0.0', '65536.0.0', '1.2.x')) {
+        $r = Invoke-PsIsolated $builder "-KeyPath `"$keyA`" -SecurityCounter 1 -AppVersion `"$badVer`""
+        if ($r.ExitCode -eq 0 -or $r.Output -notmatch 'SBSFU_APP_VERSION_INVALID') {
+            throw "Expected invalid AppVersion '$badVer' refusal: $($r.Output)"
+        }
+    }
+    'PASS: build-secure refuses missing keys, ST sample key, and malformed AppVersion.'
+
+    # 2. Build default v1 bundle plus decoupled semantic-version bundles (1.2.3 & 1.2.4 sharing security counter 2)
     $bundleDir = Join-Path $work 'bundle_v1'
     & $builder -KeyPath $keyA -Version 1 -InitialFloor 1 -OutputDir $bundleDir
     if ($LASTEXITCODE -ne 0) { throw 'Real secure build/sign v1 failed.' }
+
+    $bundleSemver = Join-Path $work 'bundle_1_2_3'
+    & $builder -KeyPath $keyA -SecurityCounter 2 -AppVersion '1.2.3' -InitialFloor 1 -OutputDir $bundleSemver
+    if ($LASTEXITCODE -ne 0) { throw 'Real secure build/sign 1.2.3 (sec 2) failed.' }
+    $semverManifest = Get-Content -LiteralPath (Join-Path $bundleSemver 'manifest.json') -Raw | ConvertFrom-Json
+    if ($semverManifest.appVersion -ne '1.2.3' -or $semverManifest.securityCounter -ne 2) {
+        throw "Manifest mismatch: appVersion=$($semverManifest.appVersion) securityCounter=$($semverManifest.securityCounter)"
+    }
+    $semverSfb = Join-Path $bundleSemver 'SY-RTOS-MP3Player_v1.2.3-sec2.sfb'
+    if (!(Test-Path -LiteralPath $semverSfb -PathType Leaf)) {
+        throw "Expected semantic-versioned .sfb: $semverSfb"
+    }
+
+    $bundlePatch = Join-Path $work 'bundle_1_2_4'
+    & $builder -KeyPath $keyA -SecurityCounter 2 -AppVersion '1.2.4' -InitialFloor 1 -OutputDir $bundlePatch
+    if ($LASTEXITCODE -ne 0) { throw 'Same-security-counter patch build 1.2.4 (sec 2) failed.' }
+    'PASS: decoupled semantic AppVersion (1.2.3 & 1.2.4 sharing security counter 2) built and verified.'
 
     $sfb = Join-Path $bundleDir 'SY-RTOS-MP3Player_v1.sfb'
     $sfbBytes = [IO.File]::ReadAllBytes($sfb)
 
     # 3. Negative cryptographic & structural image checks against real verifier
-    function Assert-VerifyFails([string]$Label, [string]$Key, [string]$Path) {
+    function Assert-VerifyFails([string]$Label, [string]$Key, [string]$Path, [string]$ExtraArgs = '') {
         $start = New-Object System.Diagnostics.ProcessStartInfo
         $start.FileName = $py
-        $start.Arguments = "`"$verifier`" verify --key `"$Key`" --sfb `"$Path`""
+        $start.Arguments = "`"$verifier`" verify --key `"$Key`" --sfb `"$Path`" $ExtraArgs"
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
         $start.RedirectStandardOutput = $true
@@ -72,6 +95,9 @@ try {
             $proc.Dispose()
         }
     }
+
+    # 3a0. Embedded AppVersion mismatch MUST fail verification
+    Assert-VerifyFails 'app-version-mismatch' $keyA $semverSfb '--expected-version 2 --expected-app-version 1.2.4'
 
     # 3a. Wrong verification key
     Assert-VerifyFails 'wrong-key' $keyB $sfb

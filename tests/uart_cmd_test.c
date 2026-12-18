@@ -7,6 +7,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include "app_version.h"
 #include "console.h"
 #include "display.h"
 #include "player.h"
@@ -412,9 +413,33 @@ static void test_line_framing_and_overflow(void)
 
 static void test_format_and_ui_commands(void)
 {
+    uint16_t major = 0U, minor = 0U, patch = 0U;
+
     reset_env();
     uart_cmd_process_line("help");
-    assert(strstr(tx_buf, ",formats,ui,help\r\n") != NULL);
+    assert(strstr(tx_buf, ",formats,ui,version,help\r\n") != NULL);
+
+    reset_env();
+    uart_cmd_process_line("version");
+    assert(strcmp(tx_buf, "[cmd] ok version fw=1.0.0 major=1 minor=0 patch=0 sec=0\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("version extra");
+    assert(strcmp(tx_buf, "[cmd] err version reason=bad_args\r\n") == 0);
+
+    assert(app_version_parse_semver("0.0.0", &major, &minor, &patch) &&
+           major == 0U && minor == 0U && patch == 0U);
+    assert(app_version_parse_semver("1.23.456", &major, &minor, &patch) &&
+           major == 1U && minor == 23U && patch == 456U);
+    assert(app_version_parse_semver("65535.65535.65535", &major, &minor, &patch) &&
+           major == 65535U && minor == 65535U && patch == 65535U);
+    assert(!app_version_parse_semver("", &major, &minor, &patch));
+    assert(!app_version_parse_semver("1.2", &major, &minor, &patch));
+    assert(!app_version_parse_semver("1.2.3.4", &major, &minor, &patch));
+    assert(!app_version_parse_semver("01.2.3", &major, &minor, &patch));
+    assert(!app_version_parse_semver("1.02.3", &major, &minor, &patch));
+    assert(!app_version_parse_semver("65536.0.0", &major, &minor, &patch));
+    assert(!app_version_parse_semver("1.a.0", &major, &minor, &patch));
 
     reset_env();
     use_extended_tracks = true;

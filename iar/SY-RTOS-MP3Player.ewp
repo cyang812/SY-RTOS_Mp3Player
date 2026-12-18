@@ -171,6 +171,7 @@
         </option>
         <option>
           <name>CCIncludePath2</name>
+          <state>$PROJ_DIR$\sbsfu\generated</state>
           <state>$PROJ_DIR$\..\app</state>
           <state>$PROJ_DIR$\..\bsp</state>
           <state>$PROJ_DIR$\..\config</state>
@@ -233,6 +234,7 @@
   <group>
     <name>Application</name>
     <file><name>$PROJ_DIR$\..\app\main.c</name></file>
+    <file><name>$PROJ_DIR$\..\app\app_version.c</name></file>
     <file><name>$PROJ_DIR$\..\app\player.c</name></file>
     <file><name>$PROJ_DIR$\..\app\stream_buffer.c</name></file>
     <file><name>$PROJ_DIR$\..\app\status_report.c</name></file>

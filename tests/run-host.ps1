@@ -104,7 +104,7 @@ if ($Suite -eq 'Boot') {
         @{ Name = 'console'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\console_test.c', 'bsp\console.c') },
         @{ Name = 'os-stack'; Defines = ('/DSTM32F746xx /DTEST_CORE_CONTEXT=1 /DTEST_OS_KERNEL=1 /DOS_MAX_TASKS=4U /DOS_TASK_STACK_WORDS=4096U /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\os_stack_test.c', 'third_party\sy-rtos\kernel\os.c') },
         @{ Name = 'status-report'; Defines = ('/I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\status_report_test.c', 'app\status_report.c') },
-        @{ Name = 'uart-cmd'; Sources = @('tests\uart_cmd_test.c', 'app\uart_cmd.c', 'middleware\decoders\audio_format.c') }
+        @{ Name = 'uart-cmd'; Sources = @('tests\uart_cmd_test.c', 'app\uart_cmd.c', 'app\app_version.c', 'middleware\decoders\audio_format.c') }
     )
 } elseif ($Suite -eq 'Ui') {
     $lvgl = Get-ChildItem -LiteralPath (Join-Path $root 'third_party\lvgl\src') -Recurse -Filter '*.c' |
@@ -118,7 +118,7 @@ if ($Suite -eq 'Boot') {
         @{ Name = 'ui-gesture'; Sources = @('tests\ui_gesture_test.c','app\ui_gesture.c') },
         @{ Name = 'ui-list-window'; Sources = @('tests\ui_list_window_test.c','app\ui_list_window.c','middleware\decoders\audio_format.c') },
         @{ Name = 'ui-vis-eq'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\ui_vis_eq_test.c','app\ui_vis_eq.c','app\ui_artwork.c'); VendorSources = $lvgl },
-        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\ui_artwork.c','app\ui_gesture.c','app\ui_list_window.c','app\ui_vis_eq.c','bsp\display_dma2d.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\decoders\audio_format.c','middleware\font_pack.c','middleware\lyrics.c','middleware\playlist.c','middleware\persist_store.c','middleware\audio_eq.c','middleware\sleep_timer.c','middleware\spectrum.c','middleware\text_encoding.c'); VendorSources = $lvgl }
+        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\app_version.c','app\ui_artwork.c','app\ui_gesture.c','app\ui_list_window.c','app\ui_vis_eq.c','bsp\display_dma2d.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\decoders\audio_format.c','middleware\font_pack.c','middleware\lyrics.c','middleware\playlist.c','middleware\persist_store.c','middleware\audio_eq.c','middleware\sleep_timer.c','middleware\spectrum.c','middleware\text_encoding.c'); VendorSources = $lvgl }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(

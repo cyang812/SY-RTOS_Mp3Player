@@ -2223,6 +2223,7 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     assert(label(lv_screen_active(), "QSPI:2") != NULL);
     assert(label(lv_screen_active(), "I2C:3") != NULL);
     assert(label(lv_screen_active(), "UART:4") != NULL);
+    assert(label(lv_screen_active(), "v1.0.0 (s0)") != NULL);
     assert(label(lv_screen_active(), "GFX: avg ") != NULL);
     assert(label(lv_screen_active(), "DMA2D:") != NULL);
     assert(label(lv_screen_active(), "VSYNC:") != NULL);
