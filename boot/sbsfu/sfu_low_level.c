@@ -174,7 +174,13 @@ void SFU_LL_PrepareForAppLaunch(uint32_t vector_table_addr)
   __HAL_RCC_CRC_CLK_DISABLE();
   HAL_GPIO_DeInit(SFU_LED_GPIO_PORT, SFU_LED_PIN | SFU_BTN_PIN);
 
-  /* 2. Stop SysTick and clear all NVIC enables & pending flags */
+  /* 2. Restore reset-like HSI clock state FIRST (HAL_RCC_DeInit() calls HAL_InitTick(),
+        which re-enables SysTick; SysTick/NVIC MUST be disabled strictly AFTER this call!) */
+  __disable_irq();
+  (void)HAL_RCC_DeInit();
+  __HAL_FLASH_SET_LATENCY(FLASH_LATENCY_0);
+
+  /* 3. Stop SysTick and clear all NVIC enables & pending flags after clock teardown */
   SysTick->CTRL = 0U;
   SysTick->LOAD = 0U;
   SysTick->VAL  = 0U;
@@ -184,10 +190,6 @@ void SFU_LL_PrepareForAppLaunch(uint32_t vector_table_addr)
     NVIC->ICPR[i] = 0xFFFFFFFFUL;
   }
   SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk;
-
-  /* 3. Restore reset-like HSI clock state so application board_init() owns PLL/OverDrive cleanly */
-  (void)HAL_RCC_DeInit();
-  __HAL_FLASH_SET_LATENCY(FLASH_LATENCY_0);
 
   /* 4. Clean/invalidate/disable caches and clear boot MPU regions */
   if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U)
