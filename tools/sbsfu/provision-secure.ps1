@@ -55,25 +55,38 @@ foreach ($tool in @($programmer, $loader)) {
     }
 }
 
-# Read-only Option Byte preflight: require RDP=0xAA (L0) and IWDG_SW=1; NEVER modify option bytes!
-$obText = (& $programmer -c port=SWD -ob displ) | Out-String
+# Read-only Option Byte preflight (mode=UR connects reliably even when SY-RTOS is in __WFI() sleep);
+# require RDP=0xAA (L0) and IWDG_SW=1; NEVER modify option bytes!
+$obText = (& $programmer -c port=SWD mode=UR -ob displ 2>&1) | Out-String
 if ($LASTEXITCODE -ne 0) {
-    throw "SWD option-byte inspection failed (exit $LASTEXITCODE)."
+    throw "SWD option-byte inspection failed (exit $LASTEXITCODE).`n$obText"
 }
 if ($obText -notmatch 'RDP\s*:\s*0xAA' -or $obText -notmatch 'IWDG_SW\s*:\s*0x1') {
     throw "SECURE_PROVISION_OB_PREFLIGHT_FAILED: Expected RDP=0xAA (L0) and IWDG_SW=0x1 before learning-profile provisioning. Aborted without writing flash or option bytes.`n$obText"
 }
 
 Write-Host '=== [1/2] Programming SBSFU + Signed Active App @ 0x08000000 (Verify) ===' -ForegroundColor Cyan
-& $programmer -c port=SWD -w $mergedFile 0x08000000 -v
+& $programmer -c port=SWD mode=UR -w $mergedFile 0x08000000 -v
 if ($LASTEXITCODE -ne 0) { throw "Internal flash provisioning failed (exit $LASTEXITCODE)." }
 
-Write-Host '=== [2/2] Initializing QSPI Metadata Subsectors (0x909FD000..0x909FFFFF) & Floor @ 0x909FE000 ===' -ForegroundColor Cyan
-# Erase ONLY the 3 metadata 4 KiB subsectors (0x909FD000..0x909FFFFF); NEVER touch fonts or settings!
-& $programmer -c port=SWD -el $loader -e '[0x909FD000 0x909FFFFF]'
-if ($LASTEXITCODE -ne 0) { throw "QSPI metadata subsector erase failed (exit $LASTEXITCODE)." }
-
-& $programmer -c port=SWD -el $loader -w $floorFile 0x909FE000 -v -rst
-if ($LASTEXITCODE -ne 0) { throw "QSPI version-floor provisioning failed (exit $LASTEXITCODE)." }
+Write-Host '=== [2/2] Programming QSPI Metadata Region (0x909FD000..0x909FFFFF, Floor @ 0x909FE000) ===' -ForegroundColor Cyan
+# Build exact 12 KiB metadata image: 4 KiB erased receipt (0x909FD000) + 40 B floor (0x909FE000) + erased remainder.
+# STM32_Programmer_CLI -w erases only the sector(s) covering 0x909FD000..0x909FFFFF (sector 159 on 64 KiB N25Q128A loader),
+# never touching fonts (0x90000000..0x907FFFFF) or settings (0x90FFE000..0x90FFFFFF).
+$floorBytes = [IO.File]::ReadAllBytes($floorFile)
+if ($floorBytes.Length -ne 40) {
+    throw "SECURE_BUNDLE_INVALID: Expected 40-byte floor record, got $($floorBytes.Length)."
+}
+$metaImage = New-Object byte[] (3 * 4096)
+for ($i = 0; $i -lt $metaImage.Length; $i++) { $metaImage[$i] = 0xFF }
+[Array]::Copy($floorBytes, 0, $metaImage, 4096, $floorBytes.Length)
+$metaTmp = Join-Path ([IO.Path]::GetTempPath()) ('sbsfu-meta-' + [guid]::NewGuid().ToString('N') + '.bin')
+[IO.File]::WriteAllBytes($metaTmp, $metaImage)
+try {
+    & $programmer -c port=SWD mode=UR -el $loader -w $metaTmp 0x909FD000 -v -rst
+    if ($LASTEXITCODE -ne 0) { throw "QSPI version-floor provisioning failed (exit $LASTEXITCODE)." }
+} finally {
+    if (Test-Path -LiteralPath $metaTmp) { Remove-Item -LiteralPath $metaTmp -Force }
+}
 
 Write-Host 'PASS: Initial SWD SBSFU provisioning verified and reset (fonts & settings untouched, RDP=L0 preserved).' -ForegroundColor Green
