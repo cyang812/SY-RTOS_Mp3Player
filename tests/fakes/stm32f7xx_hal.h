@@ -204,6 +204,11 @@ void test_handoff_set_latency(uint32_t lat);
 #define __HAL_RCC_USART1_FORCE_RESET() ((void)0)
 #define __HAL_RCC_USART1_RELEASE_RESET() ((void)0)
 #define __HAL_FLASH_SET_LATENCY(lat) test_handoff_set_latency((lat))
+#ifdef TEST_SBSFU_FLASH_INT
+extern FLASH_TypeDef test_flash_regs;
+#undef FLASH
+#define FLASH (&test_flash_regs)
+#endif
 #endif
 
 #endif

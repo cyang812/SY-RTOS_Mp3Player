@@ -116,8 +116,14 @@ SE_ErrorStatus SE_LL_FLASH_Write(uint8_t *pDestination, const uint8_t *pSource, 
     {
       uint32_t word;
       (void)memcpy(&word, pSource + i, sizeof(word));
-      if ((HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, destination + i, word) != HAL_OK) ||
-          (*(volatile uint32_t *)(destination + i) != word))
+      if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, destination + i, word) != HAL_OK)
+      {
+        ret = SE_ERROR;
+        break;
+      }
+      __DSB();
+      __ISB();
+      if (*(volatile uint32_t *)(destination + i) != word)
       {
         ret = SE_ERROR;
         break;

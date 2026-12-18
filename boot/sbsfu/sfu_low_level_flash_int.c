@@ -27,14 +27,13 @@ static uint32_t SFU_LL_RangeInside(uint32_t addr, uint32_t len, uint32_t base, u
   return ((len != 0U) && (addr >= base) && (addr < end_excl) && (len <= (end_excl - addr))) ? 1U : 0U;
 }
 
-static void SFU_LL_InvalidateFlashCache(uint32_t addr, uint32_t len)
+/* Active-slot internal flash (0x08040000..0x080FFFFF) is mapped Normal Non-Cacheable by
+ * MPU Regions 2 & 4 (and purged once during privileged MPU setup), so unprivileged erase/write
+ * only needs architectural memory barriers — never privileged SCB D-Cache maintenance registers. */
+static void SFU_LL_FlashBarrier(void)
 {
-  if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U)
-  {
-    uint32_t aligned_addr = addr & ~31U;
-    uint32_t aligned_len = ((addr + len - aligned_addr) + 31U) & ~31U;
-    SCB_InvalidateDCache_by_Addr((uint32_t *)aligned_addr, (int32_t)aligned_len);
-  }
+  __DSB();
+  __ISB();
 }
 
 SFU_ErrorStatus SFU_LL_FLASH_INT_Init(void)
@@ -100,7 +99,7 @@ SFU_ErrorStatus SFU_LL_FLASH_INT_Erase_Size(SFU_FLASH_StatusTypeDef *pFlashStatu
         e_ret_status = SFU_ERROR;
         *pFlashStatus = SFU_FLASH_ERR_HAL;
       }
-      SFU_LL_InvalidateFlashCache(start, Length);
+      SFU_LL_FlashBarrier();
     }
     else
     {
@@ -146,7 +145,7 @@ SFU_ErrorStatus SFU_LL_FLASH_INT_Write(SFU_FLASH_StatusTypeDef *pFlashStatus, ui
     SE_StatusTypeDef se_status;
     if (SE_SFU_IMG_Write(&se_status, (uint8_t *)destination, pSource, Length) == SE_SUCCESS)
     {
-      SFU_LL_InvalidateFlashCache(destination, Length);
+      SFU_LL_FlashBarrier();
       e_ret_status = SFU_SUCCESS;
       *pFlashStatus = SFU_FLASH_SUCCESS;
     }
@@ -168,7 +167,7 @@ SFU_ErrorStatus SFU_LL_FLASH_INT_Write(SFU_FLASH_StatusTypeDef *pFlashStatus, ui
       *pFlashStatus = SFU_FLASH_ERROR;
       if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, destination + i, word) == HAL_OK)
       {
-        SFU_LL_InvalidateFlashCache(destination + i, sizeof(word));
+        SFU_LL_FlashBarrier();
         if (*(volatile uint32_t *)(destination + i) != word)
         {
           *pFlashStatus = SFU_FLASH_ERR_WRITINGCTRL;

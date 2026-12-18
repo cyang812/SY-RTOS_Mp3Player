@@ -193,6 +193,14 @@ SFU_ErrorStatus SFU_LL_SECU_SetProtectionMPU(uint8_t uStep)
   {
     HAL_MPU_Enable(MPU_HARDFAULT_NMI);
     SCB->SHCSR |= SCB_SHCSR_MEMFAULTENA_Msk;
+    __DSB();
+    __ISB();
+    /* Purge any speculative D-Cache lines over the active slot once in privileged mode;
+       Regions 2 & 4 now keep 0x08040000..0x080FFFFF Normal Non-Cacheable for the rest of boot. */
+    if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U)
+    {
+      SCB_InvalidateDCache_by_Addr((uint32_t *)SBSFU_ACTIVE_BASE, (int32_t)SBSFU_ACTIVE_BYTES);
+    }
   }
   else
   {

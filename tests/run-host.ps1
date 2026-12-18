@@ -61,6 +61,7 @@ if ($Suite -eq 'Boot') {
     $bootDefines = '/I"{0}\boot" /I"{0}\boot\config" /I"{0}\tests" /I"{0}\tests\fakes\sbsfu" /I"{1}\2_Images_SECoreBin\Inc" /I"{1}\2_Images_SBSFU\SBSFU\App" /I"{1}\2_Images_SBSFU\SBSFU\Target" /I"{2}\Middlewares\ST\STM32_Secure_Engine\Core"' -f $root, $sbsfuApp, $sbsfu
     $qspiDefines = '/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_SBSFU_QSPI=1 /I"{0}\boot" /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root
     $handoffDefines = '/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_SBSFU_HANDOFF=1 /I"{0}\boot" /I"{0}\boot\config" /I"{0}\boot\sbsfu" /I"{0}\tests\fakes" /I"{0}\tests\fakes\sbsfu" /I"{1}\2_Images_SBSFU\SBSFU\App" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root, $sbsfuApp
+    $flashIntDefines = $handoffDefines + (' /DTEST_SBSFU_FLASH_INT=1 /I"{0}\2_Images_SBSFU\SBSFU\Target" /I"{0}\2_Images_SECoreBin\Inc" /I"{1}\Middlewares\ST\STM32_Secure_Engine\Core"' -f $sbsfuApp, $sbsfu)
     $tests = @(
         @{ Name = 'sbsfu-update'; Defines = $bootDefines; Sources = @('tests\sbsfu_update_test.c','tests\sbsfu_fixture.c','boot\sbsfu_update.c','boot\sbsfu_receipt.c','boot\sbsfu_version.c') }
         @{ Name = 'sbsfu-install'; Architecture = 'x86'; Defines = $bootDefines; LinkOptions = '/MANIFEST:EMBED /MANIFESTUAC:"level=''asInvoker'' uiAccess=''false''"'; Sources = @('tests\sbsfu_install_test.c','tests\sbsfu_fixture.c','boot\sfu_fwimg_no_swap.c','boot\sbsfu_update.c','boot\sbsfu_receipt.c','boot\sbsfu_version.c') }
@@ -68,6 +69,7 @@ if ($Suite -eq 'Boot') {
         @{ Name = 'sbsfu-loader'; Architecture = 'x86'; Defines = $bootDefines; LinkOptions = '/MANIFEST:EMBED /MANIFESTUAC:"level=''asInvoker'' uiAccess=''false''"'; Sources = @('tests\sbsfu_loader_test.c','tests\sbsfu_fixture.c','boot\sfu_loader.c','boot\sbsfu_update.c','boot\sbsfu_receipt.c','boot\sbsfu_version.c') }
         @{ Name = 'sbsfu-qspi'; Defines = $qspiDefines; Sources = @('tests\sbsfu_qspi_test.c','boot\sbsfu_qspi.c') }
         @{ Name = 'sbsfu-handoff'; Architecture = 'x86'; Defines = $handoffDefines; Sources = @('tests\sbsfu_handoff_test.c','boot\sbsfu\sfu_low_level.c') }
+        @{ Name = 'sbsfu-flash-int'; Architecture = 'x86'; Defines = $flashIntDefines; Sources = @('tests\sbsfu_flash_int_test.c','boot\sbsfu\sfu_low_level_flash_int.c') }
     )
 } elseif ($Suite -eq 'Decoder') {
     $tests = @(

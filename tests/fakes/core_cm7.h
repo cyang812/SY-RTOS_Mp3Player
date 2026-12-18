@@ -85,6 +85,7 @@ void SCB_CleanInvalidateDCache(void);
 void SCB_DisableDCache(void);
 void SCB_InvalidateICache(void);
 void SCB_DisableICache(void);
+void SCB_InvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize);
 #endif
 
 #ifdef TEST_OS_KERNEL
