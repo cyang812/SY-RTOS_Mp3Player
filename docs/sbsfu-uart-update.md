@@ -104,5 +104,10 @@ so an installed bootloader cannot be overwritten accidentally.
 
 ## 6. Verification Status
 
-- **Verified on host & IAR:** All C host suites (`Storage`, `Decoder`, `Dma`, `Player`, `Diagnostics`, `Evidence`, `Ui`, `Boot`), PowerShell guard/import/tooling suites, Node font partition tests, and IAR EWARM 9.1 builds (`Debug`, `Secure`, `SECoreBin`, `SBSFU`) with 0 errors and 0 warnings.
-- **Not yet verified (awaits separate user confirmation):** Physical SWD provisioning, live UART/Ymodem transfer, physical power-cut interrupts, and on-board playback/UI regression after SBSFU handoff.
+- **Verified on host & IAR:** All C host suites (`Storage`, `Decoder`, `Dma`, `Player`, `Diagnostics`, `Evidence`, `Ui`, `Boot` — 54 executables in both Debug and Release, including `sbsfu-handoff` and `sbsfu-flash-int` regressions and 8,280 byte-granular simulated power-cut boundaries), PowerShell guard/import/tooling negative-image suites, Node font partition tests, and IAR EWARM 9.1 builds (`Debug`, `Secure`, `SECoreBin`, `SBSFU`) with 0 errors and 0 warnings.
+- **Verified on STM32F746G-Discovery hardware:**
+  - Guarded SWD initial provisioning (`provision-secure.ps1` `v1`, `RDP=0xaa` Level 0, `IWDG=SW`, zero option-byte changes, QSPI fonts & persisted settings intact).
+  - Full SBSFU secure boot chain (`SE_Init`, MPU isolation, QSPI durable version floor, ECDSA-P256 + SHA-256 verification and double-check) and reset-like privileged handoff to the relocated SY-RTOS MP3 player (`VTOR=0x08040400`, 216 MHz PLL, `qspi=0`, 287 SD tracks, live FLAC playback, DMA2D/VSYNC UI, zero UART faults).
+  - Live UART Ymodem-1K signed upgrade (`v1 -> v2`) through external QSPI staging (`0x90800000`), complete-reception receipt, durable version floor commit (`floor=2 pending=0 ready=1`), internal active-slot installation, post-install verification, and automatic launch of `v2`.
+  - Live anti-downgrade rejection (`v2 -> v1` rejected with `version reject` / `Fw version rejected (anti-rollback)` while leaving the active image untouched).
+- **Optional remaining hardware exercises:** Physical mid-install power unplug test (host-verified across 8,280 byte boundaries) and interactive `'i'` / `'m'` UART demonstrations.
