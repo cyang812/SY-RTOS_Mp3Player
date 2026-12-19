@@ -180,3 +180,90 @@ You never edit keys, headers, or version macros manually — `tools\sbsfu\build-
   - Live UART Ymodem-1K signed upgrade (`v1 -> v2`) through external QSPI staging (`0x90800000`), complete-reception receipt, durable version floor commit (`floor=2 pending=0 ready=1`), internal active-slot installation, post-install verification, and automatic launch of `v2`.
   - Live anti-downgrade rejection (`v2 -> v1` rejected with `version reject` / `Fw version rejected (anti-rollback)` while leaving the active image untouched).
 - **Optional remaining hardware exercises:** Physical mid-install power unplug test (host-verified across 8,280 byte boundaries) and interactive `'i'` / `'m'` UART demonstrations.
+
+## 8. Flash Layout (Internal & External)
+
+> **Key placement note:** The **ECDSA P-256 verification public key** lives in **Internal Flash** inside
+> `SE_Core.bin` (`0x08000600..0x080006FF`, protected by MPU Region 7 `PRIV_RO`) — **not** in External QSPI.
+> The **signing private key** never leaves the host (`.local\sbsfu-keys\dev_ecdsa_p256.pem`). External QSPI holds
+> only fonts, Ymodem staging, durable SBSFU update metadata (receipt + anti-downgrade floor), and player settings.
+
+### Internal & External Flash Partition Map (Low Address -> High Address)
+
+```mermaid
+flowchart TB
+    subgraph INT["Internal Flash — 1 MiB (0x08000000..0x080FFFFF · 8 Sectors)"]
+        INT_SE["0 .. 64 KiB · Sectors 0..1 (64 KiB)<br/>0x08000000..0x0800FFFF<br/>INTVECT + SE_Core.bin (CallGate, mbedTLS)<br/>ECDSA-P256 Public Key @ 0x08000600<br/>MPU R7 PRIV_RO · Never erased by OTA"]
+        INT_SB["64 .. 256 KiB · Sectors 2..4 (192 KiB)<br/>0x08010000..0x0803FFFF<br/>SE_IF + SBSFU.bin Bootloader<br/>FSM, Ymodem, QSPI Staging, Floor Check<br/>MPU R3 FLASHEXE · Never erased by OTA"]
+        INT_HDR["256 .. 257 KiB · Sector 5 Head (1 KiB)<br/>0x08040000..0x080403FF<br/>Signed Header: SFU1, Security Counter,<br/>SHA-256 FwTag, 64 B ECDSA Signature<br/>MPU R4 PRIV_RW · Non-Cacheable"]
+        INT_APP["257 .. 1024 KiB · Sectors 5..7 (767 KiB)<br/>0x08040400..0x080FFFFF (VTOR = 0x08040400)<br/>SY-RTOS MP3 Player (Secure App, ~629 KiB)<br/>Signed 36 B SemVer (MAJOR.MINOR.PATCH)<br/>MPU R2 Non-Cacheable · Updated via OTA"]
+        INT_SE ~~~ INT_SB ~~~ INT_HDR ~~~ INT_APP
+    end
+
+    subgraph EXT["External QSPI Flash — 16 MiB (0x00000000..0x00FFFFFF / CPU 0x90000000+)"]
+        EXT_FONT["0 .. 8 MiB (8,192 KiB)<br/>0x00000000..0x007FFFFF<br/>CJK24 Font Pack (cjk24.bin, ~7.74 MiB)<br/>App XIP Read-Only · Untouched by SBSFU"]
+        EXT_DWL["8 MiB .. 8 MiB + 768 KiB (768 KiB)<br/>0x00800000..0x008BFFFF (0x90800000)<br/>SLOT_DWL_1: Ymodem-1K .sfb Staging<br/>1 KiB Signed Header + App Payload"]
+        EXT_TRL["+768 .. +772 KiB (4 KiB)<br/>0x008C0000..0x008C0FFF<br/>Native SFU_NO_SWAP Trailer (672 B)<br/>Power-Cut Install Resume State"]
+        EXT_GAP1["Reserved / Unused (~1.23 MiB)<br/>0x008C1000..0x009FCFFF"]
+        EXT_RCPT["~9.99 MiB (4 KiB)<br/>0x009FD000..0x009FDFFF<br/>Complete-Reception Receipt (sbsfu_receipt)<br/>80 B Durable Full-Upload Marker"]
+        EXT_FLR["~9.99 .. 10 MiB (8 KiB = 2 x 4 KiB)<br/>0x009FE000..0x009FFFFF<br/>Persistent Version Floor (sbsfu_version)<br/>2-Sector Anti-Downgrade Security Counter"]
+        EXT_GAP2["Reserved / Free (~5.99 MiB)<br/>0x00A00000..0x00FFDFFF"]
+        EXT_SET["16 MiB - 8 KiB .. 16 MiB (8 KiB)<br/>0x00FFE000..0x00FFFFFF<br/>Player Settings Journal (persist_store)<br/>Volume / EQ / Favorites · Untouched by SBSFU"]
+        EXT_FONT ~~~ EXT_DWL ~~~ EXT_TRL ~~~ EXT_GAP1 ~~~ EXT_RCPT ~~~ EXT_FLR ~~~ EXT_GAP2 ~~~ EXT_SET
+    end
+
+    classDef seStyle fill:#fde2e4,stroke:#c1121f,stroke-width:2px,color:#111827
+    classDef sbStyle fill:#ffedd5,stroke:#c2410c,stroke-width:2px,color:#111827
+    classDef appStyle fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#111827
+    classDef otaStyle fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#111827
+    classDef dataStyle fill:#ede9fe,stroke:#6d28d9,stroke-width:2px,color:#111827
+    classDef gapStyle fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:5 5,color:#4b5563
+
+    class INT_SE seStyle
+    class INT_SB sbStyle
+    class INT_HDR,INT_APP appStyle
+    class EXT_DWL,EXT_TRL,EXT_RCPT,EXT_FLR otaStyle
+    class EXT_FONT,EXT_SET dataStyle
+    class EXT_GAP1,EXT_GAP2 gapStyle
+```
+
+### Trust Anchor & No-Swap OTA Update Flow
+
+```mermaid
+flowchart LR
+    HOST["Host PC (Offline)<br/>Private Key (.pem)<br/>build-secure.ps1 -> .sfb"]
+    DWL["External QSPI<br/>SLOT_DWL_1 (0x90800000)<br/>+ Receipt (0x909FD000)"]
+    SE["Internal SE_Core<br/>ECDSA Public Key (0x08000600)<br/>Verify Signature + SHA-256"]
+    FLR["External QSPI Floor<br/>sbsfu_version (0x909FE000)<br/>Check & Commit Counter"]
+    ACT["Internal Active Slot<br/>Header (0x08040000)<br/>+ App (0x08040400)"]
+
+    HOST -- "UART Ymodem-1K" --> DWL
+    DWL -- "Reboot & Authenticate" --> SE
+    SE -- "Valid Signature + SHA-256" --> FLR
+    FLR -- "Counter >= Floor · Commit BEFORE Erase" --> ACT
+
+    classDef hostStyle fill:#f3f4f6,stroke:#374151,stroke-width:2px,color:#111827
+    classDef otaStyle fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#111827
+    classDef seStyle fill:#fde2e4,stroke:#c1121f,stroke-width:2px,color:#111827
+    classDef appStyle fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#111827
+
+    class HOST hostStyle
+    class DWL,FLR otaStyle
+    class SE seStyle
+    class ACT appStyle
+```
+
+### Quick Boundary Reference
+
+| Flash | Region | Offset / Range | Address | Size | Owner / Mutability |
+| --- | --- | --- | --- | --- | --- |
+| **Internal** | `SE_Core.bin` + **ECDSA Public Key** | `0 .. 64 KiB` (Sec 0..1) | `0x08000000..0x0800FFFF` | 64 KiB | SE isolated (`PRIV_RO`), key @ `0x08000600` |
+| **Internal** | `SE_IF` + `SBSFU.bin` | `64 .. 256 KiB` (Sec 2..4) | `0x08010000..0x0803FFFF` | 192 KiB | Bootloader, write-protected during OTA |
+| **Internal** | Active Signed Header (`SFU1`) | `256 .. 257 KiB` (Sec 5) | `0x08040000..0x080403FF` | 1 KiB | Authenticated header (`PRIV_RW`, Non-Cacheable) |
+| **Internal** | Relocated Player App (`Secure`) | `257 .. 1024 KiB` (Sec 5..7) | `0x08040400..0x080FFFFF` | 767 KiB | Active firmware (`VTOR = 0x08040400`, SemVer inside) |
+| **External QSPI** | CJK24 Font Pack (`cjk24.bin`) | `0 .. 8 MiB` | `0x90000000..0x907FFFFF` | 8 MiB | Player read-only XIP; **never touched by SBSFU** |
+| **External QSPI** | Download Staging (`SLOT_DWL_1`) | `8 MiB .. 8 MiB + 768 KiB` | `0x90800000..0x908BFFFF` | 768 KiB | SBSFU Ymodem incoming `.sfb` buffer |
+| **External QSPI** | No-Swap Trailer | `+768 .. +772 KiB` | `0x908C0000..0x908C0FFF` | 4 KiB | SBSFU power-cut resume state (672 B) |
+| **External QSPI** | Complete-Reception Receipt | `~9.99 MiB` | `0x909FD000..0x909FDFFF` | 4 KiB | SBSFU full-upload receipt (80 B) |
+| **External QSPI** | Persistent Version Floor | `~9.99 .. 10 MiB` | `0x909FE000..0x909FFFFF` | 8 KiB | SBSFU 2-sector anti-downgrade counter |
+| **External QSPI** | Player Settings Journal | `16 MiB - 8 KiB .. 16 MiB` | `0x90FFE000..0x90FFFFFF` | 8 KiB | Player `persist_store`; **never touched by SBSFU** |
