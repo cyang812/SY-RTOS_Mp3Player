@@ -1,0 +1,32 @@
+/*###ICF### Set of firmware slot symbols for STM32F746G-Discovery (no-swap, QSPI staging) ****/
+
+/* No swap area (SFU_NO_SWAP) */
+define exported symbol __ICFEDIT_SWAP_start__ = 0x00000000;
+define exported symbol __ICFEDIT_SWAP_end__   = 0x00000000;
+
+/* Active slot #1: internal flash Sectors 5..7 (768 KiB: 0x08040000..0x080FFFFF)
+ * 0x08040000..0x080403FF: 1 KiB signed SBSFU header (SFU_IMAGE_OFFSET = 1024)
+ * 0x08040400..0x080FFFFF: 767 KiB executable application payload (VTOR = 0x08040400) */
+define exported symbol __ICFEDIT_SLOT_Active_1_start__  = 0x08040000;
+define exported symbol __ICFEDIT_SLOT_Active_1_end__    = 0x080FFFFF;
+define exported symbol __ICFEDIT_SLOT_Active_1_header__ = __ICFEDIT_SLOT_Active_1_start__;
+
+/* Download slot #1: external QSPI staging (CPU address space alias 0x90800000..0x908C0FFF)
+ * QSPI offsets 0x00800000..0x008BFFFF (768 KiB): signed candidate image
+ * QSPI offsets 0x008C0000..0x008C0FFF (4 KiB): dedicated native no-swap trailer subsector
+ * Disjoint from fonts (0x00000000..0x007FFFFF), receipt/floor (0x009FD000..0x009FFFFF),
+ * and player settings journal (0x00FFE000..0x00FFFFFF). */
+define exported symbol __ICFEDIT_SLOT_Dwl_1_start__ = 0x90800000;
+define exported symbol __ICFEDIT_SLOT_Dwl_1_end__   = 0x908C0FFF;
+
+/* Slots not configured */
+define exported symbol __ICFEDIT_SLOT_Active_2_header__ = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Active_2_start__  = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Active_2_end__    = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Active_3_header__ = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Active_3_start__  = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Active_3_end__    = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Dwl_2_start__     = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Dwl_2_end__       = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Dwl_3_start__     = 0x00000000;
+define exported symbol __ICFEDIT_SLOT_Dwl_3_end__       = 0x00000000;

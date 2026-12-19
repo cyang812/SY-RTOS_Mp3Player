@@ -42,11 +42,51 @@ extern uint32_t test_faultmask;
 /* Only the CPU boundary is replaced; HAL/device structures remain SDK-owned. */
 typedef struct {
     uint32_t ICSR;
+    uint32_t VTOR;
     uint32_t CCR;
     uint32_t CPACR;
 } TestCoreControl;
 extern TestCoreControl test_core;
 #define SCB (&test_core)
+
+#ifdef TEST_SBSFU_HANDOFF
+#define SCB_ICSR_PENDSTSET_Msk (1UL << 26)
+#define SCB_ICSR_PENDSTCLR_Msk (1UL << 25)
+#define SCB_ICSR_PENDSVCLR_Msk (1UL << 27)
+#define MPU_CTRL_ENABLE_Msk 1UL
+
+typedef struct {
+    volatile uint32_t CTRL;
+    volatile uint32_t RNR;
+    volatile uint32_t RBAR;
+    volatile uint32_t RASR;
+} TestMpuControl;
+
+typedef struct {
+    volatile uint32_t CTRL;
+    volatile uint32_t LOAD;
+    volatile uint32_t VAL;
+} TestSysTickControl;
+
+typedef struct {
+    volatile uint32_t ICER[8];
+    volatile uint32_t ICPR[8];
+} TestNvicControl;
+
+extern TestMpuControl test_mpu;
+extern TestSysTickControl test_systick;
+extern TestNvicControl test_nvic;
+#define MPU (&test_mpu)
+#define SysTick (&test_systick)
+#define NVIC (&test_nvic)
+#define __DSB() ((void)0)
+#define __ISB() ((void)0)
+void SCB_CleanInvalidateDCache(void);
+void SCB_DisableDCache(void);
+void SCB_InvalidateICache(void);
+void SCB_DisableICache(void);
+void SCB_InvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize);
+#endif
 
 #ifdef TEST_OS_KERNEL
 #define __ALIGNED(x) __declspec(align(x))

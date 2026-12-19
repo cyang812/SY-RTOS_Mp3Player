@@ -42,7 +42,7 @@ export function encodePack(font) {
     bytes += bitmap.length;
     return bitmap;
   });
-  if (bytes > 16 * 1024 * 1024) throw new Error('Font exceeds the QSPI capacity');
+  if (bytes > 8 * 1024 * 1024) throw new Error('Font exceeds the 8 MiB QSPI font partition');
   const pack = Buffer.alloc(bytes);
   pack.write('SYFNT01\0', 0, 'ascii');
   pack.writeUInt32LE(bytes, 8);

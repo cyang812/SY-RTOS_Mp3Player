@@ -31,6 +31,7 @@ static uint32_t icache_enables;
 static bool mpu_disabled_while_dcache_active;
 static bool led_gpio_configured;
 static bool button_gpio_configured;
+static uint32_t rcc_deinit_calls;
 
 static const void *dma_ptr(uintptr_t address)
 {
@@ -155,9 +156,17 @@ HAL_StatusTypeDef HAL_Init(void)
     return HAL_OK;
 }
 
+HAL_StatusTypeDef HAL_RCC_DeInit(void)
+{
+    rcc_deinit_calls++;
+    test_board_rcc.CFGR &= ~RCC_CFGR_SWS;
+    return HAL_OK;
+}
+
 HAL_StatusTypeDef HAL_RCC_OscConfig(const RCC_OscInitTypeDef *oscillator)
 {
     assert(oscillator != NULL && oscillator->PLL.PLLN == 432U);
+    assert((test_board_rcc.CFGR & RCC_CFGR_SWS) == RCC_CFGR_SWS_HSI);
     return HAL_OK;
 }
 
@@ -230,6 +239,7 @@ static void reset_state(void)
     mpu_disabled_while_dcache_active = false;
     led_gpio_configured = false;
     button_gpio_configured = false;
+    rcc_deinit_calls = 0U;
     board_test_configure_msp(NULL, 0U, 0U);
 }
 
@@ -354,6 +364,13 @@ int main(void)
     assert((test_core.CCR & SCB_CCR_DC_Msk) != 0U);
     assert(!mpu_disabled_while_dcache_active);
     assert(board_dma_buffer_coherent(dma_ptr(0x2004C000U), 16384U));
+
+    /* Bootloader handoff with SYSCLK already on PLL: must return to HSI before reconfiguring PLL. */
+    reset_state();
+    test_board_rcc.CFGR = RCC_CFGR_SWS_PLL;
+    assert(board_init());
+    assert(rcc_deinit_calls == 1U);
+    assert((test_board_rcc.CFGR & RCC_CFGR_SWS) == RCC_CFGR_SWS_HSI);
 
     check_msp_stack_watermarks();
 

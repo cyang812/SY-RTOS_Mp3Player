@@ -1,3 +1,4 @@
+#include "app_version.h"
 #include "board.h"
 #include "os.h"
 #include "player_config.h"
@@ -20,7 +21,8 @@ int main(void)
     if (!console_init()) {
         board_fail_stop(5U);
     }
-    if (printf("[boot] SY-RTOS MP3 player uart=%lu 8N1 no-FPU fw=UI-VISUALS-TRACE7\r\n", 115200UL) < 0) {
+    if (printf("[boot] SY-RTOS MP3 player uart=%lu 8N1 no-FPU fw=%s sec=%u\r\n",
+               115200UL, app_version_string(), (unsigned)app_version_security_counter()) < 0) {
         board_fail_stop(6U);
     }
     if (printf("[boot] display begin\r\n") < 0) {

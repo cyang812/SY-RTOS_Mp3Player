@@ -164,4 +164,51 @@ void test_usb_otg_fs_clk_disable(void);
 #define __HAL_RCC_USB_OTG_FS_CLK_DISABLE() test_usb_otg_fs_clk_disable()
 #endif
 
+#ifdef TEST_SBSFU_QSPI
+extern QUADSPI_TypeDef test_quadspi;
+extern GPIO_TypeDef test_gpio_e;
+#undef QUADSPI
+#define QUADSPI (&test_quadspi)
+#undef GPIOE
+#define GPIOE (&test_gpio_e)
+#undef __HAL_RCC_QSPI_CLK_ENABLE
+#undef __HAL_RCC_QSPI_CLK_DISABLE
+#undef __HAL_RCC_QSPI_FORCE_RESET
+#undef __HAL_RCC_QSPI_RELEASE_RESET
+#undef __HAL_RCC_GPIOE_CLK_ENABLE
+#define __HAL_RCC_QSPI_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_QSPI_CLK_DISABLE() ((void)0)
+#define __HAL_RCC_QSPI_FORCE_RESET() ((void)0)
+#define __HAL_RCC_QSPI_RELEASE_RESET() ((void)0)
+#define __HAL_RCC_GPIOE_CLK_ENABLE() ((void)0)
+#endif
+
+#ifdef TEST_SBSFU_HANDOFF
+#include "stm32f7xx_hal_crc.h"
+#include "mapping_export.h"
+extern GPIO_TypeDef test_board_gpio;
+void test_handoff_set_latency(uint32_t lat);
+#undef GPIOI
+#define GPIOI (&test_board_gpio)
+#undef __HAL_RCC_GPIOI_CLK_ENABLE
+#undef __HAL_RCC_CRC_CLK_ENABLE
+#undef __HAL_RCC_CRC_CLK_DISABLE
+#undef __HAL_RCC_USART1_CLK_DISABLE
+#undef __HAL_RCC_USART1_FORCE_RESET
+#undef __HAL_RCC_USART1_RELEASE_RESET
+#undef __HAL_FLASH_SET_LATENCY
+#define __HAL_RCC_GPIOI_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_CRC_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_CRC_CLK_DISABLE() ((void)0)
+#define __HAL_RCC_USART1_CLK_DISABLE() ((void)0)
+#define __HAL_RCC_USART1_FORCE_RESET() ((void)0)
+#define __HAL_RCC_USART1_RELEASE_RESET() ((void)0)
+#define __HAL_FLASH_SET_LATENCY(lat) test_handoff_set_latency((lat))
+#ifdef TEST_SBSFU_FLASH_INT
+extern FLASH_TypeDef test_flash_regs;
+#undef FLASH
+#define FLASH (&test_flash_regs)
+#endif
+#endif
+
 #endif

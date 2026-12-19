@@ -1,0 +1,72 @@
+X-CUBE-SBSFU 2.9.0
+=================
+
+Source: https://www.st.com/en/embedded-software/x-cube-sbsfu.html
+Archive: x-cube-sbsfu-v2-9-0.zip (757236227 bytes)
+SHA-256: cb9ae12ccf61529defda24d82fef6f9439521e90fe139db9bb88a3180abf6960
+Archive root: STM32CubeExpansion_SBSFU_V2.9.0
+
+The archive was supplied from the user's authorized ST download. This hash
+pins those local bytes; it is not an independently published ST signature.
+Machine-readable provenance is in config/sbsfu-package.json.
+
+Licenses
+--------
+Package_license.md: SLA0048 Rev5/October 2025. ST-device-only use and the
+original notices/conditions apply; do not relicense ST source as Apache/MIT.
+STM32_Secure_Engine/LICENSE.txt refers to the package license and includes
+SLA0044 Rev6/October 2025 for out-of-package distribution.
+mbed TLS 3.6.6 / ST modified 20260511: Apache-2.0.
+Bundled CMSIS: Apache-2.0; F7 HAL/BSP: BSD-3-Clause.
+Retain the archive's package and component license files with imported code.
+
+Inspection/build baseline
+-------------------------
+Secure Engine: 2.5.6.
+Bundled F7 HAL: 1.3.0; F7 CMSIS device: 1.2.10.
+F7/OSC: Projects/STM32F769I-Discovery/Applications/2_Images_OSC.
+External flash: Projects/B-L475E-IOT01A/Applications/2_Images_ExtFlash.
+
+The ignored upstream directory is a local extraction cache, not a replacement
+for the player's existing CubeF7 submodule. Keep imported source unmodified;
+repository-owned F746 adaptation belongs outside that cache.
+The F769 example is a feasibility reference, not a verified F746 port.
+Any reference sample keys and generated reference images are development
+fixtures only: never use them as this project's deployed trust anchor.
+Do not execute the package's board-programming or protection scripts.
+
+Local setup
+-----------
+Run from the repository root, supplying the authorized local archive:
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\import-package.ps1 -ArchivePath <official-ZIP-path>
+
+The importer verifies the archive pin and selected existing cache files.
+It refuses modified files, duplicate/unsafe destinations, and reparse-point
+destinations; it does not overwrite local edits or run package code.
+Precompiled executable/image/library formats are not imported.
+
+Official KeysAndImages Python dependencies were installed into the ignored
+tests\.build\sbsfu-python virtual environment only after prepareimage.py
+reported a missing Cryptodome module. Resolved dependency pins are recorded
+in tools\sbsfu\requirements.txt. No system Python packages were changed.
+
+Verification on 2026-12-17
+--------------------------
+Configured copies under tests\.build\SbsfuReference built SE and SBSFU with
+IAR 9.32, actual --fpu=None commands, and warnings-as-errors, 0 errors and
+0 warnings. The copies select signature-only clear images and SFU_NO_SWAP.
+All native pre/post hooks were removed; public-key assembly was generated
+by the official tool using the reference fixture key. Four intentional
+WRP/RDP/DAP/IWDG disabled notices were kept as explicit learning-profile
+compiler messages rather than disabling warnings-as-errors.
+
+SE map: 19904 code + 1794 readonly data + 4420 readwrite data bytes.
+SBSFU map (includes SE binary): 25515 code + 26437 readonly data +
+11137 readwrite data bytes. Reference linker placement fits its reserved
+128 KiB boot region; this is not proof of the final F746/player layout.
+
+The F769 reference's flash/RAM map, board wiring and original default
+protections are not suitable provisioning inputs for this player. Do not
+flash the original package projects or these reference outputs. No board,
+COM port, ST-LINK connection, reset or option-byte operation was performed.

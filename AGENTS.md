@@ -18,7 +18,7 @@ Hardware target: STM32F746G-Discovery running SY-RTOS (`--fpu=None`, integer-onl
 
 ## Monitoring & Controlling UART
 
-ST-LINK Virtual COM Port (`COM5` on this host, `115200 8N1`) emits `[mp3]`, `[fault]`, `[ui]`, and `[stack]` telemetry every ~1 s and accepts `\r\n`-terminated commands (`status`, `formats`, `tracks [fmt] [off] [lim]`, `ui status|tab|format|filter|play`, `play <idx> [ms]`, `pause`, `resume`, `stop`, `seek <ms>`, `vol <0-100>`, `screen on|off`; full list in [app/uart_cmd.c](./app/uart_cmd.c)).
+ST-LINK Virtual COM Port (`COM5` on this host, `115200 8N1`) emits `[mp3]`, `[fault]`, `[ui]`, and `[stack]` telemetry every ~1 s and accepts `\r\n`-terminated commands (`status`, `version`, `formats`, `tracks [fmt] [off] [lim]`, `ui status|tab|format|filter|play`, `play <idx> [ms]`, `pause`, `resume`, `stop`, `seek <ms>`, `vol <0-100>`, `screen on|off`; full list in [app/uart_cmd.c](./app/uart_cmd.c)).
 
 ### Method 1: SerialBot MCP (preferred when running)
 

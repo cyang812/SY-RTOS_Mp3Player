@@ -16,10 +16,10 @@
         <option><name>BrowseInfoPath</name><state>Debug\BrowseInfo</state></option>
         <option><name>BuildFilesPath</name><state>Debug</state></option>
         <option><name>OGCoreOrChip</name><state>1</state></option>
-        <option><name>OGChipSelectEditMenu</name><state>STM32F746NG&#9;ST STM32F746NG</state></option>
+        <option><name>OGChipSelectEditMenu</name><state>STM32F746NG	ST STM32F746NG</state></option>
         <option><name>CoreVariant</name><version>32</version><state>41</state></option>
         <option><name>GBECoreSlave</name><version>32</version><state>41</state></option>
-        <option><name>GFPUDeviceSlave</name><state>STM32F746NG&#9;ST STM32F746NG</state></option>
+        <option><name>GFPUDeviceSlave</name><state>STM32F746NG	ST STM32F746NG</state></option>
         <option><name>GFPUCoreSlave2</name><version>32</version><state>41</state></option>
         <option><name>FPU2</name><version>0</version><state>0</state></option>
         <option><name>DSPExtension</name><state>1</state></option>
@@ -115,9 +115,126 @@
       </data>
     </settings>
   </configuration>
+<configuration>
+    <name>Secure</name>
+    <toolchain><name>ARM</name></toolchain>
+    <debug>1</debug>
+    <settings>
+      <name>General</name>
+      <archiveVersion>3</archiveVersion>
+      <data>
+        <version>35</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+        <option><name>ExePath</name><state>Secure\Exe</state></option>
+        <option><name>ObjPath</name><state>Secure\Obj</state></option>
+        <option><name>ListPath</name><state>Secure\List</state></option>
+        <option><name>BrowseInfoPath</name><state>Secure\BrowseInfo</state></option>
+        <option><name>BuildFilesPath</name><state>Secure</state></option>
+        <option><name>OGCoreOrChip</name><state>1</state></option>
+        <option><name>OGChipSelectEditMenu</name><state>STM32F746NG	ST STM32F746NG</state></option>
+        <option><name>CoreVariant</name><version>32</version><state>41</state></option>
+        <option><name>GBECoreSlave</name><version>32</version><state>41</state></option>
+        <option><name>GFPUDeviceSlave</name><state>STM32F746NG	ST STM32F746NG</state></option>
+        <option><name>GFPUCoreSlave2</name><version>32</version><state>41</state></option>
+        <option><name>FPU2</name><version>0</version><state>0</state></option>
+        <option><name>DSPExtension</name><state>1</state></option>
+        <option><name>GEndianMode</name><state>0</state></option>
+        <option><name>OGUseCmsis</name><state>0</state></option>
+        <option><name>OGUseCmsisDspLib</name><state>0</state></option>
+        <option><name>GRuntimeLibSelect</name><version>0</version><state>1</state></option>
+        <option><name>GRuntimeLibSelectSlave</name><version>0</version><state>1</state></option>
+        <option><name>GRuntimeLibThreads</name><state>0</state></option>
+        <option><name>RTConfigPath2</name><state>$TOOLKIT_DIR$\inc\c\DLib_Config_Normal.h</state></option>
+        <option><name>GenLowLevelInterface</name><state>0</state></option>
+      </data>
+    </settings>
+    <settings>
+      <name>ICCARM</name>
+      <archiveVersion>2</archiveVersion>
+      <data>
+        <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+        <option><name>IProcessor</name><state>1</state></option>
+        <option><name>IProcessorMode2</name><state>1</state></option>
+        <option><name>IFpuProcessor</name><state>1</state></option>
+        <option><name>IccCDialect</name><state>1</state></option>
+        <option><name>CCDebugInfo</name><state>1</state></option>
+        <option><name>CCOptLevel</name><state>0</state></option>
+        <option><name>CCOptLevelSlave</name><state>0</state></option>
+        <option><name>CCOptStrategy</name><state>0</state></option>
+        <option><name>CCDiagWarnAreErr</name><state>1</state></option>
+        <option><name>IExtraOptionsCheck</name><state>1</state></option>
+        <option><name>IExtraOptions</name><state>--require_prototypes</state></option>
+        <option>
+          <name>CCDefines</name>
+          <state>STM32F746xx</state><state>USE_HAL_DRIVER</state>
+          <state>USER_VECT_TAB_ADDRESS</state><state>VECT_TAB_OFFSET=0x40400</state>
+          <state>OS_MAX_TASKS=4U</state><state>OS_TASK_STACK_WORDS=4096U</state><state>LV_CONF_INCLUDE_SIMPLE</state>
+        </option>
+        <option>
+          <name>CCIncludePath2</name>
+          <state>$PROJ_DIR$\sbsfu\generated</state>
+          <state>$PROJ_DIR$\..\app</state>
+          <state>$PROJ_DIR$\..\bsp</state>
+          <state>$PROJ_DIR$\..\config</state>
+          <state>$PROJ_DIR$\..\middleware</state>
+          <state>$PROJ_DIR$\..\middleware\decoders</state>
+          <state>$PROJ_DIR$\..\third_party\helix\pub</state>
+          <state>$PROJ_DIR$\..\third_party\helix\real</state>
+          <state>$PROJ_DIR$\..\third_party\helix-aac</state>
+          <state>$PROJ_DIR$\..\third_party\wm8994-port</state>
+          <state>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\BSP\Components\Common</state>
+          <state>$PROJ_DIR$\..\middleware\fatfs</state>
+          <state>$PROJ_DIR$\..\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src</state>
+          <state>$PROJ_DIR$\..\third_party\sy-rtos\kernel</state>
+          <state>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\CMSIS\Include</state>
+          <state>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include</state>
+          <state>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc</state>
+          <state>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc\Legacy</state>
+          <state>$PROJ_DIR$\..\third_party\lvgl</state>
+          <state>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\BSP\STM32746G-Discovery</state>
+          <state>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\BSP\Components\rk043fn48h</state>
+        </option>
+      </data>
+    </settings>
+    <settings>
+      <name>AARM</name><archiveVersion>2</archiveVersion>
+      <data>
+        <version>11</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+        <option><name>AProcessor</name><state>1</state></option>
+        <option><name>AFpuProcessor</name><state>1</state></option>
+        <option><name>ADebug</name><state>1</state></option>
+      </data>
+    </settings>
+
+    <settings><name>OBJCOPY</name><archiveVersion>0</archiveVersion><data><version>1</version><wantNonLocal>1</wantNonLocal><debug>1</debug><option><name>OOCOutputFormat</name><version>3</version><state>3</state></option><option><name>OCOutputOverride</name><state>1</state></option><option><name>OOCOutputFile</name><state>SY-RTOS-MP3Player.bin</state></option><option><name>OOCCommandLineProducer</name><state>1</state></option><option><name>OOCObjCopyEnable</name><state>1</state></option></data></settings><settings>
+      <name>ILINK</name><archiveVersion>0</archiveVersion>
+      <data>
+        <version>27</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+        <option><name>IlinkProcessor</name><state>1</state></option>
+        <option><name>IlinkFpuProcessor</name><state>1</state></option>
+        <option><name>IlinkOutputFile</name><state>SY-RTOS-MP3Player.out</state></option>
+        <option><name>IlinkDebugInfoEnable</name><state>1</state></option>
+        <option><name>IlinkIcfOverride</name><state>1</state></option>
+        <option><name>IlinkIcfFile</name><state>$PROJ_DIR$\stm32f746ng_secure.icf</state></option>
+        <option><name>IlinkMapFile</name><state>1</state></option>
+        <option><name>IlinkWarningsAreErrors</name><state>1</state></option>
+        <option><name>IlinkOverrideProgramEntryLabel</name><state>1</state></option>
+        <option><name>IlinkProgramEntryLabelSelect</name><state>0</state></option>
+        <option><name>IlinkProgramEntryLabel</name><state>Reset_Handler</state></option>
+        <option><name>IlinkAutoLibEnable</name><state>1</state></option>
+        <option><name>IlinkOptUseVfe</name><state>1</state></option>
+        <option><name>IlinkKeepSymbols</name><state>player_get_diagnostics</state></option>
+        <option><name>IlinkStackAnalysisEnable</name><state>1</state></option>
+        <option><name>IlinkStackControlFile</name><state>$PROJ_DIR$\stack_usage.suc</state></option>
+        <option><name>IlinkStackCallGraphFile</name><state>$LIST_DIR$\$PROJ_FNAME$.call_graph.xml</state></option>
+        <option><name>IlinkUseExtraOptions</name><state>1</state></option>
+        <option><name>IlinkExtraOptions</name><state>--redirect _Printf=_PrintfSmall --diag_remark=Ls016,Ls027</state></option>
+      </data>
+    </settings>
+  </configuration>
   <group>
     <name>Application</name>
     <file><name>$PROJ_DIR$\..\app\main.c</name></file>
+    <file><name>$PROJ_DIR$\..\app\app_version.c</name></file>
     <file><name>$PROJ_DIR$\..\app\player.c</name></file>
     <file><name>$PROJ_DIR$\..\app\stream_buffer.c</name></file>
     <file><name>$PROJ_DIR$\..\app\status_report.c</name></file>
@@ -171,6 +288,20 @@
         </data>
       </settings>
     </configuration>
+<configuration>
+      <name>Secure</name>
+      <settings>
+        <name>ICCARM</name>
+        <data>
+          <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+          <option><name>CCOptLevel</name><state>3</state></option>
+          <option><name>CCOptLevelSlave</name><state>3</state></option>
+          <option><name>CCOptStrategy</name><state>1</state></option>
+          <option><name>IExtraOptionsCheck</name><state>1</state></option>
+          <option><name>IExtraOptions</name><state>--require_prototypes --no_tbaa</state></option>
+        </data>
+      </settings>
+    </configuration>
     <file><name>$PROJ_DIR$\..\middleware\helix\helix_memory.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix\mp3dec.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\helix\mp3tabs.c</name></file>
@@ -208,6 +339,19 @@
     <name>Decoders</name>
     <configuration>
       <name>Debug</name>
+      <settings>
+        <name>ICCARM</name>
+        <data>
+          <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+          <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
+          <option><name>CCOptLevel</name><state>3</state></option>
+          <option><name>CCOptLevelSlave</name><state>3</state></option>
+          <option><name>CCOptStrategy</name><state>2</state></option>
+        </data>
+      </settings>
+    </configuration>
+<configuration>
+      <name>Secure</name>
       <settings>
         <name>ICCARM</name>
         <data>
@@ -272,11 +416,35 @@
           </data>
         </settings>
       </configuration>
+<configuration>
+        <name>Secure</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
     </file>
     <file>
       <name>$PROJ_DIR$\..\app\ui_gesture.c</name>
       <configuration>
         <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+<configuration>
+        <name>Secure</name>
         <settings>
           <name>ICCARM</name>
           <data>
@@ -302,6 +470,18 @@
           </data>
         </settings>
       </configuration>
+<configuration>
+        <name>Secure</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
     </file>
     <file>
       <name>$PROJ_DIR$\..\app\ui_vis_eq.c</name>
@@ -317,11 +497,35 @@
           </data>
         </settings>
       </configuration>
+<configuration>
+        <name>Secure</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
     </file>
     <file>
       <name>$PROJ_DIR$\..\app\ui_artwork.c</name>
       <configuration>
         <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+<configuration>
+        <name>Secure</name>
         <settings>
           <name>ICCARM</name>
           <data>
@@ -356,11 +560,35 @@
           </data>
         </settings>
       </configuration>
+<configuration>
+        <name>Secure</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
     </file>
     <file>
       <name>$PROJ_DIR$\..\middleware\font_pack.c</name>
       <configuration>
         <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+<configuration>
+        <name>Secure</name>
         <settings>
           <name>ICCARM</name>
           <data>
@@ -387,11 +615,35 @@
           </data>
         </settings>
       </configuration>
+<configuration>
+        <name>Secure</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
     </file>
     <file>
       <name>$PROJ_DIR$\..\bsp\display_dma2d.c</name>
       <configuration>
         <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+<configuration>
+        <name>Secure</name>
         <settings>
           <name>ICCARM</name>
           <data>
@@ -424,6 +676,20 @@
     <name>LVGL</name>
     <configuration>
       <name>Debug</name>
+      <settings>
+        <name>ICCARM</name>
+        <data>
+          <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+          <option><name>CCOptLevel</name><state>3</state></option>
+          <option><name>CCOptLevelSlave</name><state>3</state></option>
+          <option><name>CCOptStrategy</name><state>1</state></option>
+          <option><name>IExtraOptionsCheck</name><state>1</state></option>
+          <option><name>IExtraOptions</name><state>--require_prototypes --diag_remark=Pe188,Pa089,Pe111,Pe236,Pe177,Pe191,Pe186,Pe546</state></option>
+        </data>
+      </settings>
+    </configuration>
+<configuration>
+      <name>Secure</name>
       <settings>
         <name>ICCARM</name>
         <data>
@@ -640,6 +906,18 @@
           </data>
         </settings>
       </configuration>
+<configuration>
+        <name>Secure</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
     </file>
     <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\lodepng\lv_lodepng.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\lvgl\src\libs\lz4\lz4.c</name></file>
@@ -653,6 +931,18 @@
       <name>$PROJ_DIR$\..\third_party\lvgl\src\libs\tjpgd\tjpgd.c</name>
       <configuration>
         <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>1</state></option>
+          </data>
+        </settings>
+      </configuration>
+<configuration>
+        <name>Secure</name>
         <settings>
           <name>ICCARM</name>
           <data>

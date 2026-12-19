@@ -1,13 +1,20 @@
 /iar/Debug/
 /iar/Release/
+/iar/Secure/
 /iar/settings/
+/iar/sbsfu/Debug/
+/iar/sbsfu/generated/
+/iar/sbsfu/settings/
 *.dep
 *.ewt
 /tests/.build/
+/.local/
 
-.vscode/
+.vscode/*
+!.vscode/flash.ps1
 
 tools/fonts/node_modules/
 tools/fonts/.build/
 __pycache__/
 *.pyc
+/third_party/sbsfu/upstream/

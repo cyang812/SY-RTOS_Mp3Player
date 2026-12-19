@@ -1,0 +1,61 @@
+/*###ICF### Set of symbols used in SE and SB_SFU projects on STM32F746NGH6 ****/
+
+/******************************************************************************/
+/*                              ROM section                                   */
+/* STM32F746NG internal flash: 1 MiB (0x08000000..0x080FFFFF), 8 sectors      */
+/* Bootloader + SE budget: Sectors 0..4 (0x08000000..0x0803FFFF, 256 KiB)     */
+/******************************************************************************/
+
+/* SE Code region protected area (inside first 64 KiB = Sectors 0..1, MPU Region 7 PRIV_RO) */
+define exported symbol __ICFEDIT_SE_Code_region_ROM_start__       = 0x08000400;
+define exported symbol __ICFEDIT_SE_CallGate_region_ROM_start__   = __ICFEDIT_SE_Code_region_ROM_start__ + 4;
+define exported symbol __ICFEDIT_SE_CallGate_Region_ROM_End__     = __ICFEDIT_SE_Code_region_ROM_start__ + 0x1FF;
+
+/* SE verification public key region protected area */
+define exported symbol __ICFEDIT_SE_Key_region_ROM_start__        = __ICFEDIT_SE_CallGate_Region_ROM_End__ + 1;
+define exported symbol __ICFEDIT_SE_Key_region_ROM_end__          = __ICFEDIT_SE_Key_region_ROM_start__ + 0xFF;
+
+/* SE Startup: call before enabling protected area */
+define exported symbol __ICFEDIT_SE_Startup_region_ROM_start__    = __ICFEDIT_SE_Key_region_ROM_end__ + 1;
+define exported symbol __ICFEDIT_SE_Code_nokey_region_ROM_start__ = __ICFEDIT_SE_Startup_region_ROM_start__ + 0x100;
+/* Aligned SE End at the end of the 1st 64 KiB of flash (MPU protection isolation constraint) */
+define exported symbol __ICFEDIT_SE_Code_region_ROM_end__         = 0x0800FFFF;
+
+/* SE IF ROM: Secure Engine interface code outside SE protected area */
+define exported symbol __ICFEDIT_SE_IF_region_ROM_start__         = __ICFEDIT_SE_Code_region_ROM_end__ + 1;
+define exported symbol __ICFEDIT_SE_IF_region_ROM_end__           = __ICFEDIT_SE_IF_region_ROM_start__ + 0x8FF;
+
+/* SBSFU Code region (aligned to 256 KiB end of Sector 4, MPU Region 3 FLASHEXE = 256 KiB) */
+define exported symbol __ICFEDIT_SB_region_ROM_start__            = __ICFEDIT_SE_IF_region_ROM_end__ + 1;
+define exported symbol __ICFEDIT_SB_region_ROM_end__              = 0x0803FFFF;
+
+/* ROM regions definition : ordered */
+define region SE_Entry_Secure_ROM_Region = mem:[from __ICFEDIT_SE_Code_region_ROM_start__ to __ICFEDIT_SE_CallGate_Region_ROM_End__];
+define region SE_Key_ROM_region          = mem:[from __ICFEDIT_SE_Key_region_ROM_start__ to __ICFEDIT_SE_Key_region_ROM_end__];
+define region SE_ROM_region              = mem:[from __ICFEDIT_SE_Code_nokey_region_ROM_start__ to __ICFEDIT_SE_Code_region_ROM_end__];
+define region SE_IF_ROM_region           = mem:[from __ICFEDIT_SE_IF_region_ROM_start__ to __ICFEDIT_SE_IF_region_ROM_end__];
+define region SB_ROM_region              = mem:[from __ICFEDIT_SB_region_ROM_start__ to __ICFEDIT_SB_region_ROM_end__];
+
+/******************************************************************************/
+/*                              RAM section                                   */
+/* STM32F746NG internal RAM: 320 KiB (0x20000000..0x2004FFFF)                 */
+/******************************************************************************/
+
+/* SE RAM region protected by MPU Region 6 (16 KiB aligned at 0x20010000, PRIV_RW) */
+/* SE stack is placed 1st in SE RAM so stack overflow traps before overwriting SE data */
+define exported symbol __ICFEDIT_SE_region_RAM_start__     = 0x20010000;
+define exported symbol __ICFEDIT_SE_region_RAM_stack_top__ = 0x20011000; /* 4 KiB Secure Engine private stack */
+define exported symbol __ICFEDIT_SE_region_RAM_end__       = 0x20013FFF; /* 12 KiB SE RW + mbedTLS heap */
+
+/* SBSFU RAM region (224 KiB inside SRAM1; leaves SRAM2 0x2004C000..0x2004FFFF untouched) */
+define exported symbol __ICFEDIT_SB_region_RAM_start__ = __ICFEDIT_SE_region_RAM_end__ + 1;
+define exported symbol __ICFEDIT_SB_region_RAM_end__   = 0x2004BFEF;
+
+/* Symbol compatibility slot (unused because ENABLE_IMAGE_STATE_HANDLING is disabled) */
+define exported symbol __ICFEDIT_SB_FWIMG_STATE_region_RAM_start__ = __ICFEDIT_SB_region_RAM_end__ + 1;
+define exported symbol __ICFEDIT_SB_FWIMG_STATE_region_RAM_end__   = 0x2004BFFF;
+
+/* RAM regions definition */
+define region SE_RAM_region             = mem:[from __ICFEDIT_SE_region_RAM_stack_top__ to __ICFEDIT_SE_region_RAM_end__];
+define region SB_RAM_region             = mem:[from __ICFEDIT_SB_region_RAM_start__ to __ICFEDIT_SB_region_RAM_end__];
+define region SB_FWIMG_STATE_RAM_region = mem:[from __ICFEDIT_SB_FWIMG_STATE_region_RAM_start__ to __ICFEDIT_SB_FWIMG_STATE_region_RAM_end__];

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "app_version.h"
 #include "console.h"
 #include "decoders/audio_format.h"
 #include "display.h"
@@ -865,7 +866,16 @@ void uart_cmd_process_line(const char *line)
             send_error("help", "bad_args");
         } else {
             send_reply("[cmd] ok help cmds=ping,status,tracks,playlists,play,pause,resume,"
-                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,formats,ui,help\r\n");
+                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,formats,ui,version,help\r\n");
+        }
+    } else if (equals_ci(verb, "version")) {
+        if (has_more_tokens(cursor)) {
+            send_error("version", "bad_args");
+        } else {
+            const AppVersionDescriptor *ver = app_version_descriptor();
+            send_reply("[cmd] ok version fw=%s major=%u minor=%u patch=%u sec=%u\r\n",
+                       ver->text, (unsigned)ver->major, (unsigned)ver->minor,
+                       (unsigned)ver->patch, (unsigned)ver->security_counter);
         }
     } else if (equals_ci(verb, "status")) {
         if (has_more_tokens(cursor)) {

@@ -207,7 +207,70 @@ For end-of-track freezes or black-screen resets, see the
 The QSPI font survives MCU Reset; firmware independently initializes SDRAM
 and protects unused external-memory windows before allowing CPU access.
 
+### Standalone flashing safety
+
+The [standalone flash script](.vscode/flash.ps1), used by the existing
+`Build + Flash + Reset` VS Code task, now refuses by default before building
+or accessing ST-LINK. A standalone image can overwrite a future SE/SBSFU
+boot chain; this guard does not guess whether the board is provisioned.
+An intentional standalone conversion requires `-AllowStandaloneConversion`
+and PowerShell's high-impact confirmation. Preview it without building,
+connecting, programming, or resetting:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .vscode\flash.ps1 `
+  -AllowStandaloneConversion -WhatIf
+```
+
+Only remove `-WhatIf` after separately authorizing that board operation.
+Build-only commands above are unchanged. Test the guard without a board:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\standalone_flash_test.ps1
+```
+
+## Signed UART updates (host & IAR complete; hardware provisioning awaits authorization)
+
+The [SBSFU design](docs/superpowers/specs/2026-12-17-sbsfu-signed-uart-update-design.md),
+[implementation record](docs/superpowers/plans/2026-12-17-sbsfu-signed-uart-update.md),
+and [usage guide](docs/sbsfu-uart-update.md) implement ST X-CUBE-SBSFU 2.9.0
+(`SECBOOT_ECCDSA_WITHOUT_ENCRYPT_SHA256`, `SFU_CLEAR_IMAGE`, `SFU_NO_SWAP`,
+`--fpu=None`) with UART/Ymodem reception, external QSPI staging, a persistent
+anti-downgrade floor journal, and a relocated `Secure` player configuration
+(`VTOR = 0x08040400`).
+
+Import the authorized official X-CUBE-SBSFU 2.9.0 ZIP locally, generate a
+git-ignored development key, and build/sign a verified bundle:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\import-package.ps1 `
+  -ArchivePath "$env:USERPROFILE\Downloads\Compressed\x-cube-sbsfu-v2-9-0.zip"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\generate-dev-key.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\build-secure.ps1 `
+  -KeyPath .local\sbsfu-keys\dev_ecdsa_p256.pem -Version 1 -InitialFloor 1
+```
+
+Run the boot, package, guard, and end-to-end signing/negative-image checks
+without touching the board:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\run-host.ps1 -Suite Boot
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\sbsfu_package_test.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\standalone_flash_test.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\sbsfu_tooling_test.ps1
+```
+
+Initial SWD provisioning (`tools\sbsfu\provision-secure.ps1`) fails closed by
+default, requires `-ConfirmProvision`, performs read-only `RDP=L0`/`IWDG_SW`
+preflight, and has not been run on hardware yet. Do not commit private keys or
+use ST's sample `ECCKEY1.txt` as a trust anchor.
+
 ## Download and first board test
+
+These instructions are for standalone `Debug` only. Do not use IAR's direct
+application download on an SBSFU-provisioned target. Secure provisioning and
+UART update artifacts are not implemented yet; see the
+[SBSFU preparation plan](docs/superpowers/plans/2026-12-17-sbsfu-signed-uart-update.md).
 
 1. Prepare a FAT32 card with supported MP3s in the root or subfolders.
    See the Phase 2 guide for optional artwork/lyrics and QSPI font provisioning.

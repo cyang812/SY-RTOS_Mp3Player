@@ -146,6 +146,13 @@ only in that process; do not change global Git/network settings.
 
 The current asset is 8,115,924 bytes, SHA256
 `87ae4fefc8bae1eb88d888c7eb5600dac0b769f39bed6e0dbbbf0f3e2deb42f4`.
+Both the packager and the firmware's font-memory interface limit fonts to
+the first 8 MiB of QSPI (`0x00000000..0x007FFFFF`, memory-mapped at
+`0x90000000..0x907FFFFF`). The existing asset fits without regeneration.
+Offsets `0x00800000..0x009FFFFF` are reserved for the planned SBSFU candidate
+and update/version metadata; the settings journal remains at
+`0x00FFE000..0x00FFFFFF`. These bounds do not change the 16 MiB MPU mapping
+or expose update storage through the display's journal-only write API.
 Redistribute its JSON copyright report and the
 [SIL Open Font License](../third_party/fonts/LICENSE) alongside the binary.
 The source font is cached under the ignored `.build` directory.
@@ -163,6 +170,8 @@ their matching Winbond loader and firmware configuration.
    N25Q128A external loader supplied by that installation.
 3. Program `cjk24.bin` at **0x90000000**, then verify the programmed bytes.
    This is an explicit user action, not part of normal builds.
+   Limit any erase to the font partition; never mass-erase QSPI or erase the
+   reserved update area or settings journal as part of font programming.
 4. Download the normal IAR `.out` to internal flash and start it. Internal
    firmware and font QSPI data are separate; do not assume IAR's internal-flash
    loader programs this asset.
@@ -239,7 +248,7 @@ I-Cache stays on, D-Cache and FPU stay off, and the C heap stays zero.
 Audio/SD DMA buffers remain in aligned SRAM2. SDRAM is HCLK/3 with conservative
 timings. Unused external-memory windows are no-access/execute-never. The
 8 MiB SDRAM window becomes normal/non-cacheable only after controller and
-refresh initialization; the 16 MiB QSPI font window becomes normal,
+refresh initialization; the 16 MiB QSPI window becomes normal,
 non-cacheable and read-only only after successful memory mapping.
 The unused NOR/SRAM FMC Bank1 is disabled on every initialization: it is
 enabled by hardware reset and can block graphics traffic through speculative
