@@ -107,15 +107,71 @@ so an installed bootloader cannot be overwritten accidentally.
 3. Hold the board's blue User button (`B1`, `PI11`) and press Reset (`B2`) to enter SBSFU recovery/update mode.
 4. Observe the `[SBSFU]` banner showing the learning profile, Option Bytes read-back, MPU map, and durable `floor=<N>`.
 5. While waiting before a transfer:
-   - Send **File -> Transfer -> YMODEM -> Send...** and pick `SY-RTOS-MP3Player_v2.sfb` (1 KiB packets).
+   - Send **File -> Transfer -> YMODEM -> Send...** and pick `SY-RTOS-MP3Player_v1.1.0-sec2.sfb` (1 KiB packets).
    - Or press **`i`** to print live RDP / WRP / USER / MPU / floor inspection.
    - Or press **`m`** to run the controlled, reset-recoverable **MPU fault exercise** (unprivileged read of `SE_RAM 0x20010000` -> `MemManage_Handler` -> clean system reset).
    - Or press **`a`** to abort waiting, or press Reset to boot the verified active application.
 6. After upload completes, SBSFU reboots, authenticates the full candidate, commits the durable version floor before erasing internal flash, installs into `0x08040000..0x080FFFFF`, verifies the installed image, completes the floor, cleans up QSPI staging, and hands off cleanly to the SY-RTOS player at `0x08040400`.
-7. Attempt to upload `SY-RTOS-MP3Player_v1.sfb` afterward to confirm downgrade rejection (`version reject`) before active-slot erase.
+7. Attempt to upload `SY-RTOS-MP3Player_v1.0.0-sec1.sfb` afterward to confirm downgrade rejection (`version reject`) before active-slot erase.
 8. Reopen SerialBot (`serialbot-session-reopen`) once the Ymodem terminal is closed to observe normal `[mp3]`, `[fault]`, `[ui]`, and `[stack]` telemetry.
 
-## 6. Verification Status
+## 6. Daily Development Workflow (Multi-Project Structure, Separate Flashing & Signing)
+
+### Project & Build Configuration Map
+
+There are **3 IAR projects** (4 build configurations total):
+
+| IAR Project | Config | Link Address | Output | Purpose |
+| --- | --- | --- | --- | --- |
+| `iar\sbsfu\SECoreBin.ewp` | `Debug` | `0x08000000..0x0800FFFF` | `SE_Core.bin` | Isolated Secure Engine + ECDSA P-256 public key (`iar\sbsfu\generated\se_key.s`) |
+| `iar\sbsfu\SBSFU.ewp` | `Debug` | `0x08000000..0x0803FFFF` | `SBSFU.bin` | Bootloader (automatically embeds `SE_Core.bin`) |
+| `iar\SY-RTOS-MP3Player.ewp` | `Debug` | `0x08000000` | `SY-RTOS-MP3Player.out` | **Standalone App** (no bootloader, no signing; fastest day-to-day app debug) |
+| `iar\SY-RTOS-MP3Player.ewp` | `Secure` | `0x08040400` | `SY-RTOS-MP3Player.bin` -> `.sfb` | **Relocated Secure App** (runs under SBSFU; must be signed with 1 KiB header at `0x08040000`) |
+
+### Decision Matrix: What to Build & How to Flash
+
+| What you are working on | Build command | Flash method (separate vs full) |
+| --- | --- | --- |
+| **Fast App iteration (UI / audio / RTOS, no bootloader needed)** | `.vscode\flash.ps1 -AllowStandaloneConversion` (or IAR `Debug`) | Flashes standalone App at `0x08000000`. Overwrites SBSFU until you run `provision-secure.ps1` again; QSPI fonts & settings are untouched. |
+| **App update WITH bootloader kept (OTA path — recommended)** | `tools\sbsfu\build-secure.ps1 -KeyPath <pem> -AppVersion X.Y.Z -SecurityCounter N -OutputDir <dir>` | Hold `B1 + Reset`, Ymodem-1K send `SY-RTOS-MP3Player_vX.Y.Z-secN.sfb`. Tests full auth + QSPI floor update; zero SWD required. |
+| **App-only SWD flash WITH bootloader kept (same key, `N >= floor`)** | Same `build-secure.ps1` as above | Flash **only the signed `.sfb`** to `0x08040000` (sectors 5..7). Bootloader (`0x08000000..0x0803FFFF`) and QSPI stay untouched. Never flash raw unsigned `.bin` to `0x08040400`. |
+| **Bootloader-only edit (`boot/sbsfu/*` or `boot/se_core/*`, same key)** | `build-secure.ps1` (or `SECoreBin` -> `SBSFU` in order) | Flash **only `iar\sbsfu\Debug\Exe\SBSFU.bin`** to `0x08000000` (sectors 0..4). Existing signed App in sectors 5..7 and QSPI stay untouched. |
+| **Rotate signing key, reset QSPI floor, or convert standalone -> SBSFU** | `build-secure.ps1` with the new key / initial floor | Run `tools\sbsfu\provision-secure.ps1 -BundleDir <dir> -ConfirmProvision` (re-flashes `SBSFU + App` + QSPI floor together). |
+
+#### Separate SWD Flash Commands (Bootloader-only / Signed-App-only)
+
+```powershell
+$cli = 'C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeProgrammer\bin\STM32_Programmer_CLI.exe'
+
+# 1) Flash ONLY signed App (.sfb) to Active Slot 0x08040000 (keeps existing Bootloader & QSPI; requires same key and secN >= QSPI floor)
+& $cli -c port=SWD mode=UR -w iar\Secure\Signed\v2\SY-RTOS-MP3Player_v1.1.0-sec2.sfb 0x08040000 -v -rst
+
+# 2) Flash ONLY Bootloader (SBSFU.bin, embeds SE_Core.bin) to 0x08000000 (keeps existing signed App in sectors 5..7 & QSPI; requires same key)
+& $cli -c port=SWD mode=UR -w iar\sbsfu\Debug\Exe\SBSFU.bin 0x08000000 -v -rst
+```
+
+> **Note on SWD App-only flashing:** Writing `.sfb` directly to `0x08040000` via SWD skips SBSFU's installer, so the QSPI durable version floor is **not** incremented. Use UART/Ymodem to exercise floor advancement, or `provision-secure.ps1` to set a specific starting floor.
+
+### How Signing (`sign`) Is Configured
+
+You never edit keys, headers, or version macros manually — `tools\sbsfu\build-secure.ps1` wires everything end-to-end:
+
+1. **Private key location (`-KeyPath`):**
+   - Generate once with `tools\sbsfu\generate-dev-key.ps1` -> creates `.local\sbsfu-keys\dev_ecdsa_p256.pem` (git-ignored).
+   - You may store your `.pem` anywhere **outside** tracked git files (e.g., `C:\keys\mp3_dev_p256.pem`) and pass `-KeyPath <path>`.
+   - `build-secure.ps1` blocks ST's sample `ECCKEY1.txt` and refuses any private key tracked by Git.
+2. **Automatic build & sign pipeline inside `build-secure.ps1`:**
+   - Extracts **only the public key** from `-KeyPath` into git-ignored `iar\sbsfu\generated\se_key.s` -> compiled into `SECoreBin` -> linked into `SBSFU.bin`.
+   - Writes git-ignored `iar\sbsfu\generated\app_version_gen.h` from `-AppVersion` and `-SecurityCounter` -> compiled into `SY-RTOS-MP3Player (Secure)`.
+   - Signs `SY-RTOS-MP3Player.bin` with your private key via ST's `prepareimage.py` -> outputs `.sfb` (1 KiB signed header + payload) and `SBSFU_SY-RTOS-MP3Player_*.bin` (merged SWD provisioning image).
+   - Independently verifies signature, SHA-256, vector table, map invariants, and embedded `AppVersionDescriptor` via `tools\sbsfu\verify-image.py`.
+3. **Rule of thumb for version flags:**
+   - `-AppVersion`: semantic `MAJOR.MINOR.PATCH` (bump every build/release, e.g. `1.1.0 -> 1.1.1 -> 1.2.0`).
+   - `-SecurityCounter` (alias `-Version`): monotonic `1..65535` anti-downgrade counter. Keep the same value for compatible hotfix patches; increment by `+1` whenever older builds must be permanently blocked.
+   - `-InitialFloor`: used only by initial SWD `provision-secure.ps1`; ignored during UART `.sfb` upgrades (the board enforces its own QSPI floor).
+   - **Changing signing keys:** Because the public key is baked into `SECoreBin` inside `SBSFU.bin`, switching to a different `.pem` key requires re-provisioning Bootloader + App together via `provision-secure.ps1`.
+
+## 7. Verification Status
 
 - **Verified on host & IAR:** All C host suites (`Storage`, `Decoder`, `Dma`, `Player`, `Diagnostics`, `Evidence`, `Ui`, `Boot` — 54 executables in both Debug and Release, including `sbsfu-handoff` and `sbsfu-flash-int` regressions and 8,280 byte-granular simulated power-cut boundaries), PowerShell guard/import/tooling negative-image suites, Node font partition tests, and IAR EWARM 9.1 builds (`Debug`, `Secure`, `SECoreBin`, `SBSFU`) with 0 errors and 0 warnings.
 - **Verified on STM32F746G-Discovery hardware:**
