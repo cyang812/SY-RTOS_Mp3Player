@@ -136,7 +136,8 @@ if ($Suite -eq 'Boot') {
         @{ Name = 'net-tcp'; Sources = @('tests\net_tcp_test.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-http'; Sources = @('tests\net_http_test.c', 'middleware\net\net_http.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-ota'; Defines = ('/I"{0}\boot"' -f $root); Sources = @('tests\net_ota_test.c', 'middleware\net\net_ota.c', 'boot\sbsfu_receipt.c') },
-        @{ Name = 'eth-net'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_ETH_NET=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\eth_net_test.c', 'bsp\eth_net.c') }
+        @{ Name = 'eth-net'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_ETH_NET=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\eth_net_test.c', 'bsp\eth_net.c') },
+        @{ Name = 'net-service'; Defines = ('/DTEST_NET_SERVICE=1 /I"{0}\boot"' -f $root); Sources = @('tests\net_service_test.c', 'app\net_service.c', 'app\app_version.c', 'boot\sbsfu_receipt.c', 'middleware\audio_eq.c', 'middleware\decoders\audio_format.c', 'middleware\net\net_core.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_tcp.c', 'middleware\net\net_http.c', 'middleware\net\net_ota.c') }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(

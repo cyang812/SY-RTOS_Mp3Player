@@ -10,6 +10,7 @@
 #include "app_version.h"
 #include "console.h"
 #include "display.h"
+#include "net_service.h"
 #include "player.h"
 #include "player_ui.h"
 #include "uart_cmd.h"
@@ -23,6 +24,7 @@ static size_t rx_tail;
 static PlayerDiagnostics fake_player;
 static PlayerLibrary fake_library;
 static ConsoleDiagnostics fake_console;
+static NetServiceDiagnostics fake_net;
 static bool fake_backlight;
 static PlayerControlResult next_request_result;
 static PlayerControlResult next_scan_result;
@@ -79,6 +81,25 @@ static void reset_env(void)
     fake_console.rx_bytes = 42U;
     fake_console.rx_overflows = 1U;
     fake_console.rx_errors = 2U;
+    memset(&fake_net, 0, sizeof fake_net);
+    fake_net.eth_ready = true;
+    fake_net.link_up = true;
+    fake_net.speed_mbps = 100U;
+    fake_net.ip = 0xC0A8012AU; /* 192.168.1.42 */
+    fake_net.mask = 0xFFFFFF00U;
+    fake_net.gw = 0xC0A80101U;
+    fake_net.mac[0] = 0x02U;
+    fake_net.mac[1] = 0x11U;
+    fake_net.mac[2] = 0x22U;
+    fake_net.mac[3] = 0x33U;
+    fake_net.mac[4] = 0x44U;
+    fake_net.mac[5] = 0x55U;
+    fake_net.dhcp_state = "BOUND";
+    fake_net.ota_state = "IDLE";
+    fake_net.rx_frames = 123U;
+    fake_net.tx_frames = 45U;
+    fake_net.eth_errors = 2U;
+    fake_net.http_requests = 9U;
     fake_backlight = true;
     next_request_result = PLAYER_CONTROL_OK;
     next_scan_result = PLAYER_CONTROL_OK;
@@ -134,6 +155,13 @@ bool console_read_byte(uint8_t *byte)
 void console_get_diagnostics(ConsoleDiagnostics *snapshot)
 {
     *snapshot = fake_console;
+}
+
+void net_service_get_diagnostics(NetServiceDiagnostics *out)
+{
+    if (out != NULL) {
+        *out = fake_net;
+    }
 }
 
 void player_get_diagnostics(PlayerDiagnostics *snapshot)
@@ -528,6 +556,29 @@ static void test_format_and_ui_commands(void)
     reset_env();
     uart_cmd_process_line("ui nope");
     assert(strcmp(tx_buf, "[cmd] err ui reason=bad_args\r\n") == 0);
+
+    reset_env();
+    fake_browse.screen = PLAYER_UI_SCREEN_OTA;
+    uart_cmd_process_line("ui status");
+    assert(strstr(tx_buf, "screen=ota ") != NULL);
+}
+
+static void test_net_command(void)
+{
+    reset_env();
+    uart_cmd_process_line("help");
+    assert(strstr(tx_buf, ",net,") != NULL);
+
+    reset_env();
+    uart_cmd_process_line("net");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok net link=1 speed=100 ip=192.168.1.42 mask=255.255.255.0"
+                  " gw=192.168.1.1 mac=02:11:22:33:44:55 dhcp=BOUND rx=123 tx=45"
+                  " http=9 ota=IDLE err=2\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("net extra");
+    assert(strcmp(tx_buf, "[cmd] err net reason=bad_args\r\n") == 0);
 }
 
 int main(void)
@@ -540,6 +591,7 @@ int main(void)
     test_basic_commands();
     test_playback_and_audio_commands();
     test_format_and_ui_commands();
+    test_net_command();
     test_line_framing_and_overflow();
     puts("PASS: uart_cmd parser, board controls, and line framing");
     return 0;

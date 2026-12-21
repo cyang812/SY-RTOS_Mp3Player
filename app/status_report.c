@@ -7,6 +7,7 @@
 #include "system_stm32f7xx.h"
 #include "control_bus.h"
 #include "display.h"
+#include "net_service.h"
 #include "player_ui.h"
 #include "uart_cmd.h"
 
@@ -210,22 +211,37 @@ void status_report_task(void *argument)
         length = status_format_stacks(buffer, sizeof buffer);
         emit_or_fallback(buffer, sizeof buffer, length, "stack");
 
+        length = net_service_format_status(buffer, sizeof buffer);
+        emit_or_fallback(buffer, sizeof buffer, length, "net");
+
         period_start = os_time_ms();
         for (;;) {
             uint32_t elapsed;
             uint32_t remaining;
+            uint32_t wait_ms;
+            uint32_t wait_start;
+            net_service_poll(os_time_ms());
             (void)uart_cmd_poll();
             elapsed = os_time_ms() - period_start;
             if (elapsed >= 1000U) {
                 break;
             }
             remaining = 1000U - elapsed;
-            if (!console_wait_rx(remaining)) {
-                elapsed = os_time_ms() - period_start;
-                if (elapsed < 1000U) {
-                    os_delay_ms(1000U - elapsed);
+            wait_ms = (net_service_active_fast_poll() && remaining > 20U) ? 20U : remaining;
+            wait_start = os_time_ms();
+            if (!console_wait_rx(wait_ms)) {
+                uint32_t now_after = os_time_ms();
+                elapsed = now_after - period_start;
+                if (elapsed >= 1000U) {
+                    break;
                 }
-                break;
+                if (!net_service_active_fast_poll()) {
+                    os_delay_ms(1000U - elapsed);
+                    break;
+                }
+                if (now_after == wait_start) {
+                    os_delay_ms(wait_ms);
+                }
             }
         }
     }

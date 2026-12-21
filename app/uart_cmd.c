@@ -10,6 +10,7 @@
 #include "console.h"
 #include "decoders/audio_format.h"
 #include "display.h"
+#include "net_service.h"
 #include "player.h"
 #include "player_config.h"
 #include "player_ui.h"
@@ -358,6 +359,8 @@ static const char *ui_screen_name(PlayerUiScreenId screen)
         return "ambient";
     case PLAYER_UI_SCREEN_BOOT:
         return "boot";
+    case PLAYER_UI_SCREEN_OTA:
+        return "ota";
     case PLAYER_UI_SCREEN_LIBRARY:
     default:
         return "lib";
@@ -834,6 +837,35 @@ static void handle_usb(const char *cursor)
     send_reply("[cmd] ok usb enable=%u\r\n", enable ? 1U : 0U);
 }
 
+static void handle_net(const char *cursor)
+{
+    NetServiceDiagnostics d;
+    if (has_more_tokens(cursor)) {
+        send_error("net", "bad_args");
+        return;
+    }
+    net_service_get_diagnostics(&d);
+    send_reply(
+        "[cmd] ok net link=%u speed=%" PRIu32
+        " ip=%u.%u.%u.%u mask=%u.%u.%u.%u gw=%u.%u.%u.%u"
+        " mac=%02x:%02x:%02x:%02x:%02x:%02x"
+        " dhcp=%s rx=%" PRIu32 " tx=%" PRIu32
+        " http=%" PRIu32 " ota=%s err=%" PRIu32 "\r\n",
+        d.link_up ? 1U : 0U, d.speed_mbps,
+        (unsigned)((d.ip >> 24) & 0xFFU), (unsigned)((d.ip >> 16) & 0xFFU),
+        (unsigned)((d.ip >> 8) & 0xFFU), (unsigned)(d.ip & 0xFFU),
+        (unsigned)((d.mask >> 24) & 0xFFU), (unsigned)((d.mask >> 16) & 0xFFU),
+        (unsigned)((d.mask >> 8) & 0xFFU), (unsigned)(d.mask & 0xFFU),
+        (unsigned)((d.gw >> 24) & 0xFFU), (unsigned)((d.gw >> 16) & 0xFFU),
+        (unsigned)((d.gw >> 8) & 0xFFU), (unsigned)(d.gw & 0xFFU),
+        (unsigned)d.mac[0], (unsigned)d.mac[1], (unsigned)d.mac[2],
+        (unsigned)d.mac[3], (unsigned)d.mac[4], (unsigned)d.mac[5],
+        d.dhcp_state != NULL ? d.dhcp_state : "IDLE",
+        d.rx_frames, d.tx_frames, d.http_requests,
+        d.ota_state != NULL ? d.ota_state : "IDLE",
+        d.eth_errors);
+}
+
 void uart_cmd_reset(void)
 {
     rx_length = 0U;
@@ -866,7 +898,7 @@ void uart_cmd_process_line(const char *line)
             send_error("help", "bad_args");
         } else {
             send_reply("[cmd] ok help cmds=ping,status,tracks,playlists,play,pause,resume,"
-                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,formats,ui,version,help\r\n");
+                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,net,formats,ui,version,help\r\n");
         }
     } else if (equals_ci(verb, "version")) {
         if (has_more_tokens(cursor)) {
@@ -915,6 +947,8 @@ void uart_cmd_process_line(const char *line)
         handle_screen(cursor);
     } else if (equals_ci(verb, "usb")) {
         handle_usb(cursor);
+    } else if (equals_ci(verb, "net")) {
+        handle_net(cursor);
     } else {
         send_error(verb, "unknown_cmd");
     }

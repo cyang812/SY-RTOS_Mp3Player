@@ -8,6 +8,7 @@
 #include "status_report.h"
 #include "control_bus.h"
 #include "display.h"
+#include "net_service.h"
 #include "player_ui.h"
 
 int main(void)
@@ -43,11 +44,23 @@ int main(void)
     if (!display_ready) {
         board_fail_stop(8U);
     }
+    {
+        bool eth_ready = net_service_init();
+        NetServiceDiagnostics net;
+        net_service_get_diagnostics(&net);
+        if (printf("[boot] eth=%s mac=%02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                   eth_ready ? "ready" : "failed",
+                   (unsigned)net.mac[0], (unsigned)net.mac[1], (unsigned)net.mac[2],
+                   (unsigned)net.mac[3], (unsigned)net.mac[4], (unsigned)net.mac[5]) < 0) {
+            board_fail_stop(6U);
+        }
+    }
     os_init();
     if (!console_enable_task_tx() || !control_bus_enable_task_locking() ||
         !display_enable_task_sync() || !player_init(NULL)) {
         board_fail_stop(2U);
     }
+    (void)net_service_enable_task_sync();
     if (!os_create_task(player_audio_task, "audio", NULL, 0U) ||
         !os_create_task(player_reader_task, "reader", NULL, 1U) ||
         !os_create_task(status_report_task, "status", NULL, 2U) ||
