@@ -10,11 +10,14 @@
 #define NET_ICMP_TYPE_ECHO   8U
 #define NET_ICMP_MIN_LEN     8U
 
-#define NET_IPV4_DEFAULT_TTL 64U
-#define NET_IPV4_FRAG_MASK   0x3FFFU
-#define NET_IPV4_BCAST_IP    0xFFFFFFFFU
-#define NET_IPV4_MCAST_MASK  0xF0000000U
-#define NET_IPV4_MCAST_VAL   0xE0000000U
+#define NET_IPV4_DEFAULT_TTL   64U
+#define NET_IPV4_LL_MCAST_TTL  255U
+#define NET_IPV4_FRAG_MASK     0x3FFFU
+#define NET_IPV4_BCAST_IP      0xFFFFFFFFU
+#define NET_IPV4_MCAST_MASK    0xF0000000U
+#define NET_IPV4_MCAST_VAL     0xE0000000U
+#define NET_IPV4_LL_MCAST_MASK 0xFFFFFF00U
+#define NET_IPV4_LL_MCAST_VAL  0xE0000000U
 
 static const uint8_t k_eth_bcast_mac[6] = {
     0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU
@@ -133,13 +136,16 @@ static void write_ipv4_header(uint8_t *ip_hdr, uint16_t total_len, uint16_t id,
                               uint8_t proto, uint32_t src_ip, uint32_t dst_ip)
 {
     uint16_t csum;
+    uint8_t ttl = ((dst_ip & NET_IPV4_LL_MCAST_MASK) == NET_IPV4_LL_MCAST_VAL)
+                  ? NET_IPV4_LL_MCAST_TTL
+                  : NET_IPV4_DEFAULT_TTL;
 
     ip_hdr[0U] = 0x45U;
     ip_hdr[1U] = 0U;
     net_put_be16(ip_hdr + 2U, total_len);
     net_put_be16(ip_hdr + 4U, id);
     net_put_be16(ip_hdr + 6U, 0U);
-    ip_hdr[8U] = NET_IPV4_DEFAULT_TTL;
+    ip_hdr[8U] = ttl;
     ip_hdr[9U] = proto;
     net_put_be16(ip_hdr + 10U, 0U);
     net_put_be32(ip_hdr + 12U, src_ip);

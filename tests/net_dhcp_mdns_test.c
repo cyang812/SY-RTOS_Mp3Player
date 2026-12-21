@@ -237,6 +237,7 @@ static const uint8_t *verify_dhcp_tx_frame(const CaptureTx *tx, size_t idx,
     assert(flen >= 42U + 300U);
     assert(net_be16(f + 12U) == NET_ETH_TYPE_IPV4);
     assert(net_ipv4_checksum(f + 14U, 20U) == 0U);
+    assert(f[22U] == 64U);
     assert(f[23U] == NET_IP_PROTO_UDP);
     assert(net_be32(f + 26U) == expected_src_ip);
     assert(net_be32(f + 30U) == expected_dst_ip);
@@ -309,6 +310,7 @@ static void verify_mdns_a_response(const CaptureTx *tx, size_t idx,
     assert(memcmp(f + 0U, k_mdns_mac, 6U) == 0);
     assert(net_be16(f + 12U) == NET_ETH_TYPE_IPV4);
     assert(net_ipv4_checksum(f + 14U, 20U) == 0U);
+    assert(f[22U] == 255U); /* RFC 6762 requires IPv4 TTL = 255 for mDNS */
     assert(f[23U] == NET_IP_PROTO_UDP);
     assert(net_be32(f + 26U) == expected_ip);
     assert(net_be32(f + 30U) == MDNS_MCAST_IP);

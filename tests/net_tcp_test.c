@@ -1054,6 +1054,83 @@ static void test_on_accept_reentrant_abort(void)
     assert(c->app_open == true);
 }
 
+static void test_piggybacked_ack_and_data_acks_new_rx(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    static const uint8_t mss_opt[4] = { 0x02U, 0x04U, 0x01U, 0xF4U }; /* MSS = 500 */
+    uint8_t payload[1000];
+    uint32_t srv_isn;
+    size_t i;
+    ParsedTcp p0;
+    ParsedTcp p1;
+    NetTcpConn *c;
+
+    for (i = 0U; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)((i * 7U) & 0xFFU);
+    }
+
+    setup_stack(&core, &tcp, &tx, &app);
+
+    /* Establish connection with MSS=500 so a 1000 B send splits into two chunks. */
+    inject_tcp(&core, 53800U, k_listen_port, 6000U, 0U, TCP_FL_SYN, 8192U,
+               mss_opt, sizeof(mss_opt), NULL, 0U, 100U);
+    p0 = parse_tx_tcp(&tx, 0U);
+    srv_isn = p0.seq;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53800U, k_listen_port, 6001U, srv_isn + 1U, TCP_FL_ACK,
+               8192U, NULL, 0U, NULL, 0U, 101U);
+    c = app.accepted[0];
+
+    /* Send first 500 B chunk (rcv_nxt is still 6001). */
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, c, payload, sizeof(payload), 110U));
+    assert(tx.count == 1U);
+    p0 = parse_tx_tcp(&tx, 0U);
+    assert(p0.seq == srv_isn + 1U && p0.payload_len == 500U && p0.ack == 6001U);
+
+    /*
+     * Peer sends piggybacked ACK + DATA: ACKs first 500 B (triggering 2nd chunk
+     * with pre-RX rcv_nxt=6001) AND delivers 6 new in-order RX bytes (6001..6007).
+     * TCP must still emit an ACK reflecting the updated rcv_nxt=6007.
+     */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53800U, k_listen_port, 6001U, srv_isn + 501U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"PIGGY!", 6U, 120U);
+    assert(app.rx_calls == 1U);
+    assert(app.rx_total == 6U);
+    assert(memcmp(app.rx_buf, "PIGGY!", 6U) == 0);
+    assert(tx.count == 2U);
+    p0 = parse_tx_tcp(&tx, 0U);
+    p1 = parse_tx_tcp(&tx, 1U);
+    assert(p0.seq == srv_isn + 501U && p0.payload_len == 500U);
+    assert(memcmp(p0.payload, payload + 500U, 500U) == 0);
+    assert(p1.flags == TCP_FL_ACK && p1.payload_len == 0U);
+    assert(p1.seq == srv_isn + 1001U && p1.ack == 6007U);
+
+    /*
+     * Same check when process_conn_ack() transmits a queued FIN before RX runs:
+     * peer ACKs 2nd 500 B chunk AND sends 4 more bytes (6007..6011).
+     */
+    net_tcp_close(&tcp, c, 125U);
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53800U, k_listen_port, 6007U, srv_isn + 1001U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"TAIL", 4U, 130U);
+    assert(app.rx_calls == 2U);
+    assert(app.rx_total == 10U);
+    assert(memcmp(app.rx_buf + 6U, "TAIL", 4U) == 0);
+    assert(tx.count == 2U);
+    p0 = parse_tx_tcp(&tx, 0U);
+    p1 = parse_tx_tcp(&tx, 1U);
+    assert((p0.flags & TCP_FL_FIN) != 0U && p0.seq == srv_isn + 1001U);
+    assert(p1.flags == TCP_FL_ACK && p1.payload_len == 0U);
+    assert(p1.seq == srv_isn + 1002U && p1.ack == 6011U);
+}
+
 int main(void)
 {
     test_handshake_in_order_rx_and_reject();
@@ -1063,6 +1140,7 @@ int main(void)
     test_peer_mss_slicing();
     test_peer_snd_wnd_slicing_and_zero_window();
     test_on_accept_reentrant_abort();
+    test_piggybacked_ack_and_data_acks_new_rx();
     test_pool_limit_time_wait_recycle_and_idle_timeout();
     test_graceful_fin_both_directions_and_link_down();
     puts("PASS: net_tcp handshake, flow control, retransmit, pool recycling, and FIN verified");

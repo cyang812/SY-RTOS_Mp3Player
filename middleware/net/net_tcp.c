@@ -712,6 +712,7 @@ static void on_tcp_segment(void *ctx, uint32_t src_ip, uint32_t dst_ip,
         conn->app_open = true;
 
         if (payload_len > 0U || (flags & TCP_FLAG_FIN) != 0U) {
+            conn->ack_sent_in_step = false;
             handle_conn_rx_data(tcp, conn, seq,
                                 (flags & TCP_FLAG_FIN) != 0U,
                                 payload, payload_len, now_ms);
@@ -727,6 +728,7 @@ static void on_tcp_segment(void *ctx, uint32_t src_ip, uint32_t dst_ip,
         return;
     }
 
+    conn->ack_sent_in_step = false;
     handle_conn_rx_data(tcp, conn, seq, (flags & TCP_FLAG_FIN) != 0U,
                         payload, payload_len, now_ms);
 

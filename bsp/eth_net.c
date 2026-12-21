@@ -634,15 +634,12 @@ bool eth_net_poll_link(bool *changed_out)
             *changed_out = true;
         }
     } else if (!now_up && diagnostics.link_up) {
-        status = HAL_ETH_Stop_IT(&heth);
-        if (status != HAL_OK) {
-            record_hal_failure(status, HAL_ETH_GetError(&heth));
-        }
-        if (heth.RxDescList.pRxStart != NULL) {
-            free_rx_chain((EthRxSlot *)heth.RxDescList.pRxStart);
-            heth.RxDescList.pRxStart = NULL;
-            heth.RxDescList.pRxEnd = NULL;
-        }
+        /*
+         * CubeF7 HAL_ETH_Stop_IT() stops DMA without resetting CurTxDesc/RxDescIdx
+         * or releasing armed RX buffers. Re-initialize MAC/DMA and the RX pool so
+         * the next cable plug starts cleanly from descriptor index 0.
+         */
+        (void)recover_mac_dma(false);
         diagnostics.link_up = false;
         diagnostics.speed_mbps = 0U;
         diagnostics.full_duplex = false;

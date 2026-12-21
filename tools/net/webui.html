@@ -86,7 +86,7 @@ h3{margin:0 0 8px;font-size:14px}
 <div class="np-title" id="title">Stopped</div>
 <div class="np-sub" id="artist">--</div>
 <div class="badges"><span class="badge" id="stbadge">STOPPED</span><span class="pill" id="fmtbadge">--</span><span class="pill" id="ratebadge">--</span></div>
-<div class="scrub"><input type="range" id="seek" min="0" max="1000" value="0"></div>
+<div class="scrub"><input type="range" id="seek" min="0" max="1000" value="0" disabled></div>
 <div class="times"><span id="tpos">0:00</span><span id="tdur">0:00</span></div>
 <div class="ctrls">
 <button class="btn" id="bprev">Prev</button>
@@ -200,7 +200,7 @@ h3{margin:0 0 8px;font-size:14px}
 (function(){
 "use strict";
 var $=function(id){return document.getElementById(id)};
-var st={tab:"np",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0};
+var st={tab:"np",pstate:"STOPPED",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0};
 var eqLbl=["60Hz","230Hz","910Hz","3.6kHz","14kHz"];
 
 function fmtTime(ms){
@@ -213,8 +213,8 @@ function el(tag,cls,tx){
   if(tx!==undefined)n.textContent=tx;
   return n;
 }
-function apiGet(u,cb){
-  fetch(u,{cache:"no-store"}).then(function(r){return r.json()}).then(cb).catch(function(){});
+function apiGet(u,cb,errCb){
+  fetch(u,{cache:"no-store"}).then(function(r){if(!r.ok)throw new Error("http "+r.status);return r.json()}).then(cb).catch(function(){if(errCb)errCb()});
 }
 function ctrl(obj,cb){
   fetch("/api/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)})
@@ -250,6 +250,7 @@ document.querySelectorAll(".tab").forEach(function(b){
 
 function refreshStatus(){
   apiGet("/api/status",function(d){
+    st.pstate=d.state||"STOPPED";
     st.cur=d.index===undefined?-1:d.index;
     st.dur=d.durMs||0;
     st.screen=d.screen!==false;
@@ -258,15 +259,17 @@ function refreshStatus(){
     $("fwpill").textContent="fw "+(d.fw||"--")+(d.sec!==undefined?" s"+d.sec:"");
     $("title").textContent=d.title||"Stopped";
     $("artist").textContent=[d.artist,d.album].filter(Boolean).join(" - ")||"--";
-    $("stbadge").textContent=d.state||"STOPPED";
+    $("stbadge").textContent=st.pstate;
     $("fmtbadge").textContent=d.format||"--";
     $("ratebadge").textContent=d.sampleRate?(Math.round(d.sampleRate/100)/10+"kHz"+(d.bitDepth?"/"+d.bitDepth+"b":"")+(d.bitrate?" "+d.bitrate+"k":"")):"--";
-    $("bplay").textContent=d.state==="PLAYING"?"Pause":"Play";
-    $("bplay").dataset.playing=d.state==="PLAYING"?"1":"0";
+    $("bplay").textContent=(st.pstate==="PLAYING"||st.pstate==="DRAINING")?"Pause":"Play";
     $("bfav").classList.toggle("act",!!d.fav);
     $("bfav").innerHTML=d.fav?"&#9733;":"&#9734;";
+    var sk=$("seek");
+    sk.disabled=st.dur<=0||d.seekable===false;
+    if(sk.disabled)st.scrub=false;
     if(!st.scrub){
-      var sk=$("seek");sk.max=Math.max(1000,st.dur);sk.value=Math.min(st.dur,d.posMs||0);
+      sk.max=Math.max(1000,st.dur);sk.value=Math.min(st.dur,d.posMs||0);
       $("tpos").textContent=fmtTime(d.posMs||0);
     }
     $("tdur").textContent=fmtTime(st.dur);
@@ -283,6 +286,8 @@ function refreshStatus(){
     }
     $("bscr").textContent=st.screen?"Screen On":"Screen Off";
     if(d.ota)$("otast").textContent=d.ota;
+  },function(){
+    $("ldot").classList.remove("on");
   });
 }
 
@@ -343,11 +348,15 @@ function refreshSys(){
 }
 
 $("seek").oninput=function(){st.scrub=true;$("tpos").textContent=fmtTime(parseInt(this.value,10))};
-$("seek").onchange=function(){st.scrub=false;ctrl({cmd:"seek",ms:parseInt(this.value,10)})};
+$("seek").onchange=function(){st.scrub=false;if(!this.disabled)ctrl({cmd:"seek",ms:parseInt(this.value,10)})};
 $("bprev").onclick=function(){ctrl({cmd:"prev"})};
 $("bnext").onclick=function(){ctrl({cmd:"next"})};
 $("bstop").onclick=function(){ctrl({cmd:"stop"})};
-$("bplay").onclick=function(){ctrl({cmd:this.dataset.playing==="1"?"pause":"resume"})};
+$("bplay").onclick=function(){
+  if(st.pstate==="PLAYING"||st.pstate==="DRAINING")ctrl({cmd:"pause"});
+  else if(st.pstate==="PAUSED")ctrl({cmd:"resume"});
+  else ctrl({cmd:"play",index:st.cur>=0?st.cur:0});
+};
 $("bfav").onclick=function(){if(st.cur>=0)ctrl({cmd:"fav",index:st.cur})};
 $("vol").oninput=function(){st.volDrag=true;$("volv").textContent=this.value};
 $("vol").onchange=function(){st.volDrag=false;ctrl({cmd:"volume",value:parseInt(this.value,10)})};
@@ -413,6 +422,7 @@ function waitReboot(){
       showMsg("Reconnected! Active fw "+(d.fw||"--")+" (prev "+(st.oldFw||"--")+")","ok");
       refreshStatus();refreshSys();
     }).catch(function(){
+      $("ldot").classList.remove("on");
       $("olbl").textContent="Rebooting ("+tries+"s)...";
       if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err")}
     }).then(function(){

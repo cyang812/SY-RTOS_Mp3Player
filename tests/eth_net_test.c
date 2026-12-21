@@ -95,6 +95,8 @@ static uint32_t last_tx_crcpad;
 
 static uint8_t *ring_bufs[ETH_RX_DESC_CNT];
 static uint32_t ring_idx;
+static uint32_t hw_tx_desc_idx;
+static uint32_t hw_rx_desc_idx;
 static bool pending_rx_ready;
 static uint8_t pending_rx_bytes[1600];
 static uint16_t pending_rx_len;
@@ -227,6 +229,12 @@ HAL_StatusTypeDef HAL_ETH_Init(ETH_HandleTypeDef *heth)
         heth->Init.RxDesc[i].BackupAddr0 = 0U;
         ring_bufs[i] = NULL;
     }
+    heth->RxDescList.RxDescIdx = 0U;
+    heth->RxDescList.RxBuildDescIdx = 0U;
+    heth->TxDescList.CurTxDesc = 0U;
+    ring_idx = 0U;
+    hw_tx_desc_idx = 0U;
+    hw_rx_desc_idx = 0U;
     active_ring_slots = 0U;
     for (i = 0U; i < ETH_TX_DESC_CNT; ++i) {
         heth->Init.TxDesc[i].DESC0 = ETH_DMATXDESC_TCH;
@@ -356,6 +364,9 @@ HAL_StatusTypeDef HAL_ETH_Stop_IT(ETH_HandleTypeDef *heth)
 {
     assert(heth == active_eth && heth->gState == HAL_ETH_STATE_STARTED);
     eth_stop_calls++;
+    /* Mirror STM32F7 DMA stop resetting HW ring pointers to DMATDLAR/DMARDLAR while CubeF7 SW indices stay unchanged. */
+    hw_tx_desc_idx = 0U;
+    hw_rx_desc_idx = 0U;
     heth->gState = HAL_ETH_STATE_READY;
     return HAL_OK;
 }
@@ -376,6 +387,13 @@ HAL_StatusTypeDef HAL_ETH_Transmit(ETH_HandleTypeDef *heth,
     last_tx_crcpad = cfg->CRCPadCtrl;
     last_tx_len = cfg->Length;
     memcpy(last_tx_frame, cfg->TxBuffer->buffer, cfg->Length);
+    if (heth->TxDescList.CurTxDesc != hw_tx_desc_idx) {
+        /* Desynced SW CurTxDesc vs HW DMATDLAR pointer causes a 50 ms TX timeout. */
+        heth->ErrorCode |= HAL_ETH_ERROR_TIMEOUT;
+        heth->Init.TxDesc[heth->TxDescList.CurTxDesc].DESC0 =
+            ETH_DMATXDESC_FS | ETH_DMATXDESC_LS;
+        return HAL_ERROR;
+    }
     if (fail_tx_timeout_corrupt_tch) {
         /* Mirror CubeF7 stm32f7xx_hal_eth.c:1014-1019 clearing ETH_DMATXDESC_TCH. */
         heth->ErrorCode |= HAL_ETH_ERROR_TIMEOUT;
@@ -386,6 +404,8 @@ HAL_StatusTypeDef HAL_ETH_Transmit(ETH_HandleTypeDef *heth,
         heth->ErrorCode = HAL_ETH_ERROR_TIMEOUT;
         return HAL_ERROR;
     }
+    heth->TxDescList.CurTxDesc = (heth->TxDescList.CurTxDesc + 1U) % ETH_TX_DESC_CNT;
+    hw_tx_desc_idx = (hw_tx_desc_idx + 1U) % ETH_TX_DESC_CNT;
     return HAL_OK;
 }
 
@@ -395,11 +415,12 @@ HAL_StatusTypeDef HAL_ETH_ReadData(ETH_HandleTypeDef *heth, void **app_buff)
     uint8_t *replacement = NULL;
     assert(heth == active_eth && app_buff != NULL);
     eth_read_calls++;
-    if (!pending_rx_ready) {
+    if (!pending_rx_ready || heth->RxDescList.RxDescIdx != hw_rx_desc_idx) {
         *app_buff = NULL;
         return HAL_ERROR;
     }
     pending_rx_ready = false;
+    ring_idx = heth->RxDescList.RxDescIdx;
     delivered = ring_bufs[ring_idx];
     assert(delivered != NULL);
     memcpy(delivered, pending_rx_bytes, pending_rx_len);
@@ -422,6 +443,8 @@ HAL_StatusTypeDef HAL_ETH_ReadData(ETH_HandleTypeDef *heth, void **app_buff)
         active_ring_slots++;
     }
     ring_idx = (ring_idx + 1U) % ETH_RX_DESC_CNT;
+    heth->RxDescList.RxDescIdx = ring_idx;
+    hw_rx_desc_idx = (hw_rx_desc_idx + 1U) % ETH_RX_DESC_CNT;
     rx_inv_before_copy = dcache_inv_calls;
     *app_buff = heth->RxDescList.pRxStart;
     heth->RxDescList.pRxStart = NULL;
@@ -507,6 +530,8 @@ static void reset_env(void)
     memset(last_tx_frame, 0, sizeof(last_tx_frame));
     memset(ring_bufs, 0, sizeof(ring_bufs));
     ring_idx = 0U;
+    hw_tx_desc_idx = 0U;
+    hw_rx_desc_idx = 0U;
     pending_rx_ready = false;
     pending_rx_len = 0U;
     pending_rx_err = 0U;
@@ -934,16 +959,113 @@ static void test_uid_variation_child(void)
     puts("PASS: eth-net uid-variation");
 }
 
+static void test_hotplug_descriptor_reset_child(void)
+{
+    uint8_t tx_pkt[64];
+    uint8_t rx_pkt[96];
+    uint8_t out_buf[256];
+    bool changed = false;
+    uint32_t phy_writes_after_init;
+    uint32_t inits_before;
+    uint32_t stops_before;
+    uint32_t clean_inv_before;
+    uint32_t starts_before;
+    uint32_t i;
+    EthNetDiagnostics diag;
+
+    reset_env();
+    assert(eth_net_init());
+    assert(eth_net_enable_task_sync());
+    phy_writes_after_init = phy_writes;
+
+    /* First link-up arms DMA descriptors starting at index 0. */
+    bsr_read_idx = 0U;
+    bsr_seq[0] = 0x782DU;
+    bsr_seq[1] = 0x782DU;
+    bsr_seq_len = 2U;
+    phy_regs[TEST_PHY_SCSR] = 0x0018U;
+    assert(eth_net_poll_link(&changed) && changed);
+    assert(active_ring_slots == ETH_RX_DESC_CNT && rx_alloc_nulls == 0U);
+
+    /* Advance both TX and RX descriptor indices to non-zero (1). */
+    memset(tx_pkt, 0x3CU, sizeof(tx_pkt));
+    assert(eth_net_tx_frame(tx_pkt, sizeof(tx_pkt)));
+    assert(active_eth->TxDescList.CurTxDesc == 1U && hw_tx_desc_idx == 1U);
+
+    memset(rx_pkt, 0x7AU, sizeof(rx_pkt));
+    memcpy(pending_rx_bytes, rx_pkt, sizeof(rx_pkt));
+    pending_rx_len = (uint16_t)sizeof(rx_pkt);
+    pending_rx_err = 0U;
+    pending_rx_ready = true;
+    assert(eth_net_rx_frame(out_buf, sizeof(out_buf)) == sizeof(rx_pkt));
+    assert(memcmp(out_buf, rx_pkt, sizeof(rx_pkt)) == 0);
+    assert(active_eth->RxDescList.RxDescIdx == 1U && hw_rx_desc_idx == 1U);
+
+    /* Cable unplug: re-inits MAC/DMA and resets RX pool without resetting PHY. */
+    inits_before = eth_init_calls;
+    stops_before = eth_stop_calls;
+    clean_inv_before = dcache_clean_inv_calls;
+    bsr_read_idx = 0U;
+    bsr_seq[0] = 0x7809U;
+    bsr_seq[1] = 0x7809U;
+    bsr_seq_len = 2U;
+    assert(!eth_net_poll_link(&changed) && changed);
+    assert(eth_stop_calls == stops_before + 1U);
+    assert(eth_init_calls == inits_before + 1U);
+    assert(dcache_clean_inv_calls == clean_inv_before + 1U);
+    assert(phy_writes == phy_writes_after_init);
+    assert(active_eth->TxDescList.CurTxDesc == 0U && hw_tx_desc_idx == 0U);
+    assert(active_eth->RxDescList.RxDescIdx == 0U && hw_rx_desc_idx == 0U);
+    assert(active_ring_slots == 0U && active_eth->gState == HAL_ETH_STATE_READY);
+
+    /* Cable replug: restarts cleanly from index 0 with zero TX errors and full RX pool. */
+    starts_before = eth_start_calls;
+    bsr_read_idx = 0U;
+    bsr_seq[0] = 0x782DU;
+    bsr_seq[1] = 0x782DU;
+    bsr_seq_len = 2U;
+    phy_regs[TEST_PHY_SCSR] = 0x0018U;
+    assert(eth_net_poll_link(&changed) && changed);
+    assert(eth_start_calls == starts_before + 1U);
+    assert(phy_writes == phy_writes_after_init);
+    assert(active_ring_slots == ETH_RX_DESC_CNT && rx_alloc_nulls == 0U);
+
+    /* Immediate TX and multi-frame RX (> ring size) succeed with tx_errors == 0. */
+    assert(eth_net_tx_frame(tx_pkt, sizeof(tx_pkt)));
+    assert(eth_net_tx_frame(tx_pkt, sizeof(tx_pkt)));
+    assert(active_eth->TxDescList.CurTxDesc == 2U && hw_tx_desc_idx == 2U);
+    for (i = 0U; i < ETH_RX_DESC_CNT + 2U; ++i) {
+        memset(rx_pkt, (int)(0x40U + i), sizeof(rx_pkt));
+        memcpy(pending_rx_bytes, rx_pkt, sizeof(rx_pkt));
+        pending_rx_len = (uint16_t)sizeof(rx_pkt);
+        pending_rx_err = 0U;
+        pending_rx_ready = true;
+        assert(eth_net_rx_frame(out_buf, sizeof(out_buf)) == sizeof(rx_pkt));
+        assert(memcmp(out_buf, rx_pkt, sizeof(rx_pkt)) == 0);
+        assert(active_ring_slots == ETH_RX_DESC_CNT && rx_alloc_nulls == 0U);
+    }
+
+    eth_net_get_diagnostics(&diag);
+    assert(diag.link_up && diag.tx_errors == 0U && diag.rx_drops == 0U);
+    assert(diag.tx_frames == 3U && diag.rx_frames == 1U + ETH_RX_DESC_CNT + 2U);
+    puts("PASS: eth-net hotplug-descriptor-reset");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "uid-b") == 0) {
         test_uid_variation_child();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "hotplug") == 0) {
+        test_hotplug_descriptor_reset_child();
+        return 0;
+    }
     test_init_failures();
     test_init_mac_and_link_down();
     test_link_transitions_and_tx_rx();
     assert(_spawnl(_P_WAIT, argv[0], argv[0], "uid-b", (char *)NULL) == 0);
+    assert(_spawnl(_P_WAIT, argv[0], argv[0], "hotplug", (char *)NULL) == 0);
     puts("PASS: eth-net all cases");
     return 0;
 }
