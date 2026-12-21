@@ -41,6 +41,8 @@ typedef struct {
 
 typedef struct {
     bool accept_next;
+    bool abort_in_accept;
+    NetTcp *tcp;
     uint16_t rx_wnd_value;
     uint32_t accept_calls;
     NetTcpConn *accepted[8];
@@ -86,6 +88,9 @@ static bool app_on_accept(void *app_ctx, NetTcpConn *c)
         app->accepted[app->accept_calls] = c;
     }
     app->accept_calls++;
+    if (app->abort_in_accept && app->tcp != NULL) {
+        net_tcp_abort(app->tcp, c);
+    }
     return app->accept_next;
 }
 
@@ -911,6 +916,144 @@ static void test_graceful_fin_both_directions_and_link_down(void)
     assert(cc->user_ctx == NULL);
 }
 
+static void test_peer_snd_wnd_slicing_and_zero_window(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    uint8_t payload[700];
+    uint32_t srv_isn;
+    size_t i;
+    ParsedTcp p;
+    NetTcpConn *c;
+
+    for (i = 0U; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)((i * 3U) & 0xFFU);
+    }
+
+    setup_stack(&core, &tcp, &tx, &app);
+
+    /* Peer advertises small window = 300 (< peer_mss 1460). */
+    inject_tcp(&core, 53600U, k_listen_port, 900U, 0U, TCP_FL_SYN, 300U,
+               NULL, 0U, NULL, 0U, 100U);
+    p = parse_tx_tcp(&tx, 0U);
+    srv_isn = p.seq;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53600U, k_listen_port, 901U, srv_isn + 1U, TCP_FL_ACK,
+               300U, NULL, 0U, NULL, 0U, 101U);
+    c = app.accepted[0];
+
+    /* Send 700 B: first flight must be clamped to snd_wnd = 300 B. */
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, c, payload, sizeof(payload), 110U));
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.seq == srv_isn + 1U);
+    assert(p.payload_len == 300U);
+    assert(memcmp(p.payload, payload, 300U) == 0);
+
+    /* ACK 300 B with snd_wnd = 250: next flight must be clamped to 250 B. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53600U, k_listen_port, 901U, srv_isn + 301U, TCP_FL_ACK,
+               250U, NULL, 0U, NULL, 0U, 120U);
+    assert(app.tx_ready_calls == 0U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.seq == srv_isn + 301U);
+    assert(p.payload_len == 250U);
+    assert(memcmp(p.payload, payload + 300U, 250U) == 0);
+
+    /* ACK 250 B with snd_wnd = 0: engine must pause without transmitting. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53600U, k_listen_port, 901U, srv_isn + 551U, TCP_FL_ACK,
+               0U, NULL, 0U, NULL, 0U, 130U);
+    assert(tx.count == 0U);
+    assert(app.tx_ready_calls == 0U);
+    assert(!net_tcp_can_send(c));
+
+    /* Advancing past normal RTO while snd_wnd == 0 must not burst data. */
+    net_tcp_tick(&tcp, 630U);
+    assert(tx.count == 0U);
+
+    /* Pure window-update ACK (ack == snd_una, wnd = 500) resumes final 150 B. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53600U, k_listen_port, 901U, srv_isn + 551U, TCP_FL_ACK,
+               500U, NULL, 0U, NULL, 0U, 700U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.seq == srv_isn + 551U);
+    assert(p.payload_len == 150U);
+    assert(memcmp(p.payload, payload + 550U, 150U) == 0);
+
+    /* ACK final 150 B -> on_tx_ready fires. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53600U, k_listen_port, 901U, srv_isn + 701U, TCP_FL_ACK,
+               500U, NULL, 0U, NULL, 0U, 710U);
+    assert(app.tx_ready_calls == 1U);
+    assert(net_tcp_can_send(c));
+
+    /* Calling net_tcp_send() while snd_wnd == 0 holds data until timeout abort. */
+    inject_tcp(&core, 53600U, k_listen_port, 901U, srv_isn + 701U, TCP_FL_ACK,
+               0U, NULL, 0U, NULL, 0U, 720U);
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, c, (const uint8_t *)"HOLD", 4U, 730U));
+    assert(tx.count == 0U);
+    assert(!net_tcp_can_send(c));
+    net_tcp_tick(&tcp, 730U + NET_TCP_IDLE_TIMEOUT_MS - 1U);
+    assert(tx.count == 0U);
+    net_tcp_tick(&tcp, 730U + NET_TCP_IDLE_TIMEOUT_MS);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_RST) != 0U);
+    assert(app.close_calls == 1U);
+    assert(app.closed[0] == c && app.closed_aborted[0] == true);
+}
+
+static void test_on_accept_reentrant_abort(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    uint32_t srv_isn;
+    ParsedTcp p;
+    NetTcpConn *c;
+
+    setup_stack(&core, &tcp, &tx, &app);
+    app.tcp = &tcp;
+    app.abort_in_accept = true;
+    app.accept_next = true;
+
+    inject_tcp(&core, 53700U, k_listen_port, 4000U, 0U, TCP_FL_SYN, 8192U,
+               NULL, 0U, NULL, 0U, 100U);
+    p = parse_tx_tcp(&tx, 0U);
+    srv_isn = p.seq;
+
+    /* 3rd handshake ACK carries piggybacked payload while on_accept aborts. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53700U, k_listen_port, 4001U, srv_isn + 1U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"SHOULD_NOT_RX", 13U, 105U);
+    assert(app.accept_calls == 1U);
+    c = app.accepted[0];
+    assert(c != NULL);
+    assert(c->state == NET_TCP_CLOSED);
+    assert(c->app_open == false);
+    assert(app.rx_calls == 0U);
+    assert(app.close_calls == 0U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_RST) != 0U);
+
+    /* Slot remains clean and reusable by a subsequent connection. */
+    app.abort_in_accept = false;
+    (void)handshake(&core, &tx, &app, 53701U, 5000U, &srv_isn, 200U);
+    assert(app.accepted[1] == c);
+    assert(c->state == NET_TCP_ESTABLISHED);
+    assert(c->app_open == true);
+}
+
 int main(void)
 {
     test_handshake_in_order_rx_and_reject();
@@ -918,6 +1061,8 @@ int main(void)
     test_zero_window_backpressure_and_update();
     test_single_flight_tx_retransmit_and_abort();
     test_peer_mss_slicing();
+    test_peer_snd_wnd_slicing_and_zero_window();
+    test_on_accept_reentrant_abort();
     test_pool_limit_time_wait_recycle_and_idle_timeout();
     test_graceful_fin_both_directions_and_link_down();
     puts("PASS: net_tcp handshake, flow control, retransmit, pool recycling, and FIN verified");

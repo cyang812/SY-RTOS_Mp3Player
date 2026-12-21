@@ -219,10 +219,10 @@ static void send_fin(NetTcp *tcp, NetTcpConn *conn, uint32_t now_ms)
 static void send_next_tx_chunk(NetTcp *tcp, NetTcpConn *conn, uint32_t now_ms)
 {
     uint16_t remaining = (uint16_t)(conn->tx_len - conn->tx_off);
-    uint16_t chunk = (remaining > conn->peer_mss) ? conn->peer_mss : remaining;
+    uint16_t max_seg = conn->peer_mss;
+    uint16_t chunk;
     uint32_t seq = conn->snd_una;
 
-    conn->tx_seg_len = chunk;
     conn->tx_has_syn = false;
     conn->tx_has_fin = false;
     conn->tx_in_flight = true;
@@ -230,6 +230,18 @@ static void send_next_tx_chunk(NetTcp *tcp, NetTcpConn *conn, uint32_t now_ms)
     conn->rto_ms = NET_TCP_RTO_INITIAL_MS;
     conn->retries = 0U;
     conn->last_activity_ms = now_ms;
+
+    if (conn->snd_wnd == 0U) {
+        conn->tx_seg_len = 0U;
+        conn->snd_nxt = seq;
+        return;
+    }
+
+    if (conn->snd_wnd < max_seg) {
+        max_seg = conn->snd_wnd;
+    }
+    chunk = (remaining > max_seg) ? max_seg : remaining;
+    conn->tx_seg_len = chunk;
     conn->snd_nxt = seq + chunk;
 
     (void)send_conn_segment(tcp, conn, seq, TCP_FLAG_PSH | TCP_FLAG_ACK,
@@ -520,6 +532,13 @@ static bool process_conn_ack(NetTcp *tcp, NetTcpConn *conn, uint32_t ack,
         conn->snd_wnd = wnd;
     }
 
+    if (conn->tx_in_flight && !conn->tx_has_syn && !conn->tx_has_fin &&
+        conn->tx_seg_len == 0U && conn->tx_off < conn->tx_len &&
+        conn->snd_wnd > 0U) {
+        send_next_tx_chunk(tcp, conn, now_ms);
+        return true;
+    }
+
     if (!conn->tx_in_flight ||
         !seq_gt(ack, conn->snd_una) ||
         !seq_le(ack, conn->snd_nxt)) {
@@ -680,10 +699,15 @@ static void on_tcp_segment(void *ctx, uint32_t src_ip, uint32_t dst_ip,
         conn->state = NET_TCP_ESTABLISHED;
         conn->last_activity_ms = now_ms;
 
-        if (tcp->cbs.on_accept != NULL &&
-            !tcp->cbs.on_accept(tcp->app_ctx, conn)) {
-            abort_conn_at(tcp, conn, now_ms);
-            return;
+        if (tcp->cbs.on_accept != NULL) {
+            bool accepted = tcp->cbs.on_accept(tcp->app_ctx, conn);
+            if (conn->state == NET_TCP_CLOSED) {
+                return;
+            }
+            if (!accepted) {
+                abort_conn_at(tcp, conn, now_ms);
+                return;
+            }
         }
         conn->app_open = true;
 
@@ -848,6 +872,14 @@ void net_tcp_tick(NetTcp *tcp, uint32_t now_ms)
             continue;
         }
         if (c->tx_in_flight) {
+            if (!c->tx_has_syn && !c->tx_has_fin &&
+                c->tx_seg_len == 0U && c->tx_off < c->tx_len) {
+                if (c->idle_timeout_ms > 0U &&
+                    (uint32_t)(now_ms - c->last_activity_ms) >= c->idle_timeout_ms) {
+                    abort_conn_at(tcp, c, now_ms);
+                }
+                continue;
+            }
             if ((uint32_t)(now_ms - c->tx_time_ms) >= c->rto_ms) {
                 if (c->retries >= NET_TCP_MAX_RETRIES) {
                     if (c->state == NET_TCP_SYN_RCVD) {
