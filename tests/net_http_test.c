@@ -1,0 +1,991 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "net_core.h"
+#include "net_http.h"
+#include "net_tcp.h"
+#include "net_webui_asset.h"
+
+#define TEST_MAX_TX_FRAMES 32U
+#define TEST_IP(a, b, c, d) \
+    (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
+
+#define TCP_FL_FIN 0x01U
+#define TCP_FL_SYN 0x02U
+#define TCP_FL_RST 0x04U
+#define TCP_FL_PSH 0x08U
+#define TCP_FL_ACK 0x10U
+
+typedef struct {
+    size_t count;
+    size_t lens[TEST_MAX_TX_FRAMES];
+    uint8_t frames[TEST_MAX_TX_FRAMES][NET_FRAME_MAX];
+} CaptureTx;
+
+typedef struct {
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t seq;
+    uint32_t ack;
+    uint8_t flags;
+    uint16_t wnd;
+    const uint8_t *payload;
+    size_t payload_len;
+} ParsedTcp;
+
+typedef struct {
+    uint16_t port;
+    uint32_t cli_seq;
+    uint32_t srv_seq;
+    uint8_t rx_buf[16384];
+    size_t rx_len;
+    size_t rx_segments;
+    bool got_fin;
+    bool got_rst;
+    uint16_t last_wnd;
+} FakeClient;
+
+typedef struct {
+    char status_json[4096];
+    char tracks_json[4096];
+    char last_query[128];
+    char stats_json[512];
+    char ota_status_json[256];
+
+    uint32_t control_calls;
+    char last_control_body[1024];
+    size_t last_control_len;
+    int control_status;
+    char control_resp[256];
+
+    uint32_t ota_begin_calls;
+    uint32_t ota_begin_len;
+    int ota_begin_status;
+    char ota_begin_err[96];
+
+    uint32_t ota_write_calls;
+    uint8_t ota_buf[8192];
+    size_t ota_pos;
+    int ota_write_status;
+    char ota_write_err[96];
+    int ota_write_fail_at_call;
+
+    uint32_t ota_finish_calls;
+    int ota_finish_status;
+    char ota_finish_resp[256];
+
+    uint32_t ota_abort_calls;
+    bool ota_busy_zero;
+} MockApp;
+
+static const uint8_t k_our_mac[6] = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
+static const uint8_t k_peer_mac[6] = { 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0xEEU, 0x01U };
+static const uint32_t k_our_ip = TEST_IP(192, 168, 1, 42);
+static const uint32_t k_mask = TEST_IP(255, 255, 255, 0);
+static const uint32_t k_gw_ip = TEST_IP(192, 168, 1, 1);
+static const uint32_t k_peer_ip = TEST_IP(192, 168, 1, 100);
+static const uint16_t k_http_port = 80U;
+
+static bool capture_tx_fn(void *ctx, const uint8_t *frame, size_t len)
+{
+    CaptureTx *tx = (CaptureTx *)ctx;
+    assert(tx->count < TEST_MAX_TX_FRAMES);
+    assert(len <= NET_FRAME_MAX);
+    tx->lens[tx->count] = len;
+    memcpy(tx->frames[tx->count], frame, len);
+    tx->count++;
+    return true;
+}
+
+static size_t copy_str(char *out, size_t cap, const char *s)
+{
+    size_t n;
+    if (out == NULL || cap == 0U || s == NULL) {
+        return 0U;
+    }
+    n = strlen(s);
+    if (n >= cap) {
+        return 0U;
+    }
+    memcpy(out, s, n + 1U);
+    return n;
+}
+
+static size_t mock_build_status(void *ctx, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    return copy_str(out, cap, app->status_json);
+}
+
+static size_t mock_build_tracks(void *ctx, const char *query, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    if (query != NULL) {
+        (void)copy_str(app->last_query, sizeof(app->last_query), query);
+    } else {
+        app->last_query[0] = '\0';
+    }
+    return copy_str(out, cap, app->tracks_json);
+}
+
+static size_t mock_build_stats(void *ctx, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    return copy_str(out, cap, app->stats_json);
+}
+
+static size_t mock_build_ota_status(void *ctx, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    return copy_str(out, cap, app->ota_status_json);
+}
+
+static int mock_handle_control(void *ctx, const char *body, size_t body_len,
+                               char *resp_json, size_t resp_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->control_calls++;
+    assert(body_len < sizeof(app->last_control_body));
+    memcpy(app->last_control_body, body, body_len);
+    app->last_control_body[body_len] = '\0';
+    app->last_control_len = body_len;
+    (void)copy_str(resp_json, resp_cap, app->control_resp);
+    return app->control_status;
+}
+
+static int mock_ota_begin(void *ctx, uint32_t content_length,
+                          char *err_msg, size_t err_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->ota_begin_calls++;
+    app->ota_begin_len = content_length;
+    if (app->ota_begin_status != 200) {
+        (void)copy_str(err_msg, err_cap, app->ota_begin_err);
+    }
+    return app->ota_begin_status;
+}
+
+static int mock_ota_write(void *ctx, const uint8_t *data, size_t len,
+                          char *err_msg, size_t err_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->ota_write_calls++;
+    if (app->ota_write_fail_at_call > 0 &&
+        (int)app->ota_write_calls == app->ota_write_fail_at_call) {
+        (void)copy_str(err_msg, err_cap, app->ota_write_err);
+        return app->ota_write_status;
+    }
+    assert(app->ota_pos + len <= sizeof(app->ota_buf));
+    memcpy(app->ota_buf + app->ota_pos, data, len);
+    app->ota_pos += len;
+    return 200;
+}
+
+static int mock_ota_finish(void *ctx, char *resp_json, size_t resp_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->ota_finish_calls++;
+    (void)copy_str(resp_json, resp_cap, app->ota_finish_resp);
+    return app->ota_finish_status;
+}
+
+static void mock_ota_abort(void *ctx)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->ota_abort_calls++;
+}
+
+static bool mock_ota_busy_window_zero(void *ctx)
+{
+    MockApp *app = (MockApp *)ctx;
+    return app->ota_busy_zero;
+}
+
+static const NetHttpAppOps k_ops = {
+    mock_build_status,
+    mock_build_tracks,
+    mock_build_stats,
+    mock_build_ota_status,
+    mock_handle_control,
+    mock_ota_begin,
+    mock_ota_write,
+    mock_ota_finish,
+    mock_ota_abort,
+    mock_ota_busy_window_zero
+};
+
+static size_t build_tcp_frame(uint8_t *out, uint32_t src_ip, uint32_t dst_ip,
+                              uint16_t src_port, uint16_t dst_port,
+                              uint32_t seq, uint32_t ack, uint8_t flags,
+                              uint16_t wnd, const uint8_t *payload,
+                              size_t payload_len)
+{
+    size_t tcp_len = 20U + payload_len;
+    size_t ip_len = 20U + tcp_len;
+    uint8_t *ip = out + 14U;
+    uint8_t *seg = ip + 20U;
+    uint16_t csum;
+
+    assert(14U + ip_len <= NET_FRAME_MAX);
+    memcpy(out + 0U, k_our_mac, 6U);
+    memcpy(out + 6U, k_peer_mac, 6U);
+    net_put_be16(out + 12U, 0x0800U);
+
+    ip[0U] = 0x45U;
+    ip[1U] = 0U;
+    net_put_be16(ip + 2U, (uint16_t)ip_len);
+    net_put_be16(ip + 4U, 0x0001U);
+    net_put_be16(ip + 6U, 0U);
+    ip[8U] = 64U;
+    ip[9U] = NET_IP_PROTO_TCP;
+    net_put_be16(ip + 10U, 0U);
+    net_put_be32(ip + 12U, src_ip);
+    net_put_be32(ip + 16U, dst_ip);
+    csum = net_ipv4_checksum(ip, 20U);
+    net_put_be16(ip + 10U, csum);
+
+    net_put_be16(seg + 0U, src_port);
+    net_put_be16(seg + 2U, dst_port);
+    net_put_be32(seg + 4U, seq);
+    net_put_be32(seg + 8U, ack);
+    seg[12U] = 0x50U;
+    seg[13U] = flags;
+    net_put_be16(seg + 14U, wnd);
+    net_put_be16(seg + 16U, 0U);
+    net_put_be16(seg + 18U, 0U);
+    if (payload_len > 0U) {
+        memcpy(seg + 20U, payload, payload_len);
+    }
+    csum = net_transport_checksum(src_ip, dst_ip, NET_IP_PROTO_TCP, seg, tcp_len);
+    net_put_be16(seg + 16U, csum);
+    return 14U + ip_len;
+}
+
+static ParsedTcp parse_tx_tcp(const CaptureTx *tx, size_t idx)
+{
+    ParsedTcp p;
+    const uint8_t *ip = tx->frames[idx] + 14U;
+    const uint8_t *seg = ip + 20U;
+    uint16_t ip_total = net_be16(ip + 2U);
+    size_t tcp_len = (size_t)(ip_total - 20U);
+    size_t hdr_len;
+
+    memset(&p, 0, sizeof(p));
+    assert(idx < tx->count);
+    assert(net_be16(tx->frames[idx] + 12U) == 0x0800U);
+    assert(ip[9U] == NET_IP_PROTO_TCP);
+    assert(net_ipv4_checksum(ip, 20U) == 0U);
+    assert(net_transport_checksum(net_be32(ip + 12U), net_be32(ip + 16U),
+                                  NET_IP_PROTO_TCP, seg, tcp_len) == 0U);
+
+    hdr_len = (size_t)((seg[12U] >> 4) & 0x0FU) * 4U;
+    p.src_port = net_be16(seg + 0U);
+    p.dst_port = net_be16(seg + 2U);
+    p.seq = net_be32(seg + 4U);
+    p.ack = net_be32(seg + 8U);
+    p.flags = seg[13U];
+    p.wnd = net_be16(seg + 14U);
+    p.payload = seg + hdr_len;
+    p.payload_len = tcp_len - hdr_len;
+    return p;
+}
+
+static void inject_tcp(NetCore *core, uint16_t src_port, uint32_t seq,
+                       uint32_t ack, uint8_t flags, const uint8_t *payload,
+                       size_t len, uint32_t now_ms)
+{
+    uint8_t frame[NET_FRAME_MAX];
+    size_t n = build_tcp_frame(frame, k_peer_ip, k_our_ip, src_port, k_http_port,
+                               seq, ack, flags, 8192U, payload, len);
+    net_core_rx_frame(core, frame, n, now_ms);
+}
+
+static void drain_tx_for_client(NetCore *core, CaptureTx *tx, FakeClient *cli,
+                                bool auto_ack, uint32_t *now_ms)
+{
+    size_t processed = 0U;
+    while (processed < tx->count) {
+        size_t batch = tx->count;
+        size_t i;
+        bool need_ack = false;
+        bool need_fin = false;
+        for (i = processed; i < batch; i++) {
+            ParsedTcp p = parse_tx_tcp(tx, i);
+            if (p.dst_port != cli->port) {
+                continue;
+            }
+            cli->last_wnd = p.wnd;
+            if ((p.flags & TCP_FL_RST) != 0U) {
+                cli->got_rst = true;
+            }
+            if ((p.flags & TCP_FL_SYN) != 0U) {
+                cli->srv_seq = p.seq + 1U;
+            }
+            if (p.payload_len > 0U && p.seq == cli->srv_seq) {
+                assert(cli->rx_len + p.payload_len <= sizeof(cli->rx_buf));
+                memcpy(cli->rx_buf + cli->rx_len, p.payload, p.payload_len);
+                cli->rx_len += p.payload_len;
+                cli->rx_segments++;
+                cli->srv_seq += (uint32_t)p.payload_len;
+                need_ack = true;
+            }
+            if ((p.flags & TCP_FL_FIN) != 0U && p.seq == cli->srv_seq) {
+                cli->got_fin = true;
+                cli->srv_seq += 1U;
+                need_ack = true;
+                need_fin = true;
+            }
+        }
+        processed = batch;
+        if (auto_ack && need_ack && !cli->got_rst) {
+            uint8_t fl = (uint8_t)(TCP_FL_ACK | (need_fin ? TCP_FL_FIN : 0U));
+            *now_ms += 1U;
+            inject_tcp(core, cli->port, cli->cli_seq, cli->srv_seq,
+                       fl, NULL, 0U, *now_ms);
+            if (need_fin) {
+                cli->cli_seq += 1U;
+            }
+        }
+    }
+    tx->count = 0U;
+}
+
+static void client_connect(NetCore *core, CaptureTx *tx, FakeClient *cli,
+                           uint16_t port, uint32_t isn, uint32_t *now_ms)
+{
+    memset(cli, 0, sizeof(*cli));
+    cli->port = port;
+    cli->cli_seq = isn;
+    tx->count = 0U;
+    inject_tcp(core, port, cli->cli_seq, 0U, TCP_FL_SYN, NULL, 0U, *now_ms);
+    cli->cli_seq += 1U;
+    drain_tx_for_client(core, tx, cli, false, now_ms);
+    *now_ms += 1U;
+    inject_tcp(core, port, cli->cli_seq, cli->srv_seq, TCP_FL_ACK, NULL, 0U, *now_ms);
+    drain_tx_for_client(core, tx, cli, true, now_ms);
+}
+
+static void client_send(NetCore *core, CaptureTx *tx, FakeClient *cli,
+                        const uint8_t *data, size_t len, bool auto_ack,
+                        uint32_t *now_ms)
+{
+    tx->count = 0U;
+    inject_tcp(core, cli->port, cli->cli_seq, cli->srv_seq,
+               TCP_FL_PSH | TCP_FL_ACK, data, len, *now_ms);
+    cli->cli_seq += (uint32_t)len;
+    drain_tx_for_client(core, tx, cli, auto_ack, now_ms);
+}
+
+static void client_send_str(NetCore *core, CaptureTx *tx, FakeClient *cli,
+                            const char *s, bool auto_ack, uint32_t *now_ms)
+{
+    client_send(core, tx, cli, (const uint8_t *)s, strlen(s), auto_ack, now_ms);
+}
+
+static const uint8_t *find_http_body(const FakeClient *cli, size_t *out_hdr_len,
+                                     size_t *out_body_len)
+{
+    size_t i;
+    for (i = 0U; i + 3U < cli->rx_len; i++) {
+        if (cli->rx_buf[i] == '\r' && cli->rx_buf[i + 1U] == '\n' &&
+            cli->rx_buf[i + 2U] == '\r' && cli->rx_buf[i + 3U] == '\n') {
+            *out_hdr_len = i + 4U;
+            *out_body_len = cli->rx_len - (i + 4U);
+            return cli->rx_buf + i + 4U;
+        }
+    }
+    return NULL;
+}
+
+static void setup_env(NetCore *core, NetTcp *tcp, NetHttp *http,
+                      CaptureTx *tx, MockApp *app)
+{
+    uint8_t arp[60];
+
+    memset(tx, 0, sizeof(*tx));
+    memset(app, 0, sizeof(*app));
+    (void)copy_str(app->status_json, sizeof(app->status_json),
+                   "{\"state\":\"PLAYING\",\"title\":\"\xE5\x91\xA8\xE6\x9D\xB0\xE4\xBC\xA6\"}");
+    (void)copy_str(app->tracks_json, sizeof(app->tracks_json),
+                   "{\"total\":1,\"items\":[{\"i\":0}]}");
+    (void)copy_str(app->stats_json, sizeof(app->stats_json),
+                   "{\"underrun\":0,\"http\":3}");
+    (void)copy_str(app->ota_status_json, sizeof(app->ota_status_json),
+                   "{\"state\":\"IDLE\",\"pct\":0}");
+    app->control_status = 200;
+    (void)copy_str(app->control_resp, sizeof(app->control_resp), "{\"ok\":true}");
+    app->ota_begin_status = 200;
+    app->ota_write_status = 200;
+    app->ota_finish_status = 200;
+    (void)copy_str(app->ota_finish_resp, sizeof(app->ota_finish_resp),
+                   "{\"ok\":true,\"bytes\":4096,\"rebooting\":true}");
+
+    net_core_init(core, k_our_mac, capture_tx_fn, tx);
+    net_core_set_link(core, true);
+    net_core_set_ipv4(core, k_our_ip, k_mask, k_gw_ip);
+    net_http_init(http, tcp, &k_ops, app);
+    net_http_set_webui_asset(http, net_webui_html_gz, NET_WEBUI_HTML_GZ_LEN);
+    net_tcp_init(tcp, core, k_http_port, net_http_tcp_callbacks(), http);
+
+    /* Prime ARP cache for k_peer_ip. */
+    memset(arp, 0, sizeof(arp));
+    memcpy(arp + 0U, k_our_mac, 6U);
+    memcpy(arp + 6U, k_peer_mac, 6U);
+    net_put_be16(arp + 12U, 0x0806U);
+    net_put_be16(arp + 14U, 1U);
+    net_put_be16(arp + 16U, 0x0800U);
+    arp[18U] = 6U;
+    arp[19U] = 4U;
+    net_put_be16(arp + 20U, 2U);
+    memcpy(arp + 22U, k_peer_mac, 6U);
+    net_put_be32(arp + 28U, k_peer_ip);
+    memcpy(arp + 32U, k_our_mac, 6U);
+    net_put_be32(arp + 38U, k_our_ip);
+    net_core_rx_frame(core, arp, sizeof(arp), 0U);
+    tx->count = 0U;
+}
+
+static bool header_contains(const FakeClient *cli, size_t hdr_len, const char *needle)
+{
+    char hdr[512];
+    assert(hdr_len < sizeof(hdr));
+    memcpy(hdr, cli->rx_buf, hdr_len);
+    hdr[hdr_len] = '\0';
+    return strstr(hdr, needle) != NULL;
+}
+
+static void test_webui_gzip_streaming(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient cli;
+    uint32_t now = 100U;
+    size_t hdr_len = 0U;
+    size_t body_len = 0U;
+    const uint8_t *body;
+    char cl_hdr[64];
+
+    setup_env(&core, &tcp, &http, &tx, &app);
+    assert(NET_WEBUI_HTML_GZ_LEN > 1400U);
+    assert(NET_WEBUI_HTML_GZ_LEN <= 8192U);
+
+    client_connect(&core, &tx, &cli, 40001U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET / HTTP/1.1\r\nHost: mp3player.local\r\n\r\n", true, &now);
+
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(cli.rx_segments >= 2U);
+    assert(cli.got_fin);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(header_contains(&cli, hdr_len, "Content-Encoding: gzip\r\n"));
+    assert(header_contains(&cli, hdr_len, "Content-Type: text/html; charset=utf-8\r\n"));
+    (void)snprintf(cl_hdr, sizeof(cl_hdr), "Content-Length: %u\r\n",
+                   (unsigned)NET_WEBUI_HTML_GZ_LEN);
+    assert(header_contains(&cli, hdr_len, cl_hdr));
+    assert(body_len == NET_WEBUI_HTML_GZ_LEN);
+    assert(memcmp(body, net_webui_html_gz, NET_WEBUI_HTML_GZ_LEN) == 0);
+
+    /* /favicon.ico returns 204 No Content. */
+    client_connect(&core, &tx, &cli, 40002U, 2000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /favicon.ico HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 204 No Content\r\n"));
+    assert(body_len == 0U);
+    assert(cli.got_fin);
+}
+
+static void test_rest_get_and_404_405(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient cli;
+    uint32_t now = 200U;
+    size_t hdr_len = 0U;
+    size_t body_len = 0U;
+    const uint8_t *body;
+    char val[64];
+
+    setup_env(&core, &tcp, &http, &tx, &app);
+
+    /* GET /api/status */
+    client_connect(&core, &tx, &cli, 40100U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /api/status HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(header_contains(&cli, hdr_len, "Content-Type: application/json\r\n"));
+    assert(body_len == strlen(app.status_json));
+    assert(memcmp(body, app.status_json, body_len) == 0);
+
+    /* GET /api/tracks?fmt=flac&fav=1&q=test&off=0&lim=16 */
+    client_connect(&core, &tx, &cli, 40101U, 2000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /api/tracks?fmt=flac&fav=1&q=test&off=0&lim=16 HTTP/1.1\r\n"
+                    "Host: mp3player.local\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(strcmp(app.last_query, "fmt=flac&fav=1&q=test&off=0&lim=16") == 0);
+    assert(body_len == strlen(app.tracks_json));
+    assert(memcmp(body, app.tracks_json, body_len) == 0);
+
+    assert(net_http_query_param(app.last_query, "fmt", val, sizeof(val)));
+    assert(strcmp(val, "flac") == 0);
+    assert(net_http_query_param(app.last_query, "fav", val, sizeof(val)));
+    assert(strcmp(val, "1") == 0);
+    assert(net_http_query_param(app.last_query, "q", val, sizeof(val)));
+    assert(strcmp(val, "test") == 0);
+    assert(net_http_query_param(app.last_query, "off", val, sizeof(val)));
+    assert(strcmp(val, "0") == 0);
+    assert(net_http_query_param(app.last_query, "lim", val, sizeof(val)));
+    assert(strcmp(val, "16") == 0);
+    assert(!net_http_query_param(app.last_query, "missing", val, sizeof(val)));
+    assert(net_http_query_param("q=a+b%20%E6%99%B4", "q", val, sizeof(val)));
+    assert(strcmp(val, "a b \xE6\x99\xB4") == 0);
+    assert(!net_http_query_param("q=abcdef", "q", val, 4U));
+
+    /* GET /api/stats */
+    client_connect(&core, &tx, &cli, 40102U, 3000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /api/stats HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.stats_json));
+    assert(memcmp(body, app.stats_json, body_len) == 0);
+
+    /* GET /api/ota/status */
+    client_connect(&core, &tx, &cli, 40103U, 4000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /api/ota/status HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.ota_status_json));
+    assert(memcmp(body, app.ota_status_json, body_len) == 0);
+
+    /* Unknown path -> 404 */
+    client_connect(&core, &tx, &cli, 40104U, 5000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /does-not-exist HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 404 Not Found\r\n"));
+
+    /* Wrong method -> 405 */
+    client_connect(&core, &tx, &cli, 40105U, 6000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/status HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    assert(net_http_stats(&http)->requests == 6U);
+    assert(net_http_stats(&http)->responses_2xx == 4U);
+    assert(net_http_stats(&http)->responses_4xx == 2U);
+    assert(net_http_stats(&http)->bytes_tx > 0U);
+    assert(net_http_stats(&http)->bytes_rx > 0U);
+}
+
+static void test_post_control_and_json_helpers(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient cli;
+    uint32_t now = 300U;
+    size_t hdr_len = 0U;
+    size_t body_len = 0U;
+    const uint8_t *body;
+    char sval[64];
+    int32_t ival = 0;
+
+    setup_env(&core, &tcp, &http, &tx, &app);
+
+    /* Split header + body across two TCP segments. */
+    client_connect(&core, &tx, &cli, 40200U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/control HTTP/1.1\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: 27\r\n\r\n",
+                    true, &now);
+    assert(app.control_calls == 0U);
+    assert(cli.rx_len == 0U);
+
+    client_send_str(&core, &tx, &cli, "{\"cmd\":\"volume\",\"value\":65}", true, &now);
+    assert(app.control_calls == 1U);
+    assert(app.last_control_len == 27U);
+    assert(strcmp(app.last_control_body, "{\"cmd\":\"volume\",\"value\":65}") == 0);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.control_resp));
+    assert(memcmp(body, app.control_resp, body_len) == 0);
+
+    assert(net_http_json_get_str(app.last_control_body, "cmd", sval, sizeof(sval)));
+    assert(strcmp(sval, "volume") == 0);
+    assert(net_http_json_get_int(app.last_control_body, "value", &ival));
+    assert(ival == 65);
+
+    /* Nested object keys must not spoof top-level keys; escapes & negative ints. */
+    assert(!net_http_json_get_int("{\"nested\":{\"value\":99},\"cmd\":\"x\"}", "value", &ival));
+    assert(net_http_json_get_int("{\"value\":-12,\"ok\":true}", "value", &ival));
+    assert(ival == -12);
+    assert(!net_http_json_get_int("{\"value\":12.5}", "value", &ival));
+    assert(!net_http_json_get_int("{\"value\":999999999999}", "value", &ival));
+    assert(net_http_json_get_str("{\"k\":\"a\\\"b\\\\c\\n\\u6674\"}", "k", sval, sizeof(sval)));
+    assert(strcmp(sval, "a\"b\\c\n\xE6\x99\xB4") == 0);
+
+    /* Propagate 409 status from handle_control. */
+    app.control_status = 409;
+    (void)copy_str(app.control_resp, sizeof(app.control_resp), "{\"ok\":false,\"err\":\"busy\"}");
+    client_connect(&core, &tx, &cli, 40201U, 2000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/control HTTP/1.1\r\nContent-Length: 14\r\n\r\n{\"cmd\":\"play\"}",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(body_len == strlen(app.control_resp));
+    assert(memcmp(body, app.control_resp, body_len) == 0);
+
+    /* Missing Content-Length on control POST -> 411. */
+    client_connect(&core, &tx, &cli, 40202U, 3000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/control HTTP/1.1\r\nHost: x\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 411 Length Required\r\n"));
+}
+
+static void test_ota_expect_continue_split_abort_and_errors(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient cli;
+    static FakeClient cli2;
+    static uint8_t payload[4096];
+    static char big_hdr[1200];
+    uint32_t now = 400U;
+    size_t i;
+    size_t hdr_len = 0U;
+    size_t body_len = 0U;
+    const uint8_t *body;
+    size_t off;
+    const size_t chunks[4] = { 1000U, 1000U, 1096U, 1000U };
+    bool found_ota_timeout = false;
+
+    for (i = 0U; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)((i * 37U + 13U) & 0xFFU);
+    }
+
+    setup_env(&core, &tcp, &http, &tx, &app);
+
+    /* 1. Split headers + Expect: 100-continue + streaming body + zero-window. */
+    client_connect(&core, &tx, &cli, 40300U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/ota HTTP/1.1\r\nHost: mp3player.local\r\n"
+                    "expect: 100-Continue\r\n",
+                    true, &now);
+    assert(app.ota_begin_calls == 0U);
+    assert(cli.rx_len == 0U);
+
+    client_send_str(&core, &tx, &cli,
+                    "Content-Length: 4096\r\n\r\n", true, &now);
+    assert(app.ota_begin_calls == 1U);
+    assert(app.ota_begin_len == 4096U);
+    assert(cli.rx_len == strlen("HTTP/1.1 100 Continue\r\n\r\n"));
+    assert(memcmp(cli.rx_buf, "HTTP/1.1 100 Continue\r\n\r\n", cli.rx_len) == 0);
+
+    for (i = 0U; i < NET_TCP_MAX_CONNS; i++) {
+        if (tcp.conns[i].remote_port == 40300U &&
+            tcp.conns[i].idle_timeout_ms == NET_TCP_OTA_TIMEOUT_MS) {
+            found_ota_timeout = true;
+        }
+    }
+    assert(found_ota_timeout);
+
+    /* Clear 100 Continue response so final 200 OK can be inspected cleanly. */
+    cli.rx_len = 0U;
+    cli.rx_segments = 0U;
+
+    /* Concurrent 2nd OTA attempt gets 409 without aborting active upload. */
+    client_connect(&core, &tx, &cli2, 40301U, 2000U, &now);
+    client_send_str(&core, &tx, &cli2,
+                    "POST /api/ota HTTP/1.1\r\nContent-Length: 100\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli2, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli2, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(app.ota_abort_calls == 0U);
+
+    /* Stream chunks; assert zero-window backpressure while ota_busy_zero=true. */
+    off = 0U;
+    for (i = 0U; i < 4U; i++) {
+        app.ota_busy_zero = (i == 1U);
+        client_send(&core, &tx, &cli, payload + off, chunks[i], true, &now);
+        if (i == 1U) {
+            assert(cli.last_wnd == 0U);
+        } else if (i < 3U) {
+            assert(cli.last_wnd > 0U);
+        }
+        off += chunks[i];
+    }
+    assert(app.ota_pos == 4096U);
+    assert(memcmp(app.ota_buf, payload, 4096U) == 0);
+    assert(app.ota_finish_calls == 1U);
+    assert(app.ota_abort_calls == 0U);
+
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.ota_finish_resp));
+    assert(memcmp(body, app.ota_finish_resp, body_len) == 0);
+    assert(cli.got_fin);
+
+    /* 2. Header + initial body arriving in the SAME TCP segment. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    {
+        uint8_t combined[1200];
+        const char *hdr = "POST /api/ota HTTP/1.1\r\nContent-Length: 500\r\n\r\n";
+        size_t hlen = strlen(hdr);
+        memcpy(combined, hdr, hlen);
+        memcpy(combined + hlen, payload, 200U);
+        client_connect(&core, &tx, &cli, 40310U, 1000U, &now);
+        client_send(&core, &tx, &cli, combined, hlen + 200U, true, &now);
+        assert(app.ota_begin_calls == 1U && app.ota_begin_len == 500U);
+        assert(app.ota_pos == 200U);
+        client_send(&core, &tx, &cli, payload + 200U, 300U, true, &now);
+        assert(app.ota_pos == 500U);
+        assert(memcmp(app.ota_buf, payload, 500U) == 0);
+        assert(app.ota_finish_calls == 1U);
+        assert(app.ota_abort_calls == 0U);
+    }
+
+    /* 3. Mid-body TCP RST invokes ota_abort() and not ota_finish(). */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &cli, 40320U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/ota HTTP/1.1\r\nContent-Length: 2048\r\n\r\n",
+                    true, &now);
+    client_send(&core, &tx, &cli, payload, 512U, true, &now);
+    assert(app.ota_abort_calls == 0U);
+    tx.count = 0U;
+    inject_tcp(&core, cli.port, cli.cli_seq, cli.srv_seq, TCP_FL_RST, NULL, 0U, now);
+    assert(app.ota_abort_calls == 1U);
+    assert(app.ota_finish_calls == 0U);
+
+    /* 4. ota_write error aborts and returns HTTP error status. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    app.ota_write_fail_at_call = 1;
+    app.ota_write_status = 400;
+    (void)copy_str(app.ota_write_err, sizeof(app.ota_write_err), "bad \"sfb\"");
+    client_connect(&core, &tx, &cli, 40325U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/ota HTTP/1.1\r\nContent-Length: 100\r\n\r\n",
+                    true, &now);
+    client_send(&core, &tx, &cli, payload, 50U, true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 400 Bad Request\r\n"));
+    assert(app.ota_abort_calls == 1U);
+    assert(strstr((const char *)body, "bad \\\"sfb\\\"") != NULL);
+
+    /* 5. Missing Content-Length -> HTTP 411. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &cli, 40330U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/ota HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 411 Length Required\r\n"));
+    assert(app.ota_begin_calls == 0U);
+
+    /* 6. Oversized headers (> 1024 B) -> HTTP 431. */
+    (void)snprintf(big_hdr, sizeof(big_hdr),
+                   "POST /api/ota HTTP/1.1\r\nX-Pad: ");
+    i = strlen(big_hdr);
+    while (i < 1100U) {
+        big_hdr[i++] = 'A';
+    }
+    big_hdr[i++] = '\r';
+    big_hdr[i++] = '\n';
+    big_hdr[i++] = '\r';
+    big_hdr[i++] = '\n';
+    big_hdr[i] = '\0';
+
+    client_connect(&core, &tx, &cli, 40340U, 1000U, &now);
+    client_send_str(&core, &tx, &cli, big_hdr, true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+}
+
+static void test_parallel_json_no_clobber_both_complete(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient c1;
+    static FakeClient c2;
+    uint32_t now = 600U;
+    size_t iter;
+    size_t h1 = 0U, b1 = 0U, h2 = 0U, b2 = 0U;
+    const uint8_t *p1;
+    const uint8_t *p2;
+
+    setup_env(&core, &tcp, &http, &tx, &app);
+    memset(app.status_json, 'S', 2500U);
+    app.status_json[0U] = '"';
+    app.status_json[2499U] = '"';
+    app.status_json[2500U] = '\0';
+    memset(app.tracks_json, 'T', 2200U);
+    app.tracks_json[0U] = '"';
+    app.tracks_json[2199U] = '"';
+    app.tracks_json[2200U] = '\0';
+
+    client_connect(&core, &tx, &c1, 40410U, 1000U, &now);
+    client_connect(&core, &tx, &c2, 40411U, 2000U, &now);
+
+    /* Send c1 (don't auto-ack yet). */
+    tx.count = 0U;
+    inject_tcp(&core, c1.port, c1.cli_seq, c1.srv_seq,
+               TCP_FL_PSH | TCP_FL_ACK,
+               (const uint8_t *)"GET /api/status HTTP/1.1\r\n\r\n", 28U, now);
+    c1.cli_seq += 28U;
+    drain_tx_for_client(&core, &tx, &c1, false, &now);
+    assert(c1.rx_len > 0U && !c1.got_fin);
+
+    /* Send c2 while c1 owns json_scratch. */
+    tx.count = 0U;
+    inject_tcp(&core, c2.port, c2.cli_seq, c2.srv_seq,
+               TCP_FL_PSH | TCP_FL_ACK,
+               (const uint8_t *)"GET /api/tracks HTTP/1.1\r\n\r\n", 28U, now);
+    c2.cli_seq += 28U;
+    drain_tx_for_client(&core, &tx, &c2, false, &now);
+    assert(c2.rx_len == 0U);
+
+    /* Step both clients by inspecting every emitted frame until both finish. */
+    for (iter = 0U; iter < 16U && (!c1.got_fin || !c2.got_fin); iter++) {
+        bool c1_ack = false;
+        bool c2_ack = false;
+        if (!c1.got_fin) {
+            c1_ack = true;
+        }
+        if (!c2.got_fin && c2.rx_len > 0U) {
+            c2_ack = true;
+        }
+        tx.count = 0U;
+        if (c1_ack) {
+            now += 1U;
+            inject_tcp(&core, c1.port, c1.cli_seq, c1.srv_seq, TCP_FL_ACK, NULL, 0U, now);
+        }
+        if (c2_ack) {
+            now += 1U;
+            inject_tcp(&core, c2.port, c2.cli_seq, c2.srv_seq, TCP_FL_ACK, NULL, 0U, now);
+        }
+        /* Deliver frames to whichever client owns each destination port. */
+        {
+            size_t i;
+            for (i = 0U; i < tx.count; i++) {
+                ParsedTcp p = parse_tx_tcp(&tx, i);
+                FakeClient *dst = (p.dst_port == c1.port) ? &c1 :
+                                  (p.dst_port == c2.port) ? &c2 : NULL;
+                if (dst == NULL) {
+                    continue;
+                }
+                if (p.payload_len > 0U && p.seq == dst->srv_seq) {
+                    memcpy(dst->rx_buf + dst->rx_len, p.payload, p.payload_len);
+                    dst->rx_len += p.payload_len;
+                    dst->srv_seq += (uint32_t)p.payload_len;
+                }
+                if ((p.flags & TCP_FL_FIN) != 0U && p.seq == dst->srv_seq) {
+                    dst->got_fin = true;
+                    dst->srv_seq += 1U;
+                }
+            }
+            tx.count = 0U;
+        }
+    }
+
+    assert(c1.got_fin && c2.got_fin);
+    p1 = find_http_body(&c1, &h1, &b1);
+    p2 = find_http_body(&c2, &h2, &b2);
+    assert(p1 != NULL && b1 == 2500U && memcmp(p1, app.status_json, 2500U) == 0);
+    assert(p2 != NULL && b2 == 2200U && memcmp(p2, app.tracks_json, 2200U) == 0);
+}
+
+static void test_json_escape_utf8_and_bounds(void)
+{
+    char out[64];
+    size_t n;
+
+    /* UTF-8 CJK preserved verbatim: "周杰伦 - 晴天" */
+    n = net_http_json_escape(out, sizeof(out),
+                             "\xE5\x91\xA8\xE6\x9D\xB0\xE4\xBC\xA6 - \xE6\x99\xB4\xE5\xA4\xA9");
+    assert(n == strlen("\xE5\x91\xA8\xE6\x9D\xB0\xE4\xBC\xA6 - \xE6\x99\xB4\xE5\xA4\xA9"));
+    assert(strcmp(out, "\xE5\x91\xA8\xE6\x9D\xB0\xE4\xBC\xA6 - \xE6\x99\xB4\xE5\xA4\xA9") == 0);
+
+    /* Escape quotes, backslash, CR, LF, TAB, BS, FF, and <0x20 controls. */
+    n = net_http_json_escape(out, sizeof(out), "a\"b\\c\r\n\t\b\f\x01\x1F");
+    assert(strcmp(out, "a\\\"b\\\\c\\r\\n\\t\\b\\f\\u0001\\u001f") == 0);
+    assert(n == strlen(out));
+
+    /* Small buffer must not overflow or split escape sequences. */
+    n = net_http_json_escape(out, 3U, "a\"b");
+    assert(n == 1U && strcmp(out, "a") == 0);
+    n = net_http_json_escape(out, 4U, "a\"b");
+    assert(n == 3U && strcmp(out, "a\\\"") == 0);
+    n = net_http_json_escape(out, 6U, "\x01");
+    assert(n == 0U && strcmp(out, "") == 0);
+    n = net_http_json_escape(out, 7U, "\x01");
+    assert(n == 6U && strcmp(out, "\\u0001") == 0);
+
+    /* Small buffer must not split a 3-byte UTF-8 CJK character. */
+    n = net_http_json_escape(out, 6U, "\xE5\x91\xA8\xE6\x9D\xB0");
+    assert(n == 3U && strcmp(out, "\xE5\x91\xA8") == 0);
+    n = net_http_json_escape(out, 1U, "abc");
+    assert(n == 0U && out[0] == '\0');
+    n = net_http_json_escape(NULL, 0U, "abc");
+    assert(n == 0U);
+}
+
+int main(void)
+{
+    test_webui_gzip_streaming();
+    test_rest_get_and_404_405();
+    test_post_control_and_json_helpers();
+    test_ota_expect_continue_split_abort_and_errors();
+    test_parallel_json_no_clobber_both_complete();
+    test_json_escape_utf8_and_bounds();
+    puts("PASS: net-http");
+    return 0;
+}
