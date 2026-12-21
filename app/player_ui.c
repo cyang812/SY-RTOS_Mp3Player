@@ -209,6 +209,7 @@ typedef struct {
 } ListRowSlot;
 
 static lv_obj_t *header_bar;
+static lv_indev_t *touch_indev;
 static lv_obj_t *library_view, *now_view, *stats_view, *usb_view, *ambient_view, *boot_view, *ota_view;
 static lv_obj_t *ota_card, *ota_title_label, *ota_status_label, *ota_bar, *ota_bytes_label, *ota_hint_label;
 static lv_obj_t *lib_lan_dot, *lib_lan_label;
@@ -5364,14 +5365,14 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
         ui_crit_exit(crit);
         if (!net.link_up) {
             (void)snprintf(status_scratch, sizeof status_scratch,
-                           "GFX: avg %lu max %lums | DMA2D:%lu VSYNC:%lu | LAN down",
+                           "GFX %lu/%lums D2D:%lu VS:%lu | LAN NoLink",
                            (unsigned long)diagnostics.avg_frame_ms,
                            (unsigned long)diagnostics.max_frame_ms,
                            (unsigned long)disp.dma2d_ops,
                            (unsigned long)disp.vsync_waits);
         } else if (net.ip[0] != '\0') {
             (void)snprintf(status_scratch, sizeof status_scratch,
-                           "GFX: avg %lu max %lums | DMA2D:%lu VSYNC:%lu | LAN %s %luM",
+                           "GFX %lu/%lums D2D:%lu VS:%lu | LAN %s %luM",
                            (unsigned long)diagnostics.avg_frame_ms,
                            (unsigned long)diagnostics.max_frame_ms,
                            (unsigned long)disp.dma2d_ops,
@@ -5380,7 +5381,7 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
                            (unsigned long)net.speed_mbps);
         } else {
             (void)snprintf(status_scratch, sizeof status_scratch,
-                           "GFX: avg %lu max %lums | DMA2D:%lu VSYNC:%lu | LAN %s",
+                           "GFX %lu/%lums D2D:%lu VS:%lu | LAN %s",
                            (unsigned long)diagnostics.avg_frame_ms,
                            (unsigned long)diagnostics.max_frame_ms,
                            (unsigned long)disp.dma2d_ops,
@@ -7042,6 +7043,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     palette_from = active_palette;
     palette_target = active_palette;
     header_bar = NULL;
+    touch_indev = NULL;
     lib_dock = NULL;
     now_backdrop_img = NULL;
     cover_progress_arc = NULL;
@@ -7160,6 +7162,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
 #endif
     lv_display_set_flush_cb(display, flush);
     input = lv_indev_create();
+    touch_indev = input;
     lv_indev_set_type(input, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(input, touch_read);
     diagnostics.font_result = (uint32_t)font_pack_open(font_data, font_bytes, &font_pack);
@@ -8806,6 +8809,10 @@ void player_ui_step(uint32_t elapsed_ms)
             if (lyrics_curtain != NULL) lv_anim_delete(lyrics_curtain, NULL);
             if (ambient_cover != NULL) lv_anim_delete(ambient_cover, NULL);
             reset_gesture_state();
+            if (touch_indev != NULL) {
+                lv_indev_reset(touch_indev, NULL);
+                lv_indev_enable(touch_indev, false);
+            }
             screen_fade_state = SCREEN_FADE_IDLE;
             set_layer0_alpha(SCREEN_ALPHA_FULL);
             set_backlight_enabled(true);
@@ -8851,6 +8858,9 @@ void player_ui_step(uint32_t elapsed_ms)
         ota_ui_quiesced = false;
         ui_crit_exit(crit);
         display_qspi_set_ota_quiesced(false);
+        if (touch_indev != NULL) {
+            lv_indev_enable(touch_indev, true);
+        }
         ota_ui_active = false;
         ota_drawn_valid = false;
         last_activity_ms = lv_tick_get();
@@ -8996,7 +9006,6 @@ void player_ui_set_ota_state(const PlayerUiOtaState *state)
 {
     UiCritState crit;
     PlayerUiOtaState copy;
-    bool wake_lcd = false;
     if (state == NULL) {
         memset(&copy, 0, sizeof copy);
     } else {
@@ -9007,14 +9016,8 @@ void player_ui_set_ota_state(const PlayerUiOtaState *state)
         }
     }
     crit = ui_crit_enter();
-    if (copy.active && !ota_requested.active) {
-        wake_lcd = true;
-    }
     ota_requested = copy;
     ui_crit_exit(crit);
-    if (wake_lcd) {
-        display_set_backlight(true);
-    }
 }
 
 bool player_ui_is_ota_quiesced(void)
