@@ -62,6 +62,8 @@
           <state>$PROJ_DIR$\..\config</state>
           <state>$PROJ_DIR$\..\middleware</state>
           <state>$PROJ_DIR$\..\middleware\decoders</state>
+          <state>$PROJ_DIR$\..\middleware\net</state>
+          <state>$PROJ_DIR$\..\boot</state>
           <state>$PROJ_DIR$\..\third_party\helix\pub</state>
           <state>$PROJ_DIR$\..\third_party\helix\real</state>
           <state>$PROJ_DIR$\..\third_party\helix-aac</state>
@@ -177,6 +179,8 @@
           <state>$PROJ_DIR$\..\config</state>
           <state>$PROJ_DIR$\..\middleware</state>
           <state>$PROJ_DIR$\..\middleware\decoders</state>
+          <state>$PROJ_DIR$\..\middleware\net</state>
+          <state>$PROJ_DIR$\..\boot</state>
           <state>$PROJ_DIR$\..\third_party\helix\pub</state>
           <state>$PROJ_DIR$\..\third_party\helix\real</state>
           <state>$PROJ_DIR$\..\third_party\helix-aac</state>
@@ -239,6 +243,7 @@
     <file><name>$PROJ_DIR$\..\app\stream_buffer.c</name></file>
     <file><name>$PROJ_DIR$\..\app\status_report.c</name></file>
     <file><name>$PROJ_DIR$\..\app\uart_cmd.c</name></file>
+    <file><name>$PROJ_DIR$\..\app\net_service.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\id3_skip.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\track_reader.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\mp3_stream.c</name></file>
@@ -257,6 +262,35 @@
     <file><name>$PROJ_DIR$\..\bsp\audio_dma_state.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\audio_out.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\usb_msc_device.c</name></file>
+    <file>
+      <name>$PROJ_DIR$\..\bsp\eth_net.c</name>
+      <configuration>
+        <name>Debug</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>2</state></option>
+          </data>
+        </settings>
+      </configuration>
+      <configuration>
+        <name>Secure</name>
+        <settings>
+          <name>ICCARM</name>
+          <data>
+            <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+            <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
+            <option><name>CCOptLevel</name><state>3</state></option>
+            <option><name>CCOptLevelSlave</name><state>3</state></option>
+            <option><name>CCOptStrategy</name><state>2</state></option>
+          </data>
+        </settings>
+      </configuration>
+    </file>
   </group>
   <group>
     <name>Kernel</name>
@@ -374,6 +408,41 @@
     <file><name>$PROJ_DIR$\..\middleware\decoders\ape_stream.c</name></file>
   </group>
   <group>
+    <name>Net</name>
+    <configuration>
+      <name>Debug</name>
+      <settings>
+        <name>ICCARM</name>
+        <data>
+          <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+          <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
+          <option><name>CCOptLevel</name><state>3</state></option>
+          <option><name>CCOptLevelSlave</name><state>3</state></option>
+          <option><name>CCOptStrategy</name><state>2</state></option>
+        </data>
+      </settings>
+    </configuration>
+    <configuration>
+      <name>Secure</name>
+      <settings>
+        <name>ICCARM</name>
+        <data>
+          <version>37</version><wantNonLocal>1</wantNonLocal><debug>1</debug>
+          <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
+          <option><name>CCOptLevel</name><state>3</state></option>
+          <option><name>CCOptLevelSlave</name><state>3</state></option>
+          <option><name>CCOptStrategy</name><state>2</state></option>
+        </data>
+      </settings>
+    </configuration>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_core.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_dhcp.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_mdns.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_tcp.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_http.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_ota.c</name></file>
+  </group>
+  <group>
     <name>Codec</name>
     <file><name>$PROJ_DIR$\..\third_party\wm8994-port\wm8994.c</name></file>
   </group>
@@ -399,6 +468,7 @@
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_pcd.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_pcd_ex.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_ll_usb.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_eth.c</name></file>
   </group>
   <group>
     <name>Player UI and metadata</name>

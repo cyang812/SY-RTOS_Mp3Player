@@ -26,7 +26,7 @@ call graph root [task] : player_audio_task, player_reader_task, status_report_ta
 call graph root [interrupt] : DMA2_Stream3_IRQHandler, DMA2_Stream4_IRQHandler,
     DMA2_Stream6_IRQHandler, SDMMC1_IRQHandler, SAI2_IRQHandler,
     I2C3_EV_IRQHandler, I2C3_ER_IRQHandler,
-    USART1_IRQHandler, OTG_FS_IRQHandler, LTDC_IRQHandler, DMA2D_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
+    USART1_IRQHandler, OTG_FS_IRQHandler, ETH_IRQHandler, LTDC_IRQHandler, DMA2D_IRQHandler, TIM6_DAC_IRQHandler, SysTick_Handler;
 call graph root [boot] : SystemInit, __iar_program_start;
 
 /* The application has at most five object ancestors and three class ancestors. */
@@ -48,6 +48,9 @@ max recursion depth apply_theme_recursion [lv_theme.o] : 3;
 /* RGBA color tries have eight levels; formatting uses only integer/string forms. */
 max recursion depth color_tree_cleanup [lodepng.o] : 9;
 max recursion depth lv_vsnprintf_inner [lv_sprintf_builtin.o] : 2;
+/* At most NET_TCP_MAX_CONNS (4) static HTTP slots can wait on json_scratch,
+ * and each slot leaves WAIT_TX_BUF before pump_tx/http_on_close can wake the next. */
+max recursion depth execute_json_route [net_http.o] : 4;
 
 /* Manual tick increments and no registered LVGL filesystem or custom layouts. */
 possible calls lv_tick_get : ;
@@ -113,3 +116,47 @@ possible calls anim_completed_handler [lv_anim.o] :
     scroll_end_cb [lv_obj_scroll.o],
     indev_scroll_throw_anim_completed_cb [lv_indev.o],
     trans_anim_completed_cb [lv_obj_style.o];
+
+/* Zero-heap Ethernet/IPv4/DHCP/mDNS/TCP/HTTP/OTA callback edges wired by net_service.c. */
+possible calls emit_frame [net_core.o] : core_tx_cb [net_service.o];
+possible calls net_core_rx_frame :
+    dhcp_udp_rx [net_dhcp.o],
+    mdns_udp_rx [net_mdns.o],
+    on_tcp_segment [net_tcp.o];
+possible calls notify_change [net_dhcp.o] : on_ip_changed [net_service.o];
+possible calls close_conn_slot [net_tcp.o] : http_on_close [net_http.o];
+possible calls enter_time_wait [net_tcp.o] : http_on_close [net_http.o];
+possible calls handle_conn_rx_data [net_tcp.o] :
+    http_on_rx [net_http.o],
+    http_rx_window [net_http.o];
+possible calls on_tcp_segment [net_tcp.o] :
+    http_on_accept [net_http.o],
+    http_on_tx_ready [net_http.o],
+    http_rx_window [net_http.o];
+possible calls retransmit_conn [net_tcp.o] : http_rx_window [net_http.o];
+possible calls send_fin [net_tcp.o] : http_rx_window [net_http.o];
+possible calls send_next_tx_chunk [net_tcp.o] : http_rx_window [net_http.o];
+possible calls abort_active_ota [net_http.o] : http_ota_abort [net_service.o];
+possible calls execute_json_route [net_http.o] :
+    http_build_status_json [net_service.o],
+    http_build_tracks_json [net_service.o],
+    http_build_stats_json [net_service.o],
+    http_build_ota_status_json [net_service.o],
+    http_handle_control [net_service.o];
+possible calls feed_ota_bytes [net_http.o] :
+    http_ota_write [net_service.o],
+    http_ota_finish [net_service.o];
+possible calls http_on_rx [net_http.o] : http_ota_begin [net_service.o];
+possible calls http_rx_window [net_http.o] : http_ota_busy_window_zero [net_service.o];
+possible calls net_ota_begin : ota_io_is_usb_msc_active [net_service.o];
+possible calls net_ota_tick : ota_io_reboot [net_service.o];
+possible calls net_ota_write :
+    ota_io_request_quiesce [net_service.o],
+    ota_io_is_quiesced [net_service.o],
+    ota_io_wait_quiesce_step [net_service.o],
+    ota_io_release_quiesce [net_service.o];
+possible calls notify_progress [net_ota.o] : ota_io_on_progress [net_service.o];
+possible calls qspi_erase_checked [net_ota.o] : ota_io_erase_4k [net_service.o];
+possible calls qspi_read_checked [net_ota.o] : ota_io_read [net_service.o];
+possible calls qspi_write_checked [net_ota.o] : ota_io_write [net_service.o];
+possible calls release_quiesce_if_held [net_ota.o] : ota_io_release_quiesce [net_service.o];
