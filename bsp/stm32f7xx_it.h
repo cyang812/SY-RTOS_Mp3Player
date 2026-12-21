@@ -12,5 +12,6 @@ void USART1_IRQHandler(void);
 void OTG_FS_IRQHandler(void);
 void LTDC_IRQHandler(void);
 void DMA2D_IRQHandler(void);
+void ETH_IRQHandler(void);
 
 #endif

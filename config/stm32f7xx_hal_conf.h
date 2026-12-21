@@ -18,6 +18,7 @@
 #define HAL_SDRAM_MODULE_ENABLED
 #define HAL_QSPI_MODULE_ENABLED
 #define HAL_PCD_MODULE_ENABLED
+#define HAL_ETH_MODULE_ENABLED
 
 #define HSE_VALUE                 25000000U
 #define HSE_STARTUP_TIMEOUT       100U
@@ -36,6 +37,7 @@
 #define USE_HAL_LTDC_REGISTER_CALLBACKS 0U
 #define USE_HAL_DMA2D_REGISTER_CALLBACKS 0U
 #define USE_HAL_PCD_REGISTER_CALLBACKS 0U
+#define USE_HAL_ETH_REGISTER_CALLBACKS 0U
 #define USE_HAL_SAI_REGISTER_CALLBACKS 0U
 #define USE_HAL_SD_REGISTER_CALLBACKS  0U
 #define USE_HAL_TIM_REGISTER_CALLBACKS 0U
@@ -57,6 +59,7 @@
 #include "stm32f7xx_hal_sdram.h"
 #include "stm32f7xx_hal_qspi.h"
 #include "stm32f7xx_hal_pcd.h"
+#include "stm32f7xx_hal_eth.h"
 
 #define assert_param(expression) ((void)0U)
 

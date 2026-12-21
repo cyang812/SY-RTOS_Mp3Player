@@ -39,6 +39,7 @@ void console_enter_emergency(void);
 bool console_write(const unsigned char *bytes, size_t count);
 bool console_read_byte(uint8_t *byte);
 bool console_wait_rx(uint32_t timeout_ms);
+void console_signal_external_rx_from_isr(void);
 void console_get_diagnostics(ConsoleDiagnostics *snapshot);
 void console_uart_irq(void);
 
