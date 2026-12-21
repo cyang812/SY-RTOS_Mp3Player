@@ -21,6 +21,7 @@
 #define DISP_EVT_DMA2D_ERR              (1U << 2)
 #define DISPLAY_BKPSRAM_BYTES           4096U
 #define DISPLAY_QSPI_PAGE_BYTES         256U
+#define DISPLAY_QSPI_READ_CHUNK_BYTES   4096U
 #define DISPLAY_QSPI_INDIRECT_PRESCALER 5U
 #define DISPLAY_QSPI_CMD_TIMEOUT_MS     100U
 #define DISPLAY_QSPI_PROG_TIMEOUT_MS    100U
@@ -47,9 +48,12 @@ static LTDC_HandleTypeDef lcd;
 static DMA2D_HandleTypeDef dma2d;
 static SDRAM_HandleTypeDef sdram;
 static OsEventFlags sync_events;
+static OsMutex qspi_mutex;
 static volatile DisplayDiagnostics diagnostics;
 static bool ready;
 static volatile bool task_sync;
+static volatile bool qspi_mutex_ready;
+static volatile bool ota_quiesced;
 static bool backlight_on;
 static bool font_mapped;
 static bool bkpsram_ready;
@@ -339,6 +343,8 @@ bool display_init(void)
     uint32_t attempt;
     ready = false;
     task_sync = false;
+    qspi_mutex_ready = false;
+    ota_quiesced = false;
     backlight_on = false;
     font_mapped = false;
     bkpsram_ready = false;
@@ -498,6 +504,10 @@ bool display_enable_task_sync(void)
     if (result != OS_SUCCESS) {
         return failed(5U, HAL_ERROR);
     }
+    result = os_mutex_init(&qspi_mutex, OS_MUTEX_NORMAL);
+    if (result != OS_SUCCESS) {
+        return failed(5U, HAL_ERROR);
+    }
     mask = __get_PRIMASK();
     __disable_irq();
     __HAL_LTDC_DISABLE_IT(&lcd, LTDC_IT_RR);
@@ -510,6 +520,7 @@ bool display_enable_task_sync(void)
     HAL_NVIC_SetPriority(DMA2D_IRQn, 7U, 0U);
     HAL_NVIC_ClearPendingIRQ(DMA2D_IRQn);
     HAL_NVIC_EnableIRQ(DMA2D_IRQn);
+    qspi_mutex_ready = true;
     task_sync = true;
     __set_PRIMASK(mask);
     return true;
@@ -1131,13 +1142,42 @@ bool display_bkpsram_write_words(uint32_t offset_bytes, const uint32_t *words, s
     return true;
 }
 
+static bool qspi_span_in_range(uint32_t offset, size_t bytes, uint32_t base, uint32_t length)
+{
+    uint32_t end = base + length;
+    return bytes != 0U &&
+           offset >= base &&
+           offset < end &&
+           bytes <= (size_t)(end - offset);
+}
+
 static bool qspi_journal_span_valid(uint32_t offset, size_t bytes)
 {
-    uint32_t journal_end = DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES;
-    return bytes != 0U &&
-           offset >= DISPLAY_QSPI_JOURNAL_BASE &&
-           offset < journal_end &&
-           bytes <= (size_t)(journal_end - offset);
+    return qspi_span_in_range(offset, bytes,
+                              DISPLAY_QSPI_JOURNAL_BASE, DISPLAY_QSPI_JOURNAL_BYTES);
+}
+
+static bool qspi_ota_span_valid(uint32_t offset, size_t bytes)
+{
+    return qspi_span_in_range(offset, bytes,
+                              DISPLAY_QSPI_OTA_DWL_BASE, DISPLAY_QSPI_OTA_DWL_BYTES) ||
+           qspi_span_in_range(offset, bytes,
+                              DISPLAY_QSPI_OTA_RECEIPT_BASE, DISPLAY_QSPI_OTA_RECEIPT_BYTES);
+}
+
+static bool qspi_lock(void)
+{
+    if (!qspi_mutex_ready) {
+        return true;
+    }
+    return os_mutex_lock(&qspi_mutex, OS_WAIT_FOREVER) == OS_SUCCESS;
+}
+
+static void qspi_unlock(void)
+{
+    if (qspi_mutex_ready) {
+        (void)os_mutex_unlock(&qspi_mutex);
+    }
 }
 
 static void init_jedec_cmd(QSPI_CommandTypeDef *cmd, uint32_t instruction)
@@ -1241,35 +1281,43 @@ static bool qspi_wait_wip_clear(uint32_t timeout_ms)
     }
 }
 
-bool display_qspi_read(uint32_t offset, uint8_t *data, size_t bytes)
+static bool qspi_read_unlocked(uint32_t offset, uint8_t *data, size_t bytes)
 {
-    QSPI_CommandTypeDef cmd;
-    bool ok;
-    if (data == NULL || !qspi_journal_span_valid(offset, bytes)) {
-        return false;
-    }
+    uint32_t addr = offset;
+    uint8_t *cursor = data;
+    size_t remaining = bytes;
+    bool ok = true;
     if (!enter_qspi_indirect()) {
         return false;
     }
-    init_jedec_cmd(&cmd, JEDEC_CMD_READ_DATA);
-    cmd.AddressMode = QSPI_ADDRESS_1_LINE;
-    cmd.AddressSize = QSPI_ADDRESS_24_BITS;
-    cmd.Address = offset;
-    cmd.DataMode = QSPI_DATA_1_LINE;
-    cmd.NbData = (uint32_t)bytes;
-    ok = HAL_QSPI_Command(&QSPIHandle, &cmd, DISPLAY_QSPI_CMD_TIMEOUT_MS) == HAL_OK &&
-         HAL_QSPI_Receive(&QSPIHandle, data, DISPLAY_QSPI_CMD_TIMEOUT_MS) == HAL_OK;
+    while (remaining > 0U) {
+        QSPI_CommandTypeDef cmd;
+        uint32_t chunk = remaining < (size_t)DISPLAY_QSPI_READ_CHUNK_BYTES
+                             ? (uint32_t)remaining
+                             : DISPLAY_QSPI_READ_CHUNK_BYTES;
+        init_jedec_cmd(&cmd, JEDEC_CMD_READ_DATA);
+        cmd.AddressMode = QSPI_ADDRESS_1_LINE;
+        cmd.AddressSize = QSPI_ADDRESS_24_BITS;
+        cmd.Address = addr;
+        cmd.DataMode = QSPI_DATA_1_LINE;
+        cmd.NbData = chunk;
+        if (HAL_QSPI_Command(&QSPIHandle, &cmd, DISPLAY_QSPI_CMD_TIMEOUT_MS) != HAL_OK ||
+            HAL_QSPI_Receive(&QSPIHandle, cursor, DISPLAY_QSPI_CMD_TIMEOUT_MS) != HAL_OK) {
+            ok = false;
+            break;
+        }
+        addr += chunk;
+        cursor += chunk;
+        remaining -= chunk;
+    }
     leave_qspi_indirect();
     return ok;
 }
 
-bool display_qspi_erase_4k(uint32_t offset)
+static bool qspi_erase_4k_unlocked(uint32_t offset)
 {
     QSPI_CommandTypeDef cmd;
     bool ok = false;
-    if ((offset & 0xFFFU) != 0U || !qspi_journal_span_valid(offset, 4096U)) {
-        return false;
-    }
     if (!enter_qspi_indirect()) {
         return false;
     }
@@ -1286,15 +1334,12 @@ bool display_qspi_erase_4k(uint32_t offset)
     return ok;
 }
 
-bool display_qspi_write(uint32_t offset, const uint8_t *data, size_t bytes)
+static bool qspi_write_unlocked(uint32_t offset, const uint8_t *data, size_t bytes)
 {
     uint32_t addr = offset;
     const uint8_t *cursor = data;
     size_t remaining = bytes;
     bool ok = true;
-    if (data == NULL || !qspi_journal_span_valid(offset, bytes)) {
-        return false;
-    }
     if (!enter_qspi_indirect()) {
         return false;
     }
@@ -1323,6 +1368,111 @@ bool display_qspi_write(uint32_t offset, const uint8_t *data, size_t bytes)
         remaining -= chunk;
     }
     leave_qspi_indirect();
+    return ok;
+}
+
+bool display_qspi_read(uint32_t offset, uint8_t *data, size_t bytes)
+{
+    bool ok;
+    if (data == NULL || !qspi_journal_span_valid(offset, bytes)) {
+        return false;
+    }
+    if (!qspi_lock()) {
+        return false;
+    }
+    ok = qspi_read_unlocked(offset, data, bytes);
+    qspi_unlock();
+    return ok;
+}
+
+bool display_qspi_erase_4k(uint32_t offset)
+{
+    bool ok;
+    if ((offset & 0xFFFU) != 0U || !qspi_journal_span_valid(offset, 4096U)) {
+        return false;
+    }
+    if (!qspi_lock()) {
+        return false;
+    }
+    ok = qspi_erase_4k_unlocked(offset);
+    qspi_unlock();
+    return ok;
+}
+
+bool display_qspi_write(uint32_t offset, const uint8_t *data, size_t bytes)
+{
+    bool ok;
+    if (data == NULL || !qspi_journal_span_valid(offset, bytes)) {
+        return false;
+    }
+    if (!qspi_lock()) {
+        return false;
+    }
+    ok = qspi_write_unlocked(offset, data, bytes);
+    qspi_unlock();
+    return ok;
+}
+
+void display_qspi_set_ota_quiesced(bool quiesced)
+{
+    uint32_t mask;
+    if (qspi_mutex_ready && valid_sync_context()) {
+        if (os_mutex_lock(&qspi_mutex, OS_WAIT_FOREVER) == OS_SUCCESS) {
+            ota_quiesced = quiesced;
+            (void)os_mutex_unlock(&qspi_mutex);
+            return;
+        }
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    ota_quiesced = quiesced;
+    __set_PRIMASK(mask);
+}
+
+bool display_qspi_ota_quiesced(void)
+{
+    return ota_quiesced;
+}
+
+bool display_qspi_ota_read(uint32_t offset, uint8_t *data, size_t bytes)
+{
+    bool ok;
+    if (data == NULL || !qspi_ota_span_valid(offset, bytes) || !ota_quiesced) {
+        return false;
+    }
+    if (!qspi_lock()) {
+        return false;
+    }
+    ok = ota_quiesced && qspi_read_unlocked(offset, data, bytes);
+    qspi_unlock();
+    return ok;
+}
+
+bool display_qspi_ota_erase_4k(uint32_t offset)
+{
+    bool ok;
+    if ((offset & 0xFFFU) != 0U || !qspi_ota_span_valid(offset, 4096U) || !ota_quiesced) {
+        return false;
+    }
+    if (!qspi_lock()) {
+        return false;
+    }
+    ok = ota_quiesced && qspi_erase_4k_unlocked(offset);
+    qspi_unlock();
+    return ok;
+}
+
+bool display_qspi_ota_write(uint32_t offset, const uint8_t *data, size_t bytes)
+{
+    bool ok;
+    if (data == NULL || !qspi_ota_span_valid(offset, bytes) || !ota_quiesced) {
+        return false;
+    }
+    if (!qspi_lock()) {
+        return false;
+    }
+    ok = ota_quiesced && qspi_write_unlocked(offset, data, bytes);
+    qspi_unlock();
     return ok;
 }
 
