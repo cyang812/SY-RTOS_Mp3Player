@@ -154,7 +154,9 @@ possible calls net_ota_write :
     ota_io_request_quiesce [net_service.o],
     ota_io_is_quiesced [net_service.o],
     ota_io_wait_quiesce_step [net_service.o],
-    ota_io_release_quiesce [net_service.o];
+    ota_io_release_quiesce [net_service.o],
+    ota_io_erase_4k [net_service.o],
+    ota_io_on_progress [net_service.o];
 possible calls notify_progress [net_ota.o] : ota_io_on_progress [net_service.o];
 possible calls qspi_erase_checked [net_ota.o] : ota_io_erase_4k [net_service.o];
 possible calls qspi_read_checked [net_ota.o] : ota_io_read [net_service.o];
