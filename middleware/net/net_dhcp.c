@@ -155,9 +155,25 @@ static void send_dhcp_packet(NetDhcp *dhcp, uint8_t msg_type, uint32_t dst_ip,
 
     pkt[pos] = DHCP_OPT_END;
 
-    (void)net_core_send_udp(dhcp->core, dst_ip, NET_DHCP_CLIENT_PORT,
-                            NET_DHCP_SERVER_PORT, pkt, NET_DHCP_PKT_LEN,
-                            now_ms);
+    {
+        uint32_t saved_ip = dhcp->core->ip;
+        uint32_t saved_mask = dhcp->core->mask;
+        uint32_t saved_gw = dhcp->core->gw;
+        bool use_zero_src = (ciaddr == 0U && dst_ip == DHCP_BCAST_IP &&
+                             saved_ip != 0U);
+
+        /* RFC 2131 §4.1: unleased DISCOVER/REQUEST with ciaddr=0 must use
+         * IPv4 source 0.0.0.0 even while a link-local address stays active. */
+        if (use_zero_src) {
+            net_core_set_ipv4(dhcp->core, 0U, saved_mask, saved_gw);
+        }
+        (void)net_core_send_udp(dhcp->core, dst_ip, NET_DHCP_CLIENT_PORT,
+                                NET_DHCP_SERVER_PORT, pkt, NET_DHCP_PKT_LEN,
+                                now_ms);
+        if (use_zero_src) {
+            net_core_set_ipv4(dhcp->core, saved_ip, saved_mask, saved_gw);
+        }
+    }
 }
 
 static void start_selecting(NetDhcp *dhcp, bool clear_ip, uint32_t now_ms)

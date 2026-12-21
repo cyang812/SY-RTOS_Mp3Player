@@ -536,7 +536,7 @@ static void test_dhcp_linklocal_fallback_and_late_upgrade(void)
     assert(net_dhcp_state(&dhcp) == NET_DHCP_LINKLOCAL);
     assert(core.ip == ll_ip);
     assert(tx.count == 1U);
-    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, ll_ip, BCAST_IP, &tx_dhcp_len);
+    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, 0U, BCAST_IP, &tx_dhcp_len);
     bg_xid = net_be32(tx_dhcp + 4U);
     parse_dhcp_options(tx_dhcp, tx_dhcp_len, &opts);
     assert(opts.msg_type == 1U);
@@ -551,6 +551,9 @@ static void test_dhcp_linklocal_fallback_and_late_upgrade(void)
     assert(net_dhcp_state(&dhcp) == NET_DHCP_REQUESTING);
     assert(core.ip == ll_ip);
     assert(tx.count == 1U);
+    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, 0U, BCAST_IP, &tx_dhcp_len);
+    parse_dhcp_options(tx_dhcp, tx_dhcp_len, &opts);
+    assert(opts.msg_type == 3U);
 
     capture_tx_reset(&tx);
     n = build_dhcp_reply(dhcp_pkt, bg_xid, 6U, 0U, 0U, 0U,
@@ -564,7 +567,7 @@ static void test_dhcp_linklocal_fallback_and_late_upgrade(void)
     /* Next background DISCOVER 30 s later upgrades cleanly to BOUND. */
     net_dhcp_tick(&dhcp, 39150U + 30000U);
     assert(tx.count == 1U);
-    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, ll_ip, BCAST_IP, &tx_dhcp_len);
+    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, 0U, BCAST_IP, &tx_dhcp_len);
     bg_xid = net_be32(tx_dhcp + 4U);
 
     capture_tx_reset(&tx);
@@ -613,6 +616,7 @@ static void test_dhcp_malformed_and_nak_restart(void)
 
     /* Truncated packet, bad cookie, wrong MAC, wrong src_port, bad opt len. */
     capture_tx_reset(&tx);
+    memset(dhcp_pkt, 0, sizeof(dhcp_pkt));
     n = build_udp_frame(frame, k_bcast_mac, k_srv_mac, k_srv_ip, BCAST_IP,
                         DHCP_PORT_SERVER, DHCP_PORT_CLIENT, dhcp_pkt, 100U);
     net_core_rx_frame(&core, frame, n, 20U);
