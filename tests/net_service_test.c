@@ -97,6 +97,7 @@ static bool s_next_ui_action_ok;
 
 static uint32_t s_reboot_calls;
 static uint32_t s_wait_step_calls;
+static uint32_t s_receipt_write_delay_ms;
 
 static uint8_t s_qspi_dwl[SBSFU_DOWNLOAD_BYTES];
 static uint8_t s_qspi_receipt[4096];
@@ -515,6 +516,10 @@ bool display_qspi_ota_write(uint32_t offset, const uint8_t *data, size_t bytes)
     for (i = 0U; i < bytes; ++i) {
         dst[i] &= data[i];
     }
+    if (s_receipt_write_delay_ms > 0U && offset == SBSFU_RECEIPT_QSPI_OFFSET) {
+        s_now_ms += s_receipt_write_delay_ms;
+        s_receipt_write_delay_ms = 0U;
+    }
     s_qspi_writes++;
     return true;
 }
@@ -535,6 +540,12 @@ static void hook_reboot(void *ctx)
 {
     (void)ctx;
     s_reboot_calls++;
+}
+
+static uint32_t hook_now_ms(void *ctx)
+{
+    (void)ctx;
+    return s_now_ms;
 }
 
 static void inject_arp_reply(uint32_t spa, const uint8_t sha[6])
@@ -702,7 +713,7 @@ static const char *http_post_json(const char *path, const char *body)
 
 static void reset_env(bool init_ok)
 {
-    NetServiceTestHooks hooks = { hook_wait_quiesce_step, hook_reboot, NULL };
+    NetServiceTestHooks hooks = { hook_wait_quiesce_step, hook_reboot, hook_now_ms, NULL };
 
     s_rx_head = 0U;
     s_rx_tail = 0U;
@@ -773,6 +784,7 @@ static void reset_env(bool init_ok)
 
     s_reboot_calls = 0U;
     s_wait_step_calls = 0U;
+    s_receipt_write_delay_ms = 0U;
     memset(s_qspi_dwl, 0xFF, sizeof s_qspi_dwl);
     memset(s_qspi_receipt, 0xFF, sizeof s_qspi_receipt);
     s_qspi_erases = 0U;
@@ -1149,6 +1161,69 @@ static void test_ota_upload_and_link_drop(void)
     puts("PASS: OTA upload, Expect 100-continue, reboot timer, and link-drop abort");
 }
 
+static void test_unbound_ui_summary_and_pre_init_guards(void)
+{
+    NetServiceDiagnostics d;
+    char line[256];
+
+    /* Pre-init guards must not dereference uninitialized .sdram buffers. */
+    net_service_get_diagnostics(&d);
+    assert(d.dhcp_state != NULL && strcmp(d.dhcp_state, "IDLE") == 0);
+    assert(d.ota_state != NULL && strcmp(d.ota_state, "IDLE") == 0);
+    assert(net_service_format_status(line, sizeof line) > 0);
+
+    /* Link up before DHCP ACK must publish empty ip string (gold acquiring UI). */
+    reset_env(true);
+    s_auto_dhcp_reply = false;
+    assert(net_service_init());
+    pump_ms(0U);
+    assert(s_net_summary_calls > 0U);
+    assert(s_last_net_summary.link_up);
+    assert(s_last_net_summary.ip[0] == '\0');
+    assert(strcmp(s_last_net_summary.state, "SELECTING") == 0);
+    puts("PASS: pre-init guards and empty IP while DHCP SELECTING");
+}
+
+static void test_ota_slow_sweep_preserves_reboot_grace(void)
+{
+    uint16_t port;
+    char hdr[256];
+    size_t off;
+
+    reset_env(true);
+    bring_up_dhcp();
+    build_test_sfb(9U);
+    s_receipt_write_delay_ms = 500U;
+
+    port = open_conn();
+    snprintf(hdr, sizeof hdr,
+             "POST /api/ota HTTP/1.1\r\nHost: mp3player.local\r\n"
+             "Content-Type: application/octet-stream\r\nContent-Length: %u\r\n\r\n",
+             (unsigned)TEST_SFB_TOTAL);
+    send_http_raw(port, hdr);
+
+    for (off = 0U; off < TEST_SFB_TOTAL; ) {
+        size_t take = TEST_SFB_TOTAL - off;
+        if (take > 1400U) {
+            take = 1400U;
+        }
+        inject_tcp(port, s_client_seq, s_board_seq, 0x18U, s_sfb_buf + off, take);
+        s_client_seq += (uint32_t)take;
+        off += take;
+        pump_ms(2U);
+    }
+
+    /* Even though QSPI finish jumped s_now_ms by +500 ms, reboot must NOT fire yet. */
+    assert(s_receipt_write_delay_ms == 0U);
+    assert(s_reboot_calls == 0U);
+    pump_ms(340U);
+    assert(s_reboot_calls == 0U);
+    pump_ms(20U);
+    assert(s_reboot_calls == 1U);
+    s_capture_tcp = false;
+    puts("PASS: post-commit 350 ms reboot grace preserved across 500 ms QSPI sweep");
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -1156,10 +1231,12 @@ int main(void)
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
 #endif
+    test_unbound_ui_summary_and_pre_init_guards();
     test_init_failure_non_fatal();
     test_rest_get_endpoints();
     test_control_dispatch();
     test_ota_upload_and_link_drop();
+    test_ota_slow_sweep_preserves_reboot_grace();
     puts("PASS: net_service integration");
     return 0;
 }

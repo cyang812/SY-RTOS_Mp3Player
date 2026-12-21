@@ -32,6 +32,7 @@ int net_service_format_status(char *buf, size_t cap);
 typedef struct {
     void (*wait_quiesce_step)(void *ctx);
     void (*reboot)(void *ctx);
+    uint32_t (*now_ms)(void *ctx);
     void *ctx;
 } NetServiceTestHooks;
 

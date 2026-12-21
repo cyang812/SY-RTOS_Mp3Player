@@ -37,16 +37,35 @@
 #define NET_SERVICE_TRACKS_HDR_RESV  80U
 #define NET_SERVICE_HOSTNAME         "mp3player"
 
-/* Static protocol instances and scratch buffers (zero C heap, tiny task stack). */
+/* Small core protocol instances stay in internal RAM (~11.6 KiB). */
 static NetCore s_core;
 static NetDhcp s_dhcp;
 static NetMdns s_mdns;
 static NetTcp s_tcp;
+
+/* Large post-display_init() task-only objects live in .sdram (~19.7 KiB). */
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+__no_init
+#endif
 static NetHttp s_http;
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+__no_init
+#endif
 static NetOta s_ota;
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+__no_init
+#endif
 static uint8_t s_rx_frame_buf[NET_FRAME_MAX];
+#ifdef __ICCARM__
+#pragma location = ".sdram"
+__no_init
+#endif
 static char s_path_scratch[PLAYER_PATH_CAPACITY];
 
+static bool s_initialized;
 static bool s_eth_ready;
 static bool s_link_polled_once;
 static bool s_cached_link_up;
@@ -66,6 +85,19 @@ void net_service_test_set_hooks(const NetServiceTestHooks *hooks)
     } else {
         s_test_hooks = *hooks;
     }
+}
+
+static uint32_t net_service_now_ms(void)
+{
+    if (s_test_hooks.now_ms != NULL) {
+        return s_test_hooks.now_ms(s_test_hooks.ctx);
+    }
+    return s_last_now_ms;
+}
+#else
+static uint32_t net_service_now_ms(void)
+{
+    return os_time_ms();
 }
 #endif
 
@@ -430,7 +462,11 @@ static void build_ui_net_summary(PlayerUiNetSummary *out)
     net_ota_get_status(&s_ota, &ota_st);
     out->link_up = s_eth_ready && s_cached_link_up;
     out->speed_mbps = out->link_up ? s_cached_speed_mbps : 0U;
-    format_ipv4(s_core.ip, out->ip, sizeof out->ip);
+    if (s_core.ip != 0U) {
+        format_ipv4(s_core.ip, out->ip, sizeof out->ip);
+    } else {
+        out->ip[0] = '\0';
+    }
     if (ota_st.state != NET_OTA_IDLE) {
         state_str = net_ota_state_name(ota_st.state);
     } else if (!s_eth_ready) {
@@ -1174,8 +1210,18 @@ static int http_ota_write(void *ctx, const uint8_t *data, size_t len,
 
 static int http_ota_finish(void *ctx, char *resp_json, size_t resp_cap)
 {
+    int status;
+
     (void)ctx;
-    return net_ota_finish(&s_ota, s_last_now_ms, resp_json, resp_cap);
+    status = net_ota_finish(&s_ota, s_last_now_ms, resp_json, resp_cap);
+    if (status == 200 && s_ota.reboot_pending) {
+        /* Refresh clocks after synchronous QSPI sweep/verify/commit so the full 350 ms grace period survives. */
+        uint32_t post_ms = net_service_now_ms();
+        s_last_now_ms = post_ms;
+        s_ota.reboot_start_ms = post_ms;
+        s_tcp.last_now_ms = post_ms;
+    }
+    return status;
 }
 
 static void http_ota_abort(void *ctx)
@@ -1209,6 +1255,7 @@ bool net_service_init(void)
     uint8_t mac[6] = { 0U, 0U, 0U, 0U, 0U, 0U };
     uint32_t dhcp_seed;
 
+    s_initialized = false;
     s_eth_ready = false;
     s_link_polled_once = false;
     s_cached_link_up = false;
@@ -1217,6 +1264,8 @@ bool net_service_init(void)
     s_last_now_ms = 0U;
     s_ui_summary_pushed = false;
     memset(&s_last_ui_summary, 0, sizeof s_last_ui_summary);
+    memset(s_rx_frame_buf, 0, sizeof s_rx_frame_buf);
+    memset(s_path_scratch, 0, sizeof s_path_scratch);
 
     s_eth_ready = eth_net_init();
     if (s_eth_ready) {
@@ -1238,12 +1287,13 @@ bool net_service_init(void)
     net_http_init(&s_http, &s_tcp, &k_http_ops, NULL);
     net_http_set_webui_asset(&s_http, net_webui_html_gz, NET_WEBUI_HTML_GZ_LEN);
     net_ota_init(&s_ota, &k_ota_io, NULL);
+    s_initialized = true;
     return s_eth_ready;
 }
 
 bool net_service_enable_task_sync(void)
 {
-    if (!s_eth_ready) {
+    if (!s_initialized || !s_eth_ready) {
         return false;
     }
     return eth_net_enable_task_sync();
@@ -1253,6 +1303,9 @@ void net_service_poll(uint32_t now_ms)
 {
     uint32_t i;
 
+    if (!s_initialized) {
+        return;
+    }
     s_last_now_ms = now_ms;
     if (!s_eth_ready) {
         net_ota_tick(&s_ota, now_ms);
@@ -1286,20 +1339,20 @@ void net_service_poll(uint32_t now_ms)
         if (n == 0U) {
             break;
         }
-        net_core_rx_frame(&s_core, s_rx_frame_buf, n, now_ms);
+        net_core_rx_frame(&s_core, s_rx_frame_buf, n, s_last_now_ms);
     }
 
-    net_core_tick(&s_core, now_ms);
-    net_dhcp_tick(&s_dhcp, now_ms);
-    net_mdns_tick(&s_mdns, now_ms);
-    net_tcp_tick(&s_tcp, now_ms);
-    net_ota_tick(&s_ota, now_ms);
+    net_core_tick(&s_core, s_last_now_ms);
+    net_dhcp_tick(&s_dhcp, s_last_now_ms);
+    net_mdns_tick(&s_mdns, s_last_now_ms);
+    net_tcp_tick(&s_tcp, s_last_now_ms);
+    net_ota_tick(&s_ota, s_last_now_ms);
     push_ui_summary_if_changed();
 }
 
 bool net_service_active_fast_poll(void)
 {
-    return s_eth_ready && (s_cached_link_up || s_ota.reboot_pending);
+    return s_initialized && s_eth_ready && (s_cached_link_up || s_ota.reboot_pending);
 }
 
 void net_service_get_diagnostics(NetServiceDiagnostics *out)
@@ -1312,6 +1365,11 @@ void net_service_get_diagnostics(NetServiceDiagnostics *out)
         return;
     }
     memset(out, 0, sizeof *out);
+    if (!s_initialized) {
+        out->dhcp_state = "IDLE";
+        out->ota_state = "IDLE";
+        return;
+    }
     eth_net_get_diagnostics(&eth_diag);
     hstats = net_http_stats(&s_http);
     net_ota_get_status(&s_ota, &ota_st);
