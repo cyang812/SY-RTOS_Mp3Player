@@ -978,6 +978,123 @@ static void test_json_escape_utf8_and_bounds(void)
     assert(n == 0U);
 }
 
+static void test_round1_regressions(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient c1;
+    static FakeClient c2;
+    uint32_t now = 700U;
+    size_t hlen = 0U;
+    size_t blen = 0U;
+    const uint8_t *body;
+
+    /* Finding 2: empty callback output with status 200 maps to HTTP 500. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    app.control_status = 200;
+    app.control_resp[0] = '\0';
+    client_connect(&core, &tx, &c1, 40500U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "POST /api/control HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+                    true, &now);
+    body = find_http_body(&c1, &hlen, &blen);
+    assert(body != NULL);
+    assert(header_contains(&c1, hlen, "HTTP/1.1 500 Internal Server Error\r\n"));
+    assert(strstr((const char *)body, "empty response") != NULL);
+
+    setup_env(&core, &tcp, &http, &tx, &app);
+    app.ota_finish_status = 200;
+    app.ota_finish_resp[0] = '\0';
+    client_connect(&core, &tx, &c1, 40501U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "POST /api/ota HTTP/1.1\r\nContent-Length: 4\r\n\r\nABCD",
+                    true, &now);
+    body = find_http_body(&c1, &hlen, &blen);
+    assert(body != NULL);
+    assert(header_contains(&c1, hlen, "HTTP/1.1 500 Internal Server Error\r\n"));
+    assert(strstr((const char *)body, "empty response") != NULL);
+
+    /* Finding 3: queued JSON waiter wakes immediately once final chunk is sent (no extra RTT). */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    memset(app.status_json, 'S', 2500U);
+    app.status_json[0U] = '"';
+    app.status_json[2499U] = '"';
+    app.status_json[2500U] = '\0';
+    memset(app.tracks_json, 'T', 100U);
+    app.tracks_json[0U] = '"';
+    app.tracks_json[99U] = '"';
+    app.tracks_json[100U] = '\0';
+    client_connect(&core, &tx, &c1, 40510U, 1000U, &now);
+    client_connect(&core, &tx, &c2, 40511U, 2000U, &now);
+
+    /* c1 sends chunk 1 (header + body < 2500); holds json_scratch. */
+    tx.count = 0U;
+    inject_tcp(&core, c1.port, c1.cli_seq, c1.srv_seq,
+               TCP_FL_PSH | TCP_FL_ACK,
+               (const uint8_t *)"GET /api/status HTTP/1.1\r\n\r\n", 28U, now);
+    c1.cli_seq += 28U;
+    drain_tx_for_client(&core, &tx, &c1, false, &now);
+    assert(c1.rx_len > 0U && http.json_owner != NULL);
+
+    /* c2 arrives and queues in WAIT_TX_BUF. */
+    tx.count = 0U;
+    inject_tcp(&core, c2.port, c2.cli_seq, c2.srv_seq,
+               TCP_FL_PSH | TCP_FL_ACK,
+               (const uint8_t *)"GET /api/tracks HTTP/1.1\r\n\r\n", 28U, now);
+    c2.cli_seq += 28U;
+    drain_tx_for_client(&core, &tx, &c2, false, &now);
+    assert(c2.rx_len == 0U);
+
+    /* ACK c1 chunk 1 -> c1 copies final chunk into net_tcp_send AND immediately wakes c2! */
+    now += 1U;
+    tx.count = 0U;
+    inject_tcp(&core, c1.port, c1.cli_seq, c1.srv_seq, TCP_FL_ACK, NULL, 0U, now);
+    {
+        size_t i;
+        bool saw_c1 = false;
+        bool saw_c2 = false;
+        for (i = 0U; i < tx.count; i++) {
+            ParsedTcp p = parse_tx_tcp(&tx, i);
+            if (p.dst_port == c1.port && p.payload_len > 0U) {
+                saw_c1 = true;
+                memcpy(c1.rx_buf + c1.rx_len, p.payload, p.payload_len);
+                c1.rx_len += p.payload_len;
+                c1.srv_seq += (uint32_t)p.payload_len;
+            } else if (p.dst_port == c2.port && p.payload_len > 0U) {
+                saw_c2 = true;
+                memcpy(c2.rx_buf + c2.rx_len, p.payload, p.payload_len);
+                c2.rx_len += p.payload_len;
+                c2.srv_seq += (uint32_t)p.payload_len;
+            }
+        }
+        assert(saw_c1 && saw_c2);
+        assert(http.json_owner == NULL);
+    }
+    body = find_http_body(&c1, &hlen, &blen);
+    assert(body != NULL && blen == 2500U && memcmp(body, app.status_json, 2500U) == 0);
+    body = find_http_body(&c2, &hlen, &blen);
+    assert(body != NULL && blen == 100U && memcmp(body, app.tracks_json, 100U) == 0);
+
+    /* Finding 4: Expect: 100-continue + full body in initial packet never emits 100 Continue ahead of 200 OK. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40520U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "POST /api/ota HTTP/1.1\r\n"
+                    "Expect: 100-continue\r\n"
+                    "Content-Length: 4\r\n\r\nABCD",
+                    true, &now);
+    assert(app.ota_finish_calls == 1U);
+    assert(c1.rx_len >= 15U);
+    assert(memcmp(c1.rx_buf, "HTTP/1.1 200 OK\r\n", 17U) == 0);
+    assert(strstr((const char *)c1.rx_buf, "100 Continue") == NULL);
+    body = find_http_body(&c1, &hlen, &blen);
+    assert(body != NULL && blen == strlen(app.ota_finish_resp));
+    assert(memcmp(body, app.ota_finish_resp, blen) == 0);
+}
+
 int main(void)
 {
     test_webui_gzip_streaming();
@@ -985,6 +1102,7 @@ int main(void)
     test_post_control_and_json_helpers();
     test_ota_expect_continue_split_abort_and_errors();
     test_parallel_json_no_clobber_both_complete();
+    test_round1_regressions();
     test_json_escape_utf8_and_bounds();
     puts("PASS: net-http");
     return 0;

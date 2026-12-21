@@ -631,7 +631,8 @@ static void abort_active_ota(NetHttp *http, NetHttpConn *hc)
     if (http->ota_conn == hc) {
         http->ota_conn = NULL;
         if (!hc->ota_finished) {
-            hc->ota_finished = true;
+            hc->continue_pending = false;
+    hc->ota_finished = true;
             http->stats.ota_aborts++;
             if (http->ops.ota_abort != NULL) {
                 http->ops.ota_abort(http->app_ctx);
@@ -673,9 +674,10 @@ static void pump_tx(NetHttp *http, NetHttpConn *hc)
     }
 
     if (hc->hdr_off >= hc->hdr_len && hc->body_off >= hc->body_len) {
+        NetTcpConn *tc = hc->tcp_conn;
         hc->state = NET_HTTP_CONN_CLOSING;
+        net_tcp_close(http->tcp, tc, now_ms);
         release_json_buf(http, hc);
-        net_tcp_close(http->tcp, hc->tcp_conn, now_ms);
         return;
     }
 
@@ -698,16 +700,18 @@ static void pump_tx(NetHttp *http, NetHttpConn *hc)
     }
 
     if (chunk_len == 0U) {
+        NetTcpConn *tc = hc->tcp_conn;
         hc->state = NET_HTTP_CONN_CLOSING;
+        net_tcp_close(http->tcp, tc, now_ms);
         release_json_buf(http, hc);
-        net_tcp_close(http->tcp, hc->tcp_conn, now_ms);
         return;
     }
 
     if (!net_tcp_send(http->tcp, hc->tcp_conn, http->tx_chunk, chunk_len, now_ms)) {
         NetTcpConn *tc = hc->tcp_conn;
-        release_json_buf(http, hc);
+        hc->state = NET_HTTP_CONN_CLOSING;
         net_tcp_abort(http->tcp, tc);
+        release_json_buf(http, hc);
         return;
     }
 
@@ -721,6 +725,13 @@ static void pump_tx(NetHttp *http, NetHttpConn *hc)
         hc->body_off += chunk_len;
     }
     http->stats.bytes_tx += (uint32_t)sent_len;
+
+    if (hc->hdr_off >= hc->hdr_len && hc->body_off >= hc->body_len) {
+        NetTcpConn *tc = hc->tcp_conn;
+        hc->state = NET_HTTP_CONN_CLOSING;
+        net_tcp_close(http->tcp, tc, now_ms);
+        release_json_buf(http, hc);
+    }
 }
 
 static void start_response(NetHttp *http, NetHttpConn *hc, int status,
@@ -849,7 +860,8 @@ static void execute_json_route(NetHttp *http, NetHttpConn *hc, NetHttpRoute rout
         len = strlen(http->json_scratch);
         if (len == 0U) {
             http->json_owner = NULL;
-            send_json_error(http, hc, status, (status >= 400) ? "control rejected" : "empty response");
+            send_json_error(http, hc, (status >= 400) ? status : 500,
+                            (status >= 400) ? "control rejected" : "empty response");
             wake_json_waiters(http);
             return;
         }
@@ -896,6 +908,7 @@ static void finish_ota_upload(NetHttp *http, NetHttpConn *hc)
     size_t resp_cap;
     bool use_shared = false;
 
+    hc->continue_pending = false;
     hc->ota_finished = true;
     if (http->ota_conn == hc) {
         http->ota_conn = NULL;
@@ -925,7 +938,8 @@ static void finish_ota_upload(NetHttp *http, NetHttpConn *hc)
         if (use_shared) {
             http->json_owner = NULL;
         }
-        send_json_error(http, hc, status, (status >= 400) ? "ota finish failed" : "empty response");
+        send_json_error(http, hc, (status >= 400) ? status : 500,
+                        (status >= 400) ? "ota finish failed" : "empty response");
         if (use_shared) {
             wake_json_waiters(http);
         }
@@ -1291,7 +1305,8 @@ static void dispatch_request(NetHttp *http, NetHttpConn *hc,
         hc->ota_finished = false;
         hc->state = NET_HTTP_CONN_RECV_OTA;
 
-        if (hc->expect_continue && hc->tcp_conn != NULL && http->tcp != NULL) {
+        if (hc->expect_continue && tail1_len == 0U && tail2_len == 0U &&
+            hc->tcp_conn != NULL && http->tcp != NULL) {
             size_t clen = sizeof(k_continue_hdr) - 1U;
             if (net_tcp_can_send(hc->tcp_conn) &&
                 net_tcp_send(http->tcp, hc->tcp_conn,
