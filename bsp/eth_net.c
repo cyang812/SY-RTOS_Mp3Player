@@ -43,6 +43,10 @@ static ETH_HandleTypeDef heth;
 static uint8_t mac_addr[6];
 static EthRxSlot rx_pool[ETH_NET_RX_POOL_CNT];
 static volatile EthNetDiagnostics diagnostics;
+static volatile bool error_recovery_needed;
+static bool task_sync_enabled;
+static uint32_t last_hal_speed = ETH_SPEED_100M;
+static uint32_t last_hal_duplex = ETH_FULLDUPLEX_MODE;
 
 /* 4 RX + 4 TX descriptors = 320 B in non-cacheable .dma region. */
 #ifdef __ICCARM__
@@ -159,6 +163,19 @@ static int find_rx_slot(const uint8_t *buf)
         }
     }
     return -1;
+}
+
+static void reset_rx_pool(void)
+{
+    uint32_t i;
+    for (i = 0U; i < ETH_NET_RX_POOL_CNT; ++i) {
+        rx_pool[i].buf = rx_buf[i];
+        rx_pool[i].len = 0U;
+        rx_pool[i].in_use = false;
+        rx_pool[i].next = -1;
+    }
+    /* Ensure no dirty startup zero-fill lines remain in D-Cache over RX buffers. */
+    dcache_clean_invalidate(rx_buf, sizeof(rx_buf));
 }
 
 static void free_rx_chain(EthRxSlot *head)
@@ -318,8 +335,89 @@ void HAL_ETH_ErrorCallback(ETH_HandleTypeDef *eth)
 {
     if (eth == &heth) {
         diagnostics.hal_error = HAL_ETH_GetError(eth);
+        if (eth->gState == HAL_ETH_STATE_ERROR ||
+            (eth->DMAErrorCode & ETH_DMASR_FBES) != 0U) {
+            error_recovery_needed = true;
+        }
         console_signal_external_rx_from_isr();
     }
+}
+
+static bool recover_mac_dma(bool restore_started)
+{
+    HAL_StatusTypeDef status;
+    bool ok = false;
+
+    if (task_sync_enabled) {
+        HAL_NVIC_DisableIRQ(ETH_IRQn);
+        __DSB();
+        __ISB();
+    }
+
+    error_recovery_needed = false;
+    if (heth.gState == HAL_ETH_STATE_STARTED) {
+        (void)HAL_ETH_Stop_IT(&heth);
+    }
+    heth.RxDescList.pRxStart = NULL;
+    heth.RxDescList.pRxEnd = NULL;
+    reset_rx_pool();
+
+    memset(&heth, 0, sizeof(heth));
+    heth.Instance = ETH;
+    heth.Init.MACAddr = mac_addr;
+    heth.Init.MediaInterface = HAL_ETH_RMII_MODE;
+    heth.Init.TxDesc = tx_desc;
+    heth.Init.RxDesc = rx_desc;
+    heth.Init.RxBuffLen = ETH_NET_BUF_SIZE;
+
+    status = HAL_ETH_Init(&heth);
+    if (status != HAL_OK) {
+        record_hal_failure(status, HAL_ETH_GetError(&heth));
+        goto done;
+    }
+
+    HAL_ETH_SetMDIOClockRange(&heth);
+    if (!configure_multicast_filter()) {
+        goto done;
+    }
+
+    if (restore_started) {
+        ETH_MACConfigTypeDef macconf;
+        memset(&macconf, 0, sizeof(macconf));
+        status = HAL_ETH_GetMACConfig(&heth, &macconf);
+        if (status != HAL_OK) {
+            record_hal_failure(status, HAL_ETH_GetError(&heth));
+            goto done;
+        }
+        macconf.Speed = last_hal_speed;
+        macconf.DuplexMode = last_hal_duplex;
+        status = HAL_ETH_SetMACConfig(&heth, &macconf);
+        if (status != HAL_OK) {
+            record_hal_failure(status, HAL_ETH_GetError(&heth));
+            goto done;
+        }
+        status = HAL_ETH_Start_IT(&heth);
+        if (status != HAL_OK) {
+            record_hal_failure(status, HAL_ETH_GetError(&heth));
+            goto done;
+        }
+    }
+    ok = true;
+
+done:
+    if (!ok) {
+        error_recovery_needed = true;
+        diagnostics.link_up = false;
+        diagnostics.speed_mbps = 0U;
+        diagnostics.full_duplex = false;
+    } else if (!restore_started) {
+        diagnostics.link_up = false;
+    }
+    if (task_sync_enabled) {
+        HAL_NVIC_ClearPendingIRQ(ETH_IRQn);
+        HAL_NVIC_EnableIRQ(ETH_IRQn);
+    }
+    return ok;
 }
 
 bool eth_net_init(void)
@@ -329,23 +427,16 @@ bool eth_net_init(void)
     uint32_t id2 = 0U;
     uint32_t bcr = 0U;
     uint32_t start_tick;
-    uint32_t i;
 
     if (diagnostics.ready) {
         return true;
     }
 
     memset((void *)&diagnostics, 0, sizeof(diagnostics));
+    error_recovery_needed = false;
+    task_sync_enabled = false;
     derive_mac_from_uid(mac_addr);
-
-    for (i = 0U; i < ETH_NET_RX_POOL_CNT; ++i) {
-        rx_pool[i].buf = rx_buf[i];
-        rx_pool[i].len = 0U;
-        rx_pool[i].in_use = false;
-        rx_pool[i].next = -1;
-    }
-    /* Ensure no dirty startup zero-fill lines remain in D-Cache over RX buffers. */
-    dcache_clean_invalidate(rx_buf, sizeof(rx_buf));
+    reset_rx_pool();
 
     memset(&heth, 0, sizeof(heth));
     heth.Instance = ETH;
@@ -420,6 +511,7 @@ bool eth_net_enable_task_sync(void)
     if (!diagnostics.ready) {
         return false;
     }
+    task_sync_enabled = true;
     HAL_NVIC_SetPriority(ETH_IRQn, ETH_NET_IRQ_PRIORITY, 0U);
     HAL_NVIC_ClearPendingIRQ(ETH_IRQn);
     HAL_NVIC_EnableIRQ(ETH_IRQn);
@@ -439,6 +531,8 @@ bool eth_net_poll_link(bool *changed_out)
     uint32_t bsr1 = 0U;
     uint32_t bsr2 = 0U;
     HAL_StatusTypeDef status;
+    bool was_up;
+    bool recovered = false;
     bool now_up;
 
     if (changed_out != NULL) {
@@ -448,6 +542,17 @@ bool eth_net_poll_link(bool *changed_out)
         return false;
     }
 
+    was_up = diagnostics.link_up;
+    if (error_recovery_needed || heth.gState == HAL_ETH_STATE_ERROR) {
+        if (!recover_mac_dma(false)) {
+            if (was_up && changed_out != NULL) {
+                *changed_out = true;
+            }
+            return false;
+        }
+        recovered = true;
+    }
+
     /* LAN8742A BSR link bit is latched-low: read twice for live state. */
     status = HAL_ETH_ReadPHYRegister(&heth, ETH_NET_PHY_ADDR, ETH_NET_PHY_BSR, &bsr1);
     if (status == HAL_OK) {
@@ -455,6 +560,9 @@ bool eth_net_poll_link(bool *changed_out)
     }
     if (status != HAL_OK) {
         record_hal_failure(status, HAL_ETH_GetError(&heth));
+        if (recovered && was_up && changed_out != NULL) {
+            *changed_out = true;
+        }
         return diagnostics.link_up;
     }
     (void)bsr1;
@@ -473,15 +581,24 @@ bool eth_net_poll_link(bool *changed_out)
         status = HAL_ETH_ReadPHYRegister(&heth, ETH_NET_PHY_ADDR, ETH_NET_PHY_SCSR, &scsr);
         if (status != HAL_OK) {
             record_hal_failure(status, HAL_ETH_GetError(&heth));
+            if (recovered && was_up && changed_out != NULL) {
+                *changed_out = true;
+            }
             return false;
         }
         if (!decode_phy_link_mode(scsr, &speed_mbps, &full_duplex, &hal_speed, &hal_duplex)) {
+            if (recovered && was_up && changed_out != NULL) {
+                *changed_out = true;
+            }
             return false;
         }
         memset(&macconf, 0, sizeof(macconf));
         status = HAL_ETH_GetMACConfig(&heth, &macconf);
         if (status != HAL_OK) {
             record_hal_failure(status, HAL_ETH_GetError(&heth));
+            if (recovered && was_up && changed_out != NULL) {
+                *changed_out = true;
+            }
             return false;
         }
         macconf.Speed = hal_speed;
@@ -489,20 +606,31 @@ bool eth_net_poll_link(bool *changed_out)
         status = HAL_ETH_SetMACConfig(&heth, &macconf);
         if (status != HAL_OK) {
             record_hal_failure(status, HAL_ETH_GetError(&heth));
+            if (recovered && was_up && changed_out != NULL) {
+                *changed_out = true;
+            }
             return false;
         }
         if (!configure_multicast_filter()) {
+            if (recovered && was_up && changed_out != NULL) {
+                *changed_out = true;
+            }
             return false;
         }
         status = HAL_ETH_Start_IT(&heth);
         if (status != HAL_OK) {
             record_hal_failure(status, HAL_ETH_GetError(&heth));
+            if (recovered && was_up && changed_out != NULL) {
+                *changed_out = true;
+            }
             return false;
         }
+        last_hal_speed = hal_speed;
+        last_hal_duplex = hal_duplex;
         diagnostics.link_up = true;
         diagnostics.speed_mbps = speed_mbps;
         diagnostics.full_duplex = full_duplex;
-        if (changed_out != NULL) {
+        if (changed_out != NULL && !was_up) {
             *changed_out = true;
         }
     } else if (!now_up && diagnostics.link_up) {
@@ -516,6 +644,12 @@ bool eth_net_poll_link(bool *changed_out)
             heth.RxDescList.pRxEnd = NULL;
         }
         diagnostics.link_up = false;
+        diagnostics.speed_mbps = 0U;
+        diagnostics.full_duplex = false;
+        if (changed_out != NULL) {
+            *changed_out = true;
+        }
+    } else if (!now_up && recovered && was_up) {
         diagnostics.speed_mbps = 0U;
         diagnostics.full_duplex = false;
         if (changed_out != NULL) {
@@ -571,6 +705,13 @@ bool eth_net_tx_frame(const uint8_t *frame, size_t len)
         return false;
     }
 
+    if (error_recovery_needed || heth.gState == HAL_ETH_STATE_ERROR) {
+        if (!recover_mac_dma(true)) {
+            diagnostics.tx_errors++;
+            return false;
+        }
+    }
+
     memcpy(tx_buf[0], frame, len);
     dcache_clean(tx_buf[0], len);
 
@@ -588,8 +729,14 @@ bool eth_net_tx_frame(const uint8_t *frame, size_t len)
 
     status = HAL_ETH_Transmit(&heth, &tx_cfg, ETH_NET_TX_TIMEOUT_MS);
     if (status != HAL_OK) {
-        record_hal_failure(status, HAL_ETH_GetError(&heth));
+        uint32_t err = HAL_ETH_GetError(&heth);
+        record_hal_failure(status, err);
         diagnostics.tx_errors++;
+        if (status == HAL_TIMEOUT ||
+            (err & (HAL_ETH_ERROR_TIMEOUT | HAL_ETH_ERROR_DMA)) != 0U ||
+            heth.gState == HAL_ETH_STATE_ERROR) {
+            (void)recover_mac_dma(true);
+        }
         return false;
     }
     diagnostics.tx_frames++;

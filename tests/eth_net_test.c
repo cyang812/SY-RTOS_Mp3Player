@@ -47,6 +47,7 @@ static bool fail_filter_set;
 static bool fail_mac_set;
 static bool fail_start_it;
 static bool fail_tx;
+static bool fail_tx_timeout_corrupt_tch;
 static bool phy_reset_stuck;
 static uint32_t mdio_clk_calls;
 static uint32_t phy_reads;
@@ -71,6 +72,7 @@ static ETH_MACConfigTypeDef last_mac_conf;
 static ETH_MACFilterConfigTypeDef last_filter_conf;
 
 static bool nvic_enabled;
+static uint32_t nvic_disable_calls;
 static uint32_t nvic_priority;
 static uint32_t nvic_subpriority;
 static uint32_t nvic_clear_calls;
@@ -99,6 +101,8 @@ static uint16_t pending_rx_len;
 static uint32_t pending_rx_err;
 static uint32_t rx_inv_before_copy;
 static bool sim_irq_rx_cplt;
+static bool sim_irq_fbes;
+static bool sim_irq_rbus;
 static uint32_t rx_alloc_calls;
 static uint32_t rx_alloc_nulls;
 static uint32_t rx_link_calls;
@@ -167,6 +171,13 @@ void HAL_NVIC_EnableIRQ(IRQn_Type irq)
     nvic_enabled = true;
 }
 
+void HAL_NVIC_DisableIRQ(IRQn_Type irq)
+{
+    assert(irq == ETH_IRQn);
+    nvic_enabled = false;
+    nvic_disable_calls++;
+}
+
 void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *gpio)
 {
     assert(port != NULL && gpio != NULL);
@@ -214,8 +225,14 @@ HAL_StatusTypeDef HAL_ETH_Init(ETH_HandleTypeDef *heth)
     for (i = 0U; i < ETH_RX_DESC_CNT; ++i) {
         heth->RxDescList.RxDesc[i] = (uint32_t)(uintptr_t)(heth->Init.RxDesc + i);
         heth->Init.RxDesc[i].BackupAddr0 = 0U;
+        ring_bufs[i] = NULL;
+    }
+    active_ring_slots = 0U;
+    for (i = 0U; i < ETH_TX_DESC_CNT; ++i) {
+        heth->Init.TxDesc[i].DESC0 = ETH_DMATXDESC_TCH;
     }
     heth->ErrorCode = HAL_ETH_ERROR_NONE;
+    heth->DMAErrorCode = 0U;
     heth->gState = HAL_ETH_STATE_READY;
     return HAL_OK;
 }
@@ -359,6 +376,12 @@ HAL_StatusTypeDef HAL_ETH_Transmit(ETH_HandleTypeDef *heth,
     last_tx_crcpad = cfg->CRCPadCtrl;
     last_tx_len = cfg->Length;
     memcpy(last_tx_frame, cfg->TxBuffer->buffer, cfg->Length);
+    if (fail_tx_timeout_corrupt_tch) {
+        /* Mirror CubeF7 stm32f7xx_hal_eth.c:1014-1019 clearing ETH_DMATXDESC_TCH. */
+        heth->ErrorCode |= HAL_ETH_ERROR_TIMEOUT;
+        heth->Init.TxDesc[0].DESC0 = ETH_DMATXDESC_FS | ETH_DMATXDESC_LS;
+        return HAL_ERROR;
+    }
     if (fail_tx) {
         heth->ErrorCode = HAL_ETH_ERROR_TIMEOUT;
         return HAL_ERROR;
@@ -426,6 +449,20 @@ void HAL_ETH_IRQHandler(ETH_HandleTypeDef *heth)
         sim_irq_rx_cplt = false;
         HAL_ETH_RxCpltCallback(heth);
     }
+    if (sim_irq_fbes) {
+        sim_irq_fbes = false;
+        /* Mirror CubeF7 stm32f7xx_hal_eth.c:1984-1993 on Fatal Bus Error. */
+        heth->ErrorCode |= HAL_ETH_ERROR_DMA;
+        heth->DMAErrorCode = ETH_DMASR_FBES;
+        heth->gState = HAL_ETH_STATE_ERROR;
+        HAL_ETH_ErrorCallback(heth);
+    }
+    if (sim_irq_rbus) {
+        sim_irq_rbus = false;
+        heth->ErrorCode |= HAL_ETH_ERROR_DMA;
+        heth->DMAErrorCode = ETH_DMASR_RBUS;
+        HAL_ETH_ErrorCallback(heth);
+    }
 }
 
 static void reset_env(void)
@@ -442,6 +479,7 @@ static void reset_env(void)
     pins_a = pins_c = pins_g = gpio_calls = 0U;
     ticks = 0U;
     fail_hal_init = fail_filter_set = fail_mac_set = fail_start_it = fail_tx = false;
+    fail_tx_timeout_corrupt_tch = false;
     phy_reset_stuck = false;
     mdio_clk_calls = phy_reads = phy_writes = phy_reset_reads = last_bcr_written = 0U;
     bsr_read_idx = bsr_seq_len = 0U;
@@ -459,6 +497,7 @@ static void reset_env(void)
     memset(&last_filter_conf, 0, sizeof(last_filter_conf));
     last_filter_conf.BroadcastFilter = ENABLE; /* verify driver clears it */
     nvic_enabled = false;
+    nvic_disable_calls = 0U;
     nvic_priority = nvic_subpriority = nvic_clear_calls = 0U;
     dcache_clean_calls = dcache_inv_calls = dcache_clean_inv_calls = 0U;
     dcache_clean_before_tx = 0U;
@@ -473,6 +512,8 @@ static void reset_env(void)
     pending_rx_err = 0U;
     rx_inv_before_copy = 0U;
     sim_irq_rx_cplt = false;
+    sim_irq_fbes = false;
+    sim_irq_rbus = false;
     rx_alloc_calls = rx_alloc_nulls = rx_link_calls = active_ring_slots = 0U;
 }
 
@@ -654,13 +695,147 @@ static void test_link_transitions_and_tx_rx(void)
     assert(diag.rx_frames == 20U && diag.rx_drops == 2U);
     assert(diag.irq_count == 1U);
 
+    /* Transmit timeout recovery: clears TCH like CubeF7, recovers MAC/DMA, restores TCH & RX ring. */
+    {
+        uint32_t inits_before = eth_init_calls;
+        uint32_t starts_before = eth_start_calls;
+        uint32_t mdio_before = mdio_clk_calls;
+        uint32_t filters_before = filter_set_calls;
+        uint32_t mac_before = mac_set_calls;
+        uint32_t nvic_dis_before = nvic_disable_calls;
+        uint32_t tx_ok_before;
+        uint32_t j;
+        fail_tx_timeout_corrupt_tch = true;
+        assert(!eth_net_tx_frame(tx_pkt, sizeof(tx_pkt)));
+        fail_tx_timeout_corrupt_tch = false;
+        assert(nvic_disable_calls == nvic_dis_before + 1U);
+        assert(eth_init_calls == inits_before + 1U);
+        assert(mdio_clk_calls == mdio_before + 1U);
+        assert(filter_set_calls == filters_before + 1U);
+        assert(mac_set_calls == mac_before + 1U);
+        assert(eth_start_calls == starts_before + 1U);
+        assert(nvic_enabled && active_eth->gState == HAL_ETH_STATE_STARTED);
+        for (j = 0U; j < ETH_TX_DESC_CNT; ++j) {
+            assert((active_eth->Init.TxDesc[j].DESC0 & ETH_DMATXDESC_TCH) != 0U);
+        }
+        assert(active_ring_slots == ETH_RX_DESC_CNT && rx_alloc_nulls == 0U);
+        assert(last_mac_conf.Speed == ETH_SPEED_100M);
+        assert(last_mac_conf.DuplexMode == ETH_FULLDUPLEX_MODE);
+
+        eth_net_get_diagnostics(&diag);
+        tx_ok_before = diag.tx_frames;
+        assert(eth_net_tx_frame(tx_pkt, sizeof(tx_pkt)));
+        eth_net_get_diagnostics(&diag);
+        assert(diag.tx_frames == tx_ok_before + 1U);
+    }
+
+    /* Non-fatal RBUS ErrorCallback wakes task without resetting MAC/DMA. */
+    {
+        uint32_t inits_before = eth_init_calls;
+        uint32_t wakes_before = ext_wake_calls;
+        sim_irq_rbus = true;
+        test_ipsr = (uint32_t)ETH_IRQn + 16U;
+        eth_net_irq();
+        test_ipsr = 0U;
+        assert(ext_wake_calls == wakes_before + 1U);
+        assert(!eth_net_poll_link(&changed) || !changed);
+        assert(eth_init_calls == inits_before);
+    }
+
+    /* Fatal Bus Error (ETH_DMASR_FBES / HAL_ETH_STATE_ERROR) recovery in poll_link (cable still up). */
+    {
+        uint32_t inits_before = eth_init_calls;
+        uint32_t starts_before = eth_start_calls;
+        uint32_t wakes_before = ext_wake_calls;
+        uint32_t rx_before;
+        uint32_t tx_before;
+        nvic_enabled = false;
+        sim_irq_fbes = true;
+        test_ipsr = (uint32_t)ETH_IRQn + 16U;
+        eth_net_irq();
+        test_ipsr = 0U;
+        assert(ext_wake_calls == wakes_before + 1U);
+        assert(active_eth->gState == HAL_ETH_STATE_ERROR);
+
+        bsr_read_idx = 0U;
+        bsr_seq[0] = 0x782DU;
+        bsr_seq[1] = 0x782DU;
+        bsr_seq_len = 2U;
+        phy_regs[TEST_PHY_SCSR] = 0x0018U;
+        assert(eth_net_poll_link(&changed));
+        assert(!changed); /* cable remained up across internal DMA recovery */
+        assert(eth_init_calls == inits_before + 1U);
+        assert(eth_start_calls == starts_before + 1U);
+        assert(nvic_enabled && active_eth->gState == HAL_ETH_STATE_STARTED);
+        assert(active_ring_slots == ETH_RX_DESC_CNT && rx_alloc_nulls == 0U);
+        assert(last_filter_conf.PassAllMulticast == ENABLE);
+
+        eth_net_get_diagnostics(&diag);
+        rx_before = diag.rx_frames;
+        tx_before = diag.tx_frames;
+        assert(eth_net_tx_frame(tx_pkt, sizeof(tx_pkt)));
+        memset(rx_pkt, 0x5CU, 64U);
+        memcpy(pending_rx_bytes, rx_pkt, 64U);
+        pending_rx_len = 64U;
+        pending_rx_err = 0U;
+        pending_rx_ready = true;
+        assert(eth_net_rx_frame(out_buf, sizeof(out_buf)) == 64U);
+        eth_net_get_diagnostics(&diag);
+        assert(diag.tx_frames == tx_before + 1U && diag.rx_frames == rx_before + 1U);
+    }
+
+    /* FBES recovery when cable is unplugged reports link down with changed == true. */
+    {
+        uint32_t inits_before = eth_init_calls;
+        nvic_enabled = false;
+        sim_irq_fbes = true;
+        test_ipsr = (uint32_t)ETH_IRQn + 16U;
+        eth_net_irq();
+        test_ipsr = 0U;
+
+        bsr_read_idx = 0U;
+        bsr_seq[0] = 0x7809U;
+        bsr_seq[1] = 0x7809U;
+        bsr_seq_len = 2U;
+        assert(!eth_net_poll_link(&changed));
+        assert(changed && eth_init_calls == inits_before + 1U);
+        assert(nvic_enabled && active_eth->gState == HAL_ETH_STATE_READY);
+        eth_net_get_diagnostics(&diag);
+        assert(!diag.link_up && diag.speed_mbps == 0U && !diag.full_duplex);
+    }
+
+    /* TX-entry recovery when HAL_ETH_STATE_ERROR is latched before eth_net_tx_frame(). */
+    {
+        uint32_t inits_before;
+        bsr_read_idx = 0U;
+        bsr_seq[0] = 0x782DU;
+        bsr_seq[1] = 0x782DU;
+        bsr_seq_len = 2U;
+        phy_regs[TEST_PHY_SCSR] = 0x0018U;
+        assert(eth_net_poll_link(&changed) && changed);
+
+        inits_before = eth_init_calls;
+        nvic_enabled = false;
+        sim_irq_fbes = true;
+        test_ipsr = (uint32_t)ETH_IRQn + 16U;
+        eth_net_irq();
+        test_ipsr = 0U;
+        assert(eth_net_tx_frame(tx_pkt, sizeof(tx_pkt)));
+        assert(eth_init_calls == inits_before + 1U);
+        assert(nvic_enabled && active_eth->gState == HAL_ETH_STATE_STARTED);
+        assert(active_ring_slots == ETH_RX_DESC_CNT && rx_alloc_nulls == 0U);
+    }
+
     /* Link-up -> link-down stops DMA cleanly. */
-    bsr_read_idx = 0U;
-    bsr_seq[0] = 0x7809U;
-    bsr_seq[1] = 0x7809U;
-    bsr_seq_len = 2U;
-    assert(!eth_net_poll_link(&changed));
-    assert(changed && eth_stop_calls == 1U);
+    {
+        uint32_t stops_before = eth_stop_calls;
+        bsr_read_idx = 0U;
+        bsr_seq[0] = 0x7809U;
+        bsr_seq[1] = 0x7809U;
+        bsr_seq_len = 2U;
+        assert(!eth_net_poll_link(&changed));
+        assert(changed && eth_stop_calls == stops_before + 1U);
+    }
     eth_net_get_diagnostics(&diag);
     assert(!diag.link_up && diag.speed_mbps == 0U && !diag.full_duplex);
 

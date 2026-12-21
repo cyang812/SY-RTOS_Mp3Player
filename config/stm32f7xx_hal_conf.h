@@ -26,6 +26,8 @@
 #define LSI_VALUE                 32000U
 #define LSE_VALUE                 32768U
 #define LSE_STARTUP_TIMEOUT       5000U
+#define PHY_READ_TO               200U
+#define PHY_WRITE_TO              200U
 #define EXTERNAL_CLOCK_VALUE      12288000U
 #define VDD_VALUE                 3300U
 #define TICK_INT_PRIORITY         13U
