@@ -30,7 +30,12 @@ typedef enum {
     PLAYER_UI_ACTION_TAB,
     PLAYER_UI_ACTION_FORMAT,
     PLAYER_UI_ACTION_FILTER,
-    PLAYER_UI_ACTION_PLAY_ROW
+    PLAYER_UI_ACTION_PLAY_ROW,
+    PLAYER_UI_ACTION_NEXT,
+    PLAYER_UI_ACTION_PREV,
+    PLAYER_UI_ACTION_PLAY_MODE,
+    PLAYER_UI_ACTION_TOGGLE_FAV,
+    PLAYER_UI_ACTION_SCREEN
 } PlayerUiActionKind;
 
 typedef enum {
@@ -39,8 +44,33 @@ typedef enum {
     PLAYER_UI_SCREEN_STATS,
     PLAYER_UI_SCREEN_USB,
     PLAYER_UI_SCREEN_AMBIENT,
-    PLAYER_UI_SCREEN_BOOT
+    PLAYER_UI_SCREEN_BOOT,
+    PLAYER_UI_SCREEN_OTA
 } PlayerUiScreenId;
+
+typedef struct {
+    bool active;
+    uint8_t percent;
+    uint32_t received_bytes;
+    uint32_t total_bytes;
+    char status[48];
+} PlayerUiOtaState;
+
+typedef struct {
+    bool link_up;
+    uint32_t speed_mbps;
+    char ip[20];
+    char state[16];
+} PlayerUiNetSummary;
+
+typedef struct {
+    uint8_t play_mode;
+    bool is_favorite;
+    int32_t track_index;
+    char title[128];
+    char artist[128];
+    char album[128];
+} PlayerUiTrackSummary;
 
 typedef enum {
     PLAYER_UI_TAB_ALL = 0,
@@ -67,6 +97,11 @@ void player_ui_task(void *argument);
 void player_ui_get_diagnostics(PlayerUiDiagnostics *snapshot);
 bool player_ui_request_action(PlayerUiActionKind kind, uint32_t value);
 void player_ui_get_browse_state(PlayerUiBrowseState *snapshot);
+void player_ui_set_ota_state(const PlayerUiOtaState *state);
+bool player_ui_is_ota_quiesced(void);
+void player_ui_set_net_summary(const PlayerUiNetSummary *summary);
+void player_ui_get_track_summary(PlayerUiTrackSummary *out);
+bool player_ui_is_track_favorite(uint64_t path_hash);
 BOARD_NORETURN void player_ui_assert_fault(void);
 BOARD_NORETURN void player_ui_assert_at(const char *file, uint32_t line);
 

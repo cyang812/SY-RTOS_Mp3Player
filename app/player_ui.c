@@ -141,7 +141,8 @@ typedef enum {
     SCREEN_NOW,
     SCREEN_STATS,
     SCREEN_USB,
-    SCREEN_AMBIENT
+    SCREEN_AMBIENT,
+    SCREEN_OTA
 } ActiveScreen;
 
 typedef enum {
@@ -208,7 +209,9 @@ typedef struct {
 } ListRowSlot;
 
 static lv_obj_t *header_bar;
-static lv_obj_t *library_view, *now_view, *stats_view, *usb_view, *ambient_view, *boot_view;
+static lv_obj_t *library_view, *now_view, *stats_view, *usb_view, *ambient_view, *boot_view, *ota_view;
+static lv_obj_t *ota_card, *ota_title_label, *ota_status_label, *ota_bar, *ota_bytes_label, *ota_hint_label;
+static lv_obj_t *lib_lan_dot, *lib_lan_label;
 static lv_obj_t *ambient_backdrop_img, *ambient_cover_glow, *ambient_progress_arc, *ambient_cover;
 static lv_obj_t *ambient_title, *ambient_artist, *ambient_codec_pill, *ambient_time_label;
 static lv_obj_t *ambient_lyric_curr, *ambient_lyric_next, *ambient_progress_bar;
@@ -373,6 +376,17 @@ static uint8_t ui_action_tail;
 static uint8_t ui_action_count;
 static bool ui_actions_enabled;
 static PlayerUiBrowseState browse_state_snapshot;
+static PlayerUiOtaState ota_requested;
+static bool ota_ui_active;
+static bool ota_ui_quiesced;
+static ActiveScreen ota_return_screen;
+static PlayerUiOtaState ota_drawn;
+static bool ota_drawn_valid;
+static PlayerUiNetSummary net_summary;
+static bool net_summary_dirty;
+static PlayerUiTrackSummary track_summary_snapshot;
+static uint64_t fav_hashes_snapshot[PERSIST_MAX_FAVORITES];
+static uint16_t fav_count_snapshot;
 static uint16_t view_tracks[LIBRARY_MAX_TRACKS];
 static PlaylistFolderEntry scratch_subfolder;
 static char scratch_path[PLAYER_PATH_CAPACITY];
@@ -491,12 +505,7 @@ _Alignas(LV_DRAW_BUF_ALIGN)
 #endif
 static DefaultCoverVinylBuf default_cover_pixels;
 
-#ifdef __ICCARM__
-#pragma data_alignment = 32
-#else
-_Alignas(LV_DRAW_BUF_ALIGN)
-#endif
-static BootVinylBuf boot_vinyl_pixels;
+static BootVinylBuf *boot_vinyl_pixels;
 
 #ifdef __ICCARM__
 #pragma data_alignment = 32
@@ -568,6 +577,10 @@ static bool glyph_descriptor(const lv_font_t *font, lv_font_glyph_dsc_t *descrip
     const FontPack *pack = font->dsc;
     FontGlyph glyph;
     (void)next;
+    if (ota_ui_quiesced) {
+        diagnostics.missing_glyphs++;
+        return false;
+    }
     if (!font_pack_glyph(pack, character, &glyph)) {
         diagnostics.missing_glyphs++;
         character = '?';
@@ -592,6 +605,9 @@ static const void *glyph_bitmap(lv_font_glyph_dsc_t *descriptor, lv_draw_buf_t *
     FontGlyph glyph;
     uint32_t row;
     uint32_t pixel = 0;
+    if (ota_ui_quiesced) {
+        return NULL;
+    }
     if (!font_pack_glyph(pack, descriptor->gid.index, &glyph) || glyph.width == 0 || glyph.height == 0) {
         return NULL;
     }
@@ -1213,6 +1229,11 @@ static void touch_read(lv_indev_t *device, lv_indev_data_t *data)
     bool allow_edge_vol;
     if (!display_touch(&raw)) {
         diagnostics.fault = 2;
+    }
+    if (ota_ui_active) {
+        reset_gesture_state();
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
     }
     if (!display_backlight_enabled()) {
         reset_gesture_state();
@@ -2887,6 +2908,8 @@ static PlayerUiScreenId current_public_screen(void)
         return PLAYER_UI_SCREEN_USB;
     case SCREEN_AMBIENT:
         return PLAYER_UI_SCREEN_AMBIENT;
+    case SCREEN_OTA:
+        return PLAYER_UI_SCREEN_OTA;
     case SCREEN_LIBRARY:
     default:
         return PLAYER_UI_SCREEN_LIBRARY;
@@ -2906,7 +2929,8 @@ static void refresh_browse_state_snapshot(void)
     next.queue_kind = active_queue_kind;
     next.queue_filter = active_queue_filter;
     next.queue_count = active_queue_count;
-    accepting = !boot_active && active_screen != SCREEN_USB && !view_library_scanning;
+    accepting = !boot_active && active_screen != SCREEN_USB &&
+                active_screen != SCREEN_OTA && !ota_ui_active && !view_library_scanning;
     state = ui_crit_enter();
     browse_state_snapshot = next;
     ui_actions_enabled = accepting;
@@ -2916,6 +2940,95 @@ static void refresh_browse_state_snapshot(void)
         ui_action_count = 0U;
     }
     ui_crit_exit(state);
+}
+
+static void refresh_fav_snapshot(void)
+{
+    uint16_t count = persist_state.fav_count;
+    UiCritState state;
+    if (count > PERSIST_MAX_FAVORITES) {
+        count = PERSIST_MAX_FAVORITES;
+    }
+    state = ui_crit_enter();
+    fav_count_snapshot = count;
+    if (count > 0U) {
+        memcpy(fav_hashes_snapshot, persist_state.fav_hashes,
+               (size_t)count * sizeof(uint64_t));
+    }
+    ui_crit_exit(state);
+}
+
+static void refresh_track_summary_snapshot(const TrackMetadata *active_meta)
+{
+    PlayerUiTrackSummary next;
+    UiCritState state;
+    memset(&next, 0, sizeof next);
+    next.play_mode = (uint8_t)play_mode;
+    next.track_index = selected;
+    next.is_favorite = (current_track_hash != 0ULL) &&
+                       persist_is_favorite(&persist_state, current_track_hash);
+    if (selected >= 0 && current_path[0] != '\0') {
+        const char *separator = strrchr(current_path, '/');
+        const char *filename = separator != NULL ? separator + 1 : current_path;
+        const char *src_title = (active_meta != NULL && active_meta->title[0] != '\0') ?
+                                active_meta->title : filename;
+        const char *src_artist = "";
+        const char *src_album = "";
+        if (active_meta != NULL) {
+            src_artist = active_meta->artist;
+            src_album = active_meta->album;
+        } else if (preloaded_resume) {
+            src_artist = persist_state.last_artist;
+        }
+        copy_utf8_clean(next.title, sizeof next.title, src_title);
+        copy_utf8_clean(next.artist, sizeof next.artist, src_artist);
+        copy_utf8_clean(next.album, sizeof next.album, src_album);
+    }
+    state = ui_crit_enter();
+    if (memcmp(&track_summary_snapshot, &next, sizeof next) != 0) {
+        track_summary_snapshot = next;
+    }
+    ui_crit_exit(state);
+}
+
+static void release_boot_vinyl(void)
+{
+    if (boot_vinyl != NULL) {
+        lv_image_set_src(boot_vinyl, NULL);
+    }
+    lv_image_cache_drop(&boot_vinyl_descriptor);
+    if (boot_vinyl_pixels != NULL) {
+        lv_free(boot_vinyl_pixels);
+        boot_vinyl_pixels = NULL;
+    }
+    memset(&boot_vinyl_descriptor, 0, sizeof boot_vinyl_descriptor);
+}
+
+static void refresh_lan_badge(const PlayerUiNetSummary *net)
+{
+    char badge[28];
+    uint32_t dot_hex;
+    uint32_t txt_hex;
+    if (lib_lan_label == NULL || lib_lan_dot == NULL || net == NULL) {
+        return;
+    }
+    if (!net->link_up) {
+        (void)snprintf(badge, sizeof badge, "LAN off");
+        dot_hex = UI_TEXT_MUTED;
+        txt_hex = UI_TEXT_MUTED;
+    } else if (net->ip[0] != '\0') {
+        (void)snprintf(badge, sizeof badge, "LAN %s", net->ip);
+        dot_hex = UI_EMERALD_LIGHT;
+        txt_hex = UI_TEXT_SECONDARY;
+    } else {
+        (void)snprintf(badge, sizeof badge, "LAN %s",
+                       net->state[0] != '\0' ? net->state : "up");
+        dot_hex = UI_GOLD_TEXT;
+        txt_hex = UI_GOLD_TEXT;
+    }
+    set_text(lib_lan_label, badge);
+    lv_obj_set_style_text_color(lib_lan_label, lv_color_hex(txt_hex), 0);
+    lv_obj_set_style_bg_color(lib_lan_dot, lv_color_hex(dot_hex), 0);
 }
 
 static uint32_t filter_track_array(uint16_t *tracks, uint32_t count, UiFormatFilter filter)
@@ -3453,7 +3566,8 @@ static void refresh_sleep_button(void)
 static void show_screen(ActiveScreen screen)
 {
     ActiveScreen prev_screen = active_screen;
-    bool animate = initialized && !boot_active && (screen != prev_screen);
+    bool animate = initialized && !boot_active && (screen != prev_screen) &&
+                   (screen != SCREEN_OTA) && (prev_screen != SCREEN_OTA);
     lv_obj_t *target;
 
     if (prev_screen == SCREEN_LIBRARY && screen != SCREEN_LIBRARY && track_list != NULL) {
@@ -3472,6 +3586,12 @@ static void show_screen(ActiveScreen screen)
     lv_anim_delete(now_view, NULL);
     lv_anim_delete(stats_view, NULL);
     lv_anim_delete(usb_view, NULL);
+    if (ota_view != NULL) {
+        lv_anim_delete(ota_view, NULL);
+        lv_obj_add_flag(ota_view, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_x(ota_view, 0);
+        lv_obj_set_style_opa(ota_view, LV_OPA_COVER, 0);
+    }
     if (ambient_view != NULL) {
         lv_anim_delete(ambient_view, NULL);
         lv_obj_add_flag(ambient_view, LV_OBJ_FLAG_HIDDEN);
@@ -3493,7 +3613,7 @@ static void show_screen(ActiveScreen screen)
     lv_obj_set_x(usb_view, 0);
     lv_obj_set_style_opa(usb_view, LV_OPA_COVER, 0);
 
-    if (screen == SCREEN_AMBIENT) {
+    if (screen == SCREEN_AMBIENT || screen == SCREEN_OTA) {
         lv_obj_add_flag(header_bar, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_remove_flag(header_bar, LV_OBJ_FLAG_HIDDEN);
@@ -3519,7 +3639,10 @@ static void show_screen(ActiveScreen screen)
     lv_obj_add_flag(stats_back_button, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(usb_exit_hdr_button, LV_OBJ_FLAG_HIDDEN);
 
-    if (screen == SCREEN_AMBIENT && ambient_view != NULL) {
+    if (screen == SCREEN_OTA && ota_view != NULL) {
+        target = ota_view;
+        lv_obj_remove_flag(ota_view, LV_OBJ_FLAG_HIDDEN);
+    } else if (screen == SCREEN_AMBIENT && ambient_view != NULL) {
         target = ambient_view;
         lv_obj_remove_flag(ambient_view, LV_OBJ_FLAG_HIDDEN);
         hide_ambient_controls_immediate();
@@ -3878,6 +4001,7 @@ static void toggle_favorite_by_hash(uint64_t track_hash)
     }
     persist_dirty_bkp = true;
     persist_dirty_flash = true;
+    refresh_fav_snapshot();
     refresh_header_fav_button();
     if (active_queue_kind == PERSIST_QUEUE_FAVORITES) {
         sync_favorites_active_queue();
@@ -4034,10 +4158,12 @@ static const char *mode_toast_text(PlayMode mode)
     return "Sequential";
 }
 
-static void mode_event(lv_event_t *event)
+static void set_play_mode(PlayMode next_mode, bool show_feedback)
 {
-    (void)event;
-    play_mode = (PlayMode)(((unsigned int)play_mode + 1U) % 4U);
+    if ((unsigned int)next_mode >= 4U) {
+        return;
+    }
+    play_mode = next_mode;
     if (play_mode == PLAY_MODE_SHUFFLE && active_queue_count > 0U) {
         build_shuffle_cycle(active_queue_count, active_queue_pos, -1);
         shuffle_queue_revision = active_queue_revision;
@@ -4047,7 +4173,15 @@ static void mode_event(lv_event_t *event)
     persist_state.play_mode = (uint8_t)play_mode;
     persist_dirty_bkp = true;
     persist_dirty_flash = true;
-    show_toast(mode_toast_text(play_mode), -1, TOAST_DEFAULT_MS);
+    if (show_feedback) {
+        show_toast(mode_toast_text(play_mode), -1, TOAST_DEFAULT_MS);
+    }
+}
+
+static void mode_event(lv_event_t *event)
+{
+    (void)event;
+    set_play_mode((PlayMode)(((unsigned int)play_mode + 1U) % 4U), true);
 }
 
 static void step_previous_track(void)
@@ -5223,12 +5357,37 @@ static void refresh_stats_view(const PlayerDiagnostics *player)
                    (unsigned)app_version_security_counter());
     set_text(stats_bus_label, status_scratch);
 
-    (void)snprintf(status_scratch, sizeof status_scratch,
-                   "GFX: avg %lums max %lums | DMA2D:%lu VSYNC:%lu",
-                   (unsigned long)diagnostics.avg_frame_ms,
-                   (unsigned long)diagnostics.max_frame_ms,
-                   (unsigned long)disp.dma2d_ops,
-                   (unsigned long)disp.vsync_waits);
+    {
+        PlayerUiNetSummary net;
+        UiCritState crit = ui_crit_enter();
+        net = net_summary;
+        ui_crit_exit(crit);
+        if (!net.link_up) {
+            (void)snprintf(status_scratch, sizeof status_scratch,
+                           "GFX: avg %lu max %lums | DMA2D:%lu VSYNC:%lu | LAN down",
+                           (unsigned long)diagnostics.avg_frame_ms,
+                           (unsigned long)diagnostics.max_frame_ms,
+                           (unsigned long)disp.dma2d_ops,
+                           (unsigned long)disp.vsync_waits);
+        } else if (net.ip[0] != '\0') {
+            (void)snprintf(status_scratch, sizeof status_scratch,
+                           "GFX: avg %lu max %lums | DMA2D:%lu VSYNC:%lu | LAN %s %luM",
+                           (unsigned long)diagnostics.avg_frame_ms,
+                           (unsigned long)diagnostics.max_frame_ms,
+                           (unsigned long)disp.dma2d_ops,
+                           (unsigned long)disp.vsync_waits,
+                           net.ip,
+                           (unsigned long)net.speed_mbps);
+        } else {
+            (void)snprintf(status_scratch, sizeof status_scratch,
+                           "GFX: avg %lu max %lums | DMA2D:%lu VSYNC:%lu | LAN %s",
+                           (unsigned long)diagnostics.avg_frame_ms,
+                           (unsigned long)diagnostics.max_frame_ms,
+                           (unsigned long)disp.dma2d_ops,
+                           (unsigned long)disp.vsync_waits,
+                           net.state[0] != '\0' ? net.state : "up");
+        }
+    }
     set_text(stats_gfx_label, status_scratch);
 
     count = os_stack_count();
@@ -5714,6 +5873,8 @@ static void restore_boot_state(const PlayerLibrary *library)
 
     update_tab_accents();
     refresh_header_fav_button();
+    refresh_fav_snapshot();
+    refresh_track_summary_snapshot(NULL);
 }
 
 static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLibrary *library)
@@ -5952,8 +6113,14 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
 static bool artwork_yield(void *context)
 {
     uint32_t now;
+    bool ota_pending;
+    UiCritState crit;
     (void)context;
-    if (cancel_cover_decode) {
+    crit = ui_crit_enter();
+    ota_pending = ota_requested.active;
+    ui_crit_exit(crit);
+    if (cancel_cover_decode || ota_pending) {
+        cancel_cover_decode = true;
         return false;
     }
     now = os_time_ms();
@@ -5989,6 +6156,7 @@ static void bind_cover(uint32_t generation, const TrackMetadata *metadata)
     uint32_t error = 0;
     cover_generation = generation;
     diagnostics.image_error = 0;
+    release_boot_vinyl();
     release_now_art_caches();
     release_ambient_vinyl();
     release_ambient_art_caches();
@@ -6107,6 +6275,7 @@ static void update_boot_overlay(const PlayerLibrary *library)
         library->status != LIBRARY_SCANNING) {
         boot_active = false;
         lv_obj_add_flag(boot_view, LV_OBJ_FLAG_HIDDEN);
+        release_boot_vinyl();
         refresh_browse_state_snapshot();
         return;
     }
@@ -6255,6 +6424,29 @@ static void process_pending_ui_action(const PlayerLibrary *library)
             apply_format_filter((UiFormatFilter)value, false);
         } else if (kind == PLAYER_UI_ACTION_PLAY_ROW) {
             activate_row_by_index(value);
+        } else if (kind == PLAYER_UI_ACTION_NEXT) {
+            step_next_track();
+        } else if (kind == PLAYER_UI_ACTION_PREV) {
+            step_previous_track();
+        } else if (kind == PLAYER_UI_ACTION_PLAY_MODE && value < 4U) {
+            set_play_mode((PlayMode)value, false);
+        } else if (kind == PLAYER_UI_ACTION_TOGGLE_FAV) {
+            if (value == UINT32_MAX) {
+                toggle_favorite_by_hash(current_track_hash);
+            } else if (value < library->count &&
+                       player_library_path(value, scratch_path, sizeof scratch_path)) {
+                toggle_favorite_by_hash(playlist_path_hash(scratch_path));
+            }
+        } else if (kind == PLAYER_UI_ACTION_SCREEN) {
+            if (value == (uint32_t)PLAYER_UI_SCREEN_LIBRARY) {
+                show_screen(SCREEN_LIBRARY);
+            } else if (value == (uint32_t)PLAYER_UI_SCREEN_NOW) {
+                show_screen(SCREEN_NOW);
+            } else if (value == (uint32_t)PLAYER_UI_SCREEN_STATS) {
+                show_screen(SCREEN_STATS);
+            } else if (value == (uint32_t)PLAYER_UI_SCREEN_AMBIENT) {
+                show_screen(SCREEN_AMBIENT);
+            }
         }
     }
 }
@@ -6429,6 +6621,7 @@ static void update(void)
 
     if (!preloaded_resume) {
         bool holding_resumed_meta = false;
+        const TrackMetadata *summary_meta = NULL;
         metadata = (!pending_switch && !player.command_pending) ? player_get_metadata() : NULL;
         if (current_path[0] != '\0') {
             const TrackMetadata *active_meta = metadata != NULL ? metadata :
@@ -6438,6 +6631,7 @@ static void update(void)
             const char *chosen_title;
             const char *chosen_artist;
             size_t bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
+            summary_meta = active_meta;
             memcpy(scratch_path, current_path, bytes);
             scratch_path[bytes] = '\0';
 
@@ -6535,6 +6729,23 @@ static void update(void)
                    cover_generation != player.generation) {
             cover_generation = player.generation;
             transition_dynamic_palette(NULL);
+        }
+        refresh_track_summary_snapshot(summary_meta);
+    } else {
+        refresh_track_summary_snapshot(NULL);
+    }
+
+    {
+        PlayerUiNetSummary net_snap;
+        bool net_changed;
+        UiCritState crit = ui_crit_enter();
+        net_changed = net_summary_dirty;
+        net_summary_dirty = false;
+        net_snap = net_summary;
+        ui_crit_exit(crit);
+        if (net_changed) {
+            refresh_lan_badge(&net_snap);
+            stats_force_refresh = true;
         }
     }
 
@@ -6713,6 +6924,28 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     ui_action_count = 0U;
     ui_actions_enabled = false;
     memset(&browse_state_snapshot, 0, sizeof browse_state_snapshot);
+    memset(&ota_requested, 0, sizeof ota_requested);
+    ota_ui_active = false;
+    ota_ui_quiesced = false;
+    ota_return_screen = SCREEN_LIBRARY;
+    memset(&ota_drawn, 0, sizeof ota_drawn);
+    ota_drawn_valid = false;
+    memset(&net_summary, 0, sizeof net_summary);
+    net_summary_dirty = false;
+    memset(&track_summary_snapshot, 0, sizeof track_summary_snapshot);
+    memset(fav_hashes_snapshot, 0, sizeof fav_hashes_snapshot);
+    fav_count_snapshot = 0U;
+    boot_vinyl_pixels = NULL;
+    boot_vinyl = NULL;
+    ota_view = NULL;
+    ota_card = NULL;
+    ota_title_label = NULL;
+    ota_status_label = NULL;
+    ota_bar = NULL;
+    ota_bytes_label = NULL;
+    ota_hint_label = NULL;
+    lib_lan_dot = NULL;
+    lib_lan_label = NULL;
     boot_restored = false;
     volume_restore_pending = false;
     eq_restore_pending = false;
@@ -6899,7 +7132,9 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     memset(eq_band_meters, 0, sizeof eq_band_meters);
 
     has_persisted_state = persist_load(&persist_state);
+    refresh_fav_snapshot();
     play_mode = (PlayMode)persist_state.play_mode;
+    refresh_track_summary_snapshot(NULL);
     set_backlight_enabled(true);
     (void)display_set_alpha(SCREEN_ALPHA_FULL);
     display_hud_hide();
@@ -7096,7 +7331,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         lv_obj_set_style_pad_top(stats_bus_label, 4, 0);
         lv_label_set_long_mode(stats_bus_label, LV_LABEL_LONG_CLIP);
 
-        stats_gfx_label = label(stats_view, 10, 66, 460, 24, "", &lv_font_montserrat_14);
+        stats_gfx_label = label(stats_view, 10, 66, 460, 24, "", &lv_font_montserrat_12);
         lv_obj_set_style_text_color(stats_gfx_label, lv_color_hex(UI_INDIGO_ACCENT), 0);
         lv_obj_set_style_bg_color(stats_gfx_label, lv_color_hex(UI_CARD_TOP), 0);
         lv_obj_set_style_bg_opa(stats_gfx_label, LV_OPA_COVER, 0);
@@ -7104,7 +7339,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         lv_obj_set_style_border_color(stats_gfx_label, lv_color_hex(UI_BORDER_SUBTLE), 0);
         lv_obj_set_style_radius(stats_gfx_label, 8, 0);
         lv_obj_set_style_pad_left(stats_gfx_label, 10, 0);
-        lv_obj_set_style_pad_top(stats_gfx_label, 3, 0);
+        lv_obj_set_style_pad_top(stats_gfx_label, 4, 0);
         lv_label_set_long_mode(stats_gfx_label, LV_LABEL_LONG_CLIP);
 
         for (i = 0U; i < STATS_STACK_ROWS; ++i) {
@@ -7184,9 +7419,27 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     style_glass_button(usb_exit_body_button, &lv_font_montserrat_16, 21);
     set_button_accent(usb_exit_body_button, true);
 
-    library_status = label(library_view, 12, 3, 456, 18, "", &lv_font_montserrat_12);
+    library_status = label(library_view, 12, 3, 304, 18, "", &lv_font_montserrat_12);
     lv_obj_set_style_text_color(library_status, lv_color_hex(UI_TEXT_SECONDARY), 0);
     lv_label_set_long_mode(library_status, LV_LABEL_LONG_CLIP);
+
+    lib_lan_label = label(library_view, 320, 3, 138, 18, "LAN off", &lv_font_montserrat_12);
+    lv_obj_set_style_text_color(lib_lan_label, lv_color_hex(UI_TEXT_MUTED), 0);
+    lv_obj_set_style_text_align(lib_lan_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(lib_lan_label, LV_LABEL_LONG_CLIP);
+    lv_obj_remove_flag(lib_lan_label, LV_OBJ_FLAG_CLICKABLE);
+
+    lib_lan_dot = lv_obj_create(library_view);
+    lv_obj_set_pos(lib_lan_dot, 462, 8);
+    lv_obj_set_size(lib_lan_dot, 8, 8);
+    lv_obj_set_style_pad_all(lib_lan_dot, 0, 0);
+    lv_obj_set_style_border_width(lib_lan_dot, 0, 0);
+    lv_obj_set_style_radius(lib_lan_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(lib_lan_dot, lv_color_hex(UI_TEXT_MUTED), 0);
+    lv_obj_set_style_bg_opa(lib_lan_dot, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(lib_lan_dot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(lib_lan_dot, LV_OBJ_FLAG_SCROLLABLE);
+    refresh_lan_badge(&net_summary);
 
     track_list = lv_obj_create(library_view);
     lv_obj_set_pos(track_list, 8, 23);
@@ -7335,16 +7588,19 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     default_cover_descriptor.data_size = sizeof default_cover_pixels;
     default_cover_descriptor.data = (const uint8_t *)&default_cover_pixels;
 
-    boot_splash_render_vinyl(boot_vinyl_pixels.rgb, BOOT_SPLASH_VINYL_SIZE, 0U, false);
-    fill_vinyl_circular_alpha(boot_vinyl_pixels.alpha, BOOT_SPLASH_VINYL_SIZE);
     memset(&boot_vinyl_descriptor, 0, sizeof boot_vinyl_descriptor);
-    boot_vinyl_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
-    boot_vinyl_descriptor.header.cf = LV_COLOR_FORMAT_RGB565A8;
-    boot_vinyl_descriptor.header.w = BOOT_SPLASH_VINYL_SIZE;
-    boot_vinyl_descriptor.header.h = BOOT_SPLASH_VINYL_SIZE;
-    boot_vinyl_descriptor.header.stride = BOOT_SPLASH_VINYL_SIZE * sizeof(uint16_t);
-    boot_vinyl_descriptor.data_size = sizeof boot_vinyl_pixels;
-    boot_vinyl_descriptor.data = (const uint8_t *)&boot_vinyl_pixels;
+    boot_vinyl_pixels = (BootVinylBuf *)lv_malloc(sizeof(BootVinylBuf));
+    if (boot_vinyl_pixels != NULL) {
+        boot_splash_render_vinyl(boot_vinyl_pixels->rgb, BOOT_SPLASH_VINYL_SIZE, 0U, false);
+        fill_vinyl_circular_alpha(boot_vinyl_pixels->alpha, BOOT_SPLASH_VINYL_SIZE);
+        boot_vinyl_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
+        boot_vinyl_descriptor.header.cf = LV_COLOR_FORMAT_RGB565A8;
+        boot_vinyl_descriptor.header.w = BOOT_SPLASH_VINYL_SIZE;
+        boot_vinyl_descriptor.header.h = BOOT_SPLASH_VINYL_SIZE;
+        boot_vinyl_descriptor.header.stride = BOOT_SPLASH_VINYL_SIZE * sizeof(uint16_t);
+        boot_vinyl_descriptor.data_size = sizeof(BootVinylBuf);
+        boot_vinyl_descriptor.data = (const uint8_t *)boot_vinyl_pixels;
+    }
 
     memset(ambient_backdrop_pixels, 0, sizeof ambient_backdrop_pixels);
     memset(&ambient_backdrop_descriptor, 0, sizeof ambient_backdrop_descriptor);
@@ -8225,7 +8481,9 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
                    (int32_t)(DISPLAY_WIDTH / 2U - BOOT_SPLASH_VINYL_SIZE / 2U),
                    (int32_t)(86U - BOOT_SPLASH_VINYL_SIZE / 2U));
     lv_obj_set_size(boot_vinyl, BOOT_SPLASH_VINYL_SIZE, BOOT_SPLASH_VINYL_SIZE);
-    lv_image_set_src(boot_vinyl, &boot_vinyl_descriptor);
+    if (boot_vinyl_pixels != NULL) {
+        lv_image_set_src(boot_vinyl, &boot_vinyl_descriptor);
+    }
     lv_image_set_pivot(boot_vinyl, (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U),
                        (int32_t)(BOOT_SPLASH_VINYL_SIZE / 2U));
     lv_image_set_rotation(boot_vinyl, 0);
@@ -8269,6 +8527,84 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     lv_obj_set_style_bg_color(boot_bar, lv_color_hex(0x168A96U), LV_PART_INDICATOR);
     lv_obj_set_style_bg_grad_color(boot_bar, lv_color_hex(0x36DCC8U), LV_PART_INDICATOR);
     lv_obj_set_style_bg_grad_dir(boot_bar, LV_GRAD_DIR_HOR, LV_PART_INDICATOR);
+    ota_view = lv_obj_create(root);
+    lv_obj_set_pos(ota_view, 0, 0);
+    lv_obj_set_size(ota_view, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    lv_obj_set_style_pad_all(ota_view, 0, 0);
+    lv_obj_set_style_border_width(ota_view, 0, 0);
+    lv_obj_set_style_radius(ota_view, 0, 0);
+    lv_obj_set_style_bg_color(ota_view, lv_color_hex(UI_BG_DEEP), 0);
+    lv_obj_set_style_bg_grad_dir(ota_view, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_bg_opa(ota_view, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_font(ota_view, &lv_font_montserrat_14, 0);
+    lv_obj_remove_flag(ota_view, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ota_view, LV_OBJ_FLAG_HIDDEN);
+
+    ota_card = lv_obj_create(ota_view);
+    lv_obj_set_pos(ota_card, 40, 44);
+    lv_obj_set_size(ota_card, 400, 184);
+    lv_obj_set_style_pad_all(ota_card, 0, 0);
+    lv_obj_set_style_radius(ota_card, 12, 0);
+    lv_obj_set_style_bg_color(ota_card, lv_color_hex(UI_CARD_BOT), 0);
+    lv_obj_set_style_bg_grad_dir(ota_card, LV_GRAD_DIR_NONE, 0);
+    lv_obj_set_style_bg_opa(ota_card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(ota_card, 1, 0);
+    lv_obj_set_style_border_color(ota_card, lv_color_hex(UI_BORDER_SUBTLE), 0);
+    lv_obj_set_style_shadow_width(ota_card, 0, 0);
+    lv_obj_remove_flag(ota_card, LV_OBJ_FLAG_SCROLLABLE);
+
+    ota_title_label = lv_label_create(ota_card);
+    lv_obj_set_pos(ota_title_label, 20, 20);
+    lv_obj_set_size(ota_title_label, 360, 28);
+    lv_obj_set_style_text_font(ota_title_label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(ota_title_label, lv_color_hex(UI_TEXT_PRIMARY), 0);
+    lv_obj_set_style_text_align(ota_title_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ota_title_label, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(ota_title_label, "LAN Firmware Update");
+
+    ota_status_label = lv_label_create(ota_card);
+    lv_obj_set_pos(ota_status_label, 20, 58);
+    lv_obj_set_size(ota_status_label, 360, 22);
+    lv_obj_set_style_text_font(ota_status_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(ota_status_label, lv_color_hex(0x7EDCE8U), 0);
+    lv_obj_set_style_text_align(ota_status_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ota_status_label, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(ota_status_label, "Updating...");
+
+    ota_bar = lv_bar_create(ota_card);
+    lv_obj_set_pos(ota_bar, 28, 92);
+    lv_obj_set_size(ota_bar, 344, 14);
+    lv_bar_set_range(ota_bar, 0, 100);
+    lv_bar_set_value(ota_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_radius(ota_bar, 7, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(ota_bar, lv_color_hex(UI_TRACK_GROOVE), LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_dir(ota_bar, LV_GRAD_DIR_NONE, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ota_bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(ota_bar, 7, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(ota_bar, lv_color_hex(0x36DCC8U), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_grad_dir(ota_bar, LV_GRAD_DIR_NONE, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(ota_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_remove_flag(ota_bar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(ota_bar, LV_OBJ_FLAG_SCROLLABLE);
+
+    ota_bytes_label = lv_label_create(ota_card);
+    lv_obj_set_pos(ota_bytes_label, 20, 118);
+    lv_obj_set_size(ota_bytes_label, 360, 22);
+    lv_obj_set_style_text_font(ota_bytes_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(ota_bytes_label, lv_color_hex(UI_TEXT_PRIMARY), 0);
+    lv_obj_set_style_text_align(ota_bytes_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ota_bytes_label, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(ota_bytes_label, "0%  (0 B)");
+
+    ota_hint_label = lv_label_create(ota_card);
+    lv_obj_set_pos(ota_hint_label, 20, 148);
+    lv_obj_set_size(ota_hint_label, 360, 18);
+    lv_obj_set_style_text_font(ota_hint_label, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(ota_hint_label, lv_color_hex(UI_TEXT_MUTED), 0);
+    lv_obj_set_style_text_align(ota_hint_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(ota_hint_label, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(ota_hint_label, "Do not power off while updating");
+
     boot_started_ms = lv_tick_get();
     last_activity_ms = boot_started_ms;
     last_boot_angle = 0U;
@@ -8400,13 +8736,127 @@ static void process_pending_gestures(void)
     }
 }
 
+static void apply_ota_widgets(const PlayerUiOtaState *req)
+{
+    char bytes_buf[48];
+    uint8_t pct = req->percent > 100U ? 100U : req->percent;
+    const char *status_text = req->status[0] != '\0' ? req->status : "Updating...";
+    if (ota_drawn_valid &&
+        ota_drawn.percent == pct &&
+        ota_drawn.received_bytes == req->received_bytes &&
+        ota_drawn.total_bytes == req->total_bytes &&
+        strcmp(ota_drawn.status, req->status) == 0) {
+        return;
+    }
+    ota_drawn = *req;
+    ota_drawn.percent = pct;
+    ota_drawn_valid = true;
+    if (ota_bar != NULL) {
+        lv_bar_set_value(ota_bar, (int32_t)pct, LV_ANIM_OFF);
+    }
+    if (ota_status_label != NULL) {
+        set_text(ota_status_label, status_text);
+    }
+    if (ota_bytes_label != NULL) {
+        if (req->total_bytes > 0U) {
+            (void)snprintf(bytes_buf, sizeof bytes_buf, "%u%%  (%lu / %lu B)",
+                           (unsigned)pct,
+                           (unsigned long)req->received_bytes,
+                           (unsigned long)req->total_bytes);
+        } else {
+            (void)snprintf(bytes_buf, sizeof bytes_buf, "%u%%  (%lu B)",
+                           (unsigned)pct,
+                           (unsigned long)req->received_bytes);
+        }
+        set_text(ota_bytes_label, bytes_buf);
+    }
+}
+
 void player_ui_step(uint32_t elapsed_ms)
 {
     uint32_t frame_ms;
     DisplayDiagnostics disp;
+    PlayerUiOtaState ota_req;
+    UiCritState crit;
     assert(initialized);
     last_step_ms = os_time_ms();
     lv_tick_inc(elapsed_ms);
+
+    crit = ui_crit_enter();
+    ota_req = ota_requested;
+    ui_crit_exit(crit);
+
+    if (ota_req.active) {
+        if (!ota_ui_active) {
+            ota_return_screen = active_screen;
+            if (boot_active) {
+                boot_active = false;
+                if (boot_view != NULL) {
+                    lv_obj_add_flag(boot_view, LV_OBJ_FLAG_HIDDEN);
+                }
+                release_boot_vinyl();
+            }
+            hide_toast_immediate();
+            hide_ambient_controls_immediate();
+            palette_anim_active = false;
+            if (hero_card != NULL) lv_anim_delete(hero_card, NULL);
+            if (cover != NULL) lv_anim_delete(cover, NULL);
+            if (vis_curtain != NULL) lv_anim_delete(vis_curtain, NULL);
+            if (audio_curtain != NULL) lv_anim_delete(audio_curtain, NULL);
+            if (lyrics_curtain != NULL) lv_anim_delete(lyrics_curtain, NULL);
+            if (ambient_cover != NULL) lv_anim_delete(ambient_cover, NULL);
+            reset_gesture_state();
+            screen_fade_state = SCREEN_FADE_IDLE;
+            set_layer0_alpha(SCREEN_ALPHA_FULL);
+            set_backlight_enabled(true);
+            swallow_wake_touch = false;
+            last_activity_ms = lv_tick_get();
+            ota_ui_active = true;
+            ota_drawn_valid = false;
+            show_screen(SCREEN_OTA);
+            apply_ota_widgets(&ota_req);
+            lv_refr_now(NULL);
+            last_lvgl_wait_ms = 14U;
+            display_qspi_set_ota_quiesced(true);
+            crit = ui_crit_enter();
+            ota_ui_quiesced = true;
+            ui_crit_exit(crit);
+        } else {
+            set_layer0_alpha(SCREEN_ALPHA_FULL);
+            set_backlight_enabled(true);
+            last_activity_ms = lv_tick_get();
+            apply_ota_widgets(&ota_req);
+            last_lvgl_wait_ms = lv_timer_handler();
+        }
+        frame_ms = os_time_ms() - last_step_ms;
+        if (frame_ms > diagnostics.max_frame_ms) {
+            diagnostics.max_frame_ms = frame_ms;
+        }
+        if (frame_ms_samples >= 64U) {
+            frame_ms_sum = 0ULL;
+            frame_ms_samples = 0U;
+        }
+        frame_ms_sum += frame_ms;
+        frame_ms_samples++;
+        diagnostics.avg_frame_ms = (uint32_t)(frame_ms_sum / frame_ms_samples);
+        display_get_diagnostics(&disp);
+        diagnostics.dma2d_ops = disp.dma2d_ops;
+        diagnostics.vsync_waits = disp.vsync_waits;
+        diagnostics.frames++;
+        return;
+    }
+
+    if (ota_ui_active) {
+        crit = ui_crit_enter();
+        ota_ui_quiesced = false;
+        ui_crit_exit(crit);
+        display_qspi_set_ota_quiesced(false);
+        ota_ui_active = false;
+        ota_drawn_valid = false;
+        last_activity_ms = lv_tick_get();
+        show_screen(ota_return_screen);
+    }
+
     last_lvgl_wait_ms = lv_timer_handler();
     process_pending_gestures();
     poll_user_button();
@@ -8497,7 +8947,7 @@ bool player_ui_request_action(PlayerUiActionKind kind, uint32_t value)
     bool accepted = false;
     if (!initialized ||
         (unsigned int)kind < (unsigned int)PLAYER_UI_ACTION_TAB ||
-        (unsigned int)kind > (unsigned int)PLAYER_UI_ACTION_PLAY_ROW) {
+        (unsigned int)kind > (unsigned int)PLAYER_UI_ACTION_SCREEN) {
         return false;
     }
     if (kind == PLAYER_UI_ACTION_TAB && value >= UI_LIST_BROWSER_TABS) {
@@ -8507,6 +8957,16 @@ bool player_ui_request_action(PlayerUiActionKind kind, uint32_t value)
         return false;
     }
     if (kind == PLAYER_UI_ACTION_FILTER && value >= (uint32_t)UI_FORMAT_FILTER_COUNT) {
+        return false;
+    }
+    if (kind == PLAYER_UI_ACTION_PLAY_MODE && value >= 4U) {
+        return false;
+    }
+    if (kind == PLAYER_UI_ACTION_SCREEN &&
+        value != (uint32_t)PLAYER_UI_SCREEN_LIBRARY &&
+        value != (uint32_t)PLAYER_UI_SCREEN_NOW &&
+        value != (uint32_t)PLAYER_UI_SCREEN_STATS &&
+        value != (uint32_t)PLAYER_UI_SCREEN_AMBIENT) {
         return false;
     }
     state = ui_crit_enter();
@@ -8530,4 +8990,87 @@ void player_ui_get_browse_state(PlayerUiBrowseState *snapshot)
     state = ui_crit_enter();
     *snapshot = browse_state_snapshot;
     ui_crit_exit(state);
+}
+
+void player_ui_set_ota_state(const PlayerUiOtaState *state)
+{
+    UiCritState crit;
+    PlayerUiOtaState copy;
+    bool wake_lcd = false;
+    if (state == NULL) {
+        memset(&copy, 0, sizeof copy);
+    } else {
+        copy = *state;
+        copy.status[sizeof copy.status - 1U] = '\0';
+        if (copy.percent > 100U) {
+            copy.percent = 100U;
+        }
+    }
+    crit = ui_crit_enter();
+    if (copy.active && !ota_requested.active) {
+        wake_lcd = true;
+    }
+    ota_requested = copy;
+    ui_crit_exit(crit);
+    if (wake_lcd) {
+        display_set_backlight(true);
+    }
+}
+
+bool player_ui_is_ota_quiesced(void)
+{
+    bool quiesced;
+    UiCritState crit = ui_crit_enter();
+    quiesced = ota_ui_quiesced;
+    ui_crit_exit(crit);
+    return quiesced;
+}
+
+void player_ui_set_net_summary(const PlayerUiNetSummary *summary)
+{
+    UiCritState crit;
+    PlayerUiNetSummary copy;
+    if (summary == NULL) {
+        memset(&copy, 0, sizeof copy);
+    } else {
+        copy = *summary;
+        copy.ip[sizeof copy.ip - 1U] = '\0';
+        copy.state[sizeof copy.state - 1U] = '\0';
+    }
+    crit = ui_crit_enter();
+    if (memcmp(&net_summary, &copy, sizeof copy) != 0) {
+        net_summary = copy;
+        net_summary_dirty = true;
+    }
+    ui_crit_exit(crit);
+}
+
+void player_ui_get_track_summary(PlayerUiTrackSummary *out)
+{
+    UiCritState crit;
+    if (out == NULL) {
+        return;
+    }
+    crit = ui_crit_enter();
+    *out = track_summary_snapshot;
+    ui_crit_exit(crit);
+}
+
+bool player_ui_is_track_favorite(uint64_t path_hash)
+{
+    UiCritState crit;
+    uint16_t i;
+    bool found = false;
+    if (path_hash == 0ULL) {
+        return false;
+    }
+    crit = ui_crit_enter();
+    for (i = 0U; i < fav_count_snapshot; ++i) {
+        if (fav_hashes_snapshot[i] == path_hash) {
+            found = true;
+            break;
+        }
+    }
+    ui_crit_exit(crit);
+    return found;
 }
