@@ -131,7 +131,8 @@ if ($Suite -eq 'Boot') {
     )
 } elseif ($Suite -eq 'Net') {
     $tests = @(
-        @{ Name = 'net-core'; Sources = @('tests\net_core_test.c', 'middleware\net\net_core.c') }
+        @{ Name = 'net-core'; Sources = @('tests\net_core_test.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-dhcp-mdns'; Sources = @('tests\net_dhcp_mdns_test.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_core.c') }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(
