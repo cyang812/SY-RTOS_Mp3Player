@@ -1,0 +1,925 @@
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "net_core.h"
+#include "net_tcp.h"
+
+#define TEST_MAX_TX_FRAMES 16U
+#define TEST_IP(a, b, c, d) \
+    (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
+
+#define TCP_FL_FIN 0x01U
+#define TCP_FL_SYN 0x02U
+#define TCP_FL_RST 0x04U
+#define TCP_FL_PSH 0x08U
+#define TCP_FL_ACK 0x10U
+
+typedef struct {
+    size_t count;
+    size_t lens[TEST_MAX_TX_FRAMES];
+    uint8_t frames[TEST_MAX_TX_FRAMES][NET_FRAME_MAX];
+} CaptureTx;
+
+typedef struct {
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t seq;
+    uint32_t ack;
+    size_t hdr_len;
+    uint8_t flags;
+    uint16_t wnd;
+    uint16_t mss;
+    bool has_mss;
+    const uint8_t *payload;
+    size_t payload_len;
+    uint32_t dst_ip;
+} ParsedTcp;
+
+typedef struct {
+    bool accept_next;
+    uint16_t rx_wnd_value;
+    uint32_t accept_calls;
+    NetTcpConn *accepted[8];
+    uint32_t rx_calls;
+    size_t rx_total;
+    uint8_t rx_buf[4096];
+    uint32_t tx_ready_calls;
+    NetTcpConn *last_tx_ready;
+    uint32_t close_calls;
+    NetTcpConn *closed[8];
+    bool closed_aborted[8];
+    void *closed_user_ctx[8];
+} TestApp;
+
+static const uint8_t k_our_mac[6] = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
+static const uint8_t k_peer_mac[6] = { 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0xEEU, 0x01U };
+static const uint32_t k_our_ip = TEST_IP(192, 168, 1, 42);
+static const uint32_t k_mask = TEST_IP(255, 255, 255, 0);
+static const uint32_t k_gw_ip = TEST_IP(192, 168, 1, 1);
+static const uint32_t k_peer_ip = TEST_IP(192, 168, 1, 100);
+static const uint16_t k_listen_port = 80U;
+
+static bool capture_tx_fn(void *ctx, const uint8_t *frame, size_t len)
+{
+    CaptureTx *tx = (CaptureTx *)ctx;
+    assert(tx->count < TEST_MAX_TX_FRAMES);
+    assert(len <= NET_FRAME_MAX);
+    tx->lens[tx->count] = len;
+    memcpy(tx->frames[tx->count], frame, len);
+    tx->count++;
+    return true;
+}
+
+static void capture_tx_reset(CaptureTx *tx)
+{
+    memset(tx, 0, sizeof(*tx));
+}
+
+static bool app_on_accept(void *app_ctx, NetTcpConn *c)
+{
+    TestApp *app = (TestApp *)app_ctx;
+    if (app->accept_calls < 8U) {
+        app->accepted[app->accept_calls] = c;
+    }
+    app->accept_calls++;
+    return app->accept_next;
+}
+
+static void app_on_rx(void *app_ctx, NetTcpConn *c, const uint8_t *data, size_t len)
+{
+    TestApp *app = (TestApp *)app_ctx;
+    (void)c;
+    app->rx_calls++;
+    if (len > 0U) {
+        assert(app->rx_total + len <= sizeof(app->rx_buf));
+        memcpy(app->rx_buf + app->rx_total, data, len);
+        app->rx_total += len;
+    }
+}
+
+static void app_on_tx_ready(void *app_ctx, NetTcpConn *c)
+{
+    TestApp *app = (TestApp *)app_ctx;
+    app->tx_ready_calls++;
+    app->last_tx_ready = c;
+}
+
+static uint16_t app_rx_window(void *app_ctx, const NetTcpConn *c)
+{
+    TestApp *app = (TestApp *)app_ctx;
+    (void)c;
+    return app->rx_wnd_value;
+}
+
+static void app_on_close(void *app_ctx, NetTcpConn *c, bool aborted)
+{
+    TestApp *app = (TestApp *)app_ctx;
+    if (app->close_calls < 8U) {
+        app->closed[app->close_calls] = c;
+        app->closed_aborted[app->close_calls] = aborted;
+        app->closed_user_ctx[app->close_calls] = c->user_ctx;
+    }
+    app->close_calls++;
+}
+
+static const NetTcpCallbacks k_cbs = {
+    app_on_accept,
+    app_on_rx,
+    app_on_tx_ready,
+    app_rx_window,
+    app_on_close
+};
+
+static void setup_stack(NetCore *core, NetTcp *tcp, CaptureTx *tx, TestApp *app)
+{
+    uint8_t arp[60];
+
+    capture_tx_reset(tx);
+    memset(app, 0, sizeof(*app));
+    app->accept_next = true;
+    app->rx_wnd_value = 4096U;
+
+    net_core_init(core, k_our_mac, capture_tx_fn, tx);
+    net_core_set_link(core, true);
+    net_core_set_ipv4(core, k_our_ip, k_mask, k_gw_ip);
+    net_tcp_init(tcp, core, k_listen_port, &k_cbs, app);
+
+    /* Warm ARP cache for k_peer_ip so outgoing TCP frames emit immediately. */
+    memset(arp, 0, sizeof(arp));
+    memcpy(arp + 0U, k_our_mac, 6U);
+    memcpy(arp + 6U, k_peer_mac, 6U);
+    net_put_be16(arp + 12U, 0x0806U);
+    net_put_be16(arp + 14U, 1U);
+    net_put_be16(arp + 16U, 0x0800U);
+    arp[18U] = 6U;
+    arp[19U] = 4U;
+    net_put_be16(arp + 20U, 2U);
+    memcpy(arp + 22U, k_peer_mac, 6U);
+    net_put_be32(arp + 28U, k_peer_ip);
+    memcpy(arp + 32U, k_our_mac, 6U);
+    net_put_be32(arp + 38U, k_our_ip);
+    net_core_rx_frame(core, arp, sizeof(arp), 0U);
+    capture_tx_reset(tx);
+}
+
+static size_t build_tcp_frame(uint8_t *out, uint32_t src_ip, uint32_t dst_ip,
+                              uint16_t src_port, uint16_t dst_port,
+                              uint32_t seq, uint32_t ack, uint8_t flags,
+                              uint16_t wnd, const uint8_t *opts, size_t opts_len,
+                              const uint8_t *payload, size_t payload_len)
+{
+    size_t tcp_hdr_len = 20U + opts_len;
+    size_t tcp_len = tcp_hdr_len + payload_len;
+    size_t ip_len = 20U + tcp_len;
+    uint8_t *ip = out + 14U;
+    uint8_t *seg = ip + 20U;
+    uint16_t csum;
+
+    assert((opts_len % 4U) == 0U);
+    assert(14U + ip_len <= NET_FRAME_MAX);
+
+    memcpy(out + 0U, k_our_mac, 6U);
+    memcpy(out + 6U, k_peer_mac, 6U);
+    net_put_be16(out + 12U, 0x0800U);
+
+    ip[0U] = 0x45U;
+    ip[1U] = 0U;
+    net_put_be16(ip + 2U, (uint16_t)ip_len);
+    net_put_be16(ip + 4U, 0x0001U);
+    net_put_be16(ip + 6U, 0U);
+    ip[8U] = 64U;
+    ip[9U] = NET_IP_PROTO_TCP;
+    net_put_be16(ip + 10U, 0U);
+    net_put_be32(ip + 12U, src_ip);
+    net_put_be32(ip + 16U, dst_ip);
+    csum = net_ipv4_checksum(ip, 20U);
+    net_put_be16(ip + 10U, csum);
+
+    net_put_be16(seg + 0U, src_port);
+    net_put_be16(seg + 2U, dst_port);
+    net_put_be32(seg + 4U, seq);
+    net_put_be32(seg + 8U, ack);
+    seg[12U] = (uint8_t)((tcp_hdr_len / 4U) << 4);
+    seg[13U] = flags;
+    net_put_be16(seg + 14U, wnd);
+    net_put_be16(seg + 16U, 0U);
+    net_put_be16(seg + 18U, 0U);
+    if (opts_len > 0U) {
+        memcpy(seg + 20U, opts, opts_len);
+    }
+    if (payload_len > 0U) {
+        memcpy(seg + tcp_hdr_len, payload, payload_len);
+    }
+    csum = net_transport_checksum(src_ip, dst_ip, NET_IP_PROTO_TCP, seg, tcp_len);
+    net_put_be16(seg + 16U, csum);
+
+    return 14U + ip_len;
+}
+
+static void inject_tcp(NetCore *core, uint16_t src_port, uint16_t dst_port,
+                       uint32_t seq, uint32_t ack, uint8_t flags, uint16_t wnd,
+                       const uint8_t *opts, size_t opts_len,
+                       const uint8_t *payload, size_t payload_len,
+                       uint32_t now_ms)
+{
+    uint8_t frame[NET_FRAME_MAX];
+    size_t n = build_tcp_frame(frame, k_peer_ip, k_our_ip, src_port, dst_port,
+                               seq, ack, flags, wnd, opts, opts_len,
+                               payload, payload_len);
+    net_core_rx_frame(core, frame, n, now_ms);
+}
+
+static ParsedTcp parse_tx_tcp(const CaptureTx *tx, size_t idx)
+{
+    ParsedTcp p;
+    const uint8_t *frame;
+    const uint8_t *ip;
+    const uint8_t *seg;
+    uint16_t ip_total;
+    size_t tcp_len;
+    size_t i;
+
+    assert(idx < tx->count);
+    memset(&p, 0, sizeof(p));
+    frame = tx->frames[idx];
+    assert(net_be16(frame + 12U) == 0x0800U);
+    ip = frame + 14U;
+    assert(ip[9U] == NET_IP_PROTO_TCP);
+    assert(net_ipv4_checksum(ip, 20U) == 0U);
+    ip_total = net_be16(ip + 2U);
+    assert(ip_total >= 40U);
+    p.dst_ip = net_be32(ip + 16U);
+    seg = ip + 20U;
+    tcp_len = (size_t)(ip_total - 20U);
+    assert(net_transport_checksum(net_be32(ip + 12U), p.dst_ip,
+                                  NET_IP_PROTO_TCP, seg, tcp_len) == 0U);
+
+    p.src_port = net_be16(seg + 0U);
+    p.dst_port = net_be16(seg + 2U);
+    p.seq = net_be32(seg + 4U);
+    p.ack = net_be32(seg + 8U);
+    p.hdr_len = (size_t)((seg[12U] >> 4) & 0x0FU) * 4U;
+    assert(p.hdr_len >= 20U && p.hdr_len <= tcp_len);
+    p.flags = seg[13U];
+    p.wnd = net_be16(seg + 14U);
+    p.payload = seg + p.hdr_len;
+    p.payload_len = tcp_len - p.hdr_len;
+
+    i = 20U;
+    while (i < p.hdr_len) {
+        uint8_t kind = seg[i];
+        if (kind == 0U) {
+            break;
+        }
+        if (kind == 1U) {
+            i++;
+            continue;
+        }
+        assert(i + 2U <= p.hdr_len);
+        assert(seg[i + 1U] >= 2U && i + seg[i + 1U] <= p.hdr_len);
+        if (kind == 2U && seg[i + 1U] == 4U) {
+            p.has_mss = true;
+            p.mss = net_be16(seg + i + 2U);
+        }
+        i += seg[i + 1U];
+    }
+    return p;
+}
+
+static NetTcpConn *handshake(NetCore *core, CaptureTx *tx, TestApp *app,
+                             uint16_t src_port, uint32_t cli_isn,
+                             uint32_t *out_srv_isn, uint32_t now_ms)
+{
+    ParsedTcp sa;
+    uint32_t prev_accept = app->accept_calls;
+
+    capture_tx_reset(tx);
+    inject_tcp(core, src_port, k_listen_port, cli_isn, 0U, TCP_FL_SYN, 8192U,
+               NULL, 0U, NULL, 0U, now_ms);
+    assert(tx->count == 1U);
+    sa = parse_tx_tcp(tx, 0U);
+    assert(sa.flags == (TCP_FL_SYN | TCP_FL_ACK));
+    assert(sa.ack == cli_isn + 1U);
+    assert(sa.has_mss && sa.mss == NET_TCP_MSS);
+    *out_srv_isn = sa.seq;
+
+    capture_tx_reset(tx);
+    inject_tcp(core, src_port, k_listen_port, cli_isn + 1U, sa.seq + 1U,
+               TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, now_ms + 1U);
+    assert(app->accept_calls == prev_accept + 1U);
+    assert(tx->count == 0U);
+    return app->accepted[prev_accept % 8U];
+}
+
+static void test_handshake_in_order_rx_and_reject(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    static const uint8_t req[] = "GET / HTTP/1.1\r\n\r\n";
+    uint32_t srv_isn = 0U;
+    uint8_t bad_frame[NET_FRAME_MAX];
+    size_t n;
+    ParsedTcp p;
+    NetTcpConn *c;
+
+    setup_stack(&core, &tcp, &tx, &app);
+    app.rx_wnd_value = 3072U;
+
+    /* Bad checksum segment is dropped silently. */
+    n = build_tcp_frame(bad_frame, k_peer_ip, k_our_ip, 50000U, k_listen_port,
+                        1000U, 0U, TCP_FL_SYN, 8192U, NULL, 0U, NULL, 0U);
+    bad_frame[14U + 20U + 16U] ^= 0xFFU;
+    net_core_rx_frame(&core, bad_frame, n, 10U);
+    assert(tx.count == 0U);
+
+    /* Wrong listen port replies with RST+ACK. */
+    inject_tcp(&core, 50000U, 81U, 1000U, 0U, TCP_FL_SYN, 8192U,
+               NULL, 0U, NULL, 0U, 15U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == (TCP_FL_RST | TCP_FL_ACK));
+    assert(p.ack == 1001U);
+
+    /* Normal 3-way handshake advertises MSS=1460 and rx_window(). */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 50001U, k_listen_port, 10000U, 0U, TCP_FL_SYN, 8192U,
+               NULL, 0U, NULL, 0U, 100U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.src_port == k_listen_port);
+    assert(p.dst_port == 50001U);
+    assert(p.flags == (TCP_FL_SYN | TCP_FL_ACK));
+    assert(p.ack == 10001U);
+    assert(p.wnd == 3072U);
+    assert(p.has_mss && p.mss == 1460U);
+    assert(app.accept_calls == 0U);
+    srv_isn = p.seq;
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 50001U, k_listen_port, 10001U, srv_isn + 1U, TCP_FL_ACK,
+               8192U, NULL, 0U, NULL, 0U, 105U);
+    assert(app.accept_calls == 1U);
+    c = app.accepted[0];
+    assert(c != NULL);
+    assert(c->idle_timeout_ms == NET_TCP_IDLE_TIMEOUT_MS);
+    assert(c->user_ctx == NULL);
+
+    /* In-order payload invokes on_rx and ACKs with dynamic rx_window(). */
+    app.rx_wnd_value = 2048U;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 50001U, k_listen_port, 10001U, srv_isn + 1U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               req, sizeof(req) - 1U, 110U);
+    assert(app.rx_calls == 1U);
+    assert(app.rx_total == sizeof(req) - 1U);
+    assert(memcmp(app.rx_buf, req, sizeof(req) - 1U) == 0);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(p.ack == 10001U + (uint32_t)(sizeof(req) - 1U));
+    assert(p.wnd == 2048U);
+
+    /* Piggybacked payload on 3rd handshake ACK is delivered cleanly. */
+    app.rx_total = 0U;
+    app.rx_calls = 0U;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 50002U, k_listen_port, 20000U, 0U, TCP_FL_SYN, 8192U,
+               NULL, 0U, NULL, 0U, 120U);
+    p = parse_tx_tcp(&tx, 0U);
+    srv_isn = p.seq;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 50002U, k_listen_port, 20001U, srv_isn + 1U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"HI", 2U, 125U);
+    assert(app.accept_calls == 2U);
+    assert(app.rx_calls == 1U);
+    assert(app.rx_total == 2U);
+    assert(memcmp(app.rx_buf, "HI", 2U) == 0);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.ack == 20003U);
+
+    /* on_accept returning false sends RST and does not call on_close. */
+    app.accept_next = false;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 50003U, k_listen_port, 30000U, 0U, TCP_FL_SYN, 8192U,
+               NULL, 0U, NULL, 0U, 130U);
+    p = parse_tx_tcp(&tx, 0U);
+    srv_isn = p.seq;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 50003U, k_listen_port, 30001U, srv_isn + 1U, TCP_FL_ACK,
+               8192U, NULL, 0U, NULL, 0U, 135U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_RST) != 0U);
+    assert(app.close_calls == 0U);
+}
+
+static void test_out_of_order_dup_ack_overlap_and_wrap(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    uint32_t srv_isn = 0U;
+    uint32_t cli_isn = 0xFFFFFFF8U; /* Cross 32-bit wrap boundary. */
+    ParsedTcp p;
+
+    setup_stack(&core, &tcp, &tx, &app);
+    (void)handshake(&core, &tx, &app, 51000U, cli_isn, &srv_isn, 100U);
+
+    /* Out-of-order segment (seq > rcv_nxt) must NOT deliver and emits dup ACK. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 51000U, k_listen_port, cli_isn + 5U, srv_isn + 1U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"WXYZ", 4U, 110U);
+    assert(app.rx_calls == 0U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(p.ack == cli_isn + 1U);
+
+    /* Retransmitted in-order segment across 32-bit wrap delivers cleanly. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 51000U, k_listen_port, cli_isn + 1U, srv_isn + 1U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"ABCDEFGH", 8U, 120U);
+    assert(app.rx_calls == 1U);
+    assert(app.rx_total == 8U);
+    assert(memcmp(app.rx_buf, "ABCDEFGH", 8U) == 0);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.ack == cli_isn + 9U);
+
+    /* Partially overlapping retransmit delivers only the unseen tail bytes. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 51000U, k_listen_port, cli_isn + 5U, srv_isn + 1U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"EFGHijkl", 8U, 130U);
+    assert(app.rx_calls == 2U);
+    assert(app.rx_total == 12U);
+    assert(memcmp(app.rx_buf + 8U, "ijkl", 4U) == 0);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.ack == cli_isn + 13U);
+
+    /* Exact duplicate segment does not re-deliver and emits dup ACK. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 51000U, k_listen_port, cli_isn + 9U, srv_isn + 1U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"ijkl", 4U, 140U);
+    assert(app.rx_calls == 2U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.ack == cli_isn + 13U);
+}
+
+static void test_zero_window_backpressure_and_update(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    uint32_t srv_isn = 0U;
+    NetTcpConn *c;
+    ParsedTcp p;
+
+    setup_stack(&core, &tcp, &tx, &app);
+    c = handshake(&core, &tx, &app, 52000U, 1000U, &srv_isn, 100U);
+
+    /* When rx_window() drops to 0, outgoing ACK advertises wnd = 0. */
+    app.rx_wnd_value = 0U;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 52000U, k_listen_port, 1001U, srv_isn + 1U,
+               TCP_FL_PSH | TCP_FL_ACK, 8192U, NULL, 0U,
+               (const uint8_t *)"FULL", 4U, 110U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(p.ack == 1005U);
+    assert(p.wnd == 0U);
+
+    /* Once buffer frees up, net_tcp_send_window_update() emits wnd = 4096. */
+    app.rx_wnd_value = 4096U;
+    capture_tx_reset(&tx);
+    net_tcp_send_window_update(&tcp, c, 150U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(p.seq == srv_isn + 1U);
+    assert(p.ack == 1005U);
+    assert(p.payload_len == 0U);
+    assert(p.wnd == 4096U);
+}
+
+static void test_single_flight_tx_retransmit_and_abort(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    static const uint32_t backoffs[5] = { 250U, 500U, 1000U, 2000U, 4000U };
+    uint8_t payload[NET_TCP_MSS];
+    uint32_t srv_isn = 0U;
+    uint32_t t;
+    size_t i;
+    NetTcpConn *c;
+    ParsedTcp p;
+
+    for (i = 0U; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)(i & 0xFFU);
+    }
+
+    setup_stack(&core, &tcp, &tx, &app);
+    c = handshake(&core, &tx, &app, 53000U, 2000U, &srv_isn, 1000U);
+
+    assert(net_tcp_can_send(c));
+    assert(!net_tcp_send(&tcp, c, payload, NET_TCP_MSS + 1U, 1000U));
+
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, c, payload, NET_TCP_MSS, 1000U));
+    assert(!net_tcp_can_send(c));
+    assert(!net_tcp_send(&tcp, c, payload, 10U, 1001U));
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.seq == srv_isn + 1U);
+    assert(p.ack == 2001U);
+    assert(p.payload_len == NET_TCP_MSS);
+    assert(memcmp(p.payload, payload, NET_TCP_MSS) == 0);
+
+    /* Retransmit after 250 ms, then ACK triggers on_tx_ready. */
+    capture_tx_reset(&tx);
+    net_tcp_tick(&tcp, 1249U);
+    assert(tx.count == 0U);
+    net_tcp_tick(&tcp, 1250U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.seq == srv_isn + 1U);
+    assert(p.payload_len == NET_TCP_MSS);
+    assert(memcmp(p.payload, payload, NET_TCP_MSS) == 0);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53000U, k_listen_port, 2001U, srv_isn + 1U + NET_TCP_MSS,
+               TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 1300U);
+    assert(app.tx_ready_calls == 1U);
+    assert(app.last_tx_ready == c);
+    assert(net_tcp_can_send(c));
+
+    /* Exponential backoff 250, 500, 1000, 2000, 4000 ms, then RST + abort. */
+    t = 2000U;
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, c, (const uint8_t *)"RETRY", 5U, t));
+    assert(tx.count == 1U);
+
+    for (i = 0U; i < 5U; i++) {
+        capture_tx_reset(&tx);
+        net_tcp_tick(&tcp, t + backoffs[i] - 1U);
+        assert(tx.count == 0U);
+        t += backoffs[i];
+        net_tcp_tick(&tcp, t);
+        assert(tx.count == 1U);
+        p = parse_tx_tcp(&tx, 0U);
+        assert(p.seq == srv_isn + 1U + NET_TCP_MSS);
+        assert(p.payload_len == 5U);
+        assert(memcmp(p.payload, "RETRY", 5U) == 0);
+        assert(app.close_calls == 0U);
+    }
+
+    /* Next RTO after 5th retry aborts with RST and on_close(aborted=true). */
+    capture_tx_reset(&tx);
+    net_tcp_tick(&tcp, t + 4000U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_RST) != 0U);
+    assert(app.close_calls == 1U);
+    assert(app.closed[0] == c);
+    assert(app.closed_aborted[0] == true);
+    assert(!net_tcp_can_send(c));
+}
+
+static void test_peer_mss_slicing(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    static const uint8_t mss_opt[4] = { 0x02U, 0x04U, 0x01U, 0xF4U }; /* MSS = 500 */
+    uint8_t payload[1000];
+    uint32_t srv_isn;
+    size_t i;
+    ParsedTcp p;
+    NetTcpConn *c;
+
+    for (i = 0U; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)(i & 0xFFU);
+    }
+
+    setup_stack(&core, &tcp, &tx, &app);
+    inject_tcp(&core, 53500U, k_listen_port, 500U, 0U, TCP_FL_SYN, 8192U,
+               mss_opt, sizeof(mss_opt), NULL, 0U, 100U);
+    p = parse_tx_tcp(&tx, 0U);
+    srv_isn = p.seq;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53500U, k_listen_port, 501U, srv_isn + 1U, TCP_FL_ACK,
+               8192U, NULL, 0U, NULL, 0U, 101U);
+    c = app.accepted[0];
+
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, c, payload, sizeof(payload), 110U));
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.payload_len == 500U);
+    assert(memcmp(p.payload, payload, 500U) == 0);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53500U, k_listen_port, 501U, srv_isn + 501U, TCP_FL_ACK,
+               8192U, NULL, 0U, NULL, 0U, 120U);
+    assert(app.tx_ready_calls == 0U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.seq == srv_isn + 501U);
+    assert(p.payload_len == 500U);
+    assert(memcmp(p.payload, payload + 500U, 500U) == 0);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 53500U, k_listen_port, 501U, srv_isn + 1001U, TCP_FL_ACK,
+               8192U, NULL, 0U, NULL, 0U, 130U);
+    assert(app.tx_ready_calls == 1U);
+    assert(net_tcp_can_send(c));
+}
+
+static void test_pool_limit_time_wait_recycle_and_idle_timeout(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    NetTcpConn *conns[NET_TCP_MAX_CONNS];
+    uint32_t srv_isn[NET_TCP_MAX_CONNS];
+    uint32_t new_isn = 0U;
+    ParsedTcp p;
+    size_t i;
+
+    setup_stack(&core, &tcp, &tx, &app);
+
+    /* Open 4 concurrent sockets simultaneously. */
+    for (i = 0U; i < NET_TCP_MAX_CONNS; i++) {
+        conns[i] = handshake(&core, &tx, &app, (uint16_t)(54000U + i),
+                             (uint32_t)(10000U + i * 1000U), &srv_isn[i], 100U);
+        assert(conns[i] != NULL);
+    }
+    assert(app.accept_calls == 4U);
+
+    /* 5th SYN while all 4 are ESTABLISHED gets immediate RST. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 54999U, k_listen_port, 99000U, 0U, TCP_FL_SYN, 8192U,
+               NULL, 0U, NULL, 0U, 110U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == (TCP_FL_RST | TCP_FL_ACK));
+    assert(p.dst_port == 54999U);
+    assert(p.ack == 99001U);
+    assert(app.close_calls == 0U);
+
+    /* Verify all 4 active sockets remain undisturbed. */
+    for (i = 0U; i < NET_TCP_MAX_CONNS; i++) {
+        assert(net_tcp_can_send(conns[i]));
+    }
+
+    /* Close socket 0 into TIME_WAIT at t=200 and socket 1 into TIME_WAIT at t=300. */
+    capture_tx_reset(&tx);
+    net_tcp_close(&tcp, conns[0], 200U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_FIN) != 0U);
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 54000U, k_listen_port, 10001U, srv_isn[0] + 2U,
+               TCP_FL_FIN | TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 200U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(app.close_calls == 1U);
+    assert(app.closed[0] == conns[0] && app.closed_aborted[0] == false);
+
+    capture_tx_reset(&tx);
+    net_tcp_close(&tcp, conns[1], 300U);
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 54001U, k_listen_port, 11001U, srv_isn[1] + 2U,
+               TCP_FL_FIN | TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 300U);
+    assert(app.close_calls == 2U);
+
+    /* New SYN immediately reclaims oldest TIME_WAIT slot (conns[0]). */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 55000U, k_listen_port, 70000U, 0U, TCP_FL_SYN, 8192U,
+               NULL, 0U, NULL, 0U, 400U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == (TCP_FL_SYN | TCP_FL_ACK));
+    new_isn = p.seq;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 55000U, k_listen_port, 70001U, new_isn + 1U, TCP_FL_ACK,
+               8192U, NULL, 0U, NULL, 0U, 405U);
+    assert(app.accept_calls == 5U);
+    assert(app.accepted[4] == conns[0]);
+    /* No spurious double on_close on TIME_WAIT reclamation. */
+    assert(app.close_calls == 2U);
+
+    /* Give conns[2] OTA timeout (30 s); conns[3] stays at default (15 s). */
+    conns[2]->idle_timeout_ms = NET_TCP_OTA_TIMEOUT_MS;
+    conns[0]->idle_timeout_ms = NET_TCP_OTA_TIMEOUT_MS;
+
+    /* At t=2300 (2000 ms after conns[1] entered TIME_WAIT), conns[1] expires to CLOSED. */
+    capture_tx_reset(&tx);
+    net_tcp_tick(&tcp, 2300U);
+    assert(tx.count == 0U);
+    assert(conns[1]->state == NET_TCP_CLOSED);
+
+    /* At t=15100 no idle close yet (last activity was 101); at t=15101 conns[3] emits FIN. */
+    capture_tx_reset(&tx);
+    net_tcp_tick(&tcp, 15100U);
+    assert(tx.count == 0U);
+    net_tcp_tick(&tcp, 15101U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.dst_port == 54003U);
+    assert((p.flags & TCP_FL_FIN) != 0U);
+    /* Complete conns[3] close so its FIN RTO doesn't fire at t=30100. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 54003U, k_listen_port, 13001U, srv_isn[3] + 2U,
+               TCP_FL_FIN | TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 15102U);
+    assert(tx.count == 1U);
+    /* conns[2] (30 s timeout) is still open and sendable. */
+    assert(net_tcp_can_send(conns[2]));
+
+    /* At t=30100 no idle close yet; at t=30101 conns[2] emits FIN. */
+    capture_tx_reset(&tx);
+    net_tcp_tick(&tcp, 30100U);
+    assert(tx.count == 0U);
+    net_tcp_tick(&tcp, 30101U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.dst_port == 54002U);
+    assert((p.flags & TCP_FL_FIN) != 0U);
+}
+
+static void test_graceful_fin_both_directions_and_link_down(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp app;
+    uint32_t srv_isn_a = 0U;
+    uint32_t srv_isn_b = 0U;
+    uint32_t srv_isn_c = 0U;
+    NetTcpConn *ca;
+    NetTcpConn *cb;
+    NetTcpConn *cc;
+    ParsedTcp p;
+
+    setup_stack(&core, &tcp, &tx, &app);
+
+    /* A: Client-initiated close (CLOSE_WAIT -> send + fin_pending -> LAST_ACK -> CLOSED). */
+    ca = handshake(&core, &tx, &app, 56000U, 1000U, &srv_isn_a, 100U);
+    ca->user_ctx = &srv_isn_a;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 56000U, k_listen_port, 1001U, srv_isn_a + 1U,
+               TCP_FL_FIN | TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 110U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(p.ack == 1002U);
+    assert(app.close_calls == 0U);
+
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, ca, (const uint8_t *)"BYE", 3U, 120U));
+    net_tcp_close(&tcp, ca, 120U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_FIN) == 0U); /* FIN queued behind in-flight data. */
+    assert(p.payload_len == 3U);
+    assert(!net_tcp_can_send(ca));
+
+    /* ACKing data automatically transmits queued FIN (CLOSE_WAIT -> LAST_ACK). */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 56000U, k_listen_port, 1002U, srv_isn_a + 4U,
+               TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 130U);
+    assert(app.tx_ready_calls == 0U); /* Already closing; do not call on_tx_ready. */
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_FIN) != 0U);
+    assert(p.seq == srv_isn_a + 4U);
+
+    /* Peer ACKs our FIN -> CLOSED + on_close(aborted=false). */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 56000U, k_listen_port, 1002U, srv_isn_a + 5U,
+               TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 140U);
+    assert(app.close_calls == 1U);
+    assert(app.closed[0] == ca && app.closed_aborted[0] == false);
+    assert(app.closed_user_ctx[0] == &srv_isn_a);
+    assert(ca->user_ctx == NULL);
+
+    /* B: Server-initiated close with fin_pending (FIN_WAIT_1 -> FIN_WAIT_2 -> TIME_WAIT). */
+    cb = handshake(&core, &tx, &app, 56001U, 2000U, &srv_isn_b, 200U);
+    cb->user_ctx = &srv_isn_b;
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, cb, (const uint8_t *)"OK", 2U, 210U));
+    net_tcp_close(&tcp, cb, 210U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_FIN) == 0U);
+    assert(p.payload_len == 2U);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 56001U, k_listen_port, 2001U, srv_isn_b + 3U,
+               TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 220U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_FIN) != 0U);
+    assert(p.seq == srv_isn_b + 3U);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 56001U, k_listen_port, 2001U, srv_isn_b + 4U,
+               TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 230U);
+    assert(tx.count == 0U);
+    assert(app.close_calls == 1U);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 56001U, k_listen_port, 2001U, srv_isn_b + 4U,
+               TCP_FL_FIN | TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 240U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(p.ack == 2002U);
+    assert(app.close_calls == 2U);
+    assert(app.closed[1] == cb && app.closed_aborted[1] == false);
+    assert(app.closed_user_ctx[1] == &srv_isn_b);
+    assert(cb->user_ctx == NULL);
+
+    /* C: Simultaneous close (FIN_WAIT_1 -> CLOSING -> TIME_WAIT) + link-down abort. */
+    cc = handshake(&core, &tx, &app, 56002U, 3000U, &srv_isn_c, 300U);
+    capture_tx_reset(&tx);
+    net_tcp_close(&tcp, cc, 310U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_FIN) != 0U);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 56002U, k_listen_port, 3001U, srv_isn_c + 1U,
+               TCP_FL_FIN | TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 320U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(p.ack == 3002U);
+    assert(app.close_calls == 2U); /* Still waiting for ACK of our FIN. */
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 56002U, k_listen_port, 3002U, srv_isn_c + 2U,
+               TCP_FL_ACK, 8192U, NULL, 0U, NULL, 0U, 330U);
+    assert(app.close_calls == 3U);
+    assert(app.closed[2] == cc && app.closed_aborted[2] == false);
+
+    /* Link-down aborts all remaining active sockets cleanly without TX. */
+    ca = handshake(&core, &tx, &app, 56010U, 4000U, &srv_isn_a, 400U);
+    cb = handshake(&core, &tx, &app, 56011U, 5000U, &srv_isn_b, 400U);
+    capture_tx_reset(&tx);
+    net_tcp_on_link(&tcp, false);
+    assert(tx.count == 0U);
+    assert(app.close_calls == 5U);
+    assert(app.closed_aborted[3] == true);
+    assert(app.closed_aborted[4] == true);
+    assert(!net_tcp_can_send(ca));
+    assert(!net_tcp_can_send(cb));
+
+    /* Explicit net_tcp_abort() emits RST and invokes on_close(aborted=true). */
+    net_tcp_on_link(&tcp, true);
+    cc = handshake(&core, &tx, &app, 56012U, 6000U, &srv_isn_c, 500U);
+    cc->user_ctx = &srv_isn_c;
+    capture_tx_reset(&tx);
+    net_tcp_abort(&tcp, cc);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_RST) != 0U);
+    assert(app.close_calls == 6U);
+    assert(app.closed[5] == cc && app.closed_aborted[5] == true);
+    assert(app.closed_user_ctx[5] == &srv_isn_c);
+    assert(cc->user_ctx == NULL);
+}
+
+int main(void)
+{
+    test_handshake_in_order_rx_and_reject();
+    test_out_of_order_dup_ack_overlap_and_wrap();
+    test_zero_window_backpressure_and_update();
+    test_single_flight_tx_retransmit_and_abort();
+    test_peer_mss_slicing();
+    test_pool_limit_time_wait_recycle_and_idle_timeout();
+    test_graceful_fin_both_directions_and_link_down();
+    puts("PASS: net_tcp handshake, flow control, retransmit, pool recycling, and FIN verified");
+    return 0;
+}
