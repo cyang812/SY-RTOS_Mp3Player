@@ -129,7 +129,7 @@ if ($Suite -eq 'Boot') {
         @{ Name = 'ui-gesture'; Sources = @('tests\ui_gesture_test.c','app\ui_gesture.c') },
         @{ Name = 'ui-list-window'; Sources = @('tests\ui_list_window_test.c','app\ui_list_window.c','middleware\decoders\audio_format.c') },
         @{ Name = 'ui-vis-eq'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\ui_vis_eq_test.c','app\ui_vis_eq.c','app\ui_artwork.c'); VendorSources = $lvgl },
-        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\app_version.c','app\ui_artwork.c','app\ui_gesture.c','app\ui_list_window.c','app\ui_vis_eq.c','bsp\display_dma2d.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\decoders\audio_format.c','middleware\font_pack.c','middleware\lyrics.c','middleware\playlist.c','middleware\persist_store.c','middleware\audio_eq.c','middleware\sleep_timer.c','middleware\spectrum.c','middleware\text_encoding.c'); VendorSources = $lvgl }
+        @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\app_version.c','app\ui_artwork.c','app\ui_gesture.c','app\ui_list_window.c','app\ui_vis_eq.c','bsp\display_dma2d.c','bsp\display_touch.c','middleware\alarm_clock.c','middleware\boot_splash.c','middleware\calendar_time.c','middleware\decoders\audio_format.c','middleware\font_pack.c','middleware\lyrics.c','middleware\playlist.c','middleware\persist_store.c','middleware\audio_eq.c','middleware\sleep_timer.c','middleware\spectrum.c','middleware\text_encoding.c'); VendorSources = $lvgl }
     )
 } elseif ($Suite -eq 'Net') {
     $tests = @(
