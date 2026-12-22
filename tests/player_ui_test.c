@@ -70,9 +70,13 @@ static uint32_t stub_track_count = 3U;
 static uint32_t mock_bkpsram[1024];
 static uint8_t mock_qspi[DISPLAY_QSPI_JOURNAL_BYTES];
 static uint32_t bkpsram_write_calls;
+static uint32_t qspi_read_calls;
 static uint32_t qspi_write_calls;
 static uint32_t qspi_erase_calls;
 static uint32_t qspi_latency_ms;
+static bool mock_ota_quiesced;
+static uint32_t ota_quiesce_enable_calls;
+static uint32_t ota_quiesce_disable_calls;
 static bool mock_user_button;
 static bool mock_backlight_on = true;
 static uint32_t usb_msc_calls;
@@ -685,8 +689,24 @@ bool display_qspi_read(uint32_t offset, uint8_t *data, size_t bytes)
     if (rel >= DISPLAY_QSPI_JOURNAL_BYTES || bytes > DISPLAY_QSPI_JOURNAL_BYTES - rel) {
         return false;
     }
+    qspi_read_calls++;
     memcpy(data, &mock_qspi[rel], bytes);
     return true;
+}
+
+void display_qspi_set_ota_quiesced(bool quiesced)
+{
+    if (quiesced && !mock_ota_quiesced) {
+        ota_quiesce_enable_calls++;
+    } else if (!quiesced && mock_ota_quiesced) {
+        ota_quiesce_disable_calls++;
+    }
+    mock_ota_quiesced = quiesced;
+}
+
+bool display_qspi_ota_quiesced(void)
+{
+    return mock_ota_quiesced;
 }
 
 bool display_qspi_erase_4k(uint32_t offset)
@@ -2224,9 +2244,9 @@ static void milestone_2c_gestures_sleep_stats_and_usb_check(const uint8_t *font,
     assert(label(lv_screen_active(), "I2C:3") != NULL);
     assert(label(lv_screen_active(), "UART:4") != NULL);
     assert(label(lv_screen_active(), "v1.0.0 (s0)") != NULL);
-    assert(label(lv_screen_active(), "GFX: avg ") != NULL);
-    assert(label(lv_screen_active(), "DMA2D:") != NULL);
-    assert(label(lv_screen_active(), "VSYNC:") != NULL);
+    assert(label(lv_screen_active(), "GFX ") != NULL);
+    assert(label(lv_screen_active(), "ms D2D:") != NULL);
+    assert(label(lv_screen_active(), "VS:") != NULL);
     assert(find_exact_label(lv_screen_active(), "audio") != NULL);
     assert(find_exact_label(lv_screen_active(), "reader") != NULL);
     assert(find_exact_label(lv_screen_active(), "status") != NULL);
@@ -4693,6 +4713,391 @@ static void format_classification_and_persistence_check(const uint8_t *font, siz
     stub_track_count = 3U;
 }
 
+static void assert_only_flash_fonts_visible(lv_obj_t *obj)
+{
+    uint32_t i;
+    if (obj == NULL || !lv_obj_is_visible(obj)) {
+        return;
+    }
+    if (lv_obj_check_type(obj, &lv_label_class)) {
+        const lv_font_t *f = lv_obj_get_style_text_font(obj, 0);
+        assert(f == &lv_font_montserrat_12 ||
+               f == &lv_font_montserrat_14 ||
+               f == &lv_font_montserrat_16 ||
+               f == &lv_font_montserrat_20 ||
+               f == &lv_font_montserrat_24);
+    }
+    for (i = 0U; i < lv_obj_get_child_count(obj); ++i) {
+        assert_only_flash_fonts_visible(lv_obj_get_child(obj, (int32_t)i));
+    }
+}
+
+static lv_obj_t *find_visible_bar(lv_obj_t *obj)
+{
+    uint32_t i;
+    if (obj == NULL || !lv_obj_is_visible(obj)) {
+        return NULL;
+    }
+    if (lv_obj_check_type(obj, &lv_bar_class)) {
+        return obj;
+    }
+    for (i = 0U; i < lv_obj_get_child_count(obj); ++i) {
+        lv_obj_t *found = find_visible_bar(lv_obj_get_child(obj, (int32_t)i));
+        if (found != NULL) {
+            return found;
+        }
+    }
+    return NULL;
+}
+
+static void task8_boot_vinyl_ota_lan_and_actions_check(const uint8_t *font, size_t font_bytes)
+{
+    lv_mem_monitor_t mon_boot;
+    lv_mem_monitor_t mon_after;
+    lv_obj_t *boot_img;
+    lv_obj_t *ota_title;
+    lv_obj_t *ota_bar;
+    lv_obj_t *ota_card;
+    lv_obj_t *ota_root;
+    PlayerUiOtaState ota_state;
+    PlayerUiNetSummary net;
+    PlayerUiBrowseState browse;
+    PlayerUiTrackSummary track;
+    uint32_t qspi_r0;
+    uint32_t qspi_w0;
+    uint32_t qspi_e0;
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    bkpsram_write_calls = 0U;
+    qspi_read_calls = 0U;
+    qspi_write_calls = 0U;
+    qspi_erase_calls = 0U;
+    mock_ota_quiesced = false;
+    ota_quiesce_enable_calls = 0U;
+    ota_quiesce_disable_calls = 0U;
+    mock_backlight_on = true;
+    active_stub_paths = paths;
+    stub_track_count = 3U;
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.volume = 40U;
+    player.generation = 1U;
+    library.status = LIBRARY_SCANNING;
+    library.count = 3U;
+    library.error = 0U;
+    library.generation++;
+    selected_path[0] = '\0';
+    memset(&metadata, 0, sizeof metadata);
+    metadata.picture_result = METADATA_NONE;
+    metadata.lyrics_result = LYRICS_EMPTY;
+    strcpy_s(metadata.title, sizeof metadata.title, "Track Zero");
+    strcpy_s(metadata.artist, sizeof metadata.artist, "Artist Zero");
+    strcpy_s(metadata.album, sizeof metadata.album, "Album Zero");
+    metadata_available = true;
+
+    /* 1. boot_vinyl_pixels lives in LV_MEM during boot and is freed before any PNG decode. */
+    assert(player_ui_init(font, font_bytes));
+    boot_img = boot_vinyl_image();
+    assert(boot_img != NULL && lv_image_get_src(boot_img) != NULL);
+    lv_mem_monitor(&mon_boot);
+    advance(26);
+    assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") != NULL);
+    library.status = LIBRARY_READY;
+    advance(4);
+    assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") == NULL);
+    assert(lv_image_get_src(boot_img) == NULL);
+    lv_mem_monitor(&mon_after);
+    assert(mon_after.free_size >= mon_boot.free_size + (88U * 88U * 3U));
+
+    /* 2. Default LAN badge off on Library header, updates on player_ui_set_net_summary(). */
+    assert(label(lv_screen_active(), "LAN off") != NULL);
+    memset(&net, 0, sizeof net);
+    net.link_up = true;
+    net.speed_mbps = 100U;
+    strcpy_s(net.ip, sizeof net.ip, "192.168.1.42");
+    strcpy_s(net.state, sizeof net.state, "ready");
+    player_ui_set_net_summary(&net);
+    advance(1);
+    assert(label(lv_screen_active(), "LAN 192.168.1.42") != NULL);
+    {
+        lv_obj_t *lan_lbl = label(lv_screen_active(), "LAN 192.168.1.42");
+        lv_obj_t *lib_view = lan_lbl != NULL ? lv_obj_get_parent(lan_lbl) : NULL;
+        lv_obj_t *lib_objs[5];
+        lv_obj_t *lan_dot = NULL;
+        uint32_t i;
+        assert(lib_view != NULL);
+        for (i = 0U; i < lv_obj_get_child_count(lib_view); ++i) {
+            lv_obj_t *child = lv_obj_get_child(lib_view, (int32_t)i);
+            if (lv_obj_check_type(child, &lv_obj_class) &&
+                lv_obj_get_width(child) == 8 && lv_obj_get_height(child) == 8) {
+                lan_dot = child;
+                break;
+            }
+        }
+        assert(lan_dot != NULL);
+        lib_objs[0] = label(lib_view, "3 tracks");
+        lib_objs[1] = lan_lbl;
+        lib_objs[2] = lan_dot;
+        lib_objs[3] = find_scrollable_child(lib_view);
+        lib_objs[4] = find_az_rail_child(lib_view);
+        assert_areas_inside_and_disjoint(lib_objs, 5U);
+    }
+
+    /* Verify LAN status & non-clipping worst-case IP/counters on stats_view via PLAYER_UI_ACTION_SCREEN. */
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_STATS));
+    advance(2);
+    player_ui_get_browse_state(&browse);
+    assert(browse.screen == PLAYER_UI_SCREEN_STATS);
+    assert(label(lv_screen_active(), "192.168.1.42") != NULL);
+    assert(label(lv_screen_active(), "100M") != NULL);
+    {
+        lv_obj_t *gfx_lbl;
+        const char *gfx_txt;
+        const lv_font_t *gfx_font;
+        int32_t text_w;
+        int32_t box_w;
+        uint32_t saved_d2d = mock_display_diag.dma2d_ops;
+        uint32_t saved_vs = mock_display_diag.vsync_waits;
+        mock_display_diag.dma2d_ops = 123456U;
+        mock_display_diag.vsync_waits = 654321U;
+        strcpy_s(net.ip, sizeof net.ip, "192.168.100.200");
+        player_ui_set_net_summary(&net);
+        advance(1);
+        gfx_lbl = label(lv_screen_active(), "192.168.100.200");
+        assert(gfx_lbl != NULL);
+        gfx_txt = lv_label_get_text(gfx_lbl);
+        {
+            char expected_tail[80];
+            (void)snprintf(expected_tail, sizeof expected_tail,
+                           "ms D2D:%lu VS:%lu | LAN 192.168.100.200 100M",
+                           (unsigned long)mock_display_diag.dma2d_ops,
+                           (unsigned long)mock_display_diag.vsync_waits);
+            assert(strstr(gfx_txt, expected_tail) != NULL);
+        }
+        gfx_font = lv_obj_get_style_text_font(gfx_lbl, 0);
+        text_w = lv_text_get_width(gfx_txt, (uint32_t)strlen(gfx_txt), gfx_font, 0);
+        box_w = lv_obj_get_content_width(gfx_lbl);
+        assert(text_w <= box_w);
+        mock_display_diag.dma2d_ops = saved_d2d;
+        mock_display_diag.vsync_waits = saved_vs;
+    }
+
+    /* DHCP pending (link up, empty ip) and link down states. */
+    net.ip[0] = '\0';
+    strcpy_s(net.state, sizeof net.state, "dhcp");
+    player_ui_set_net_summary(&net);
+    advance(1);
+    assert(label(lv_screen_active(), "LAN dhcp") != NULL);
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_LIBRARY));
+    advance(2);
+    assert(label(lv_screen_active(), "LAN dhcp") != NULL);
+
+    net.link_up = false;
+    net.speed_mbps = 0U;
+    net.ip[0] = '\0';
+    strcpy_s(net.state, sizeof net.state, "down");
+    player_ui_set_net_summary(&net);
+    advance(1);
+    assert(label(lv_screen_active(), "LAN off") != NULL);
+
+    /* 3. Remote actions: PLAY_ROW, NEXT, PREV, PLAY_MODE, TOGGLE_FAV, SCREEN & snapshots. */
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_PLAY_MODE, 4U));
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_OTA));
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_USB));
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_BOOT));
+    assert(!player_ui_request_action(PLAYER_UI_ACTION_SCREEN, 99U));
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
+    advance(4);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[0]) == 0);
+    player_ui_get_track_summary(&track);
+    assert(track.track_index == 0 && track.play_mode == 0U && !track.is_favorite);
+    assert(strcmp(track.title, "Track Zero") == 0);
+    assert(strcmp(track.artist, "Artist Zero") == 0);
+    assert(strcmp(track.album, "Album Zero") == 0);
+    assert(!player_ui_is_track_favorite(playlist_path_hash(paths[0])));
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_NEXT, 0U));
+    advance(4);
+    assert(strcmp(selected_path, paths[1]) == 0);
+    player_ui_get_track_summary(&track);
+    assert(track.track_index == 1);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_PREV, 0U));
+    advance(4);
+    assert(strcmp(selected_path, paths[0]) == 0);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_MODE, 3U));
+    advance(2);
+    player_ui_get_track_summary(&track);
+    assert(track.play_mode == 3U);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_TOGGLE_FAV, UINT32_MAX));
+    advance(2);
+    assert(player_ui_is_track_favorite(playlist_path_hash(paths[0])));
+    player_ui_get_track_summary(&track);
+    assert(track.is_favorite);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_TOGGLE_FAV, 2U));
+    advance(2);
+    assert(player_ui_is_track_favorite(playlist_path_hash(paths[2])));
+    assert(strcmp(selected_path, paths[0]) == 0);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_TOGGLE_FAV, 99U));
+    advance(2);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_AMBIENT));
+    advance(2);
+    player_ui_get_browse_state(&browse);
+    assert(browse.screen == PLAYER_UI_SCREEN_AMBIENT);
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_NOW));
+    advance(2);
+    player_ui_get_browse_state(&browse);
+    assert(browse.screen == PLAYER_UI_SCREEN_NOW);
+
+    /* 4. OTA view: UI task wakes LCD, Flash Montserrat fonts only, solid fill, QSPI quiesce & zero QSPI I/O. */
+    {
+        PlayerUiDiagnostics ui_diag_before;
+        PlayerUiDiagnostics ui_diag_after;
+        player_ui_get_diagnostics(&ui_diag_before);
+        display_set_backlight(false);
+        assert(!display_backlight_enabled());
+        memset(&ota_state, 0, sizeof ota_state);
+        ota_state.active = true;
+        ota_state.percent = 42U;
+        ota_state.received_bytes = 42000U;
+        ota_state.total_bytes = 100000U;
+        strcpy_s(ota_state.status, sizeof ota_state.status, "Receiving firmware");
+        player_ui_set_ota_state(&ota_state);
+        /* Cross-task setter must not touch display hardware directly; player_ui_step() owns wake. */
+        assert(!display_backlight_enabled());
+        assert(!player_ui_is_ota_quiesced());
+
+        qspi_r0 = qspi_read_calls;
+        qspi_w0 = qspi_write_calls;
+        qspi_e0 = qspi_erase_calls;
+        player_ui_step(5U); /* < LV_DEF_REFR_PERIOD: must still render ota_view before quiescing. */
+        assert(display_backlight_enabled());
+        assert(player_ui_is_ota_quiesced());
+        assert(mock_ota_quiesced);
+        assert(ota_quiesce_enable_calls == 1U);
+        player_ui_get_browse_state(&browse);
+        assert(browse.screen == PLAYER_UI_SCREEN_OTA);
+        assert(!player_ui_request_action(PLAYER_UI_ACTION_PLAY_MODE, 0U));
+
+        ota_title = label(lv_screen_active(), "LAN Firmware Update");
+        assert(ota_title != NULL);
+        assert(lv_obj_get_style_text_font(ota_title, 0) == &lv_font_montserrat_20);
+        assert(label(lv_screen_active(), "Receiving firmware") != NULL);
+        assert(label(lv_screen_active(), "42%") != NULL);
+        ota_bar = find_visible_bar(lv_screen_active());
+        assert(ota_bar != NULL && lv_bar_get_value(ota_bar) == 42);
+        ota_card = lv_obj_get_parent(ota_title);
+        ota_root = lv_obj_get_parent(ota_card);
+        assert(lv_obj_get_style_bg_grad_dir(ota_root, 0) == LV_GRAD_DIR_NONE);
+        assert(lv_obj_get_style_bg_grad_dir(ota_card, 0) == LV_GRAD_DIR_NONE);
+        assert_only_flash_fonts_visible(lv_screen_active());
+
+        /* Update progress while staying quiesced and verify zero QSPI access over >5s. */
+        ota_state.percent = 84U;
+        ota_state.received_bytes = 84000U;
+        strcpy_s(ota_state.status, sizeof ota_state.status, "Verifying...");
+        player_ui_set_ota_state(&ota_state);
+        advance(10);
+        assert(player_ui_is_ota_quiesced() && ota_quiesce_enable_calls == 1U);
+        assert(lv_bar_get_value(ota_bar) == 84);
+        assert(label(lv_screen_active(), "Verifying...") != NULL);
+        assert(label(lv_screen_active(), "84%") != NULL);
+        assert(qspi_read_calls == qspi_r0 && qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+        player_ui_get_diagnostics(&ui_diag_after);
+        assert(ui_diag_after.missing_glyphs == ui_diag_before.missing_glyphs);
+
+        /* Clearing active=false restores QSPI XIP before leaving ota_view back to Now playing. */
+        memset(&ota_state, 0, sizeof ota_state);
+        ota_state.active = false;
+        player_ui_set_ota_state(&ota_state);
+        player_ui_step(50U);
+        assert(!player_ui_is_ota_quiesced());
+        assert(!mock_ota_quiesced);
+        assert(ota_quiesce_disable_calls == 1U);
+        player_ui_get_browse_state(&browse);
+        assert(browse.screen == PLAYER_UI_SCREEN_NOW);
+        assert(label(lv_screen_active(), "LAN Firmware Update") == NULL);
+
+        /* 4b. Active touch held on "Library" button when OTA enters must be cancelled cleanly. */
+        {
+            lv_obj_t *lib_btn = find_header_button("Library");
+            lv_area_t lib_area;
+            assert(lib_btn != NULL);
+            lv_obj_get_coords(lib_btn, &lib_area);
+            player_ui_get_diagnostics(&ui_diag_before);
+            input.x = (uint16_t)((lib_area.x1 + lib_area.x2) / 2);
+            input.y = (uint16_t)((lib_area.y1 + lib_area.y2) / 2);
+            input.pressed = true;
+            advance(2);
+            assert(lv_obj_has_state(lib_btn, LV_STATE_PRESSED));
+
+            qspi_r0 = qspi_read_calls;
+            qspi_w0 = qspi_write_calls;
+            qspi_e0 = qspi_erase_calls;
+            ota_state.active = true;
+            ota_state.percent = 50U;
+            strcpy_s(ota_state.status, sizeof ota_state.status, "Pressed OTA");
+            player_ui_set_ota_state(&ota_state);
+            player_ui_step(16U);
+            input.pressed = false;
+            advance(4);
+            assert(player_ui_is_ota_quiesced());
+            player_ui_get_browse_state(&browse);
+            assert(browse.screen == PLAYER_UI_SCREEN_OTA);
+            assert(label(lv_screen_active(), "LAN Firmware Update") != NULL);
+            assert(qspi_read_calls == qspi_r0 && qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+            player_ui_get_diagnostics(&ui_diag_after);
+            assert(ui_diag_after.missing_glyphs == ui_diag_before.missing_glyphs);
+
+            ota_state.active = false;
+            player_ui_set_ota_state(&ota_state);
+            player_ui_step(50U);
+            assert(!player_ui_is_ota_quiesced());
+            player_ui_get_browse_state(&browse);
+            assert(browse.screen == PLAYER_UI_SCREEN_NOW);
+            assert(!lv_obj_has_state(lib_btn, LV_STATE_PRESSED));
+            click("Library");
+            player_ui_get_browse_state(&browse);
+            assert(browse.screen == PLAYER_UI_SCREEN_LIBRARY);
+        }
+    }
+
+    /* 5. OTA triggered while boot_view is still active hides boot_view and frees boot_vinyl_pixels. */
+    lv_deinit();
+    mock_ota_quiesced = false;
+    ota_quiesce_enable_calls = 0U;
+    ota_quiesce_disable_calls = 0U;
+    library.status = LIBRARY_SCANNING;
+    library.generation++;
+    assert(player_ui_init(font, font_bytes));
+    boot_img = boot_vinyl_image();
+    assert(boot_img != NULL && lv_image_get_src(boot_img) != NULL);
+    lv_mem_monitor(&mon_boot);
+    memset(&ota_state, 0, sizeof ota_state);
+    ota_state.active = true;
+    ota_state.percent = 10U;
+    strcpy_s(ota_state.status, sizeof ota_state.status, "Boot OTA");
+    player_ui_set_ota_state(&ota_state);
+    player_ui_step(16U);
+    assert(player_ui_is_ota_quiesced());
+    assert(label(lv_screen_active(), "DIGITAL AUDIO PLAYER") == NULL);
+    assert(label(lv_screen_active(), "Boot OTA") != NULL);
+    assert(lv_image_get_src(boot_img) == NULL);
+    lv_mem_monitor(&mon_after);
+    assert(mon_after.free_size >= mon_boot.free_size + (88U * 88U * 3U) - 64U);
+    ota_state.active = false;
+    player_ui_set_ota_state(&ota_state);
+    player_ui_step(16U);
+    assert(!player_ui_is_ota_quiesced());
+}
+
 int main(int argc, char **argv)
 {
     uint8_t *font = NULL;
@@ -5356,6 +5761,8 @@ int main(int argc, char **argv)
     phase3_ambient_desk_mode_check(font, font_bytes);
     lv_deinit();
     format_classification_and_persistence_check(font, font_bytes);
+    lv_deinit();
+    task8_boot_vinyl_ota_lan_and_actions_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);

@@ -17,9 +17,13 @@
 #ifndef DISPLAY_RENDER_MODE_DIRECT
 #define DISPLAY_RENDER_MODE_DIRECT 0
 #endif
-#define DISPLAY_QSPI_FONT_BYTES 0x00800000U
-#define DISPLAY_QSPI_JOURNAL_BASE 0x00FFE000U
-#define DISPLAY_QSPI_JOURNAL_BYTES 0x00002000U
+#define DISPLAY_QSPI_FONT_BYTES        0x00800000U
+#define DISPLAY_QSPI_OTA_DWL_BASE      0x00800000U
+#define DISPLAY_QSPI_OTA_DWL_BYTES     0x000C1000U
+#define DISPLAY_QSPI_OTA_RECEIPT_BASE  0x009FD000U
+#define DISPLAY_QSPI_OTA_RECEIPT_BYTES 0x00001000U
+#define DISPLAY_QSPI_JOURNAL_BASE      0x00FFE000U
+#define DISPLAY_QSPI_JOURNAL_BYTES     0x00002000U
 
 #define DISPLAY_GESTURE_NONE       0x00U
 #define DISPLAY_GESTURE_MOVE_UP    0x10U
@@ -89,6 +93,11 @@ bool display_bkpsram_write_words(uint32_t offset_bytes, const uint32_t *words, s
 bool display_qspi_read(uint32_t offset, uint8_t *data, size_t bytes);
 bool display_qspi_erase_4k(uint32_t offset);
 bool display_qspi_write(uint32_t offset, const uint8_t *data, size_t bytes);
+void display_qspi_set_ota_quiesced(bool quiesced);
+bool display_qspi_ota_quiesced(void);
+bool display_qspi_ota_read(uint32_t offset, uint8_t *data, size_t bytes);
+bool display_qspi_ota_erase_4k(uint32_t offset);
+bool display_qspi_ota_write(uint32_t offset, const uint8_t *data, size_t bytes);
 void display_get_diagnostics(DisplayDiagnostics *snapshot);
 
 #endif

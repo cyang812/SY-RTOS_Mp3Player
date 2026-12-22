@@ -20,6 +20,7 @@ void __exit(int status);
 #define CONSOLE_RX_CAPACITY 256U
 #define EVENT_COMPLETE 1U
 #define EVENT_RX 1U
+#define EVENT_EXT_WAKE 2U
 
 typedef enum {
     TRANSFER_IDLE,
@@ -307,6 +308,14 @@ bool console_read_byte(uint8_t *byte)
     return true;
 }
 
+void console_signal_external_rx_from_isr(void)
+{
+    if (!diagnostics.ready || !task_tx) {
+        return;
+    }
+    (void)os_event_set_from_isr(&rx_events, EVENT_EXT_WAKE);
+}
+
 bool console_wait_rx(uint32_t timeout_ms)
 {
     uint32_t matched = 0U;
@@ -330,9 +339,12 @@ bool console_wait_rx(uint32_t timeout_ms)
     if (timeout_ms == 0U) {
         return false;
     }
-    if (os_event_wait(&rx_events, EVENT_RX, OS_EVENT_ANY, true,
+    if (os_event_wait(&rx_events, EVENT_RX | EVENT_EXT_WAKE, OS_EVENT_ANY, true,
                       timeout_ms, &matched) != OS_SUCCESS) {
         return false;
+    }
+    if ((matched & EVENT_EXT_WAKE) != 0U) {
+        return true;
     }
     mask = __get_PRIMASK();
     __disable_irq();

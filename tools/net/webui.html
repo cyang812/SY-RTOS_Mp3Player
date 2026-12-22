@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SY-RTOS Hi-Fi</title>
+<style>
+:root{--bg:#0b0e14;--card:#141922;--card2:#1a212e;--line:#252f40;--tx:#e8edf5;--mut:#8b97aa;--acc:#2dd4bf;--amb:#f59e0b;--ok:#22c55e;--err:#ef4444}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--tx);font-size:14px;line-height:1.4}
+.wrap{max-width:760px;margin:0 auto;padding:12px 12px 28px}
+header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 2px 12px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:16px;letter-spacing:.3px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--err);box-shadow:0 0 8px var(--err)}
+.dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.pill{background:var(--card2);border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:11px;color:var(--mut);white-space:nowrap}
+.tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:12px}
+.tab{background:transparent;border:0;color:var(--mut);padding:9px 6px;border-radius:9px;font-weight:600;font-size:13px;cursor:pointer}
+.tab.act{background:var(--card2);color:var(--acc);box-shadow:inset 0 0 0 1px var(--line)}
+.panel{display:none}.panel.act{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:10px}
+.np-title{font-size:20px;font-weight:700;margin:0 0 3px;word-break:break-word}
+.np-sub{color:var(--mut);font-size:13px;margin:0 0 10px;word-break:break-word}
+.badges{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.badge{background:var(--card2);border:1px solid var(--line);border-radius:6px;padding:2px 7px;font-size:11px;color:var(--amb);font-weight:600}
+.scrub{margin:10px 0 4px}
+input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;height:22px}
+.times{display:flex;justify-content:space-between;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums}
+.ctrls{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:12px 0 10px}
+.btn{background:var(--card2);border:1px solid var(--line);color:var(--tx);border-radius:10px;padding:10px 8px;font-size:13px;font-weight:600;cursor:pointer;min-height:40px}
+.btn:active{transform:scale(.97)}
+.btn.pri{background:var(--acc);color:#061214;border-color:var(--acc)}
+.btn.act{border-color:var(--acc);color:var(--acc)}
+.btn.fav.act{border-color:var(--amb);color:var(--amb)}
+.btn.warn{background:#2d1618;border-color:#6b262b;color:#fca5a5}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row>label{font-size:12px;color:var(--mut);min-width:52px}
+.row>.grow{flex:1;min-width:120px}
+select,input[type=search]{background:var(--card2);border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:7px 9px;font-size:13px}
+.seg{display:flex;gap:5px;flex-wrap:wrap}
+.seg .btn{padding:6px 10px;min-height:32px;font-size:12px}
+.eq-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:10px;text-align:center}
+.eq-col{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:8px 4px}
+.eq-val{font-size:11px;color:var(--acc);font-variant-numeric:tabular-nums;margin-bottom:2px}
+.eq-lbl{font-size:10px;color:var(--mut);margin-top:2px}
+.list{margin-top:10px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--card2);cursor:pointer}
+.item:last-child{border-bottom:0}
+.item.playing{box-shadow:inset 3px 0 0 var(--acc)}
+.item-m{min-width:0;flex:1}
+.item-t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item-a{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pager{display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:12px;color:var(--mut)}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+@media(min-width:560px){.grid{grid-template-columns:repeat(4,1fr)}}
+.stat{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px}
+.stat-k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.4px}
+.stat-v{font-size:16px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums;word-break:break-word}
+.bar-wrap{margin:7px 0}
+.bar-hd{display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;color:var(--mut)}
+.bar{height:8px;border-radius:999px;background:#0f141c;border:1px solid var(--line);overflow:hidden}
+.bar>i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),#38bdf8);width:0%}
+.bar>i.hi{background:linear-gradient(90deg,var(--amb),var(--err))}
+.drop{border:2px dashed var(--line);border-radius:12px;padding:18px 12px;text-align:center;color:var(--mut);cursor:pointer;margin:10px 0}
+.drop.over{border-color:var(--acc);color:var(--tx);background:rgba(45,212,191,.07)}
+.msg{font-size:12px;padding:8px 10px;border-radius:8px;margin-top:8px;background:var(--card2);border:1px solid var(--line);color:var(--mut);display:none}
+.msg.show{display:block}.msg.ok{color:#86efac;border-color:#1f5130}.msg.err{color:#fca5a5;border-color:#6b262b}
+h3{margin:0 0 8px;font-size:14px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+<div class="brand"><span class="dot" id="ldot"></span>SY-RTOS Hi-Fi</div>
+<div class="row" style="gap:6px"><span class="pill" id="ippill">LAN</span><span class="pill" id="fwpill">fw --</span></div>
+</header>
+<nav class="tabs">
+<button class="tab act" data-tab="np">Now Playing</button>
+<button class="tab" data-tab="lib">Library</button>
+<button class="tab" data-tab="sys">System &amp; OTA</button>
+</nav>
+
+<section class="panel act" id="tab-np">
+<div class="card">
+<div class="np-title" id="title">Stopped</div>
+<div class="np-sub" id="artist">--</div>
+<div class="badges"><span class="badge" id="stbadge">STOPPED</span><span class="pill" id="fmtbadge">--</span><span class="pill" id="ratebadge">--</span></div>
+<div class="scrub"><input type="range" id="seek" min="0" max="1000" value="0" disabled></div>
+<div class="times"><span id="tpos">0:00</span><span id="tdur">0:00</span></div>
+<div class="ctrls">
+<button class="btn" id="bprev">Prev</button>
+<button class="btn pri" id="bplay">Play</button>
+<button class="btn" id="bnext">Next</button>
+<button class="btn" id="bstop">Stop</button>
+<button class="btn fav" id="bfav">&#9734;</button>
+</div>
+<div class="row" style="margin-top:6px">
+<label>Mode</label>
+<div class="seg" id="modes">
+<button class="btn" data-m="seq">Seq</button>
+<button class="btn" data-m="repeat_all">All</button>
+<button class="btn" data-m="repeat_one">One</button>
+<button class="btn" data-m="shuffle">Shuf</button>
+</div>
+</div>
+</div>
+
+<div class="card">
+<div class="row">
+<label for="vol">Volume</label>
+<input class="grow" type="range" id="vol" min="0" max="100" value="50">
+<span class="pill" id="volv" style="min-width:44px;text-align:center">50</span>
+<button class="btn" id="bmute" style="min-height:32px;padding:4px 10px">Mute</button>
+</div>
+<div class="row" style="margin-top:10px">
+<label>Route</label>
+<div class="seg" id="routes">
+<button class="btn" data-r="hp">Headphones</button>
+<button class="btn" data-r="spk">Speaker</button>
+<button class="btn" data-r="both">Both</button>
+</div>
+</div>
+</div>
+
+<div class="card">
+<div class="row" style="justify-content:space-between">
+<h3 style="margin:0">5-Band Equalizer</h3>
+<select id="eqp">
+<option value="flat">Flat</option>
+<option value="bass">Bass</option>
+<option value="vocal">Vocal</option>
+<option value="rock">Rock</option>
+<option value="custom">Custom</option>
+</select>
+</div>
+<div class="eq-grid" id="eqg"></div>
+</div>
+</section>
+
+<section class="panel" id="tab-lib">
+<div class="card">
+<div class="row" style="margin-bottom:8px">
+<input class="grow" type="search" id="lq" placeholder="Search title or artist...">
+<button class="btn fav" id="lfav" style="min-height:34px;padding:5px 10px">&#9733; Favs</button>
+</div>
+<div class="seg" id="lfmts">
+<button class="btn act" data-f="all">All</button>
+<button class="btn" data-f="mp3">MP3</button>
+<button class="btn" data-f="flac">FLAC</button>
+<button class="btn" data-f="wav">WAV</button>
+<button class="btn" data-f="m4a">M4A</button>
+<button class="btn" data-f="ape">APE</button>
+<button class="btn" data-f="aiff">AIFF</button>
+</div>
+<div class="list" id="llist"></div>
+<div class="pager">
+<button class="btn" id="lprev" style="min-height:32px;padding:5px 12px">Prev</button>
+<span id="linfo">0 tracks</span>
+<button class="btn" id="lnext" style="min-height:32px;padding:5px 12px">Next</button>
+</div>
+</div>
+</section>
+
+<section class="panel" id="tab-sys">
+<div class="card">
+<div class="row" style="justify-content:space-between;margin-bottom:8px">
+<h3 style="margin:0">System Diagnostics</h3>
+<div class="row" style="gap:6px">
+<button class="btn" id="bscr" style="min-height:30px;padding:4px 10px;font-size:12px">Screen</button>
+<button class="btn" id="brescan" style="min-height:30px;padding:4px 10px;font-size:12px">Rescan SD</button>
+</div>
+</div>
+<div class="grid" id="sgrid"></div>
+<h3 style="margin:12px 0 4px">RTOS Task Stacks</h3>
+<div id="stacks"></div>
+</div>
+
+<div class="card">
+<div class="row" style="justify-content:space-between;margin-bottom:6px">
+<h3 style="margin:0">Firmware OTA (.sfb)</h3>
+<span class="pill" id="otast">IDLE</span>
+</div>
+<div class="drop" id="drop">Drop signed .sfb bundle here or tap to choose</div>
+<input type="file" id="ofile" accept=".sfb" style="display:none">
+<div class="row" style="justify-content:space-between;margin-top:8px">
+<span class="pill" id="oname">No file selected</span>
+<button class="btn pri" id="bota" disabled>Upload &amp; Flash</button>
+</div>
+<div class="bar-wrap" style="margin-top:10px">
+<div class="bar-hd"><span id="olbl">Ready</span><span id="opct">0%</span></div>
+<div class="bar"><i id="obar"></i></div>
+</div>
+<div class="msg" id="omsg"></div>
+</div>
+</section>
+</div>
+
+<script>
+(function(){
+"use strict";
+var $=function(id){return document.getElementById(id)};
+var st={tab:"np",pstate:"STOPPED",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0};
+var eqLbl=["60Hz","230Hz","910Hz","3.6kHz","14kHz"];
+
+function fmtTime(ms){
+  var s=Math.max(0,Math.floor((ms||0)/1000));
+  return Math.floor(s/60)+":"+(s%60<10?"0":"")+(s%60);
+}
+function el(tag,cls,tx){
+  var n=document.createElement(tag);
+  if(cls)n.className=cls;
+  if(tx!==undefined)n.textContent=tx;
+  return n;
+}
+function apiGet(u,cb,errCb){
+  fetch(u,{cache:"no-store"}).then(function(r){if(!r.ok)throw new Error("http "+r.status);return r.json()}).then(cb).catch(function(){if(errCb)errCb()});
+}
+function ctrl(obj,cb){
+  fetch("/api/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)})
+    .then(function(r){return r.json().then(function(j){if(cb)cb(r.status,j);refreshStatus()})})
+    .catch(function(){});
+}
+
+(function buildEq(){
+  var g=$("eqg"),i;
+  for(i=0;i<5;i++){
+    (function(b){
+      var c=el("div","eq-col");
+      var v=el("div","eq-val","0dB");v.id="eqv"+b;
+      var s=document.createElement("input");
+      s.type="range";s.min="-12";s.max="12";s.value="0";s.id="eqs"+b;
+      s.oninput=function(){st.eqDrag=b;v.textContent=(s.value>0?"+":"")+s.value+"dB"};
+      s.onchange=function(){st.eqDrag=-1;ctrl({cmd:"eq_band",band:b,value:parseInt(s.value,10)})};
+      c.appendChild(v);c.appendChild(s);c.appendChild(el("div","eq-lbl",eqLbl[b]));
+      g.appendChild(c);
+    })(i);
+  }
+})();
+
+document.querySelectorAll(".tab").forEach(function(b){
+  b.onclick=function(){
+    st.tab=b.dataset.tab;
+    document.querySelectorAll(".tab").forEach(function(x){x.classList.toggle("act",x===b)});
+    document.querySelectorAll(".panel").forEach(function(p){p.classList.toggle("act",p.id==="tab-"+st.tab)});
+    if(st.tab==="lib")loadTracks();
+    if(st.tab==="sys")refreshSys();
+  };
+});
+
+function refreshStatus(){
+  apiGet("/api/status",function(d){
+    st.pstate=d.state||"STOPPED";
+    st.cur=d.index===undefined?-1:d.index;
+    st.dur=d.durMs||0;
+    st.screen=d.screen!==false;
+    $("ldot").classList.toggle("on",d.link!==false);
+    $("ippill").textContent=d.ip||"LAN";
+    $("fwpill").textContent="fw "+(d.fw||"--")+(d.sec!==undefined?" s"+d.sec:"");
+    $("title").textContent=d.title||"Stopped";
+    $("artist").textContent=[d.artist,d.album].filter(Boolean).join(" - ")||"--";
+    $("stbadge").textContent=st.pstate;
+    $("fmtbadge").textContent=d.format||"--";
+    $("ratebadge").textContent=d.sampleRate?(Math.round(d.sampleRate/100)/10+"kHz"+(d.bitDepth?"/"+d.bitDepth+"b":"")+(d.bitrate?" "+d.bitrate+"k":"")):"--";
+    $("bplay").textContent=(st.pstate==="PLAYING"||st.pstate==="DRAINING")?"Pause":"Play";
+    $("bfav").classList.toggle("act",!!d.fav);
+    $("bfav").innerHTML=d.fav?"&#9733;":"&#9734;";
+    var sk=$("seek");
+    sk.disabled=st.dur<=0||d.seekable===false;
+    if(sk.disabled)st.scrub=false;
+    if(!st.scrub){
+      sk.max=Math.max(1000,st.dur);sk.value=Math.min(st.dur,d.posMs||0);
+      $("tpos").textContent=fmtTime(d.posMs||0);
+    }
+    $("tdur").textContent=fmtTime(st.dur);
+    if(!st.volDrag&&d.volume!==undefined){$("vol").value=d.volume;$("volv").textContent=d.volume}
+    $("bmute").classList.toggle("act",!!d.mute);
+    $("bmute").dataset.mute=d.mute?"1":"0";
+    document.querySelectorAll("#modes .btn").forEach(function(x){x.classList.toggle("act",x.dataset.m===d.mode)});
+    document.querySelectorAll("#routes .btn").forEach(function(x){x.classList.toggle("act",x.dataset.r===d.route)});
+    if(d.eqPreset)$("eqp").value=d.eqPreset;
+    if(Array.isArray(d.eq)){
+      d.eq.forEach(function(v,i){
+        if(i<5&&st.eqDrag!==i){$("eqs"+i).value=v;$("eqv"+i).textContent=(v>0?"+":"")+v+"dB"}
+      });
+    }
+    $("bscr").textContent=st.screen?"Screen On":"Screen Off";
+    if(d.ota)$("otast").textContent=d.ota;
+  },function(){
+    $("ldot").classList.remove("on");
+  });
+}
+
+function loadTracks(){
+  var q=$("lq").value.trim();
+  var u="/api/tracks?fmt="+encodeURIComponent(st.lfmt)+"&fav="+st.lfav+"&q="+encodeURIComponent(q)+"&off="+st.loff+"&lim="+st.llim;
+  apiGet(u,function(d){
+    var box=$("llist");box.textContent="";
+    var items=d.items||[];
+    st.ltot=d.total||0;
+    if(!items.length){box.appendChild(el("div","item","No matching tracks"))}
+    items.forEach(function(t){
+      var row=el("div","item"+(t.i===st.cur?" playing":""));
+      var m=el("div","item-m");
+      m.appendChild(el("div","item-t",(t.fav?"\u2605 ":"")+(t.title||"Track "+t.i)));
+      m.appendChild(el("div","item-a",t.artist||"Unknown"));
+      row.appendChild(m);
+      row.appendChild(el("span","badge",(t.fmt||"").toUpperCase()));
+      row.onclick=function(){ctrl({cmd:"play",index:t.i})};
+      box.appendChild(row);
+    });
+    var end=Math.min(st.ltot,st.loff+items.length);
+    $("linfo").textContent=st.ltot?(st.loff+1)+"-"+end+" / "+st.ltot:"0 tracks";
+    $("lprev").disabled=st.loff<=0;
+    $("lnext").disabled=st.loff+st.llim>=st.ltot;
+  });
+}
+
+function refreshSys(){
+  apiGet("/api/stats",function(d){
+    var g=$("sgrid");g.textContent="";
+    var cards=[
+      ["Firmware",(d.fw||"--")+" (s"+(d.sec!==undefined?d.sec:"-")+")"],
+      ["Link",d.link?(d.speed||100)+"M Up":"Down"],
+      ["IP / DHCP",(d.ip||"0.0.0.0")+" / "+(d.dhcp||"--")],
+      ["Frames RX/TX",(d.rx||0)+" / "+(d.tx||0)],
+      ["HTTP / EthErr",(d.http||0)+" / "+(d.ethErr||0)],
+      ["Underrun",String(d.underrun||0)],
+      ["Dec / SD Err",(d.decErr||0)+" / "+(d.sdErr||0)],
+      ["Uptime",Math.floor((d.uptimeMs||0)/1000)+"s"]
+    ];
+    cards.forEach(function(kv){
+      var c=el("div","stat");c.appendChild(el("div","stat-k",kv[0]));c.appendChild(el("div","stat-v",kv[1]));g.appendChild(c);
+    });
+    var sb=$("stacks");sb.textContent="";
+    (d.stacks||[]).forEach(function(s){
+      var tot=s.total||1,used=s.used||0,pct=Math.min(100,Math.round(used*100/tot));
+      var w=el("div","bar-wrap");
+      var h=el("div","bar-hd");h.appendChild(el("span","",s.name||"task"));h.appendChild(el("span","",used+"/"+tot+" ("+pct+"%)"));
+      var b=el("div","bar"),f=document.createElement("i");f.style.width=pct+"%";if(pct>=80)f.className="hi";
+      b.appendChild(f);w.appendChild(h);w.appendChild(b);sb.appendChild(w);
+    });
+  });
+  apiGet("/api/ota/status",function(o){
+    if(o.state)$("otast").textContent=o.state;
+    if(!st.otaBusy&&o.pct!==undefined){$("obar").style.width=o.pct+"%";$("opct").textContent=o.pct+"%"}
+  });
+}
+
+$("seek").oninput=function(){st.scrub=true;$("tpos").textContent=fmtTime(parseInt(this.value,10))};
+$("seek").onchange=function(){st.scrub=false;if(!this.disabled)ctrl({cmd:"seek",ms:parseInt(this.value,10)})};
+$("bprev").onclick=function(){ctrl({cmd:"prev"})};
+$("bnext").onclick=function(){ctrl({cmd:"next"})};
+$("bstop").onclick=function(){ctrl({cmd:"stop"})};
+$("bplay").onclick=function(){
+  if(st.pstate==="PLAYING"||st.pstate==="DRAINING")ctrl({cmd:"pause"});
+  else if(st.pstate==="PAUSED")ctrl({cmd:"resume"});
+  else ctrl({cmd:"play",index:st.cur>=0?st.cur:0});
+};
+$("bfav").onclick=function(){if(st.cur>=0)ctrl({cmd:"fav",index:st.cur})};
+$("vol").oninput=function(){st.volDrag=true;$("volv").textContent=this.value};
+$("vol").onchange=function(){st.volDrag=false;ctrl({cmd:"volume",value:parseInt(this.value,10)})};
+$("bmute").onclick=function(){ctrl({cmd:"mute",value:this.dataset.mute==="1"?0:1})};
+$("eqp").onchange=function(){ctrl({cmd:"eq",preset:this.value})};
+$("bscr").onclick=function(){ctrl({cmd:"screen",value:st.screen?0:1})};
+$("brescan").onclick=function(){ctrl({cmd:"rescan"})};
+document.querySelectorAll("#modes .btn").forEach(function(b){b.onclick=function(){ctrl({cmd:"mode",value:b.dataset.m})}});
+document.querySelectorAll("#routes .btn").forEach(function(b){b.onclick=function(){ctrl({cmd:"route",value:b.dataset.r})}});
+document.querySelectorAll("#lfmts .btn").forEach(function(b){
+  b.onclick=function(){
+    st.lfmt=b.dataset.f;st.loff=0;
+    document.querySelectorAll("#lfmts .btn").forEach(function(x){x.classList.toggle("act",x===b)});
+    loadTracks();
+  };
+});
+$("lfav").onclick=function(){st.lfav=st.lfav?0:1;st.loff=0;this.classList.toggle("act",!!st.lfav);loadTracks()};
+$("lq").oninput=function(){clearTimeout(st.qT);st.loff=0;st.qT=setTimeout(loadTracks,200)};
+$("lprev").onclick=function(){st.loff=Math.max(0,st.loff-st.llim);loadTracks()};
+$("lnext").onclick=function(){if(st.loff+st.llim<st.ltot){st.loff+=st.llim;loadTracks()}};
+
+function showMsg(txt,cls){
+  var m=$("omsg");m.textContent=txt;m.className="msg show"+(cls?" "+cls:"");
+}
+function pickFile(f){
+  if(!f)return;
+  st.ofile=f;
+  $("oname").textContent=f.name+" ("+Math.round(f.size/1024)+" KB)";
+  $("bota").disabled=false;
+  showMsg("Ready to upload "+f.name,"");
+}
+var drop=$("drop");
+drop.onclick=function(){$("ofile").click()};
+$("ofile").onchange=function(){if(this.files.length)pickFile(this.files[0])};
+drop.ondragover=function(e){e.preventDefault();drop.classList.add("over")};
+drop.ondragleave=function(){drop.classList.remove("over")};
+drop.ondrop=function(e){e.preventDefault();drop.classList.remove("over");if(e.dataTransfer.files.length)pickFile(e.dataTransfer.files[0])};
+
+function waitReboot(){
+  var tries=0,inFlight=false;
+  var t=setInterval(function(){
+    if(inFlight)return;
+    tries++;
+    if(tries>40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err");return}
+    inFlight=true;
+    var ac=typeof AbortController!=="undefined"?new AbortController():null;
+    var to=ac?setTimeout(function(){ac.abort()},2500):0;
+    var opts={cache:"no-store"};
+    if(ac)opts.signal=ac.signal;
+    fetch("/api/ota/status",opts).then(function(r){
+      if(!r.ok)throw new Error("http "+r.status);
+      return r.json();
+    }).then(function(d){
+      if(d.state==="REBOOT_PENDING"||d.state==="STAGING"){
+        $("olbl").textContent="Rebooting ("+tries+"s)...";
+        if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err")}
+        return;
+      }
+      clearInterval(t);st.otaBusy=false;$("bota").disabled=false;
+      $("otast").textContent=d.state||"IDLE";
+      $("olbl").textContent="Online: fw "+(d.fw||"--");
+      $("obar").style.width="100%";$("opct").textContent="100%";
+      showMsg("Reconnected! Active fw "+(d.fw||"--")+" (prev "+(st.oldFw||"--")+")","ok");
+      refreshStatus();refreshSys();
+    }).catch(function(){
+      $("ldot").classList.remove("on");
+      $("olbl").textContent="Rebooting ("+tries+"s)...";
+      if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err")}
+    }).then(function(){
+      if(to)clearTimeout(to);
+      inFlight=false;
+    });
+  },1000);
+}
+
+$("bota").onclick=function(){
+  if(!st.ofile||st.otaBusy)return;
+  st.otaBusy=true;$("bota").disabled=true;
+  st.oldFw=$("fwpill").textContent;
+  $("obar").style.width="0%";$("opct").textContent="0%";$("olbl").textContent="Uploading...";
+  showMsg("Uploading firmware to QSPI download slot...","");
+  var x=new XMLHttpRequest();
+  x.open("POST","/api/ota",true);
+  x.setRequestHeader("Content-Type","application/octet-stream");
+  x.upload.onprogress=function(e){
+    if(e.lengthComputable){
+      var p=Math.round(e.loaded*100/e.total);
+      $("obar").style.width=p+"%";$("opct").textContent=p+"%";
+      $("olbl").textContent="Uploading "+Math.round(e.loaded/1024)+"/"+Math.round(e.total/1024)+" KB";
+    }
+  };
+  x.onload=function(){
+    var j={};try{j=JSON.parse(x.responseText||"{}")}catch(_){}
+    if(x.status>=200&&x.status<300&&j.ok!==false){
+      $("otast").textContent="REBOOTING";
+      $("olbl").textContent="Staged! Waiting for reboot...";
+      showMsg("Upload OK ("+(j.bytes||st.ofile.size)+" B). Rebooting into SBSFU...","ok");
+      setTimeout(waitReboot,2500);
+    }else{
+      st.otaBusy=false;$("bota").disabled=false;
+      $("olbl").textContent="Failed";
+      showMsg("OTA rejected ("+x.status+"): "+(j.err||x.responseText||"error"),"err");
+    }
+  };
+  x.onerror=function(){
+    st.otaBusy=false;$("bota").disabled=false;$("olbl").textContent="Failed";
+    showMsg("Network error during upload.","err");
+  };
+  x.send(st.ofile);
+};
+
+refreshStatus();
+st.pollT=setInterval(function(){
+  if(st.otaBusy)return;
+  refreshStatus();
+  if(st.tab==="sys")refreshSys();
+},1500);
+})();
+</script>
+</body>
+</html>

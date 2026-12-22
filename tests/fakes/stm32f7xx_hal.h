@@ -211,4 +211,34 @@ extern FLASH_TypeDef test_flash_regs;
 #endif
 #endif
 
+#ifdef TEST_ETH_NET
+extern GPIO_TypeDef test_eth_gpiog;
+extern ETH_TypeDef test_eth;
+extern uint8_t test_eth_uid[12];
+void test_eth_gpioa_clk_enable(void);
+void test_eth_gpioc_clk_enable(void);
+void test_eth_gpiog_clk_enable(void);
+void test_eth_clk_enable(void);
+void test_eth_clk_disable(void);
+void test_eth_syscfg_clk_enable(void);
+#undef GPIOG
+#undef ETH
+#undef UID_BASE
+#define GPIOG (&test_eth_gpiog)
+#define ETH (&test_eth)
+#define UID_BASE ((uintptr_t)test_eth_uid)
+#undef __HAL_RCC_GPIOA_CLK_ENABLE
+#undef __HAL_RCC_GPIOC_CLK_ENABLE
+#undef __HAL_RCC_GPIOG_CLK_ENABLE
+#undef __HAL_RCC_ETH_CLK_ENABLE
+#undef __HAL_RCC_ETH_CLK_DISABLE
+#undef __HAL_RCC_SYSCFG_CLK_ENABLE
+#define __HAL_RCC_GPIOA_CLK_ENABLE() test_eth_gpioa_clk_enable()
+#define __HAL_RCC_GPIOC_CLK_ENABLE() test_eth_gpioc_clk_enable()
+#define __HAL_RCC_GPIOG_CLK_ENABLE() test_eth_gpiog_clk_enable()
+#define __HAL_RCC_ETH_CLK_ENABLE() test_eth_clk_enable()
+#define __HAL_RCC_ETH_CLK_DISABLE() test_eth_clk_disable()
+#define __HAL_RCC_SYSCFG_CLK_ENABLE() test_eth_syscfg_clk_enable()
+#endif
+
 #endif

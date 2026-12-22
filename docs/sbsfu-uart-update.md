@@ -115,6 +115,19 @@ so an installed bootloader cannot be overwritten accidentally.
 7. Attempt to upload `SY-RTOS-MP3Player_v1.0.0-sec1.sfb` afterward to confirm downgrade rejection (`version reject`) before active-slot erase.
 8. Reopen SerialBot (`serialbot-session-reopen`) once the Ymodem terminal is closed to observe normal `[mp3]`, `[fault]`, `[ui]`, and `[stack]` telemetry.
 
+### 5.1 100 Mbps LAN OTA Update & Web Remote (`v1.2.0+`, Zero Bootloader Changes)
+
+Starting with `v1.2.0-sec3`, the player activates the onboard **10/100 Mbps RMII Ethernet (`LAN8742A`, `CN9`)** with DHCP (automatic `169.254.x.y` fallback), **mDNS (`http://mp3player.local/`)**, a self-contained Web Remote/Diagnostics dashboard, and streaming **SBSFU LAN OTA**:
+
+1. Connect an Ethernet cable from `CN9` to your LAN router/switch. Check the assigned IP on the `Stats` screen or via UART command `net`.
+2. Open `http://mp3player.local/` (or `http://<board-ip>/`) in a browser to control playback/EQ/volume/library, inspect live telemetry, or drag-and-drop a signed `.sfb` on the **System & OTA** tab — or upload directly from the command line:
+   ```powershell
+   curl.exe --fail --show-error --data-binary "@iar\Secure\Signed\v1_2_1\SY-RTOS-MP3Player_v1.2.1-sec3.sfb" http://mp3player.local/api/ota
+   ```
+3. Before touching QSPI, `net_ota` validates the 320-byte `SFU1` header, exact `Content-Length == FwSize + 1024`, and vector table (`400 Bad Request` on invalid files; `409 Conflict` while USB MSC is active).
+4. Once validated, the player stops playback, switches the LCD to the Flash-font-only `ota_view` (quiescing QSPI XIP font reads and disabling touch input), erases `sbsfu_receipt`, streams the `.sfb` into `SLOT_DWL_1` (`0x00800000..0x008BFFFF`), ensures all remaining bytes through `0x008C0FFF` (trailer included) are `0xFF` for SBSFU `VerifySlot()`, commits the 80-byte receipt (`0x009FD000`), returns `HTTP 200 OK`, and triggers `NVIC_SystemReset()` after a 350 ms flush grace period.
+5. On reboot, the unmodified SBSFU bootloader authenticates the ECDSA-P256 signature and SHA-256 hash inside `SECoreBin`, enforces the durable QSPI anti-downgrade floor (`0x009FE000..0x009FFFFF`, which remains strictly unreachable from application QSPI APIs), installs the verified image, and boots it automatically. If a tampered or downgraded `.sfb` is uploaded, SBSFU rejects it cleanly, clears the receipt, and boots back into the untouched active firmware.
+
 ## 6. Daily Development Workflow (Multi-Project Structure, Separate Flashing & Signing)
 
 ### Project & Build Configuration Map
@@ -133,7 +146,7 @@ There are **3 IAR projects** (4 build configurations total):
 | What you are working on | Build command | Flash method (separate vs full) |
 | --- | --- | --- |
 | **Fast App iteration (UI / audio / RTOS, no bootloader needed)** | `.vscode\flash.ps1 -AllowStandaloneConversion` (or IAR `Debug`) | Flashes standalone App at `0x08000000`. Overwrites SBSFU until you run `provision-secure.ps1` again; QSPI fonts & settings are untouched. |
-| **App update WITH bootloader kept (OTA path — recommended)** | `tools\sbsfu\build-secure.ps1 -KeyPath <pem> -AppVersion X.Y.Z -SecurityCounter N -OutputDir <dir>` | Hold `B1 + Reset`, Ymodem-1K send `SY-RTOS-MP3Player_vX.Y.Z-secN.sfb`. Tests full auth + QSPI floor update; zero SWD required. |
+| **App update WITH bootloader kept (OTA path — recommended)** | `tools\sbsfu\build-secure.ps1 -KeyPath <pem> -AppVersion X.Y.Z -SecurityCounter N -OutputDir <dir>` | **LAN OTA (`v1.2.0+`):** drag `.sfb` in `http://mp3player.local/` or `curl --data-binary @<file>.sfb http://<ip>/api/ota` (auto-reboots into SBSFU). **UART recovery/initial OTA:** hold `B1 + Reset`, Ymodem-1K send `SY-RTOS-MP3Player_vX.Y.Z-secN.sfb`. Zero SWD required. |
 | **App-only SWD flash WITH bootloader kept (same key, `N >= floor`)** | Same `build-secure.ps1` as above | Flash **only the signed `.sfb`** to `0x08040000` (sectors 5..7). Bootloader (`0x08000000..0x0803FFFF`) and QSPI stay untouched. Never flash raw unsigned `.bin` to `0x08040400`. |
 | **Bootloader-only edit (`boot/sbsfu/*` or `boot/se_core/*`, same key)** | `build-secure.ps1` (or `SECoreBin` -> `SBSFU` in order) | Flash **only `iar\sbsfu\Debug\Exe\SBSFU.bin`** to `0x08000000` (sectors 0..4). Existing signed App in sectors 5..7 and QSPI stay untouched. |
 | **Rotate signing key, reset QSPI floor, or convert standalone -> SBSFU** | `build-secure.ps1` with the new key / initial floor | Run `tools\sbsfu\provision-secure.ps1 -BundleDir <dir> -ConfirmProvision` (re-flashes `SBSFU + App` + QSPI floor together). |
@@ -173,13 +186,16 @@ You never edit keys, headers, or version macros manually — `tools\sbsfu\build-
 
 ## 7. Verification Status
 
-- **Verified on host & IAR:** All C host suites (`Storage`, `Decoder`, `Dma`, `Player`, `Diagnostics`, `Evidence`, `Ui`, `Boot` — 54 executables in both Debug and Release, including `sbsfu-handoff` and `sbsfu-flash-int` regressions and 8,280 byte-granular simulated power-cut boundaries), PowerShell guard/import/tooling negative-image suites, Node font partition tests, and IAR EWARM 9.1 builds (`Debug`, `Secure`, `SECoreBin`, `SBSFU`) with 0 errors and 0 warnings.
+- **Verified on host & IAR:** All C host suites (`Storage`, `Decoder`, `Dma`, `Player`, `Diagnostics`, `Evidence`, `Ui`, `Net`, `Boot` — 61 executables in Debug and Release, including `net-core`, `net-dhcp-mdns`, `net-tcp`, `net-http`, `net-ota` linked against real `boot/sbsfu_receipt.c`, `eth-net`, `net-service`, `sbsfu-handoff`, `sbsfu-flash-int`, and 8,280 byte-granular simulated power-cut boundaries), PowerShell guard/import/tooling negative-image suites (`sbsfu_tooling_test.ps1`, including 4-byte payload alignment enforcement), Node font partition tests, and IAR EWARM 9.1 builds (`Debug`, `Secure`, `SECoreBin`, `SBSFU`) with 0 errors and 0 warnings (`v1.2.0-sec3` and `v1.2.1-sec3` signed bundles verified via `verify-image.py`: `payload=686,392 B`, `.sfb=687,416 B`, `.sdram` free `108,128 B >= 102,400 B`, `status_report_task` exact static stack `4,688 B`, `ETH_IRQHandler` `132 B`).
 - **Verified on STM32F746G-Discovery hardware:**
   - Guarded SWD initial provisioning (`provision-secure.ps1` `v1`, `RDP=0xaa` Level 0, `IWDG=SW`, zero option-byte changes, QSPI fonts & persisted settings intact).
   - Full SBSFU secure boot chain (`SE_Init`, MPU isolation, QSPI durable version floor, ECDSA-P256 + SHA-256 verification and double-check) and reset-like privileged handoff to the relocated SY-RTOS MP3 player (`VTOR=0x08040400`, 216 MHz PLL, `qspi=0`, 287 SD tracks, live FLAC playback, DMA2D/VSYNC UI, zero UART faults).
-  - Live UART Ymodem-1K signed upgrade (`v1 -> v2`) through external QSPI staging (`0x90800000`), complete-reception receipt, durable version floor commit (`floor=2 pending=0 ready=1`), internal active-slot installation, post-install verification, and automatic launch of `v2`.
-  - Live anti-downgrade rejection (`v2 -> v1` rejected with `version reject` / `Fw version rejected (anti-rollback)` while leaving the active image untouched).
-- **Optional remaining hardware exercises:** Physical mid-install power unplug test (host-verified across 8,280 byte boundaries) and interactive `'i'` / `'m'` UART demonstrations.
+  - Live UART Ymodem-1K signed upgrade (`v1 -> v2`, and `v1.0.0-sec1 -> v1.2.0-sec3`) through external QSPI staging (`0x90800000`), complete-reception receipt, durable version floor commit, internal active-slot installation, post-install verification, and automatic launch.
+  - Live 100 Mbps RMII Ethernet (`LAN8742A`, `CN9`), DHCP (`192.168.31.208`, `BOUND`, `100M`), mDNS (`ping mp3player.local`, 0% loss, 2 ms avg), gzip Web UI (`http://mp3player.local/`, 6,874 B), REST remote control (`pause`/`resume`/`volume`/`eq`/`stop`/`play` from `STOPPED`/`seek`), and 30-request HTTP coexistence during 1,220 kbps FLAC playback (`underrun=0`, `decErr=0`, `sdErr=0`, `ethErr=0`; live stacks `status=3,336/16,384 B`, `audio=1,432/16,384 B`, `reader=1,872/16,384 B`, `ui=8,280/16,384 B`, `msp=664/4,096 B`).
+  - Live **100 Mbps LAN OTA signed upgrade (`v1.2.0-sec3 -> v1.2.1-sec3`)** with zero bootloader changes: `POST /api/ota` (`687,416 B`) staged into QSPI + readback verified + tail swept + receipt committed in **3.18 s (~216 KB/s)** (`HTTP 200 REBOOT_PENDING`), followed by automatic reboot, unmodified SBSFU ECDSA-P256 + SHA-256 verification and installation, and re-bind on LAN in **~11 s** running `fw=1.2.1 sec=3` with CJK fonts, 287-track library, favorites, and settings intact (`underrun=0`, `decErr=0`, `sdErr=0`, `ethErr=0`).
+  - Live negative LAN OTA security tests: malformed 4,096 B binary -> `HTTP 400 bad sfu magic` (no reboot), unaligned 4,097 B binary -> `HTTP 400 firmware size unaligned` (no reboot), genuine signed downgrade `v1.0.0-sec1.sfb` (`sec=1 < floor=3`) -> staged & rebooted -> rejected by SBSFU anti-rollback without touching active slot, returning to `v1.2.1 (s3)` in ~5 s, and 1-bit payload-tampered `v1.2.1-sec3.sfb` -> staged & rebooted -> rejected by SBSFU SHA-256 verification without touching active slot, returning to `v1.2.1 (s3)` in ~7 s with clean post-recovery FLAC playback.
+- **Optional manual exercises:**
+  - Physical Ethernet cable unplug/replug hot-plug recovery check, physical mid-install power unplug test (host-verified across 8,280 byte boundaries), and interactive `'i'` / `'m'` UART demonstrations.
 
 ## 8. Flash Layout (Internal & External)
 
@@ -237,7 +253,7 @@ flowchart LR
     FLR["External QSPI Floor<br/>sbsfu_version (0x909FE000)<br/>Check & Commit Counter"]
     ACT["Internal Active Slot<br/>Header (0x08040000)<br/>+ App (0x08040400)"]
 
-    HOST -- "UART Ymodem-1K" --> DWL
+    HOST -- "UART Ymodem-1K or 100M LAN HTTP POST /api/ota" --> DWL
     DWL -- "Reboot & Authenticate" --> SE
     SE -- "Valid Signature + SHA-256" --> FLR
     FLR -- "Counter >= Floor · Commit BEFORE Erase" --> ACT

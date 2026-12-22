@@ -201,4 +201,18 @@ extern TestCoreTrace test_dwt;
 #endif
 #endif
 
+#ifdef TEST_ETH_NET
+#ifndef __DSB
+#define __DSB() ((void)0)
+#endif
+#ifndef __ISB
+#define __ISB() ((void)0)
+#endif
+#ifndef TEST_DISPLAY
+void SCB_CleanDCache_by_Addr(uint32_t *addr, int32_t dsize);
+void SCB_InvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize);
+void SCB_CleanInvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize);
+#endif
+#endif
+
 #endif

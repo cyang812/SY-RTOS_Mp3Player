@@ -1,12 +1,12 @@
 param(
-    [ValidateSet('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence', 'Ui', 'Boot', 'All')][string]$Suite = 'Storage',
+    [ValidateSet('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence', 'Ui', 'Net', 'Boot', 'All')][string]$Suite = 'Storage',
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug',
     [string]$Case = ''
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($Suite -eq 'All') {
-    $parts = @('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence', 'Ui')
+    $parts = @('Storage', 'Decoder', 'Dma', 'Player', 'Diagnostics', 'Evidence', 'Ui', 'Net')
     if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'third_party\sbsfu\upstream')) {
         $parts += 'Boot'
     }
@@ -17,10 +17,19 @@ if ($Suite -eq 'All') {
     return
 }
 $root = Split-Path -Parent $PSScriptRoot
+$installation = ''
 $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio locator is not installed.' }
-$installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if ($LASTEXITCODE -ne 0 -or -not $installation) { throw 'Visual C++ build tools were not found.' }
+if (Test-Path -LiteralPath $vswhere) {
+    $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($LASTEXITCODE -ne 0) { $installation = '' }
+}
+if (-not $installation) {
+    $candidates = Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat', 'C:\Program Files (x86)\Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+    if ($candidates) {
+        $installation = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $candidates[0].FullName)))
+    }
+}
+if (-not $installation) { throw 'Visual C++ build tools were not found.' }
 $vcvars = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
 $build = Join-Path $PSScriptRoot ".build\$Configuration"
 [IO.Directory]::CreateDirectory($build) | Out-Null
@@ -120,6 +129,16 @@ if ($Suite -eq 'Boot') {
         @{ Name = 'ui-vis-eq'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\ui_vis_eq_test.c','app\ui_vis_eq.c','app\ui_artwork.c'); VendorSources = $lvgl },
         @{ Name = 'player-ui'; Defines = ('/DLV_CONF_INCLUDE_SIMPLE /I"{0}\third_party\lvgl"' -f $root); Sources = @('tests\player_ui_test.c','app\player_ui.c','app\app_version.c','app\ui_artwork.c','app\ui_gesture.c','app\ui_list_window.c','app\ui_vis_eq.c','bsp\display_dma2d.c','bsp\display_touch.c','middleware\boot_splash.c','middleware\decoders\audio_format.c','middleware\font_pack.c','middleware\lyrics.c','middleware\playlist.c','middleware\persist_store.c','middleware\audio_eq.c','middleware\sleep_timer.c','middleware\spectrum.c','middleware\text_encoding.c'); VendorSources = $lvgl }
     )
+} elseif ($Suite -eq 'Net') {
+    $tests = @(
+        @{ Name = 'net-core'; Sources = @('tests\net_core_test.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-dhcp-mdns'; Sources = @('tests\net_dhcp_mdns_test.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-tcp'; Sources = @('tests\net_tcp_test.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-http'; Sources = @('tests\net_http_test.c', 'middleware\net\net_http.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-ota'; Defines = ('/I"{0}\boot"' -f $root); Sources = @('tests\net_ota_test.c', 'middleware\net\net_ota.c', 'boot\sbsfu_receipt.c') },
+        @{ Name = 'eth-net'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_ETH_NET=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\eth_net_test.c', 'bsp\eth_net.c') },
+        @{ Name = 'net-service'; Defines = ('/DTEST_NET_SERVICE=1 /I"{0}\boot"' -f $root); Sources = @('tests\net_service_test.c', 'app\net_service.c', 'app\app_version.c', 'boot\sbsfu_receipt.c', 'middleware\audio_eq.c', 'middleware\decoders\audio_format.c', 'middleware\net\net_core.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_tcp.c', 'middleware\net\net_http.c', 'middleware\net\net_ota.c') }
+    )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(
         @{ Name = 'acceptance-fixtures'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\acceptance_fixture.c','tests\mp3_fixture.c','middleware\id3_skip.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $core }
@@ -156,7 +175,7 @@ foreach ($test in $tests) {
     }
     $exe = Join-Path $build ($test.Name + '.exe')
     $linkOptions = if ($test.LinkOptions) { ' /link ' + $test.LinkOptions } else { '' }
-    $command = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /std:c11 /utf-8 /W4 /WX /DUNICODE /D_UNICODE {2} /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\middleware\decoders" /I"{3}\middleware\fatfs" /I"{3}\third_party\sy-rtos\kernel" /I"{3}\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src" /I"{3}\third_party\helix\real" /I"{3}\third_party\helix\pub" /I"{3}\third_party\helix-aac" /I"{3}\third_party\wm8994-port" /I"{3}\third_party\stm32cubef7\Drivers\BSP\Components\Common" {6} {4} /Fe"{5}"{7} && "{5}"' -f $vcvars, $build, $optimization, $root, $sources, $exe, $defines, $linkOptions
+    $command = 'call "{0}" >nul && cd /d "{1}" && cl /nologo /std:c11 /utf-8 /W4 /WX /DUNICODE /D_UNICODE {2} /I"{3}\app" /I"{3}\bsp" /I"{3}\config" /I"{3}\middleware" /I"{3}\middleware\decoders" /I"{3}\middleware\net" /I"{3}\middleware\fatfs" /I"{3}\third_party\sy-rtos\kernel" /I"{3}\third_party\stm32cubef7\Middlewares\Third_Party\FatFs\src" /I"{3}\third_party\helix\real" /I"{3}\third_party\helix\pub" /I"{3}\third_party\helix-aac" /I"{3}\third_party\wm8994-port" /I"{3}\third_party\stm32cubef7\Drivers\BSP\Components\Common" {6} {4} /Fe"{5}"{7} && "{5}"' -f $vcvars, $build, $optimization, $root, $sources, $exe, $defines, $linkOptions
     $log = Join-Path $build ($test.Name + '.log')
     & $env:ComSpec /c $command 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE -ne 0) { throw "$Suite/$($test.Name) failed (exit $LASTEXITCODE)." }

@@ -5,6 +5,7 @@
 #include "console.h"
 #include "display.h"
 #include "usb_msc_device.h"
+#include "eth_net.h"
 
 void DMA2_Stream3_IRQHandler(void)
 {
@@ -59,4 +60,9 @@ void LTDC_IRQHandler(void)
 void DMA2D_IRQHandler(void)
 {
     display_dma2d_irq();
+}
+
+void ETH_IRQHandler(void)
+{
+    eth_net_irq();
 }

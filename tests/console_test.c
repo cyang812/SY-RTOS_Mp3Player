@@ -38,6 +38,7 @@ static OsEventFlags *tx_event_handle;
 static OsEventFlags *rx_event_handle;
 static bool rx_wait_inject;
 static uint8_t rx_wait_byte;
+static bool ext_wake_inject;
 static OsResult lock_result = OS_SUCCESS;
 static HAL_StatusTypeDef tx_result = HAL_OK;
 static HAL_StatusTypeDef it_start_result = HAL_OK;
@@ -133,6 +134,12 @@ OsResult os_event_wait(OsEventFlags *events, uint32_t bits, OsEventMode mode,
     assert(test_ipsr == 0U && test_primask == 0U);
     assert(mode == OS_EVENT_ANY && clear);
     if (events == rx_event_handle) {
+        if ((events->bits & bits) == 0U && ext_wake_inject) {
+            ext_wake_inject = false;
+            test_ipsr = (uint32_t)ETH_IRQn + 16U;
+            console_signal_external_rx_from_isr();
+            test_ipsr = 0U;
+        }
         if ((events->bits & bits) == 0U && rx_wait_inject) {
             rx_wait_inject = false;
             test_usart.RDR = rx_wait_byte;
@@ -650,6 +657,43 @@ static void scenario(const char *name)
             console_enter_emergency();
             assert((test_usart.CR1 & USART_CR1_RXNEIE) == 0U);
             assert(!console_wait_rx(10U));
+        } else if (strcmp(name, "task-ext-wake") == 0) {
+            uint8_t byte = 0U;
+            /* Pre-OS / pre-task_tx signal is a safe no-op. */
+            test_ipsr = (uint32_t)ETH_IRQn + 16U;
+            console_signal_external_rx_from_isr();
+            test_ipsr = 0U;
+
+            assert(console_enable_task_tx());
+
+            /* Signal raised before wait wakes console_wait_rx immediately without touching rx_ring. */
+            test_ipsr = (uint32_t)ETH_IRQn + 16U;
+            console_signal_external_rx_from_isr();
+            test_ipsr = 0U;
+            assert(console_wait_rx(50U));
+            assert(!console_read_byte(&byte));
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.rx_bytes == 0U && diagnostics.rx_overflows == 0U &&
+                   diagnostics.rx_errors == 0U);
+
+            /* Event is auto-cleared so the next idle wait times out. */
+            assert(!console_wait_rx(10U));
+
+            /* Signal raised during wait wakes console_wait_rx without touching rx_ring. */
+            ext_wake_inject = true;
+            assert(console_wait_rx(50U));
+            assert(!ext_wake_inject);
+            assert(!console_read_byte(&byte));
+            console_get_diagnostics(&diagnostics);
+            assert(diagnostics.rx_bytes == 0U && diagnostics.rx_overflows == 0U &&
+                   diagnostics.rx_errors == 0U);
+
+            /* Emergency mode turns external wake back into a safe no-op. */
+            console_enter_emergency();
+            test_ipsr = (uint32_t)ETH_IRQn + 16U;
+            console_signal_external_rx_from_isr();
+            test_ipsr = 0U;
+            assert(!console_wait_rx(10U));
         } else if (strcmp(name, "emergency-mid-tx") == 0) {
             static const unsigned char fatal_msg[] = "fatal";
             assert(console_enable_task_tx());
@@ -744,7 +788,7 @@ int main(int argc, char **argv)
     static const char *cases[] = {
         "not-ready", "init-error", "init-context", "stdio", "arguments", "context",
         "timeout", "tick-wrap", "tx-error", "library-exit",
-        "task-tx", "task-rx", "task-timeout-abort", "task-stuck-reinit", "emergency-mid-tx"
+        "task-tx", "task-rx", "task-ext-wake", "task-timeout-abort", "task-stuck-reinit", "emergency-mid-tx"
     };
     size_t index;
     bool failed = false;

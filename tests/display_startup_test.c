@@ -49,6 +49,11 @@ static uint32_t os_event_inits;
 static uint32_t os_event_clears;
 static uint32_t os_event_sets_from_isr;
 static uint32_t os_event_waits;
+static uint32_t os_mutex_inits;
+static uint32_t os_mutex_locks;
+static uint32_t os_mutex_unlocks;
+static bool os_mutex_locked;
+static bool clear_ota_quiesced_on_mutex_lock;
 static uint32_t vsync_event_sets_from_isr;
 static uint32_t vsync_event_waits;
 static uint32_t dma2d_event_sets_from_isr;
@@ -107,6 +112,8 @@ static bool pwr_clk_enabled;
 static bool backup_access_enabled;
 static bool bkpsram_clk_enabled;
 static uint8_t test_qspi_journal[8192];
+static uint8_t test_qspi_ota_dwl[DISPLAY_QSPI_OTA_DWL_BYTES];
+static uint8_t test_qspi_ota_receipt[DISPLAY_QSPI_OTA_RECEIPT_BYTES];
 static uint8_t qspi_cmd_log[64];
 static size_t qspi_cmd_count;
 static bool qspi_wel;
@@ -357,6 +364,41 @@ void SCB_CleanInvalidateDCache_by_Addr(uint32_t *addr, int32_t dsize)
 {
     assert(((uintptr_t)addr & 31U) == 0U && dsize > 0 && (dsize & 31) == 0);
     dcache_clean_inv_calls++;
+}
+
+OsResult os_mutex_init(OsMutex *mutex, OsMutexType type)
+{
+    assert(mutex != NULL && type == OS_MUTEX_NORMAL && test_ipsr == 0U);
+    memset(mutex, 0, sizeof *mutex);
+    mutex->type = type;
+    os_mutex_inits++;
+    return OS_SUCCESS;
+}
+
+OsResult os_mutex_lock(OsMutex *mutex, uint32_t timeout_ms)
+{
+    assert(mutex != NULL && test_ipsr == 0U && test_primask == 0U &&
+           test_basepri == 0U && test_faultmask == 0U);
+    assert(timeout_ms == OS_WAIT_FOREVER && mutex->depth == 0U);
+    if (clear_ota_quiesced_on_mutex_lock) {
+        clear_ota_quiesced_on_mutex_lock = false;
+        test_primask = 1U;
+        display_qspi_set_ota_quiesced(false);
+        test_primask = 0U;
+    }
+    mutex->depth = 1U;
+    os_mutex_locked = true;
+    os_mutex_locks++;
+    return OS_SUCCESS;
+}
+
+OsResult os_mutex_unlock(OsMutex *mutex)
+{
+    assert(mutex != NULL && test_ipsr == 0U && mutex->depth == 1U);
+    mutex->depth = 0U;
+    os_mutex_locked = false;
+    os_mutex_unlocks++;
+    return OS_SUCCESS;
 }
 
 OsResult os_event_init(OsEventFlags *events, uint32_t initial)
@@ -1115,6 +1157,37 @@ HAL_StatusTypeDef HAL_QSPI_Abort(QSPI_HandleTypeDef *hqspi)
     return HAL_OK;
 }
 
+static uint8_t *qspi_test_buffer(uint32_t addr, uint32_t len, bool *is_ota)
+{
+    assert(len != 0U);
+    if (addr >= DISPLAY_QSPI_JOURNAL_BASE &&
+        addr < DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES &&
+        len <= (DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES) - addr) {
+        if (is_ota != NULL) {
+            *is_ota = false;
+        }
+        return test_qspi_journal + (addr - DISPLAY_QSPI_JOURNAL_BASE);
+    }
+    if (addr >= DISPLAY_QSPI_OTA_DWL_BASE &&
+        addr < DISPLAY_QSPI_OTA_DWL_BASE + DISPLAY_QSPI_OTA_DWL_BYTES &&
+        len <= (DISPLAY_QSPI_OTA_DWL_BASE + DISPLAY_QSPI_OTA_DWL_BYTES) - addr) {
+        if (is_ota != NULL) {
+            *is_ota = true;
+        }
+        return test_qspi_ota_dwl + (addr - DISPLAY_QSPI_OTA_DWL_BASE);
+    }
+    if (addr >= DISPLAY_QSPI_OTA_RECEIPT_BASE &&
+        addr < DISPLAY_QSPI_OTA_RECEIPT_BASE + DISPLAY_QSPI_OTA_RECEIPT_BYTES &&
+        len <= (DISPLAY_QSPI_OTA_RECEIPT_BASE + DISPLAY_QSPI_OTA_RECEIPT_BYTES) - addr) {
+        if (is_ota != NULL) {
+            *is_ota = true;
+        }
+        return test_qspi_ota_receipt + (addr - DISPLAY_QSPI_OTA_RECEIPT_BASE);
+    }
+    assert(false);
+    return NULL;
+}
+
 HAL_StatusTypeDef HAL_QSPI_Command(QSPI_HandleTypeDef *hqspi, QSPI_CommandTypeDef *cmd, uint32_t timeout)
 {
     assert(hqspi == &QSPIHandle && cmd != NULL && timeout != 0U);
@@ -1146,34 +1219,51 @@ HAL_StatusTypeDef HAL_QSPI_Command(QSPI_HandleTypeDef *hqspi, QSPI_CommandTypeDe
         qspi_wel = true;
         hqspi->State = HAL_QSPI_STATE_READY;
     } else if (cmd->Instruction == 0x20U) {
-        uint32_t rel;
+        bool is_ota = false;
+        uint8_t *buf;
         assert(qspi_wel);
         assert(cmd->AddressMode == QSPI_ADDRESS_1_LINE && cmd->AddressSize == QSPI_ADDRESS_24_BITS);
         assert(cmd->DataMode == QSPI_DATA_NONE);
         assert((cmd->Address & 0xFFFU) == 0U);
-        assert(cmd->Address >= DISPLAY_QSPI_JOURNAL_BASE &&
-               cmd->Address + 4096U <= DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES);
-        rel = cmd->Address - DISPLAY_QSPI_JOURNAL_BASE;
-        memset(test_qspi_journal + rel, 0xFF, 4096U);
+        buf = qspi_test_buffer(cmd->Address, 4096U, &is_ota);
+        if (is_ota) {
+            assert(display_qspi_ota_quiesced());
+        }
+        if (os_mutex_inits > 0U) {
+            assert(os_mutex_locked);
+        }
+        memset(buf, 0xFF, 4096U);
         qspi_wel = false;
         qspi_wip_polls_remaining = qspi_sim_wip_polls;
         hqspi->State = HAL_QSPI_STATE_READY;
     } else if (cmd->Instruction == 0x02U) {
+        bool is_ota = false;
         assert(qspi_wel);
         assert(cmd->AddressMode == QSPI_ADDRESS_1_LINE && cmd->AddressSize == QSPI_ADDRESS_24_BITS);
         assert(cmd->DataMode == QSPI_DATA_1_LINE);
         assert(cmd->NbData >= 1U && cmd->NbData <= 256U);
         assert((cmd->Address & 0xFFU) + cmd->NbData <= 256U);
-        assert(cmd->Address >= DISPLAY_QSPI_JOURNAL_BASE &&
-               cmd->Address + cmd->NbData <= DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES);
+        (void)qspi_test_buffer(cmd->Address, cmd->NbData, &is_ota);
+        if (is_ota) {
+            assert(display_qspi_ota_quiesced());
+        }
+        if (os_mutex_inits > 0U) {
+            assert(os_mutex_locked);
+        }
         qspi_pending_addr = cmd->Address;
         qspi_pending_len = cmd->NbData;
         hqspi->State = HAL_QSPI_STATE_READY;
     } else if (cmd->Instruction == 0x03U) {
+        bool is_ota = false;
         assert(cmd->AddressMode == QSPI_ADDRESS_1_LINE && cmd->AddressSize == QSPI_ADDRESS_24_BITS);
         assert(cmd->DataMode == QSPI_DATA_1_LINE && cmd->NbData >= 1U);
-        assert(cmd->Address >= DISPLAY_QSPI_JOURNAL_BASE &&
-               cmd->Address + cmd->NbData <= DISPLAY_QSPI_JOURNAL_BASE + DISPLAY_QSPI_JOURNAL_BYTES);
+        (void)qspi_test_buffer(cmd->Address, cmd->NbData, &is_ota);
+        if (is_ota) {
+            assert(display_qspi_ota_quiesced());
+        }
+        if (os_mutex_inits > 0U) {
+            assert(os_mutex_locked);
+        }
         qspi_pending_addr = cmd->Address;
         qspi_pending_len = cmd->NbData;
         hqspi->State = HAL_QSPI_STATE_READY;
@@ -1190,7 +1280,7 @@ HAL_StatusTypeDef HAL_QSPI_Command(QSPI_HandleTypeDef *hqspi, QSPI_CommandTypeDe
 
 HAL_StatusTypeDef HAL_QSPI_Transmit(QSPI_HandleTypeDef *hqspi, uint8_t *data, uint32_t timeout)
 {
-    uint32_t rel;
+    uint8_t *buf;
     uint32_t i;
     assert(hqspi == &QSPIHandle && data != NULL && timeout != 0U);
     assert(hqspi->State == HAL_QSPI_STATE_READY && qspi_pending_inst == 0x02U);
@@ -1204,9 +1294,9 @@ HAL_StatusTypeDef HAL_QSPI_Transmit(QSPI_HandleTypeDef *hqspi, uint8_t *data, ui
         hqspi->State = HAL_QSPI_STATE_READY;
         return HAL_ERROR;
     }
-    rel = qspi_pending_addr - DISPLAY_QSPI_JOURNAL_BASE;
+    buf = qspi_test_buffer(qspi_pending_addr, qspi_pending_len, NULL);
     for (i = 0U; i < qspi_pending_len; ++i) {
-        test_qspi_journal[rel + i] &= data[i];
+        buf[i] &= data[i];
     }
     qspi_wel = false;
     qspi_wip_polls_remaining = qspi_sim_wip_polls;
@@ -1240,9 +1330,9 @@ HAL_StatusTypeDef HAL_QSPI_Receive(QSPI_HandleTypeDef *hqspi, uint8_t *data, uin
             data[0] = 0x00U;
         }
     } else {
-        uint32_t rel = qspi_pending_addr - DISPLAY_QSPI_JOURNAL_BASE;
+        uint8_t *buf = qspi_test_buffer(qspi_pending_addr, qspi_pending_len, NULL);
         assert(qspi_pending_inst == 0x03U);
-        memcpy(data, test_qspi_journal + rel, qspi_pending_len);
+        memcpy(data, buf, qspi_pending_len);
     }
     CLEAR_BIT(hqspi->Instance->SR, QUADSPI_SR_BUSY);
     hqspi->State = HAL_QSPI_STATE_READY;
@@ -1309,6 +1399,8 @@ static void reset_external_controller(void)
     memset(&test_quadspi, 0, sizeof test_quadspi);
     memset(&QSPIHandle, 0, sizeof QSPIHandle);
     memset(test_qspi_journal, 0x5AU, sizeof test_qspi_journal);
+    memset(test_qspi_ota_dwl, 0x5AU, sizeof test_qspi_ota_dwl);
+    memset(test_qspi_ota_receipt, 0x5AU, sizeof test_qspi_ota_receipt);
     memset(qspi_cmd_log, 0, sizeof qspi_cmd_log);
     qspi_cmd_count = 0U;
     qspi_wel = false;
@@ -1336,6 +1428,11 @@ static void reset_external_controller(void)
     os_event_clears = 0U;
     os_event_sets_from_isr = 0U;
     os_event_waits = 0U;
+    os_mutex_inits = 0U;
+    os_mutex_locks = 0U;
+    os_mutex_unlocks = 0U;
+    os_mutex_locked = false;
+    clear_ota_quiesced_on_mutex_lock = false;
     vsync_event_sets_from_isr = 0U;
     vsync_event_waits = 0U;
     dma2d_event_sets_from_isr = 0U;
@@ -1542,7 +1639,7 @@ static void check_double_buffer_vsync_and_layers(void)
     test_primask = 1U;
     assert(display_enable_task_sync());
     assert(test_primask == 1U);
-    assert(os_event_inits == 1U && ltdc_irq_priority_set &&
+    assert(os_event_inits == 1U && os_mutex_inits == 1U && ltdc_irq_priority_set &&
            ltdc_irq_priority == 8U && ltdc_irq_subpriority == 0U &&
            ltdc_irq_clears == 1U && ltdc_irq_enabled);
     assert(dma2d_clk_enabled && dma2d_irq_priority_set &&
@@ -1550,7 +1647,7 @@ static void check_double_buffer_vsync_and_layers(void)
            dma2d_irq_clears == 1U && dma2d_irq_enabled);
     /* Idempotent once enabled. */
     assert(display_enable_task_sync());
-    assert(os_event_inits == 1U);
+    assert(os_event_inits == 1U && os_mutex_inits == 1U);
     test_primask = 0U;
 
     /* Prepare distinct patterns for rolling dirty-union sync checks. */
@@ -1984,6 +2081,154 @@ static void check_bkpsram_and_qspi_storage(void)
     CLEAR_BIT(QUADSPI->SR, QUADSPI_SR_BUSY);
     MODIFY_REG(QUADSPI->CR, QUADSPI_CR_PRESCALER, (1U << QUADSPI_CR_PRESCALER_Pos));
     SET_BIT(QUADSPI->SR, QUADSPI_SR_BUSY);
+    assert(os_mutex_locks == os_mutex_unlocks && !os_mutex_locked && os_mutex_locks > 0U);
+}
+
+static void check_qspi_ota_storage(void)
+{
+    static uint8_t tx_page[5000];
+    static uint8_t rx_page[5000];
+    size_t capacity = 0U;
+    uint32_t locks_before;
+    size_t i;
+
+    for (i = 0U; i < sizeof tx_page; ++i) {
+        tx_page[i] = (uint8_t)((i * 37U + 0x19U) & 0xFFU);
+    }
+
+    /* Starts unquiesced: fail closed with zero QSPI commands issued. */
+    assert(!display_qspi_ota_quiesced());
+    qspi_cmd_count = 0U;
+    locks_before = os_mutex_locks;
+    assert(!display_qspi_ota_read(DISPLAY_QSPI_OTA_DWL_BASE, rx_page, 16U));
+    assert(!display_qspi_ota_erase_4k(DISPLAY_QSPI_OTA_DWL_BASE));
+    assert(!display_qspi_ota_write(DISPLAY_QSPI_OTA_DWL_BASE, tx_page, 16U));
+    assert(!display_qspi_ota_read(DISPLAY_QSPI_OTA_RECEIPT_BASE, rx_page, 16U));
+    assert(!display_qspi_ota_erase_4k(DISPLAY_QSPI_OTA_RECEIPT_BASE));
+    assert(!display_qspi_ota_write(DISPLAY_QSPI_OTA_RECEIPT_BASE, tx_page, 16U));
+    assert(qspi_cmd_count == 0U && os_mutex_locks == locks_before &&
+           os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+    assert(normal_read(0x90000000U) && !external_bus_stalled);
+
+    /* Enable OTA quiesce guard. */
+    display_qspi_set_ota_quiesced(true);
+    assert(display_qspi_ota_quiesced());
+    assert(os_mutex_locks == locks_before + 1U && os_mutex_locks == os_mutex_unlocks);
+
+    /* Reject forbidden zones, cross-region spans, wrap-around, unaligned erase, zero-len, NULL. */
+    qspi_cmd_count = 0U;
+    locks_before = os_mutex_locks;
+    assert(!display_qspi_ota_read(0x00000000U, rx_page, 16U));
+    assert(!display_qspi_ota_erase_4k(0x00000000U));
+    assert(!display_qspi_ota_write(0x00000000U, tx_page, 16U));
+    assert(!display_qspi_ota_erase_4k(0x007FF000U));
+    assert(!display_qspi_ota_write(0x007FF000U, tx_page, 4096U));
+    assert(!display_qspi_ota_read(0x007FFFFFU, rx_page, 2U));
+    assert(!display_qspi_ota_write(0x007FFFFFU, tx_page, 2U));
+    assert(!display_qspi_ota_erase_4k(0x008C1000U));
+    assert(!display_qspi_ota_read(0x008C1000U, rx_page, 16U));
+    assert(!display_qspi_ota_write(0x008C1000U, tx_page, 16U));
+    assert(!display_qspi_ota_write(0x008C0F00U, tx_page, 512U));
+    assert(!display_qspi_ota_read(0x008C0F00U, rx_page, 512U));
+    assert(!display_qspi_ota_write(0x00800000U, tx_page, 0x001FE000U));
+    assert(!display_qspi_ota_read(0x009FCFFFU, rx_page, 2U));
+    assert(!display_qspi_ota_erase_4k(0x009FE000U));
+    assert(!display_qspi_ota_write(0x009FE000U, tx_page, 16U));
+    assert(!display_qspi_ota_read(0x009FE000U, rx_page, 16U));
+    assert(!display_qspi_ota_erase_4k(0x009FF000U));
+    assert(!display_qspi_ota_write(0x009FDFF0U, tx_page, 32U));
+    assert(!display_qspi_ota_erase_4k(0x00FFE000U));
+    assert(!display_qspi_ota_write(0x00FFE000U, tx_page, 16U));
+    assert(!display_qspi_ota_read(0x00FFE000U, rx_page, 16U));
+    assert(!display_qspi_ota_erase_4k(0x00800100U));
+    assert(!display_qspi_ota_erase_4k(0x008C0800U));
+    assert(!display_qspi_ota_erase_4k(0x009FD800U));
+    assert(!display_qspi_ota_write(DISPLAY_QSPI_OTA_DWL_BASE, tx_page, 0U));
+    assert(!display_qspi_ota_read(DISPLAY_QSPI_OTA_DWL_BASE, rx_page, 0U));
+    assert(!display_qspi_ota_write(DISPLAY_QSPI_OTA_DWL_BASE, NULL, 16U));
+    assert(!display_qspi_ota_read(DISPLAY_QSPI_OTA_DWL_BASE, NULL, 16U));
+    assert(!display_qspi_ota_write(DISPLAY_QSPI_OTA_DWL_BASE, tx_page, SIZE_MAX));
+    assert(!display_qspi_ota_read(UINT32_MAX, rx_page, 1U));
+    assert(qspi_cmd_count == 0U && os_mutex_locks == locks_before &&
+           os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+    assert(normal_read(0x90000000U) && !external_bus_stalled);
+
+    /* Valid DWL start (multi-page 4096 B + multi-chunk 5000 B readback), trailer 0x008C0000, receipt 0x009FD000. */
+    qspi_cmd_count = 0U;
+    assert(display_qspi_ota_erase_4k(DISPLAY_QSPI_OTA_DWL_BASE));
+    assert(display_qspi_ota_erase_4k(DISPLAY_QSPI_OTA_DWL_BASE + 4096U));
+    assert(display_qspi_ota_write(DISPLAY_QSPI_OTA_DWL_BASE, tx_page, sizeof tx_page));
+    memset(rx_page, 0, sizeof rx_page);
+    assert(display_qspi_ota_read(DISPLAY_QSPI_OTA_DWL_BASE, rx_page, sizeof rx_page));
+    assert(memcmp(tx_page, rx_page, sizeof tx_page) == 0);
+    assert(QSPIHandle.State == HAL_QSPI_STATE_BUSY_MEM_MAPPED && qspi_ready);
+    assert(((QUADSPI->CR & QUADSPI_CR_PRESCALER) >> QUADSPI_CR_PRESCALER_Pos) ==
+           (QSPIHandle.Init.ClockPrescaler & 0xFFU));
+    assert(!external_bus_stalled && normal_read(0x90000000U));
+    assert(display_font_memory(&capacity) == (const uint8_t *)0x90000000U && capacity == 8388608U);
+    assert(os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+
+    assert(display_qspi_ota_erase_4k(0x008C0000U));
+    assert(display_qspi_ota_write(0x008C0000U, tx_page, 4096U));
+    memset(rx_page, 0, 4096U);
+    assert(display_qspi_ota_read(0x008C0000U, rx_page, 4096U));
+    assert(memcmp(tx_page, rx_page, 4096U) == 0);
+    assert(normal_read(0x90000000U) && !external_bus_stalled);
+
+    assert(display_qspi_ota_erase_4k(DISPLAY_QSPI_OTA_RECEIPT_BASE));
+    assert(display_qspi_ota_write(DISPLAY_QSPI_OTA_RECEIPT_BASE, tx_page + 123U, 4096U));
+    memset(rx_page, 0, 4096U);
+    assert(display_qspi_ota_read(DISPLAY_QSPI_OTA_RECEIPT_BASE, rx_page, 4096U));
+    assert(memcmp(tx_page + 123U, rx_page, 4096U) == 0);
+    assert(normal_read(0x90000000U) && !external_bus_stalled);
+    assert(os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+
+    /* Failure recovery on TX/RX restores MMAP, MPU6, prescaler, and releases mutex. */
+    fail_qspi_tx = true;
+    assert(!display_qspi_ota_write(DISPLAY_QSPI_OTA_RECEIPT_BASE, tx_page, 64U));
+    fail_qspi_tx = false;
+    assert(QSPIHandle.State == HAL_QSPI_STATE_BUSY_MEM_MAPPED && qspi_ready);
+    assert(normal_read(0x90000000U) && !external_bus_stalled);
+    assert(os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+
+    fail_qspi_rx = true;
+    assert(!display_qspi_ota_read(DISPLAY_QSPI_OTA_RECEIPT_BASE, rx_page, 64U));
+    fail_qspi_rx = false;
+    assert(QSPIHandle.State == HAL_QSPI_STATE_BUSY_MEM_MAPPED && qspi_ready);
+    assert(normal_read(0x90000000U) && !external_bus_stalled);
+    assert(os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+
+    /* Race guard: clearing ota_quiesced while waiting on qspi_mutex fails closed with zero commands. */
+    qspi_cmd_count = 0U;
+    clear_ota_quiesced_on_mutex_lock = true;
+    assert(!display_qspi_ota_write(DISPLAY_QSPI_OTA_DWL_BASE, tx_page, 16U));
+    assert(!display_qspi_ota_quiesced() && qspi_cmd_count == 0U);
+    assert(os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+    assert(normal_read(0x90000000U) && !external_bus_stalled);
+
+    display_qspi_set_ota_quiesced(true);
+    clear_ota_quiesced_on_mutex_lock = true;
+    assert(!display_qspi_ota_erase_4k(DISPLAY_QSPI_OTA_DWL_BASE));
+    assert(!display_qspi_ota_quiesced() && qspi_cmd_count == 0U);
+    assert(os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+
+    display_qspi_set_ota_quiesced(true);
+    clear_ota_quiesced_on_mutex_lock = true;
+    assert(!display_qspi_ota_read(DISPLAY_QSPI_OTA_RECEIPT_BASE, rx_page, 16U));
+    assert(!display_qspi_ota_quiesced() && qspi_cmd_count == 0U);
+    assert(os_mutex_locks == os_mutex_unlocks && !os_mutex_locked);
+
+    /* Clearing quiesce blocks subsequent calls again. */
+    display_qspi_set_ota_quiesced(true);
+    display_qspi_set_ota_quiesced(false);
+    assert(!display_qspi_ota_quiesced());
+    qspi_cmd_count = 0U;
+    assert(!display_qspi_ota_erase_4k(DISPLAY_QSPI_OTA_DWL_BASE));
+    assert(qspi_cmd_count == 0U);
+
+    /* Leave quiesce active so the subsequent display_init() verifies reset to false. */
+    display_qspi_set_ota_quiesced(true);
+    assert(display_qspi_ota_quiesced());
 }
 
 static void check_dma2d_engine(void)
@@ -2200,6 +2445,7 @@ int main(void)
     assert(!normal_read(0x60000000U) && !normal_read(0x91000000U));
     assert(normal_read(0xC0000000U) && normal_read(0x90000000U));
     check_bkpsram_and_qspi_storage();
+    check_qspi_ota_storage();
 
     /* Also verify cold MPU state when display_init() runs with MPU initially disabled. */
     memset(regions, 0, sizeof regions);
@@ -2210,6 +2456,7 @@ int main(void)
     commands = 0;
     region5_before_region4 = false;
     assert(display_init() && !external_bus_stalled);
+    assert(!display_qspi_ota_quiesced());
     dma2d_poll_calls = 0U;
     check_running_display();
     assert(dma2d_poll_calls >= 1U);
@@ -2258,6 +2505,10 @@ int main(void)
         assert(!display_qspi_erase_4k(0x00FFE000U));
         assert(!display_qspi_write(0x00FFE000U, &byte, 1U));
         assert(!display_qspi_read(0x00FFE000U, &byte, 1U));
+        display_qspi_set_ota_quiesced(true);
+        assert(!display_qspi_ota_erase_4k(DISPLAY_QSPI_OTA_DWL_BASE));
+        assert(!display_qspi_ota_write(DISPLAY_QSPI_OTA_DWL_BASE, &byte, 1U));
+        assert(!display_qspi_ota_read(DISPLAY_QSPI_OTA_DWL_BASE, &byte, 1U));
         assert(!normal_read(0x90000000U) && !external_bus_stalled);
     }
 
