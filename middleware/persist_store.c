@@ -17,6 +17,12 @@
 #define PERSIST_EQ_MAX_DB        12
 #define PERSIST_BALANCE_MIN_DB   (-12)
 #define PERSIST_BALANCE_MAX_DB   12
+#define PERSIST_MAX_ALARM_HOUR   23U
+#define PERSIST_MAX_ALARM_MINUTE 59U
+#define PERSIST_MAX_ALARM_REPEAT 2U
+#define PERSIST_MAX_ALARM_SOURCE 2U
+#define PERSIST_DEFAULT_ALARM_REPEAT 1U
+#define PERSIST_DEFAULT_ALARM_SOURCE 0U
 
 _Static_assert(sizeof(PersistRecord) == PERSIST_RECORD_BYTES, "PersistRecord must be 2048 bytes");
 _Static_assert((PERSIST_RECORD_BYTES % sizeof(uint32_t)) == 0U, "PersistRecord must be word multiple");
@@ -27,7 +33,11 @@ _Static_assert(offsetof(PersistRecord, custom_eq_bands) == 1962U, "PersistRecord
 _Static_assert(offsetof(PersistRecord, stereo_balance) == 1967U, "PersistRecord stereo_balance offset mismatch");
 _Static_assert(offsetof(PersistRecord, format_filter) == 1968U, "PersistRecord format_filter offset mismatch");
 _Static_assert(offsetof(PersistRecord, queue_format_filter) == 1969U, "PersistRecord queue_format_filter offset mismatch");
-_Static_assert(offsetof(PersistRecord, reserved1) == 1970U, "PersistRecord reserved1 offset mismatch");
+_Static_assert(offsetof(PersistRecord, tz_offset_min) == 1970U, "PersistRecord tz_offset_min offset mismatch");
+_Static_assert(offsetof(PersistRecord, ntp_server_ip) == 1972U, "PersistRecord ntp_server_ip offset mismatch");
+_Static_assert(offsetof(PersistRecord, alarm_track_index) == 1976U, "PersistRecord alarm_track_index offset mismatch");
+_Static_assert(offsetof(PersistRecord, reserved1) == 1986U, "PersistRecord reserved1 offset mismatch");
+_Static_assert(offsetof(PersistRecord, crc32) == 2044U, "PersistRecord crc32 offset mismatch");
 _Static_assert(DISPLAY_QSPI_JOURNAL_BYTES == PERSIST_QSPI_SLOTS * PERSIST_RECORD_BYTES,
                "QSPI journal must hold 4 PersistRecord slots");
 
@@ -156,6 +166,15 @@ static bool state_valid(const PersistState *state)
         state->screen_timeout_mode > PERSIST_MAX_SCREEN_TIMEOUT_MODE ||
         state->format_filter > PERSIST_MAX_FORMAT_FILTER ||
         state->queue_format_filter > PERSIST_MAX_FORMAT_FILTER ||
+        state->tz_offset_min < PERSIST_MIN_TZ_MIN ||
+        state->tz_offset_min > PERSIST_MAX_TZ_MIN ||
+        state->alarm_enabled > 1U ||
+        state->alarm_hour > PERSIST_MAX_ALARM_HOUR ||
+        state->alarm_minute > PERSIST_MAX_ALARM_MINUTE ||
+        state->alarm_repeat > PERSIST_MAX_ALARM_REPEAT ||
+        state->alarm_source > PERSIST_MAX_ALARM_SOURCE ||
+        state->alarm_volume < PERSIST_MIN_ALARM_VOLUME ||
+        state->alarm_volume > PERSIST_MAX_VOLUME ||
         !audio_tuning_valid(state->custom_eq_bands, state->stereo_balance) ||
         state->fav_count > PERSIST_MAX_FAVORITES ||
         !valid_utf8_field(state->last_title, sizeof state->last_title) ||
@@ -183,10 +202,27 @@ static bool record_valid(const PersistRecord *rec)
         rec->screen_timeout_mode > PERSIST_MAX_SCREEN_TIMEOUT_MODE ||
         rec->format_filter > PERSIST_MAX_FORMAT_FILTER ||
         rec->queue_format_filter > PERSIST_MAX_FORMAT_FILTER ||
+        rec->tz_offset_min < PERSIST_MIN_TZ_MIN ||
+        rec->tz_offset_min > PERSIST_MAX_TZ_MIN ||
+        (rec->time_flags & ~PERSIST_TIME_FLAG_TZ_VALID) != 0U ||
+        rec->alarm_enabled > 1U ||
+        rec->alarm_hour > PERSIST_MAX_ALARM_HOUR ||
+        rec->alarm_minute > PERSIST_MAX_ALARM_MINUTE ||
+        rec->alarm_repeat > PERSIST_MAX_ALARM_REPEAT ||
+        rec->alarm_source > PERSIST_MAX_ALARM_SOURCE ||
+        rec->alarm_reserved != 0U ||
         !audio_tuning_valid(rec->custom_eq_bands, rec->stereo_balance) ||
         rec->fav_count > PERSIST_MAX_FAVORITES ||
         !valid_utf8_field(rec->last_title, sizeof rec->last_title) ||
         !valid_utf8_field(rec->last_artist, sizeof rec->last_artist)) {
+        return false;
+    }
+    if (rec->alarm_volume == 0U) {
+        if (rec->alarm_enabled != 0U) {
+            return false;
+        }
+    } else if (rec->alarm_volume < PERSIST_MIN_ALARM_VOLUME ||
+               rec->alarm_volume > PERSIST_MAX_VOLUME) {
         return false;
     }
     for (i = 0U; i < rec->fav_count; ++i) {
@@ -237,6 +273,29 @@ static void unpack_record(const PersistRecord *rec, PersistState *state)
     for (i = 0U; i < rec->fav_count; ++i) {
         state->fav_hashes[i] = rec->fav_hashes[i];
     }
+    if ((rec->time_flags & PERSIST_TIME_FLAG_TZ_VALID) != 0U) {
+        state->tz_offset_min = rec->tz_offset_min;
+    } else {
+        state->tz_offset_min = PERSIST_DEFAULT_TZ_MIN;
+    }
+    state->ntp_server_ip = rec->ntp_server_ip;
+    if (rec->alarm_volume == 0U) {
+        state->alarm_enabled = 0U;
+        state->alarm_hour = PERSIST_DEFAULT_ALARM_HOUR;
+        state->alarm_minute = PERSIST_DEFAULT_ALARM_MINUTE;
+        state->alarm_repeat = PERSIST_DEFAULT_ALARM_REPEAT;
+        state->alarm_source = PERSIST_DEFAULT_ALARM_SOURCE;
+        state->alarm_volume = PERSIST_DEFAULT_ALARM_VOLUME;
+        state->alarm_track_index = 0U;
+    } else {
+        state->alarm_enabled = rec->alarm_enabled;
+        state->alarm_hour = rec->alarm_hour;
+        state->alarm_minute = rec->alarm_minute;
+        state->alarm_repeat = rec->alarm_repeat;
+        state->alarm_source = rec->alarm_source;
+        state->alarm_volume = rec->alarm_volume;
+        state->alarm_track_index = rec->alarm_track_index;
+    }
 }
 
 static void pack_record(const PersistState *state, uint32_t sequence, PersistRecord *rec)
@@ -269,6 +328,17 @@ static void pack_record(const PersistState *state, uint32_t sequence, PersistRec
     rec->stereo_balance = state->stereo_balance;
     rec->format_filter = state->format_filter;
     rec->queue_format_filter = state->queue_format_filter;
+    rec->tz_offset_min = state->tz_offset_min;
+    rec->ntp_server_ip = state->ntp_server_ip;
+    rec->alarm_track_index = state->alarm_track_index;
+    rec->time_flags = PERSIST_TIME_FLAG_TZ_VALID;
+    rec->alarm_enabled = state->alarm_enabled;
+    rec->alarm_hour = state->alarm_hour;
+    rec->alarm_minute = state->alarm_minute;
+    rec->alarm_repeat = state->alarm_repeat;
+    rec->alarm_source = state->alarm_source;
+    rec->alarm_volume = state->alarm_volume;
+    rec->alarm_reserved = 0U;
     rec->crc32 = persist_crc32((const uint8_t *)rec, offsetof(PersistRecord, crc32));
 }
 
@@ -284,6 +354,15 @@ void persist_defaults(PersistState *state)
     state->eq_preset = 0U;
     state->output_route = 0U;
     state->screen_timeout_mode = (uint8_t)PERSIST_SCREEN_TIMEOUT_60S;
+    state->tz_offset_min = PERSIST_DEFAULT_TZ_MIN;
+    state->ntp_server_ip = 0U;
+    state->alarm_enabled = 0U;
+    state->alarm_hour = PERSIST_DEFAULT_ALARM_HOUR;
+    state->alarm_minute = PERSIST_DEFAULT_ALARM_MINUTE;
+    state->alarm_repeat = PERSIST_DEFAULT_ALARM_REPEAT;
+    state->alarm_source = PERSIST_DEFAULT_ALARM_SOURCE;
+    state->alarm_volume = PERSIST_DEFAULT_ALARM_VOLUME;
+    state->alarm_track_index = 0U;
 }
 
 bool persist_load(PersistState *state)

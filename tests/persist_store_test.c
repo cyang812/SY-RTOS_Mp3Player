@@ -17,7 +17,10 @@ _Static_assert(offsetof(PersistRecord, custom_eq_bands) == 1962U, "PersistRecord
 _Static_assert(offsetof(PersistRecord, stereo_balance) == 1967U, "PersistRecord stereo_balance must sit at byte 1967");
 _Static_assert(offsetof(PersistRecord, format_filter) == 1968U, "PersistRecord format_filter must sit at byte 1968");
 _Static_assert(offsetof(PersistRecord, queue_format_filter) == 1969U, "PersistRecord queue_format_filter must sit at byte 1969");
-_Static_assert(offsetof(PersistRecord, reserved1) == 1970U, "PersistRecord reserved1 must sit at byte 1970");
+_Static_assert(offsetof(PersistRecord, tz_offset_min) == 1970U, "PersistRecord tz_offset_min must sit at byte 1970");
+_Static_assert(offsetof(PersistRecord, ntp_server_ip) == 1972U, "PersistRecord ntp_server_ip must sit at byte 1972");
+_Static_assert(offsetof(PersistRecord, alarm_track_index) == 1976U, "PersistRecord alarm_track_index must sit at byte 1976");
+_Static_assert(offsetof(PersistRecord, reserved1) == 1986U, "PersistRecord reserved1 must sit at byte 1986");
 _Static_assert(offsetof(PersistRecord, crc32) == 2044U, "PersistRecord crc32 must sit at byte 2044");
 
 #define BKPSRAM_WORDS 1024U
@@ -155,6 +158,15 @@ static void test_defaults_and_blank_media(void)
     assert(state.last_duration_ms == 0U);
     assert(state.last_title[0] == '\0');
     assert(state.last_artist[0] == '\0');
+    assert(state.tz_offset_min == PERSIST_DEFAULT_TZ_MIN);
+    assert(state.ntp_server_ip == 0U);
+    assert(state.alarm_enabled == 0U);
+    assert(state.alarm_hour == PERSIST_DEFAULT_ALARM_HOUR);
+    assert(state.alarm_minute == PERSIST_DEFAULT_ALARM_MINUTE);
+    assert(state.alarm_repeat == 1U);
+    assert(state.alarm_source == 0U);
+    assert(state.alarm_volume == PERSIST_DEFAULT_ALARM_VOLUME);
+    assert(state.alarm_track_index == 0U);
 
     reset_storage_media();
     memset(&state, 0x5A, sizeof state);
@@ -648,6 +660,207 @@ static void test_format_filter_persistence_and_legacy_v1(void)
     assert(!persist_save(&saved, false));
 }
 
+static void test_clock_and_alarm_persistence_and_legacy_v1(void)
+{
+    PersistState saved;
+    PersistState loaded;
+    PersistRecord raw;
+    const uint8_t *raw_bytes;
+    size_t i;
+
+    /* Review Focus #5: genuine legacy Phase 1 PersistRecord with bytes 1970..2043 all 0x00. */
+    reset_storage_media();
+    memset(&raw, 0, sizeof raw);
+    raw.magic = PERSIST_MAGIC;
+    raw.version = PERSIST_VERSION;
+    raw.volume = 66U;
+    raw.play_mode = 2U;
+    raw.sequence = 25U;
+    raw.queue_kind = (uint8_t)PERSIST_QUEUE_FAVORITES;
+    raw.eq_preset = 3U;
+    raw.fav_count = 2U;
+    raw.fav_hashes[0] = UINT64_C(0x1111222233334444);
+    raw.fav_hashes[1] = UINT64_C(0x5555666677778888);
+    strcpy_s(raw.last_title, sizeof raw.last_title, "LegacyTrack");
+    raw_bytes = (const uint8_t *)&raw;
+    for (i = 1970U; i <= 2043U; ++i) {
+        assert(raw_bytes[i] == 0U);
+    }
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    memcpy(mock_qspi, &raw, sizeof raw);
+
+    assert(persist_load(&loaded));
+    assert(loaded.sequence == 25U);
+    assert(loaded.volume == 66U);
+    assert(loaded.eq_preset == 3U);
+    assert(loaded.fav_count == 2U);
+    assert(persist_is_favorite(&loaded, UINT64_C(0x1111222233334444)));
+    assert(persist_is_favorite(&loaded, UINT64_C(0x5555666677778888)));
+    assert(strcmp(loaded.last_title, "LegacyTrack") == 0);
+    assert(loaded.tz_offset_min == PERSIST_DEFAULT_TZ_MIN);
+    assert(loaded.ntp_server_ip == 0U);
+    assert(loaded.alarm_enabled == 0U);
+    assert(loaded.alarm_hour == 7U);
+    assert(loaded.alarm_minute == 30U);
+    assert(loaded.alarm_repeat == 1U);
+    assert(loaded.alarm_source == 0U);
+    assert(loaded.alarm_volume == 55U);
+    assert(loaded.alarm_track_index == 0U);
+
+    /* Explicit tz_offset_min == 0 (UTC+0) saves with PERSIST_TIME_FLAG_TZ_VALID and loads back as 0. */
+    reset_storage_media();
+    persist_defaults(&saved);
+    saved.tz_offset_min = 0;
+    assert(persist_save(&saved, true));
+    assert((((const PersistRecord *)mock_bkpsram)->time_flags & PERSIST_TIME_FLAG_TZ_VALID) != 0U);
+    assert(persist_load(&loaded));
+    assert(loaded.tz_offset_min == 0);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(loaded.tz_offset_min == 0);
+
+    /* Round-trip custom TZ, NTP IP, and alarm fields across BKPSRAM & QSPI. */
+    reset_storage_media();
+    persist_defaults(&saved);
+    saved.tz_offset_min = -300;
+    saved.ntp_server_ip = UINT32_C(0xCB6B0658);
+    saved.alarm_enabled = 1U;
+    saved.alarm_hour = 6U;
+    saved.alarm_minute = 45U;
+    saved.alarm_repeat = 2U;
+    saved.alarm_source = 2U;
+    saved.alarm_track_index = 42U;
+    saved.alarm_volume = 70U;
+    assert(persist_save(&saved, true));
+    assert(persist_load(&loaded));
+    assert(loaded.tz_offset_min == -300);
+    assert(loaded.ntp_server_ip == UINT32_C(0xCB6B0658));
+    assert(loaded.alarm_enabled == 1U);
+    assert(loaded.alarm_hour == 6U);
+    assert(loaded.alarm_minute == 45U);
+    assert(loaded.alarm_repeat == 2U);
+    assert(loaded.alarm_source == 2U);
+    assert(loaded.alarm_track_index == 42U);
+    assert(loaded.alarm_volume == 70U);
+
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(loaded.tz_offset_min == -300);
+    assert(loaded.ntp_server_ip == UINT32_C(0xCB6B0658));
+    assert(loaded.alarm_enabled == 1U);
+    assert(loaded.alarm_hour == 6U);
+    assert(loaded.alarm_minute == 45U);
+    assert(loaded.alarm_repeat == 2U);
+    assert(loaded.alarm_source == 2U);
+    assert(loaded.alarm_track_index == 42U);
+    assert(loaded.alarm_volume == 70U);
+
+    /* Reject out-of-range clock/alarm fields in persist_save(). */
+    persist_defaults(&saved);
+    saved.tz_offset_min = 841;
+    assert(!persist_save(&saved, false));
+    saved.tz_offset_min = -721;
+    assert(!persist_save(&saved, false));
+    saved.tz_offset_min = 480;
+    saved.alarm_enabled = 2U;
+    assert(!persist_save(&saved, false));
+    saved.alarm_enabled = 1U;
+    saved.alarm_hour = 24U;
+    assert(!persist_save(&saved, false));
+    saved.alarm_hour = 7U;
+    saved.alarm_minute = 60U;
+    assert(!persist_save(&saved, false));
+    saved.alarm_minute = 30U;
+    saved.alarm_repeat = 3U;
+    assert(!persist_save(&saved, false));
+    saved.alarm_repeat = 1U;
+    saved.alarm_source = 3U;
+    assert(!persist_save(&saved, false));
+    saved.alarm_source = 0U;
+    saved.alarm_volume = 101U;
+    assert(!persist_save(&saved, false));
+    saved.alarm_volume = 9U;
+    assert(!persist_save(&saved, false));
+    saved.alarm_volume = 0U;
+    assert(!persist_save(&saved, false));
+
+    /* Reject invalid raw PersistRecord fields even with valid CRC32. */
+    memset(&raw, 0, sizeof raw);
+    raw.magic = PERSIST_MAGIC;
+    raw.version = PERSIST_VERSION;
+    raw.volume = 50U;
+    raw.time_flags = PERSIST_TIME_FLAG_TZ_VALID;
+    raw.tz_offset_min = 841;
+    raw.alarm_volume = 55U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.tz_offset_min = 0;
+    raw.alarm_hour = 24U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.alarm_hour = 7U;
+    raw.alarm_minute = 60U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.alarm_minute = 30U;
+    raw.alarm_repeat = 3U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.alarm_repeat = 1U;
+    raw.alarm_source = 3U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.alarm_source = 0U;
+    raw.alarm_volume = 101U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.alarm_volume = 5U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.alarm_volume = 0U;
+    raw.alarm_enabled = 1U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.alarm_enabled = 0U;
+    raw.alarm_volume = 55U;
+    raw.alarm_reserved = 1U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+
+    raw.alarm_reserved = 0U;
+    raw.time_flags = 0x02U;
+    raw.crc32 = test_crc32_bytes((const uint8_t *)&raw, offsetof(PersistRecord, crc32));
+    reset_storage_media();
+    memcpy(mock_qspi, &raw, sizeof raw);
+    assert(!persist_load(&loaded));
+}
+
 int main(void)
 {
     test_defaults_and_blank_media();
@@ -658,6 +871,7 @@ int main(void)
     test_eq_and_route_persistence_and_legacy_v1();
     test_screen_timeout_persistence_and_legacy_v1();
     test_format_filter_persistence_and_legacy_v1();
+    test_clock_and_alarm_persistence_and_legacy_v1();
     puts("PASS: persist_store hybrid BKPSRAM/QSPI journal and favorites verified");
     return 0;
 }

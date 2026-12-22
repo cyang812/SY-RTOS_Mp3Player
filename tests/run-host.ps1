@@ -42,6 +42,7 @@ $storageTests = @(
     @{ Name = 'persist-store'; Sources = @('tests\persist_store_test.c', 'middleware\persist_store.c', 'middleware\text_encoding.c') },
     @{ Name = 'sbsfu-version'; Defines = ('/I"{0}\boot"' -f $root); Sources = @('tests\sbsfu_version_test.c', 'boot\sbsfu_version.c') },
     @{ Name = 'sleep-timer'; Sources = @('tests\sleep_timer_test.c', 'middleware\sleep_timer.c') },
+    @{ Name = 'alarm-clock'; Sources = @('tests\alarm_clock_test.c', 'middleware\alarm_clock.c') },
     @{ Name = 'audio-eq'; Sources = @('tests\audio_eq_test.c', 'middleware\audio_eq.c') },
     @{ Name = 'text-encoding'; Sources = @('tests\text_encoding_test.c', 'middleware\text_encoding.c') },
     @{ Name = 'stream-buffer'; Sources = @('tests\stream_buffer_test.c', 'app\stream_buffer.c') },
