@@ -114,7 +114,7 @@ if ($Suite -eq 'Boot') {
         @{ Name = 'console'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\console_test.c', 'bsp\console.c') },
         @{ Name = 'os-stack'; Defines = ('/DSTM32F746xx /DTEST_CORE_CONTEXT=1 /DTEST_OS_KERNEL=1 /DOS_MAX_TASKS=4U /DOS_TASK_STACK_WORDS=4096U /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\os_stack_test.c', 'third_party\sy-rtos\kernel\os.c') },
         @{ Name = 'status-report'; Defines = ('/I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\status_report_test.c', 'app\status_report.c') },
-        @{ Name = 'uart-cmd'; Sources = @('tests\uart_cmd_test.c', 'app\uart_cmd.c', 'app\app_version.c', 'middleware\decoders\audio_format.c') },
+        @{ Name = 'uart-cmd'; Sources = @('tests\uart_cmd_test.c', 'app\uart_cmd.c', 'app\app_version.c', 'middleware\calendar_time.c', 'middleware\alarm_clock.c', 'middleware\decoders\audio_format.c') },
         @{ Name = 'rtc-clock'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_RTC_CLOCK=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\rtc_clock_test.c', 'bsp\rtc_clock.c', 'middleware\calendar_time.c') }
     )
 } elseif ($Suite -eq 'Ui') {
@@ -141,7 +141,7 @@ if ($Suite -eq 'Boot') {
         @{ Name = 'net-http'; Sources = @('tests\net_http_test.c', 'middleware\net\net_http.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-ota'; Defines = ('/I"{0}\boot"' -f $root); Sources = @('tests\net_ota_test.c', 'middleware\net\net_ota.c', 'boot\sbsfu_receipt.c') },
         @{ Name = 'eth-net'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_ETH_NET=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\eth_net_test.c', 'bsp\eth_net.c') },
-        @{ Name = 'net-service'; Defines = ('/DTEST_NET_SERVICE=1 /I"{0}\boot"' -f $root); Sources = @('tests\net_service_test.c', 'app\net_service.c', 'app\app_version.c', 'boot\sbsfu_receipt.c', 'middleware\audio_eq.c', 'middleware\decoders\audio_format.c', 'middleware\net\net_core.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_tcp.c', 'middleware\net\net_http.c', 'middleware\net\net_ota.c') }
+        @{ Name = 'net-service'; Defines = ('/DTEST_NET_SERVICE=1 /I"{0}\boot"' -f $root); Sources = @('tests\net_service_test.c', 'app\net_service.c', 'app\app_version.c', 'boot\sbsfu_receipt.c', 'middleware\audio_eq.c', 'middleware\alarm_clock.c', 'middleware\calendar_time.c', 'middleware\decoders\audio_format.c', 'middleware\net\net_core.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_sntp.c', 'middleware\net\net_tcp.c', 'middleware\net\net_console.c', 'middleware\net\net_http.c', 'middleware\net\net_ota.c') }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(

@@ -10,6 +10,7 @@
 #include "display.h"
 #include "net_service.h"
 #include "player_ui.h"
+#include "rtc_clock.h"
 
 int main(void)
 {
@@ -43,6 +44,16 @@ int main(void)
     }
     if (!display_ready) {
         board_fail_stop(8U);
+    }
+    {
+        RtcClockDiagnostics rtc_diag;
+        (void)rtc_clock_init();
+        rtc_clock_get_diagnostics(&rtc_diag);
+        if (printf("[boot] rtc=%s valid=%u\r\n",
+                   rtc_clock_osc_name(rtc_diag.osc),
+                   rtc_diag.valid ? 1U : 0U) < 0) {
+            board_fail_stop(6U);
+        }
     }
     {
         bool eth_ready = net_service_init();
