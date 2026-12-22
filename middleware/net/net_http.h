@@ -7,7 +7,7 @@
 
 #include "net_tcp.h"
 
-#define NET_HTTP_MAX_CONNS        NET_TCP_MAX_CONNS
+#define NET_HTTP_MAX_CONNS        4U
 #define NET_HTTP_MAX_HDR_LEN      1024U
 #define NET_HTTP_MAX_BODY_LEN     (NET_HTTP_MAX_HDR_LEN - 1U)
 #define NET_HTTP_RESP_SCRATCH_LEN 4096U
