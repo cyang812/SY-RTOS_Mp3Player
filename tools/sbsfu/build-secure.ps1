@@ -141,6 +141,7 @@ $appBin = Join-Path $root 'iar\Secure\Exe\SY-RTOS-MP3Player.bin'
 if ($LASTEXITCODE -ne 0) { throw 'Memory map invariant verification failed.' }
 
 # 3. Sign native .sfb and 1 KiB header via official ST prepareimage.py (ECDSA-P256 + SHA-256 clear)
+# SBSFU word-aligned flash write/compare (boot/sbsfu_qspi.c & sfu_low_level_flash_int.c) requires FwSize % 4 == 0.
 $tag     = if ($explicitAppVersion) { "v$resolvedAppVersion-sec$Version" } else { "v$Version" }
 $signTmp = Join-Path $OutputDir "SY-RTOS-MP3Player_$tag.sha256"
 $sfbOut  = Join-Path $OutputDir "SY-RTOS-MP3Player_$tag.sfb"
@@ -148,16 +149,40 @@ $hdrOut  = Join-Path $OutputDir "SY-RTOS-MP3Player_${tag}_header.bin"
 $merged  = Join-Path $OutputDir "SBSFU_SY-RTOS-MP3Player_$tag.bin"
 $floor   = Join-Path $OutputDir "sbsfu_floor_v$InitialFloor.bin"
 
-& $py $prep sha256 $appBin $signTmp
-if ($LASTEXITCODE -ne 0) { throw 'prepareimage.py sha256 failed.' }
+$rawAppBytes = [IO.File]::ReadAllBytes($appBin)
+$signAppBin = $appBin
+$paddedAppTmp = ''
+$padRem = $rawAppBytes.Length % 4
+if ($padRem -ne 0) {
+    $padBytes = 4 - $padRem
+    $paddedAppBytes = New-Object byte[] ($rawAppBytes.Length + $padBytes)
+    [Array]::Copy($rawAppBytes, 0, $paddedAppBytes, 0, $rawAppBytes.Length)
+    for ($i = $rawAppBytes.Length; $i -lt $paddedAppBytes.Length; $i++) {
+        $paddedAppBytes[$i] = 0xFF
+    }
+    $paddedAppTmp = Join-Path $OutputDir "SY-RTOS-MP3Player_$tag.aligned.bin"
+    [IO.File]::WriteAllBytes($paddedAppTmp, $paddedAppBytes)
+    $signAppBin = $paddedAppTmp
+}
+$signedAppBytesLen = (Get-Item -LiteralPath $signAppBin).Length
 
-& $py $prep pack -m SFU1 -k $resolvedKey -p 1 -r 44 -v $Version -f $appBin -t $signTmp -o 1024 $sfbOut
-if ($LASTEXITCODE -ne 0) { throw 'prepareimage.py pack failed.' }
+try {
+    & $py $prep sha256 $signAppBin $signTmp
+    if ($LASTEXITCODE -ne 0) { throw 'prepareimage.py sha256 failed.' }
 
-& $py $prep header -m SFU1 -k $resolvedKey -p 1 -r 44 -v $Version -f $appBin -t $signTmp -o 1024 $hdrOut
-if ($LASTEXITCODE -ne 0) { throw 'prepareimage.py header failed.' }
+    & $py $prep pack -m SFU1 -k $resolvedKey -p 1 -r 44 -v $Version -f $signAppBin -t $signTmp -o 1024 $sfbOut
+    if ($LASTEXITCODE -ne 0) { throw 'prepareimage.py pack failed.' }
 
-Remove-Item -LiteralPath $signTmp -Force
+    & $py $prep header -m SFU1 -k $resolvedKey -p 1 -r 44 -v $Version -f $signAppBin -t $signTmp -o 1024 $hdrOut
+    if ($LASTEXITCODE -ne 0) { throw 'prepareimage.py header failed.' }
+} finally {
+    if (Test-Path -LiteralPath $signTmp -PathType Leaf) {
+        Remove-Item -LiteralPath $signTmp -Force
+    }
+    if ($paddedAppTmp -and (Test-Path -LiteralPath $paddedAppTmp -PathType Leaf)) {
+        Remove-Item -LiteralPath $paddedAppTmp -Force
+    }
+}
 
 # 4. Assemble initial SWD provisioning binary: SBSFU @ 0x08000000 + 0xFF pad + signed .sfb @ 0x08040000
 $slotOffset = 0x00040000
@@ -191,7 +216,7 @@ $manifest = [ordered]@{
     initialFloor           = [int]$InitialFloor
     publicKeySha256        = $pubFingerprint
     sbsfuBytes             = $sbBytes.Length
-    appPayloadBytes        = (Get-Item -LiteralPath $appBin).Length
+    appPayloadBytes        = $signedAppBytesLen
     sfbBytes               = $sfbBytes.Length
     mergedProvisionBytes   = $mergedBytes.Length
     artifacts              = [ordered]@{

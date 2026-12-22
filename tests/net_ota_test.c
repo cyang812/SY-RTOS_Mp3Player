@@ -482,6 +482,17 @@ static void test_invalid_inputs_before_qspi(void)
     assert(net_ota_begin(&s_ota, SBSFU_IMAGE_OFFSET + 9U, err, sizeof(err)) == 400);
     assert(s_env.erase_count == 0U && s_env.write_count == 0U && s_env.quiesce_req_count == 0U);
 
+    /* Unaligned Content-Length (SBSFU requires 4-byte aligned payload) -> 400 */
+    reset_env(0xFF, true);
+    assert(net_ota_begin(&s_ota, TEST_SFB_LEN + 1U, err, sizeof(err)) == 400);
+    assert(s_env.erase_count == 0U && s_env.write_count == 0U && s_env.quiesce_req_count == 0U);
+    reset_env(0xFF, true);
+    assert(net_ota_begin(&s_ota, TEST_SFB_LEN + 2U, err, sizeof(err)) == 400);
+    assert(s_env.erase_count == 0U && s_env.write_count == 0U && s_env.quiesce_req_count == 0U);
+    reset_env(0xFF, true);
+    assert(net_ota_begin(&s_ota, TEST_SFB_LEN + 3U, err, sizeof(err)) == 400);
+    assert(s_env.erase_count == 0U && s_env.write_count == 0U && s_env.quiesce_req_count == 0U);
+
     /* Bad magic */
     build_valid_sfb(s_sfb_buf, TEST_FW_VERSION, TEST_PAYLOAD_LEN, TEST_SP, TEST_PC);
     s_sfb_buf[3] = '2';
@@ -502,9 +513,9 @@ static void test_invalid_inputs_before_qspi(void)
 
     /* FwSize > SBSFU_PAYLOAD_MAX (even when Content-Length <= 0x000C1000 - 672) */
     build_valid_sfb(s_sfb_buf, TEST_FW_VERSION, 2048U, TEST_SP, TEST_PC);
-    write_le32(s_sfb_buf + 8U, SBSFU_PAYLOAD_MAX + 1U);
-    write_le32(s_sfb_buf + 16U, SBSFU_PAYLOAD_MAX + 1U);
-    assert_header_rejected(s_sfb_buf, SBSFU_IMAGE_OFFSET + SBSFU_PAYLOAD_MAX + 1U);
+    write_le32(s_sfb_buf + 8U, SBSFU_PAYLOAD_MAX + 4U);
+    write_le32(s_sfb_buf + 16U, SBSFU_PAYLOAD_MAX + 4U);
+    assert_header_rejected(s_sfb_buf, SBSFU_IMAGE_OFFSET + SBSFU_PAYLOAD_MAX + 4U);
 
     /* Non-zero PartialFwOffset */
     build_valid_sfb(s_sfb_buf, TEST_FW_VERSION, TEST_PAYLOAD_LEN, TEST_SP, TEST_PC);

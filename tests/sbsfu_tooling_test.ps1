@@ -61,8 +61,8 @@ try {
     & $builder -KeyPath $keyA -SecurityCounter 2 -AppVersion '1.2.3' -InitialFloor 1 -OutputDir $bundleSemver
     if ($LASTEXITCODE -ne 0) { throw 'Real secure build/sign 1.2.3 (sec 2) failed.' }
     $semverManifest = Get-Content -LiteralPath (Join-Path $bundleSemver 'manifest.json') -Raw | ConvertFrom-Json
-    if ($semverManifest.appVersion -ne '1.2.3' -or $semverManifest.securityCounter -ne 2) {
-        throw "Manifest mismatch: appVersion=$($semverManifest.appVersion) securityCounter=$($semverManifest.securityCounter)"
+    if ($semverManifest.appVersion -ne '1.2.3' -or $semverManifest.securityCounter -ne 2 -or ($semverManifest.appPayloadBytes % 4) -ne 0) {
+        throw "Manifest mismatch: appVersion=$($semverManifest.appVersion) securityCounter=$($semverManifest.securityCounter) payload=$($semverManifest.appPayloadBytes)"
     }
     $semverSfb = Join-Path $bundleSemver 'SY-RTOS-MP3Player_v1.2.3-sec2.sfb'
     if (!(Test-Path -LiteralPath $semverSfb -PathType Leaf)) {
@@ -163,7 +163,19 @@ try {
     & $py $prep sha256 $goodApp $goodSign | Out-Null
     & $py $prep pack -m SFU2 -k $keyA -p 1 -r 44 -v 2 -f $goodApp -t $goodSign -o 1024 $sfu2Sfb | Out-Null
     Assert-VerifyFails 'unsupported-magic-SFU2' $keyA $sfu2Sfb
-    'PASS: verifier rejected wrong-key, unsigned, tampered, truncated, invalid-vector, oversized, and SFU2 images.'
+
+    # 3i. Signed image with non-4-byte-aligned payload size MUST be rejected
+    $unalignedApp = Join-Path $work 'unaligned.bin'
+    $unalignedBytes = New-Object byte[] 4097
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0x20010000), 0, $unalignedBytes, 0, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0x08040409), 0, $unalignedBytes, 4, 4)
+    [IO.File]::WriteAllBytes($unalignedApp, $unalignedBytes)
+    $unalignedSign = Join-Path $work 'unaligned.sha256'
+    $unalignedSfb  = Join-Path $work 'unaligned.sfb'
+    & $py $prep sha256 $unalignedApp $unalignedSign | Out-Null
+    & $py $prep pack -m SFU1 -k $keyA -p 1 -r 44 -v 2 -f $unalignedApp -t $unalignedSign -o 1024 $unalignedSfb | Out-Null
+    Assert-VerifyFails 'unaligned-payload' $keyA $unalignedSfb
+    'PASS: verifier rejected wrong-key, unsigned, tampered, truncated, invalid-vector, oversized, SFU2, and unaligned images.'
 
     # 4. provision-secure.ps1 MUST refuse by default, allow safe -WhatIf preview, and refuse non-interactive confirm
     $r = Invoke-PsIsolated $provisioner "-BundleDir `"$bundleDir`""

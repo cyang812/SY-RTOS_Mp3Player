@@ -433,6 +433,10 @@ static bool validate_sfu_header(const uint8_t *hdr, uint32_t expected_total,
         *err_msg = "fw size out of bounds";
         return false;
     }
+    if ((fw_size & 3U) != 0U) {
+        *err_msg = "fw size unaligned";
+        return false;
+    }
     if (fw_size + SBSFU_IMAGE_OFFSET != expected_total) {
         *err_msg = "fw size mismatch";
         return false;
@@ -559,6 +563,10 @@ int net_ota_begin(NetOta *ota, uint32_t total_bytes, char *err_out, size_t err_c
     }
     if (total_bytes < NET_OTA_MIN_TOTAL_BYTES) {
         copy_str(err_out, err_cap, "firmware too small");
+        return 400;
+    }
+    if ((total_bytes & 3U) != 0U) {
+        copy_str(err_out, err_cap, "firmware size unaligned");
         return 400;
     }
 

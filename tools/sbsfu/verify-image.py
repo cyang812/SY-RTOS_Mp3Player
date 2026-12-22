@@ -101,6 +101,8 @@ def parse_and_verify_header(raw_header: bytes, vk: VerifyingKey, expected_versio
         raise ValueError(f"Version mismatch: header={version}, expected={expected_version}")
     if fw_size < 10 or fw_size > PAYLOAD_MAX:
         raise ValueError(f"Payload size out of bounds: {fw_size} (max {PAYLOAD_MAX})")
+    if (fw_size & 3) != 0:
+        raise ValueError(f"Payload size must be 4-byte aligned for SBSFU flash operations: {fw_size}")
     if pfw_off != 0 or pfw_size != fw_size or pfw_tag != fw_tag:
         raise ValueError("Partial firmware metadata is not permitted in no-swap full-image mode")
     if any(b != 0 for b in reserved):
