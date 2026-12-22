@@ -41,6 +41,9 @@ typedef struct {
     bool has_server_id;
     uint32_t server_id;
     bool has_client_id;
+    bool has_param_list;
+    uint8_t param_list[16];
+    uint8_t param_list_len;
 } ParsedDhcpOpts;
 
 static const uint8_t k_our_mac[6] = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
@@ -219,6 +222,10 @@ static void parse_dhcp_options(const uint8_t *pkt, size_t len, ParsedDhcpOpts *o
             out->server_id = net_be32(pkt + i);
         } else if (code == 61U && opt_len == 7U) {
             out->has_client_id = true;
+        } else if (code == 55U && opt_len <= sizeof(out->param_list)) {
+            out->has_param_list = true;
+            out->param_list_len = opt_len;
+            memcpy(out->param_list, pkt + i, opt_len);
         }
         i += opt_len;
     }
@@ -835,11 +842,240 @@ static void test_mdns_queries_safety_and_announce(void)
     verify_mdns_a_response(&tx, 0U, "boombox.local", k_offer_ip);
 }
 
+static bool param_list_has(const ParsedDhcpOpts *opts, uint8_t code)
+{
+    uint8_t i;
+
+    if (!opts->has_param_list) {
+        return false;
+    }
+    for (i = 0U; i < opts->param_list_len; i++) {
+        if (opts->param_list[i] == code) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static size_t build_dhcp_reply_with_opts(uint8_t *out, uint32_t xid,
+                                         uint8_t msg_type, uint32_t yiaddr,
+                                         uint32_t mask, uint32_t gw,
+                                         uint32_t server_id, uint32_t lease_s,
+                                         const uint8_t chaddr[6],
+                                         const uint8_t *extra_opts,
+                                         size_t extra_len)
+{
+    size_t pos = 240U;
+
+    memset(out, 0, 300U);
+    out[0U] = 2U; /* BOOTREPLY */
+    out[1U] = 1U; /* Ethernet */
+    out[2U] = 6U; /* MAC len */
+    net_put_be32(out + 4U, xid);
+    net_put_be32(out + 16U, yiaddr);
+    memcpy(out + 28U, chaddr, 6U);
+    net_put_be32(out + 236U, DHCP_MAGIC_COOKIE);
+
+    out[pos++] = 53U;
+    out[pos++] = 1U;
+    out[pos++] = msg_type;
+
+    if (server_id != 0U) {
+        out[pos++] = 54U;
+        out[pos++] = 4U;
+        net_put_be32(out + pos, server_id);
+        pos += 4U;
+    }
+    if (mask != 0U) {
+        out[pos++] = 1U;
+        out[pos++] = 4U;
+        net_put_be32(out + pos, mask);
+        pos += 4U;
+    }
+    if (gw != 0U) {
+        out[pos++] = 3U;
+        out[pos++] = 4U;
+        net_put_be32(out + pos, gw);
+        pos += 4U;
+    }
+    if (lease_s != 0U) {
+        out[pos++] = 51U;
+        out[pos++] = 4U;
+        net_put_be32(out + pos, lease_s);
+        pos += 4U;
+    }
+    if (extra_opts != NULL && extra_len > 0U) {
+        assert(pos + extra_len < 300U);
+        memcpy(out + pos, extra_opts, extra_len);
+        pos += extra_len;
+    }
+    out[pos++] = 255U;
+    return 300U;
+}
+
+static void test_dhcp_dns_and_ntp_options(void)
+{
+    static NetCore core;
+    static CaptureTx tx;
+    static NetDhcp dhcp;
+    static IpChangeLog log;
+    const uint32_t k_dns1 = TEST_IP(8, 8, 8, 8);
+    const uint32_t k_dns2 = TEST_IP(1, 1, 1, 1);
+    const uint32_t k_ntp1 = TEST_IP(192, 168, 1, 10);
+    const uint32_t k_ntp2 = TEST_IP(192, 168, 1, 11);
+    uint8_t extra[32];
+    uint8_t dhcp_pkt[300];
+    uint8_t frame[512];
+    const uint8_t *tx_dhcp;
+    size_t tx_dhcp_len = 0U;
+    size_t elen;
+    size_t n;
+    uint32_t xid;
+    ParsedDhcpOpts opts;
+
+    memset(&tx, 0, sizeof(tx));
+    memset(&log, 0, sizeof(log));
+    net_core_init(&core, k_our_mac, capture_tx_fn, &tx);
+    net_dhcp_init(&dhcp, &core, 0xA5A55A5AU, on_ip_change, &log);
+    assert(net_dhcp_dns_ip(&dhcp) == 0U);
+    assert(net_dhcp_ntp_ip(&dhcp) == 0U);
+    assert(net_dhcp_dns_ip(NULL) == 0U);
+    assert(net_dhcp_ntp_ip(NULL) == 0U);
+
+    net_core_set_link(&core, true);
+    net_dhcp_on_link(&dhcp, true, 100U);
+    assert(tx.count == 1U);
+    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, 0U, BCAST_IP, &tx_dhcp_len);
+    xid = net_be32(tx_dhcp + 4U);
+    parse_dhcp_options(tx_dhcp, tx_dhcp_len, &opts);
+    assert(opts.msg_type == 1U);
+    assert(param_list_has(&opts, 1U));
+    assert(param_list_has(&opts, 3U));
+    assert(param_list_has(&opts, 6U));
+    assert(param_list_has(&opts, 42U));
+
+    /* OFFER -> REQUEST (also requests 1, 3, 6, 42). */
+    capture_tx_reset(&tx);
+    n = build_dhcp_reply(dhcp_pkt, xid, 2U, k_offer_ip, k_mask, k_gw_ip,
+                         k_srv_ip, 3600U, k_our_mac);
+    n = build_udp_frame(frame, k_bcast_mac, k_srv_mac, k_srv_ip, BCAST_IP,
+                        DHCP_PORT_SERVER, DHCP_PORT_CLIENT, dhcp_pkt, n);
+    net_core_rx_frame(&core, frame, n, 120U);
+    assert(net_dhcp_state(&dhcp) == NET_DHCP_REQUESTING);
+    assert(tx.count == 1U);
+    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, 0U, BCAST_IP, &tx_dhcp_len);
+    parse_dhcp_options(tx_dhcp, tx_dhcp_len, &opts);
+    assert(opts.msg_type == 3U);
+    assert(param_list_has(&opts, 1U));
+    assert(param_list_has(&opts, 3U));
+    assert(param_list_has(&opts, 6U));
+    assert(param_list_has(&opts, 42U));
+
+    /* ACK with Option 6 (8 bytes: two DNS IPs) and Option 42 (4 bytes: NTP IP). */
+    elen = 0U;
+    extra[elen++] = 6U;
+    extra[elen++] = 8U;
+    net_put_be32(extra + elen, k_dns1);
+    elen += 4U;
+    net_put_be32(extra + elen, k_dns2);
+    elen += 4U;
+    extra[elen++] = 42U;
+    extra[elen++] = 4U;
+    net_put_be32(extra + elen, k_ntp1);
+    elen += 4U;
+    n = build_dhcp_reply_with_opts(dhcp_pkt, xid, 5U, k_offer_ip, k_mask,
+                                   k_gw_ip, k_srv_ip, 3600U, k_our_mac,
+                                   extra, elen);
+    n = build_udp_frame(frame, k_bcast_mac, k_srv_mac, k_srv_ip, BCAST_IP,
+                        DHCP_PORT_SERVER, DHCP_PORT_CLIENT, dhcp_pkt, n);
+    net_core_rx_frame(&core, frame, n, 150U);
+    assert(net_dhcp_state(&dhcp) == NET_DHCP_BOUND);
+    assert(net_dhcp_dns_ip(&dhcp) == k_dns1);
+    assert(net_dhcp_ntp_ip(&dhcp) == k_ntp1);
+
+    /* Link-down clears both DNS and NTP IPs to 0. */
+    net_dhcp_on_link(&dhcp, false, 200U);
+    net_core_set_link(&core, false);
+    assert(net_dhcp_dns_ip(&dhcp) == 0U);
+    assert(net_dhcp_ntp_ip(&dhcp) == 0U);
+
+    /* Rebind with malformed Option 6 (len=3) and Option 42 (len=6): both ignored. */
+    capture_tx_reset(&tx);
+    net_core_set_link(&core, true);
+    net_dhcp_on_link(&dhcp, true, 300U);
+    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, 0U, BCAST_IP, &tx_dhcp_len);
+    xid = net_be32(tx_dhcp + 4U);
+    n = build_dhcp_reply(dhcp_pkt, xid, 2U, k_offer_ip, k_mask, k_gw_ip,
+                         k_srv_ip, 3600U, k_our_mac);
+    n = build_udp_frame(frame, k_bcast_mac, k_srv_mac, k_srv_ip, BCAST_IP,
+                        DHCP_PORT_SERVER, DHCP_PORT_CLIENT, dhcp_pkt, n);
+    net_core_rx_frame(&core, frame, n, 320U);
+
+    elen = 0U;
+    extra[elen++] = 6U;
+    extra[elen++] = 3U;
+    extra[elen++] = 8U;
+    extra[elen++] = 8U;
+    extra[elen++] = 8U;
+    extra[elen++] = 42U;
+    extra[elen++] = 6U;
+    extra[elen++] = 192U;
+    extra[elen++] = 168U;
+    extra[elen++] = 1U;
+    extra[elen++] = 10U;
+    extra[elen++] = 0U;
+    extra[elen++] = 0U;
+    n = build_dhcp_reply_with_opts(dhcp_pkt, xid, 5U, k_offer_ip, k_mask,
+                                   k_gw_ip, k_srv_ip, 3600U, k_our_mac,
+                                   extra, elen);
+    n = build_udp_frame(frame, k_bcast_mac, k_srv_mac, k_srv_ip, BCAST_IP,
+                        DHCP_PORT_SERVER, DHCP_PORT_CLIENT, dhcp_pkt, n);
+    net_core_rx_frame(&core, frame, n, 350U);
+    assert(net_dhcp_state(&dhcp) == NET_DHCP_BOUND);
+    assert(net_dhcp_dns_ip(&dhcp) == 0U);
+    assert(net_dhcp_ntp_ip(&dhcp) == 0U);
+
+    /* Option 6 len=5 (not multiple of 4) ignored; Option 42 len=8 takes first IP. */
+    net_dhcp_on_link(&dhcp, false, 400U);
+    capture_tx_reset(&tx);
+    net_dhcp_on_link(&dhcp, true, 500U);
+    tx_dhcp = verify_dhcp_tx_frame(&tx, 0U, 0U, BCAST_IP, &tx_dhcp_len);
+    xid = net_be32(tx_dhcp + 4U);
+    n = build_dhcp_reply(dhcp_pkt, xid, 2U, k_offer_ip, k_mask, k_gw_ip,
+                         k_srv_ip, 3600U, k_our_mac);
+    n = build_udp_frame(frame, k_bcast_mac, k_srv_mac, k_srv_ip, BCAST_IP,
+                        DHCP_PORT_SERVER, DHCP_PORT_CLIENT, dhcp_pkt, n);
+    net_core_rx_frame(&core, frame, n, 520U);
+
+    elen = 0U;
+    extra[elen++] = 6U;
+    extra[elen++] = 5U;
+    net_put_be32(extra + elen, k_dns1);
+    elen += 4U;
+    extra[elen++] = 99U;
+    extra[elen++] = 42U;
+    extra[elen++] = 8U;
+    net_put_be32(extra + elen, k_ntp1);
+    elen += 4U;
+    net_put_be32(extra + elen, k_ntp2);
+    elen += 4U;
+    n = build_dhcp_reply_with_opts(dhcp_pkt, xid, 5U, k_offer_ip, k_mask,
+                                   k_gw_ip, k_srv_ip, 3600U, k_our_mac,
+                                   extra, elen);
+    n = build_udp_frame(frame, k_bcast_mac, k_srv_mac, k_srv_ip, BCAST_IP,
+                        DHCP_PORT_SERVER, DHCP_PORT_CLIENT, dhcp_pkt, n);
+    net_core_rx_frame(&core, frame, n, 550U);
+    assert(net_dhcp_state(&dhcp) == NET_DHCP_BOUND);
+    assert(net_dhcp_dns_ip(&dhcp) == 0U);
+    assert(net_dhcp_ntp_ip(&dhcp) == k_ntp1);
+}
+
 int main(void)
 {
     test_dhcp_discover_offer_request_ack_renew_and_link_down();
     test_dhcp_linklocal_fallback_and_late_upgrade();
     test_dhcp_malformed_and_nak_restart();
+    test_dhcp_dns_and_ntp_options();
     test_mdns_queries_safety_and_announce();
     puts("PASS: net_dhcp and net_mdns verified");
     return 0;

@@ -133,6 +133,7 @@ if ($Suite -eq 'Boot') {
     $tests = @(
         @{ Name = 'net-core'; Sources = @('tests\net_core_test.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-dhcp-mdns'; Sources = @('tests\net_dhcp_mdns_test.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-sntp'; Sources = @('tests\net_sntp_test.c', 'middleware\net\net_sntp.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-tcp'; Sources = @('tests\net_tcp_test.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-console'; Sources = @('tests\net_console_test.c', 'middleware\net\net_console.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-http'; Sources = @('tests\net_http_test.c', 'middleware\net\net_http.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
