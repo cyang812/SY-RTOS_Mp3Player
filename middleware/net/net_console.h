@@ -50,6 +50,7 @@ void net_console_init(NetConsole *con, NetTcp *tcp,
 const NetTcpCallbacks *net_console_tcp_callbacks(void);
 void net_console_poll(NetConsole *con, uint32_t now_ms);
 void net_console_set_ota_active(NetConsole *con, bool active, uint32_t now_ms);
+void net_console_resume(NetConsole *con);
 uint32_t net_console_client_count(const NetConsole *con);
 
 #endif /* NET_CONSOLE_H */

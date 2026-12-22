@@ -2273,7 +2273,7 @@ static int http_ota_finish(void *ctx, char *resp_json, size_t resp_cap)
         s_ota.reboot_start_ms = post_ms;
         s_tcp.last_now_ms = post_ms;
     } else {
-        net_console_set_ota_active(&s_console, false, net_service_now_ms());
+        net_console_resume(&s_console);
     }
     return status;
 }
@@ -2282,7 +2282,7 @@ static void http_ota_abort(void *ctx)
 {
     (void)ctx;
     net_ota_abort(&s_ota);
-    net_console_set_ota_active(&s_console, false, net_service_now_ms());
+    net_console_resume(&s_console);
 }
 
 static bool http_ota_busy_window_zero(void *ctx)

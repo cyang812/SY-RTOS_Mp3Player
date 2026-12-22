@@ -341,6 +341,14 @@ void net_console_set_ota_active(NetConsole *con, bool active, uint32_t now_ms)
     }
 }
 
+void net_console_resume(NetConsole *con)
+{
+    if (con == NULL) {
+        return;
+    }
+    con->ota_paused = false;
+}
+
 uint32_t net_console_client_count(const NetConsole *con)
 {
     if (con == NULL || con->conn == NULL || con->ota_paused) {
