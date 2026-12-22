@@ -11,6 +11,9 @@
 #include "net_webui_asset.h"
 
 #define TEST_MAX_TX_FRAMES 32U
+
+_Static_assert(NET_HTTP_MAX_CONNS == 4U, "NET_HTTP_MAX_CONNS must remain 4");
+_Static_assert(NET_TCP_MAX_CONNS == 5U, "NET_TCP_MAX_CONNS expected to be 5");
 #define TEST_IP(a, b, c, d) \
     (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
 
@@ -80,6 +83,34 @@ typedef struct {
 
     uint32_t ota_abort_calls;
     bool ota_busy_zero;
+
+    char console_json[4096];
+    uint32_t console_get_calls;
+    char last_console_query[128];
+
+    uint32_t console_post_calls;
+    char last_console_body[1024];
+    size_t last_console_len;
+    int console_post_status;
+    char console_post_resp[256];
+
+    char time_json[512];
+    uint32_t time_get_calls;
+
+    uint32_t time_post_calls;
+    char last_time_body[1024];
+    size_t last_time_len;
+    int time_post_status;
+    char time_post_resp[256];
+
+    char alarm_json[512];
+    uint32_t alarm_get_calls;
+
+    uint32_t alarm_post_calls;
+    char last_alarm_body[1024];
+    size_t last_alarm_len;
+    int alarm_post_status;
+    char alarm_post_resp[256];
 } MockApp;
 
 static const uint8_t k_our_mac[6] = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
@@ -205,6 +236,71 @@ static bool mock_ota_busy_window_zero(void *ctx)
     return app->ota_busy_zero;
 }
 
+static size_t mock_build_console(void *ctx, const char *query, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->console_get_calls++;
+    if (query != NULL) {
+        (void)copy_str(app->last_console_query, sizeof(app->last_console_query), query);
+    } else {
+        app->last_console_query[0] = '\0';
+    }
+    return copy_str(out, cap, app->console_json);
+}
+
+static int mock_handle_console(void *ctx, const char *body, size_t body_len,
+                               char *resp_json, size_t resp_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->console_post_calls++;
+    assert(body_len < sizeof(app->last_console_body));
+    memcpy(app->last_console_body, body, body_len);
+    app->last_console_body[body_len] = '\0';
+    app->last_console_len = body_len;
+    (void)copy_str(resp_json, resp_cap, app->console_post_resp);
+    return app->console_post_status;
+}
+
+static size_t mock_build_time(void *ctx, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->time_get_calls++;
+    return copy_str(out, cap, app->time_json);
+}
+
+static int mock_handle_time(void *ctx, const char *body, size_t body_len,
+                            char *resp_json, size_t resp_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->time_post_calls++;
+    assert(body_len < sizeof(app->last_time_body));
+    memcpy(app->last_time_body, body, body_len);
+    app->last_time_body[body_len] = '\0';
+    app->last_time_len = body_len;
+    (void)copy_str(resp_json, resp_cap, app->time_post_resp);
+    return app->time_post_status;
+}
+
+static size_t mock_build_alarm(void *ctx, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->alarm_get_calls++;
+    return copy_str(out, cap, app->alarm_json);
+}
+
+static int mock_handle_alarm(void *ctx, const char *body, size_t body_len,
+                             char *resp_json, size_t resp_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->alarm_post_calls++;
+    assert(body_len < sizeof(app->last_alarm_body));
+    memcpy(app->last_alarm_body, body, body_len);
+    app->last_alarm_body[body_len] = '\0';
+    app->last_alarm_len = body_len;
+    (void)copy_str(resp_json, resp_cap, app->alarm_post_resp);
+    return app->alarm_post_status;
+}
+
 static const NetHttpAppOps k_ops = {
     mock_build_status,
     mock_build_tracks,
@@ -215,7 +311,13 @@ static const NetHttpAppOps k_ops = {
     mock_ota_write,
     mock_ota_finish,
     mock_ota_abort,
-    mock_ota_busy_window_zero
+    mock_ota_busy_window_zero,
+    mock_build_console,
+    mock_handle_console,
+    mock_build_time,
+    mock_handle_time,
+    mock_build_alarm,
+    mock_handle_alarm
 };
 
 static size_t build_tcp_frame(uint8_t *out, uint32_t src_ip, uint32_t dst_ip,
@@ -423,6 +525,19 @@ static void setup_env(NetCore *core, NetTcp *tcp, NetHttp *http,
     app->ota_finish_status = 200;
     (void)copy_str(app->ota_finish_resp, sizeof(app->ota_finish_resp),
                    "{\"ok\":true,\"bytes\":4096,\"rebooting\":true}");
+    (void)copy_str(app->console_json, sizeof(app->console_json),
+                   "{\"seq\":121,\"dropped\":0,\"text\":\"ok\\r\\n\"}");
+    app->console_post_status = 200;
+    (void)copy_str(app->console_post_resp, sizeof(app->console_post_resp),
+                   "{\"ok\":true,\"seq\":122,\"output\":\"state=PLAYING\"}");
+    (void)copy_str(app->time_json, sizeof(app->time_json),
+                   "{\"valid\":true,\"hhmm\":\"20:15\",\"tzMin\":480,\"rtc\":\"LSE\",\"sntp\":\"SYNCED\"}");
+    app->time_post_status = 200;
+    (void)copy_str(app->time_post_resp, sizeof(app->time_post_resp), "{\"ok\":true}");
+    (void)copy_str(app->alarm_json, sizeof(app->alarm_json),
+                   "{\"enabled\":true,\"hour\":7,\"minute\":30,\"repeat\":\"daily\",\"state\":\"IDLE\"}");
+    app->alarm_post_status = 200;
+    (void)copy_str(app->alarm_post_resp, sizeof(app->alarm_post_resp), "{\"ok\":true}");
 
     net_core_init(core, k_our_mac, capture_tx_fn, tx);
     net_core_set_link(core, true);
@@ -474,7 +589,7 @@ static void test_webui_gzip_streaming(void)
 
     setup_env(&core, &tcp, &http, &tx, &app);
     assert(NET_WEBUI_HTML_GZ_LEN > 1400U);
-    assert(NET_WEBUI_HTML_GZ_LEN <= 8192U);
+    assert(NET_WEBUI_HTML_GZ_LEN <= 9728U);
 
     client_connect(&core, &tx, &cli, 40001U, 1000U, &now);
     client_send_str(&core, &tx, &cli,
@@ -1095,6 +1210,264 @@ static void test_round1_regressions(void)
     assert(memcmp(body, app.ota_finish_resp, blen) == 0);
 }
 
+static void test_console_time_alarm_routes(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient cli;
+    static FakeClient c1;
+    static FakeClient c2;
+    static FakeClient c3;
+    uint32_t now = 800U;
+    size_t hdr_len = 0U;
+    size_t body_len = 0U;
+    const uint8_t *body;
+    size_t iter;
+
+    setup_env(&core, &tcp, &http, &tx, &app);
+
+    /* 1. GET /api/console?since=120 */
+    client_connect(&core, &tx, &cli, 40600U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /api/console?since=120 HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    assert(app.console_get_calls == 1U);
+    assert(strcmp(app.last_console_query, "since=120") == 0);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(header_contains(&cli, hdr_len, "Content-Type: application/json\r\n"));
+    assert(body_len == strlen(app.console_json));
+    assert(memcmp(body, app.console_json, body_len) == 0);
+
+    /* 2. POST /api/console split across two TCP segments */
+    client_connect(&core, &tx, &cli, 40601U, 2000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/console HTTP/1.1\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: 16\r\n\r\n",
+                    true, &now);
+    assert(app.console_post_calls == 0U);
+    client_send_str(&core, &tx, &cli, "{\"cmd\":\"status\"}", true, &now);
+    assert(app.console_post_calls == 1U);
+    assert(app.last_console_len == 16U);
+    assert(strcmp(app.last_console_body, "{\"cmd\":\"status\"}") == 0);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(header_contains(&cli, hdr_len, "Content-Type: application/json\r\n"));
+    assert(body_len == strlen(app.console_post_resp));
+    assert(memcmp(body, app.console_post_resp, body_len) == 0);
+
+    /* POST /api/console propagates 409 during active OTA */
+    app.console_post_status = 409;
+    (void)copy_str(app.console_post_resp, sizeof(app.console_post_resp),
+                   "{\"ok\":false,\"err\":\"ota active\"}");
+    client_connect(&core, &tx, &cli, 40602U, 3000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/console HTTP/1.1\r\nContent-Length: 14\r\n\r\n{\"cmd\":\"help\"}",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(body_len == strlen(app.console_post_resp));
+    assert(memcmp(body, app.console_post_resp, body_len) == 0);
+
+    /* 3. GET /api/time and split POST /api/time */
+    client_connect(&core, &tx, &cli, 40603U, 4000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /api/time HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    assert(app.time_get_calls == 1U);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.time_json));
+    assert(memcmp(body, app.time_json, body_len) == 0);
+
+    client_connect(&core, &tx, &cli, 40604U, 5000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/time HTTP/1.1\r\nContent-Length: 25\r\n\r\n{\"tzMin\":",
+                    true, &now);
+    assert(app.time_post_calls == 0U);
+    client_send_str(&core, &tx, &cli, "480,\"sync\":true}", true, &now);
+    assert(app.time_post_calls == 1U);
+    assert(app.last_time_len == 25U);
+    assert(strcmp(app.last_time_body, "{\"tzMin\":480,\"sync\":true}") == 0);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.time_post_resp));
+
+    /* 4. GET /api/alarm and POST /api/alarm */
+    client_connect(&core, &tx, &cli, 40605U, 6000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "GET /api/alarm HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    assert(app.alarm_get_calls == 1U);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.alarm_json));
+    assert(memcmp(body, app.alarm_json, body_len) == 0);
+
+    client_connect(&core, &tx, &cli, 40606U, 7000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/alarm HTTP/1.1\r\nContent-Length: 19\r\n\r\n{\"action\":\"snooze\"}",
+                    true, &now);
+    assert(app.alarm_post_calls == 1U);
+    assert(strcmp(app.last_alarm_body, "{\"action\":\"snooze\"}") == 0);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.alarm_post_resp));
+
+    /* Missing Content-Length on new POST -> 411 */
+    client_connect(&core, &tx, &cli, 40607U, 8000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/time HTTP/1.1\r\nHost: mp3player.local\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL);
+    assert(header_contains(&cli, hdr_len, "HTTP/1.1 411 Length Required\r\n"));
+
+    /* Wrong HTTP verbs -> 405 Method Not Allowed */
+    client_connect(&core, &tx, &cli, 40608U, 9000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "PUT /api/console HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    client_connect(&core, &tx, &cli, 40609U, 10000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "DELETE /api/time HTTP/1.1\r\nHost: x\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    client_connect(&core, &tx, &cli, 40610U, 11000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "DELETE /api/alarm HTTP/1.1\r\nHost: x\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    /* Empty 200 response from new POST route -> 500 */
+    app.alarm_post_status = 200;
+    app.alarm_post_resp[0] = '\0';
+    client_connect(&core, &tx, &cli, 40611U, 12000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/alarm HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+                    true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 500 Internal Server Error\r\n"));
+
+    /* 5. json_scratch single-owner queuing across new GET/POST routes */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    memset(app.console_json, 'C', 2400U);
+    app.console_json[0U] = '"';
+    app.console_json[2399U] = '"';
+    app.console_json[2400U] = '\0';
+    (void)copy_str(app.time_json, sizeof(app.time_json), "{\"valid\":true,\"hhmm\":\"21:00\"}");
+    (void)copy_str(app.alarm_post_resp, sizeof(app.alarm_post_resp), "{\"ok\":true,\"queued\":1}");
+
+    client_connect(&core, &tx, &c1, 40620U, 1000U, &now);
+    client_connect(&core, &tx, &c2, 40621U, 2000U, &now);
+    client_connect(&core, &tx, &c3, 40622U, 3000U, &now);
+
+    tx.count = 0U;
+    inject_tcp(&core, c1.port, c1.cli_seq, c1.srv_seq, TCP_FL_PSH | TCP_FL_ACK,
+               (const uint8_t *)"GET /api/console?since=5 HTTP/1.1\r\n\r\n", 37U, now);
+    c1.cli_seq += 37U;
+    drain_tx_for_client(&core, &tx, &c1, false, &now);
+    assert(c1.rx_len > 0U && !c1.got_fin && http.json_owner != NULL);
+
+    tx.count = 0U;
+    inject_tcp(&core, c2.port, c2.cli_seq, c2.srv_seq, TCP_FL_PSH | TCP_FL_ACK,
+               (const uint8_t *)"GET /api/time HTTP/1.1\r\n\r\n", 26U, now);
+    c2.cli_seq += 26U;
+    drain_tx_for_client(&core, &tx, &c2, false, &now);
+    assert(c2.rx_len == 0U && app.time_get_calls == 0U);
+
+    tx.count = 0U;
+    inject_tcp(&core, c3.port, c3.cli_seq, c3.srv_seq, TCP_FL_PSH | TCP_FL_ACK,
+               (const uint8_t *)"POST /api/alarm HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", 49U, now);
+    c3.cli_seq += 49U;
+    drain_tx_for_client(&core, &tx, &c3, false, &now);
+    assert(c3.rx_len == 0U && app.alarm_post_calls == 0U);
+
+    for (iter = 0U; iter < 16U && (!c1.got_fin || !c2.got_fin || !c3.got_fin); iter++) {
+        FakeClient *arr[3] = { &c1, &c2, &c3 };
+        size_t k;
+        tx.count = 0U;
+        for (k = 0U; k < 3U; k++) {
+            if (!arr[k]->got_fin && arr[k]->rx_len > 0U) {
+                now += 1U;
+                inject_tcp(&core, arr[k]->port, arr[k]->cli_seq, arr[k]->srv_seq,
+                           TCP_FL_ACK, NULL, 0U, now);
+            }
+        }
+        for (k = 0U; k < tx.count; k++) {
+            ParsedTcp p = parse_tx_tcp(&tx, k);
+            FakeClient *dst = (p.dst_port == c1.port) ? &c1 :
+                              (p.dst_port == c2.port) ? &c2 :
+                              (p.dst_port == c3.port) ? &c3 : NULL;
+            if (dst == NULL) {
+                continue;
+            }
+            if (p.payload_len > 0U && p.seq == dst->srv_seq) {
+                memcpy(dst->rx_buf + dst->rx_len, p.payload, p.payload_len);
+                dst->rx_len += p.payload_len;
+                dst->srv_seq += (uint32_t)p.payload_len;
+            }
+            if ((p.flags & TCP_FL_FIN) != 0U && p.seq == dst->srv_seq) {
+                dst->got_fin = true;
+                dst->srv_seq += 1U;
+            }
+        }
+        tx.count = 0U;
+    }
+    assert(c1.got_fin && c2.got_fin && c3.got_fin);
+    assert(app.time_get_calls == 1U && app.alarm_post_calls == 1U);
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && body_len == 2400U && memcmp(body, app.console_json, 2400U) == 0);
+    body = find_http_body(&c2, &hdr_len, &body_len);
+    assert(body != NULL && body_len == strlen(app.time_json) &&
+           memcmp(body, app.time_json, body_len) == 0);
+    body = find_http_body(&c3, &hdr_len, &body_len);
+    assert(body != NULL && body_len == strlen(app.alarm_post_resp) &&
+           memcmp(body, app.alarm_post_resp, body_len) == 0);
+
+    /* 6. NULL callbacks return 501 Not Implemented and release json_owner */
+    {
+        NetHttpAppOps null_ops;
+        const char *reqs[6] = {
+            "GET /api/console?since=0 HTTP/1.1\r\n\r\n",
+            "POST /api/console HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            "GET /api/time HTTP/1.1\r\n\r\n",
+            "POST /api/time HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            "GET /api/alarm HTTP/1.1\r\n\r\n",
+            "POST /api/alarm HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}"
+        };
+        size_t r;
+
+        memset(&null_ops, 0, sizeof(null_ops));
+        setup_env(&core, &tcp, &http, &tx, &app);
+        net_http_init(&http, &tcp, &null_ops, NULL);
+        for (r = 0U; r < 6U; r++) {
+            client_connect(&core, &tx, &cli, (uint16_t)(40650U + r),
+                           (uint32_t)(1000U + r * 1000U), &now);
+            client_send_str(&core, &tx, &cli, reqs[r], true, &now);
+            body = find_http_body(&cli, &hdr_len, &body_len);
+            assert(body != NULL);
+            assert(header_contains(&cli, hdr_len, "HTTP/1.1 501 Not Implemented\r\n"));
+            assert(http.json_owner == NULL);
+        }
+    }
+}
+
 int main(void)
 {
     test_webui_gzip_streaming();
@@ -1103,6 +1476,7 @@ int main(void)
     test_ota_expect_continue_split_abort_and_errors();
     test_parallel_json_no_clobber_both_complete();
     test_round1_regressions();
+    test_console_time_alarm_routes();
     test_json_escape_utf8_and_bounds();
     puts("PASS: net-http");
     return 0;

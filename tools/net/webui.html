@@ -14,8 +14,8 @@ header{display:flex;align-items:center;justify-content:space-between;gap:8px;pad
 .dot{width:9px;height:9px;border-radius:50%;background:var(--err);box-shadow:0 0 8px var(--err)}
 .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
 .pill{background:var(--card2);border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:11px;color:var(--mut);white-space:nowrap}
-.tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:12px}
-.tab{background:transparent;border:0;color:var(--mut);padding:9px 6px;border-radius:9px;font-weight:600;font-size:13px;cursor:pointer}
+.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:12px}
+.tab{background:transparent;border:0;color:var(--mut);padding:8px 4px;border-radius:9px;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap}
 .tab.act{background:var(--card2);color:var(--acc);box-shadow:inset 0 0 0 1px var(--line)}
 .panel{display:none}.panel.act{display:block}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:10px}
@@ -37,7 +37,11 @@ input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;height:22px}
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .row>label{font-size:12px;color:var(--mut);min-width:52px}
 .row>.grow{flex:1;min-width:120px}
-select,input[type=search]{background:var(--card2);border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:7px 9px;font-size:13px}
+.btn.sm{min-height:30px;padding:4px 9px;font-size:12px}
+select,input[type=search],input[type=text],input[type=time],input[type=number]{background:var(--card2);border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:6px 8px;font-size:13px}
+.clog{background:#080b10;border:1px solid var(--line);border-radius:10px;padding:9px;margin:8px 0;height:280px;overflow:auto;font:12px/1.35 ui-monospace,Consolas,monospace;color:#cbd5e1;white-space:pre-wrap;word-break:break-word}
+.clk{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1}
+.hr{border-top:1px solid var(--line);margin:10px 0}
 .seg{display:flex;gap:5px;flex-wrap:wrap}
 .seg .btn{padding:6px 10px;min-height:32px;font-size:12px}
 .eq-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:10px;text-align:center}
@@ -78,6 +82,7 @@ h3{margin:0 0 8px;font-size:14px}
 <nav class="tabs">
 <button class="tab act" data-tab="np">Now Playing</button>
 <button class="tab" data-tab="lib">Library</button>
+<button class="tab" data-tab="con">Console</button>
 <button class="tab" data-tab="sys">System &amp; OTA</button>
 </nav>
 
@@ -162,13 +167,72 @@ h3{margin:0 0 8px;font-size:14px}
 </div>
 </section>
 
+<section class="panel" id="tab-con">
+<div class="card">
+<div class="row" style="justify-content:space-between">
+<h3 style="margin:0">LAN Console</h3>
+<div class="row" style="gap:6px">
+<span class="pill" id="cpill">seq 0</span>
+<button class="btn sm" id="cpause">Pause</button>
+<button class="btn sm" id="cclear">Clear</button>
+</div>
+</div>
+<pre class="clog" id="clog"></pre>
+<div class="seg" id="cchips" style="margin:0 0 8px">
+<button class="btn" data-c="status">status</button>
+<button class="btn" data-c="net">net</button>
+<button class="btn" data-c="time">time</button>
+<button class="btn" data-c="alarm">alarm</button>
+<button class="btn" data-c="version">version</button>
+</div>
+<div class="row">
+<input class="grow" type="text" id="cin" placeholder="Command...">
+<button class="btn pri sm" id="csend">Send</button>
+</div>
+<div class="msg" id="cmsg"></div>
+</div>
+</section>
+
 <section class="panel" id="tab-sys">
+<div class="card">
+<div class="row" style="justify-content:space-between;margin-bottom:6px">
+<h3 style="margin:0">Clock &amp; Music Alarm</h3>
+<div class="row" style="gap:6px"><span class="pill" id="rtcpill">RTC --</span><span class="pill" id="almst">IDLE</span></div>
+</div>
+<div class="row" style="justify-content:space-between">
+<div><div class="clk" id="clk">--:--</div><div class="item-a" id="cdate">--</div></div>
+<div class="row" style="gap:6px"><span class="pill" id="ntppill">NTP --</span><button class="btn sm" id="bsync">Sync NTP</button></div>
+</div>
+<div class="row" style="margin-top:8px"><label for="tz">Zone</label><select class="grow" id="tz"></select></div>
+<div class="row" id="almact" style="display:none;margin-top:8px">
+<button class="btn pri grow" id="bsnooze">Snooze (+5m)</button>
+<button class="btn warn grow" id="bdismiss">Dismiss</button>
+</div>
+<div class="hr"></div>
+<div class="row" style="margin-bottom:8px">
+<label><input type="checkbox" id="almen"> Alarm</label>
+<input type="time" id="almtm" value="07:30">
+<select class="grow" id="almrep"><option value="once">Once</option><option value="daily">Daily</option><option value="weekdays">Weekdays</option></select>
+</div>
+<div class="row" style="margin-bottom:8px">
+<label for="almsrc">Source</label>
+<select class="grow" id="almsrc"><option value="fav">Fav</option><option value="last">Last</option><option value="index">Index</option></select>
+<input type="number" id="almidx" min="0" max="65535" value="0" style="width:72px">
+</div>
+<div class="row">
+<label for="almvol">Volume</label>
+<input type="number" id="almvol" min="10" max="100" value="55" style="width:68px">
+<button class="btn pri sm" id="bsavealm" style="margin-left:auto">Save Alarm</button>
+</div>
+<div class="msg" id="amsg"></div>
+</div>
+
 <div class="card">
 <div class="row" style="justify-content:space-between;margin-bottom:8px">
 <h3 style="margin:0">System Diagnostics</h3>
 <div class="row" style="gap:6px">
-<button class="btn" id="bscr" style="min-height:30px;padding:4px 10px;font-size:12px">Screen</button>
-<button class="btn" id="brescan" style="min-height:30px;padding:4px 10px;font-size:12px">Rescan SD</button>
+<button class="btn sm" id="bscr">Screen</button>
+<button class="btn sm" id="brescan">Rescan SD</button>
 </div>
 </div>
 <div class="grid" id="sgrid"></div>
@@ -200,9 +264,14 @@ h3{margin:0 0 8px;font-size:14px}
 (function(){
 "use strict";
 var $=function(id){return document.getElementById(id)};
-var st={tab:"np",pstate:"STOPPED",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0};
+var st={tab:"np",pstate:"STOPPED",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0,cseq:0,cdrop:0,cpaused:false,conT:0,conBusy:false,clines:[],cpart:false,chist:[],chidx:0,almDirty:false,almLoaded:false};
 var eqLbl=["60Hz","230Hz","910Hz","3.6kHz","14kHz"];
 
+function setMsg(id,txt,cls){
+  var m=$(id);if(!m)return;
+  if(!txt){m.className="msg";m.textContent="";return}
+  m.textContent=txt;m.className="msg show"+(cls?" "+cls:"");
+}
 function fmtTime(ms){
   var s=Math.max(0,Math.floor((ms||0)/1000));
   return Math.floor(s/60)+":"+(s%60<10?"0":"")+(s%60);
@@ -216,10 +285,66 @@ function el(tag,cls,tx){
 function apiGet(u,cb,errCb){
   fetch(u,{cache:"no-store"}).then(function(r){if(!r.ok)throw new Error("http "+r.status);return r.json()}).then(cb).catch(function(){if(errCb)errCb()});
 }
+function apiPost(u,obj,cb,errCb){
+  fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)})
+    .then(function(r){return r.text().then(function(t){var j={};try{j=JSON.parse(t||"{}")}catch(_){}cb(r.status,j)})})
+    .catch(function(){if(errCb)errCb()});
+}
 function ctrl(obj,cb){
-  fetch("/api/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)})
-    .then(function(r){return r.json().then(function(j){if(cb)cb(r.status,j);refreshStatus()})})
-    .catch(function(){});
+  apiPost("/api/control",obj,function(s,j){if(cb)cb(s,j);refreshStatus()});
+}
+function postMsg(u,o,mid,okTxt,cb){
+  apiPost(u,o,function(s,j){
+    var ok=s>=200&&s<300&&j.ok!==false;
+    setMsg(mid,ok?okTxt:(j.err||"Err "+s),ok?"ok":"err");
+    if(ok&&cb)cb(j);
+  },function(){setMsg(mid,"Net err","err")});
+}
+function pad2(n){return(n<10?"0":"")+n}
+function updAlm(s){s=s||"IDLE";$("almst").textContent=s;$("almact").style.display=(s==="RINGING"||s==="SNOOZED")?"flex":"none"}
+(function(){
+  var z=$("tz"),h;
+  for(h=-8;h<=12;h++){
+    var m=h*60,o=el("option","","UTC"+(h?(h>0?"+":"")+h:""));
+    o.value=m;if(h===8)o.selected=true;z.appendChild(o);
+    if(h===5){o=el("option","","UTC+5:30");o.value=330;z.appendChild(o)}
+  }
+})();
+function addLog(t){
+  if(!t)return;
+  var p=t.replace(/\r/g,"").split("\n"),i,l=st.clines;
+  for(i=0;i<p.length;i++){
+    if(!i&&st.cpart&&l.length){l[l.length-1]+=p[0];st.cpart=false}
+    else if(i<p.length-1||p[i])l.push(p[i]);
+  }
+  st.cpart=t.slice(-1)!=="\n";
+  if(l.length>200)st.clines=l=l.slice(-200);
+  var e=$("clog");e.textContent=l.join("\n");e.scrollTop=e.scrollHeight;
+}
+function pollCon(){
+  if(st.tab!=="con"||st.cpaused||st.otaBusy||st.conBusy)return;
+  st.conBusy=true;
+  apiGet("/api/console?since="+st.cseq,function(d){
+    st.conBusy=false;
+    if(d.seq<st.cseq)st.cdrop=0;
+    if(d.dropped>st.cdrop){addLog("[drop "+(d.dropped-st.cdrop)+"]\n");st.cdrop=d.dropped}
+    addLog(d.text);
+    if(d.seq!==undefined)$("cpill").textContent="seq "+(st.cseq=d.seq);
+  },function(){st.conBusy=false});
+}
+function stopConPoll(){clearInterval(st.conT);st.conT=0}
+function startConPoll(){stopConPoll();if(st.tab==="con"&&!st.cpaused){pollCon();st.conT=setInterval(pollCon,1000)}}
+function sendCmd(r){
+  var c=(r||"").trim(),h=st.chist;if(!c)return;
+  if(h[h.length-1]!==c){h.push(c);if(h.length>32)h.shift()}
+  st.chidx=h.length;$("cin").value="";addLog((st.cpart?"\n":"")+"> "+c+"\n");
+  apiPost("/api/console",{cmd:c},function(s,j){
+    var ok=s>=200&&s<300&&j.ok!==false;
+    if(!ok){var e=j.err||"HTTP "+s;setMsg("cmsg",s===409?"Busy (409): "+e:e,"err");if(s===409)addLog("[409] "+e+"\n");return}
+    setMsg("cmsg","");
+    if(j.output)addLog(j.output+(j.output.slice(-1)==="\n"?"":"\n"));
+    if(j.seq!==undefined)$("cpill").textContent="seq "+(st.cseq=j.seq);
+  },function(){setMsg("cmsg","Net err","err")});
 }
 
 (function buildEq(){
@@ -244,7 +369,8 @@ document.querySelectorAll(".tab").forEach(function(b){
     document.querySelectorAll(".tab").forEach(function(x){x.classList.toggle("act",x===b)});
     document.querySelectorAll(".panel").forEach(function(p){p.classList.toggle("act",p.id==="tab-"+st.tab)});
     if(st.tab==="lib")loadTracks();
-    if(st.tab==="sys")refreshSys();
+    if(st.tab==="con")startConPoll();else stopConPoll();
+    if(st.tab==="sys"){loadAlarm(!st.almLoaded);refreshSys()}
   };
 });
 
@@ -286,6 +412,8 @@ function refreshStatus(){
     }
     $("bscr").textContent=st.screen?"Screen On":"Screen Off";
     if(d.ota)$("otast").textContent=d.ota;
+    if(d.alarmState)updAlm(d.alarmState);
+    if(d.clockValid&&d.clock&&st.tab!=="sys")$("clk").textContent=d.clock;
   },function(){
     $("ldot").classList.remove("on");
   });
@@ -316,7 +444,33 @@ function loadTracks(){
   });
 }
 
+function loadTime(){
+  apiGet("/api/time",function(d){
+    var m=d.valid&&d.local&&d.local.match(/(\d\d:\d\d:\d\d)/);
+    $("clk").textContent=m?m[1]:(d.valid&&d.hhmm||"--:--");
+    $("cdate").textContent=d.valid&&d.date||"--";
+    $("rtcpill").textContent=(d.rtc||"RTC")+" "+(d.sntp||"--");
+    $("ntppill").textContent="NTP "+(d.customNtpIp||d.ntpIp||"auto");
+    if(d.tzMin!==undefined&&document.activeElement!==$("tz"))$("tz").value=d.tzMin;
+  });
+}
+function syncAlmIdx(){$("almidx").disabled=$("almsrc").value!=="index"}
+function loadAlarm(force){
+  apiGet("/api/alarm",function(d){
+    updAlm(d.state);
+    if(force||!st.almDirty){
+      $("almen").checked=!!d.enabled;
+      if(d.hour!==undefined)$("almtm").value=pad2(d.hour)+":"+pad2(d.minute||0);
+      if(d.repeat)$("almrep").value=d.repeat;
+      if(d.source)$("almsrc").value=d.source;
+      if(d.index!==undefined)$("almidx").value=d.index;
+      if(d.volume!==undefined)$("almvol").value=d.volume;
+      syncAlmIdx();st.almDirty=false;st.almLoaded=true;
+    }
+  });
+}
 function refreshSys(){
+  loadTime();
   apiGet("/api/stats",function(d){
     var g=$("sgrid");g.textContent="";
     var cards=[
@@ -327,7 +481,9 @@ function refreshSys(){
       ["HTTP / EthErr",(d.http||0)+" / "+(d.ethErr||0)],
       ["Underrun",String(d.underrun||0)],
       ["Dec / SD Err",(d.decErr||0)+" / "+(d.sdErr||0)],
-      ["Uptime",Math.floor((d.uptimeMs||0)/1000)+"s"]
+      ["Uptime",Math.floor((d.uptimeMs||0)/1000)+"s"],
+      ["RTC / SNTP",(d.rtc||"--")+" / "+(d.sntp||"--")],
+      ["Console",String(d.conClients||0)+" cli"]
     ];
     cards.forEach(function(kv){
       var c=el("div","stat");c.appendChild(el("div","stat-k",kv[0]));c.appendChild(el("div","stat-v",kv[1]));g.appendChild(c);
@@ -378,9 +534,30 @@ $("lq").oninput=function(){clearTimeout(st.qT);st.loff=0;st.qT=setTimeout(loadTr
 $("lprev").onclick=function(){st.loff=Math.max(0,st.loff-st.llim);loadTracks()};
 $("lnext").onclick=function(){if(st.loff+st.llim<st.ltot){st.loff+=st.llim;loadTracks()}};
 
-function showMsg(txt,cls){
-  var m=$("omsg");m.textContent=txt;m.className="msg show"+(cls?" "+cls:"");
-}
+$("cpause").onclick=function(){
+  st.cpaused=!st.cpaused;this.textContent=st.cpaused?"Resume":"Pause";
+  this.classList.toggle("act",st.cpaused);st.cpaused?stopConPoll():startConPoll();
+};
+$("cclear").onclick=function(){st.clines=[];st.cpart=false;$("clog").textContent="";setMsg("cmsg","")};
+document.querySelectorAll("#cchips .btn").forEach(function(b){b.onclick=function(){sendCmd(b.dataset.c)}});
+$("csend").onclick=function(){sendCmd($("cin").value)};
+$("cin").onkeydown=function(e){
+  var k=e.key,h=st.chist;
+  if(k==="Enter"){e.preventDefault();sendCmd(this.value)}
+  else if(k==="ArrowUp"&&h.length){e.preventDefault();this.value=h[st.chidx=Math.max(0,st.chidx-1)]}
+  else if(k==="ArrowDown"&&h.length){e.preventDefault();st.chidx=Math.min(h.length,st.chidx+1);this.value=h[st.chidx]||""}
+};
+$("tz").onchange=function(){postMsg("/api/time",{tzMin:+this.value},"amsg","TZ saved",function(){loadTime();refreshStatus()})};
+$("bsync").onclick=function(){setMsg("amsg","Syncing...","");postMsg("/api/time",{sync:true},"amsg","NTP sync sent",function(){setTimeout(loadTime,500)})};
+["almen","almtm","almrep","almsrc","almidx","almvol"].forEach(function(id){$(id).onchange=function(){st.almDirty=true;if(id==="almsrc")syncAlmIdx()}});
+$("bsavealm").onclick=function(){
+  var t=($("almtm").value||"07:30").split(":"),cl=function(v,a,b){return Math.max(a,Math.min(b,v|0))};
+  postMsg("/api/alarm",{enabled:$("almen").checked,hour:cl(+t[0],0,23),minute:cl(+t[1],0,59),repeat:$("almrep").value,source:$("almsrc").value,index:cl(+$("almidx").value,0,65535),volume:cl(+$("almvol").value,10,100)},"amsg","Alarm saved",function(){st.almDirty=false;loadAlarm(true);refreshStatus()});
+};
+$("bsnooze").onclick=function(){postMsg("/api/alarm",{action:"snooze"},"amsg","Snoozed",function(){loadAlarm(false);refreshStatus()})};
+$("bdismiss").onclick=function(){postMsg("/api/alarm",{action:"dismiss"},"amsg","Dismissed",function(){loadAlarm(false);refreshStatus()})};
+
+function showMsg(txt,cls){setMsg("omsg",txt,cls)}
 function pickFile(f){
   if(!f)return;
   st.ofile=f;

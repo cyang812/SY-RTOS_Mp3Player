@@ -31,6 +31,15 @@ typedef struct {
     int (*ota_finish)(void *ctx, char *resp_json, size_t resp_cap);
     void (*ota_abort)(void *ctx);
     bool (*ota_busy_window_zero)(void *ctx);
+    size_t (*build_console_json)(void *ctx, const char *query, char *out, size_t cap);
+    int (*handle_console)(void *ctx, const char *body, size_t body_len,
+                          char *resp_json, size_t resp_cap);
+    size_t (*build_time_json)(void *ctx, char *out, size_t cap);
+    int (*handle_time)(void *ctx, const char *body, size_t body_len,
+                       char *resp_json, size_t resp_cap);
+    size_t (*build_alarm_json)(void *ctx, char *out, size_t cap);
+    int (*handle_alarm)(void *ctx, const char *body, size_t body_len,
+                        char *resp_json, size_t resp_cap);
 } NetHttpAppOps;
 
 typedef struct {
@@ -60,7 +69,13 @@ typedef enum {
     NET_HTTP_ROUTE_TRACKS,
     NET_HTTP_ROUTE_STATS,
     NET_HTTP_ROUTE_OTA_STATUS,
-    NET_HTTP_ROUTE_CONTROL
+    NET_HTTP_ROUTE_CONTROL,
+    NET_HTTP_ROUTE_CONSOLE_GET,
+    NET_HTTP_ROUTE_CONSOLE_POST,
+    NET_HTTP_ROUTE_TIME_GET,
+    NET_HTTP_ROUTE_TIME_POST,
+    NET_HTTP_ROUTE_ALARM_GET,
+    NET_HTTP_ROUTE_ALARM_POST
 } NetHttpRoute;
 
 typedef struct {
