@@ -241,4 +241,19 @@ void test_eth_syscfg_clk_enable(void);
 #define __HAL_RCC_SYSCFG_CLK_ENABLE() test_eth_syscfg_clk_enable()
 #endif
 
+#ifdef TEST_RTC_CLOCK
+extern RCC_TypeDef test_rtc_rcc;
+extern PWR_TypeDef test_rtc_pwr;
+extern RTC_TypeDef test_rtc_regs;
+void test_rtc_pwr_clk_enable(void);
+#undef RCC
+#undef PWR
+#undef RTC
+#define RCC (&test_rtc_rcc)
+#define PWR (&test_rtc_pwr)
+#define RTC (&test_rtc_regs)
+#undef __HAL_RCC_PWR_CLK_ENABLE
+#define __HAL_RCC_PWR_CLK_ENABLE() test_rtc_pwr_clk_enable()
+#endif
+
 #endif
