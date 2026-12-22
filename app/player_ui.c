@@ -408,8 +408,35 @@ static bool pending_time_set_tz;
 static int16_t pending_time_tz_offset_min;
 static bool pending_time_set_ntp;
 static uint32_t pending_time_ntp_server_ip;
+typedef struct {
+    bool valid;
+    uint64_t last_track_hash;
+    uint32_t last_position_ms;
+    char last_title[sizeof(((PersistState *)0)->last_title)];
+    char last_artist[sizeof(((PersistState *)0)->last_artist)];
+    uint32_t last_duration_ms;
+    int32_t selected;
+    int32_t active_queue_pos;
+    uint32_t removed_queue_slot;
+    bool preloaded_resume;
+    bool preserve_resumed_meta;
+    uint32_t resume_position_ms;
+    uint32_t resume_duration_ms;
+    uint64_t current_track_hash;
+    bool pending_track_qspi_flush;
+    uint32_t track_qspi_deadline;
+} AlarmResumeSnapshot;
+
 static AlarmClock alarm_clock;
 static int32_t alarm_track_index = -1;
+static bool alarm_playback_active;
+static AlarmResumeSnapshot alarm_resume_snapshot;
+static bool alarm_pending_pause;
+static bool alarm_pending_stop;
+static bool alarm_pending_restore_vol;
+static uint8_t alarm_pending_restore_vol_val;
+static bool alarm_pending_restore_mute;
+static bool alarm_pending_restore_mute_val;
 static char alarm_banner_track_buf[METADATA_TEXT_CAPACITY];
 static bool drawn_ambient_standby_valid;
 static bool drawn_ambient_standby_active;
@@ -3103,6 +3130,11 @@ static void release_ambient_vinyl(void);
 static void release_ambient_art_caches(void);
 static void sync_ambient_cover(bool animate);
 static bool start_track_core(uint32_t index, uint32_t start_ms);
+static bool start_track_core_ex(uint32_t index, uint32_t start_ms, bool is_alarm);
+static void refresh_header_fav_button(void);
+static void set_track_title_text(const char *text);
+static void set_track_artist_text(const char *text);
+static void clear_visuals(bool preserve_palette);
 
 static const uint8_t seven_seg_digit_mask[10] = {
     0x3FU, /* 0: A B C D E F */
@@ -3425,6 +3457,134 @@ static int32_t resolve_alarm_track_index(const PlayerLibrary *library)
     return 0;
 }
 
+static void save_alarm_resume_snapshot(void)
+{
+    if (alarm_resume_snapshot.valid) {
+        return;
+    }
+    alarm_resume_snapshot.valid = true;
+    alarm_resume_snapshot.last_track_hash = persist_state.last_track_hash;
+    alarm_resume_snapshot.last_position_ms = persist_state.last_position_ms;
+    memcpy(alarm_resume_snapshot.last_title, persist_state.last_title,
+           sizeof alarm_resume_snapshot.last_title);
+    memcpy(alarm_resume_snapshot.last_artist, persist_state.last_artist,
+           sizeof alarm_resume_snapshot.last_artist);
+    alarm_resume_snapshot.last_duration_ms = persist_state.last_duration_ms;
+    alarm_resume_snapshot.selected = selected;
+    alarm_resume_snapshot.active_queue_pos = active_queue_pos;
+    alarm_resume_snapshot.removed_queue_slot = removed_queue_slot;
+    alarm_resume_snapshot.preloaded_resume = preloaded_resume;
+    alarm_resume_snapshot.preserve_resumed_meta = preserve_resumed_meta;
+    alarm_resume_snapshot.resume_position_ms = resume_position_ms;
+    alarm_resume_snapshot.resume_duration_ms = resume_duration_ms;
+    alarm_resume_snapshot.current_track_hash = current_track_hash;
+    alarm_resume_snapshot.pending_track_qspi_flush = pending_track_qspi_flush;
+    alarm_resume_snapshot.track_qspi_deadline = track_qspi_deadline;
+}
+
+static void restore_alarm_resume_snapshot(void)
+{
+    if (!alarm_resume_snapshot.valid) {
+        alarm_playback_active = false;
+        return;
+    }
+    persist_state.last_track_hash = alarm_resume_snapshot.last_track_hash;
+    persist_state.last_position_ms = alarm_resume_snapshot.last_position_ms;
+    memcpy(persist_state.last_title, alarm_resume_snapshot.last_title,
+           sizeof persist_state.last_title);
+    memcpy(persist_state.last_artist, alarm_resume_snapshot.last_artist,
+           sizeof persist_state.last_artist);
+    persist_state.last_duration_ms = alarm_resume_snapshot.last_duration_ms;
+    selected = alarm_resume_snapshot.selected;
+    active_queue_pos = alarm_resume_snapshot.active_queue_pos;
+    removed_queue_slot = alarm_resume_snapshot.removed_queue_slot;
+    current_track_hash = alarm_resume_snapshot.current_track_hash;
+    pending_track_qspi_flush = alarm_resume_snapshot.pending_track_qspi_flush;
+    track_qspi_deadline = alarm_resume_snapshot.track_qspi_deadline;
+    alarm_resume_snapshot.valid = false;
+    alarm_playback_active = false;
+
+    if (selected >= 0) {
+        if (!player_library_path((uint32_t)selected, current_path, sizeof current_path)) {
+            current_path[0] = '\0';
+        }
+        preloaded_resume = true;
+        resume_position_ms = persist_state.last_position_ms;
+        resume_duration_ms = persist_state.last_duration_ms;
+        clear_visuals(true);
+        preserve_resumed_meta = (persist_state.last_title[0] != '\0' ||
+                                 persist_state.last_artist[0] != '\0');
+        set_track_title_text(persist_state.last_title[0] != '\0' ?
+                             persist_state.last_title : "");
+        set_track_artist_text(persist_state.last_artist[0] != '\0' ?
+                              persist_state.last_artist : "");
+    } else {
+        current_path[0] = '\0';
+        preloaded_resume = false;
+        resume_position_ms = 0U;
+        resume_duration_ms = 0U;
+        clear_visuals(false);
+        set_track_title_text("Select a track");
+        set_track_artist_text("");
+    }
+    refresh_header_fav_button();
+}
+
+static void commit_alarm_playback_to_user(void)
+{
+    if (!alarm_playback_active && !alarm_resume_snapshot.valid) {
+        return;
+    }
+    alarm_playback_active = false;
+    alarm_resume_snapshot.valid = false;
+    if (selected >= 0 && current_path[0] != '\0') {
+        const char *separator = strrchr(current_path, '/');
+        const char *filename = separator != NULL ? separator + 1 : current_path;
+        size_t folder_bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
+        persist_state.last_track_hash = current_track_hash;
+        copy_utf8_clean(persist_state.last_title, sizeof persist_state.last_title, filename);
+        memcpy(scratch_path, current_path, folder_bytes);
+        scratch_path[folder_bytes] = '\0';
+        copy_utf8_clean(persist_state.last_artist, sizeof persist_state.last_artist, scratch_path);
+        persisted_meta_generation = UINT32_MAX;
+    }
+}
+
+static bool retry_pending_alarm_commands(const PlayerDiagnostics *player)
+{
+    bool refreshed = false;
+    if (alarm_pending_stop) {
+        if (player->state == PLAYER_STOPPED && !player->command_pending) {
+            alarm_pending_stop = false;
+        } else if (player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK) {
+            alarm_pending_stop = false;
+            refreshed = true;
+        }
+    } else if (alarm_pending_pause) {
+        if (player->state == PLAYER_PAUSED ||
+            ((player->state == PLAYER_STOPPED || player->state == PLAYER_ERROR) &&
+             !player->command_pending)) {
+            alarm_pending_pause = false;
+        } else if ((player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING) &&
+                   player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) == PLAYER_CONTROL_OK) {
+            alarm_pending_pause = false;
+            refreshed = true;
+        }
+    }
+    if (alarm_pending_restore_vol &&
+        player_request(PLAYER_COMMAND_VOLUME, NULL, alarm_pending_restore_vol_val) == PLAYER_CONTROL_OK) {
+        alarm_pending_restore_vol = false;
+        edge_vol_active = false;
+        refreshed = true;
+    }
+    if (alarm_pending_restore_mute &&
+        player_request(PLAYER_COMMAND_MUTE, NULL, alarm_pending_restore_mute_val ? 1U : 0U) == PLAYER_CONTROL_OK) {
+        alarm_pending_restore_mute = false;
+        refreshed = true;
+    }
+    return refreshed;
+}
+
 static void start_alarm_track(const PlayerLibrary *library)
 {
     int32_t idx = resolve_alarm_track_index(library);
@@ -3434,7 +3594,7 @@ static void start_alarm_track(const PlayerLibrary *library)
                         "No tracks in library");
         return;
     }
-    if (start_track_core((uint32_t)idx, 0U)) {
+    if (start_track_core_ex((uint32_t)idx, 0U, true)) {
         const char *sep = strrchr(current_path, '/');
         const char *fname = sep != NULL ? sep + 1 : current_path;
         alarm_track_index = idx;
@@ -3454,6 +3614,11 @@ static void execute_alarm_action(const AlarmAction *action,
         return;
     }
     if (action->kind == ALARM_ACTION_TRIGGER) {
+        alarm_pending_pause = false;
+        alarm_pending_stop = false;
+        alarm_pending_restore_vol = false;
+        alarm_pending_restore_mute = false;
+        volume_restore_pending = false;
         wake_screen_for_alarm();
         if (sleep_timer.mode != SLEEP_TIMER_OFF) {
             sleep_timer_init(&sleep_timer);
@@ -3472,6 +3637,11 @@ static void execute_alarm_action(const AlarmAction *action,
         return;
     }
     if (action->kind == ALARM_ACTION_RESUME_OR_PLAY) {
+        alarm_pending_pause = false;
+        alarm_pending_stop = false;
+        alarm_pending_restore_vol = false;
+        alarm_pending_restore_mute = false;
+        volume_restore_pending = false;
         wake_screen_for_alarm();
         unmute_for_alarm(player);
         (void)player_request(PLAYER_COMMAND_VOLUME, NULL, action->volume);
@@ -3493,27 +3663,51 @@ static void execute_alarm_action(const AlarmAction *action,
         return;
     }
     if (action->kind == ALARM_ACTION_PAUSE) {
+        alarm_pending_stop = false;
         if (alarm_track_index >= 0) {
-            (void)player_request(PLAYER_COMMAND_PAUSE, NULL, 0U);
+            if (player->state == PLAYER_PAUSED ||
+                ((player->state == PLAYER_STOPPED || player->state == PLAYER_ERROR) &&
+                 !player->command_pending)) {
+                alarm_pending_pause = false;
+            } else if (player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING) {
+                alarm_pending_pause =
+                    (player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) != PLAYER_CONTROL_OK);
+            } else {
+                alarm_pending_pause = true;
+            }
+        } else {
+            alarm_pending_pause = false;
         }
         refresh_alarm_snapshot();
         return;
     }
     if (action->kind == ALARM_ACTION_STOP) {
+        alarm_pending_pause = false;
         if (alarm_track_index >= 0) {
             seek_in_flight = false;
-            (void)player_request(PLAYER_COMMAND_STOP, NULL, 0U);
+            if (player->state != PLAYER_STOPPED || player->command_pending) {
+                alarm_pending_stop =
+                    (player_request(PLAYER_COMMAND_STOP, NULL, 0U) != PLAYER_CONTROL_OK);
+            } else {
+                alarm_pending_stop = false;
+            }
         }
         alarm_track_index = -1;
         alarm_banner_track_buf[0] = '\0';
     }
     if (action->restore_audio) {
-        (void)player_request(PLAYER_COMMAND_VOLUME, NULL, action->volume);
-        (void)player_request(PLAYER_COMMAND_MUTE, NULL, action->restore_muted ? 1U : 0U);
+        alarm_pending_restore_vol_val = action->volume;
+        alarm_pending_restore_vol =
+            (player_request(PLAYER_COMMAND_VOLUME, NULL, action->volume) != PLAYER_CONTROL_OK);
+        alarm_pending_restore_mute_val = action->restore_muted;
+        alarm_pending_restore_mute =
+            (player_request(PLAYER_COMMAND_MUTE, NULL, action->restore_muted ? 1U : 0U) != PLAYER_CONTROL_OK);
         edge_vol_active = false;
     }
     if (action->kind == ALARM_ACTION_STOP || action->restore_audio) {
         if (alarm_clock_state(&alarm_clock) == ALARM_STATE_IDLE) {
+            alarm_pending_pause = false;
+            restore_alarm_resume_snapshot();
             alarm_track_index = -1;
             alarm_banner_track_buf[0] = '\0';
         }
@@ -3523,10 +3717,26 @@ static void execute_alarm_action(const AlarmAction *action,
 
 static void notify_alarm_manual_transport(bool stopping)
 {
-    AlarmAction act = alarm_clock_on_manual_transport(&alarm_clock, stopping);
+    AlarmAction act;
+    alarm_pending_pause = false;
+    alarm_pending_stop = false;
+    act = alarm_clock_on_manual_transport(&alarm_clock, stopping);
+    if (stopping) {
+        alarm_pending_restore_vol = false;
+        alarm_pending_restore_mute = false;
+        restore_alarm_resume_snapshot();
+    } else {
+        alarm_pending_restore_vol = false;
+        alarm_pending_restore_mute = false;
+        commit_alarm_playback_to_user();
+    }
     if (act.restore_audio) {
-        (void)player_request(PLAYER_COMMAND_VOLUME, NULL, act.volume);
-        (void)player_request(PLAYER_COMMAND_MUTE, NULL, act.restore_muted ? 1U : 0U);
+        alarm_pending_restore_vol_val = act.volume;
+        alarm_pending_restore_vol =
+            (player_request(PLAYER_COMMAND_VOLUME, NULL, act.volume) != PLAYER_CONTROL_OK);
+        alarm_pending_restore_mute_val = act.restore_muted;
+        alarm_pending_restore_mute =
+            (player_request(PLAYER_COMMAND_MUTE, NULL, act.restore_muted ? 1U : 0U) != PLAYER_CONTROL_OK);
         edge_vol_active = false;
     }
     if (alarm_clock_state(&alarm_clock) == ALARM_STATE_IDLE &&
@@ -4342,7 +4552,7 @@ static void navigation_event(lv_event_t *event)
     }
 }
 
-static bool start_track_core(uint32_t index, uint32_t start_ms)
+static bool start_track_core_ex(uint32_t index, uint32_t start_ms, bool is_alarm)
 {
     PlayerDiagnostics before;
     PlayerControlResult result;
@@ -4358,10 +4568,21 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
     }
     {
         PlayerDiagnostics after;
-        bool was_preloaded_same = preloaded_resume && selected == (int32_t)index;
+        bool was_preloaded_same = !is_alarm && preloaded_resume && selected == (int32_t)index;
         const char *separator;
         const char *filename;
         size_t folder_bytes;
+
+        if (is_alarm) {
+            save_alarm_resume_snapshot();
+            alarm_playback_active = true;
+            pending_track_qspi_flush = false;
+        } else {
+            alarm_playback_active = false;
+            alarm_resume_snapshot.valid = false;
+            alarm_pending_pause = false;
+            alarm_pending_stop = false;
+        }
 
         clear_visuals(true);
         preserve_resumed_meta = was_preloaded_same &&
@@ -4369,6 +4590,18 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
                                  persist_state.last_artist[0] != '\0');
         persisted_meta_generation = UINT32_MAX;
         selected = (int32_t)index;
+        if (is_alarm) {
+            uint32_t slot;
+            active_queue_pos = -1;
+            removed_queue_slot = 0U;
+            for (slot = 0U; slot < active_queue_count; ++slot) {
+                if (active_queue[slot] == (uint16_t)index) {
+                    active_queue_pos = (int32_t)slot;
+                    removed_queue_slot = slot;
+                    break;
+                }
+            }
+        }
         preloaded_resume = false;
         resume_position_ms = 0U;
         resume_duration_ms = 0U;
@@ -4376,19 +4609,21 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
         current_track_hash = playlist_path_hash(current_path);
         refresh_header_fav_button();
 
-        separator = strrchr(current_path, '/');
-        filename = separator != NULL ? separator + 1 : current_path;
-        folder_bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
-        if (!was_preloaded_same) {
-            copy_utf8_clean(persist_state.last_title, sizeof persist_state.last_title, filename);
-            memcpy(scratch_path, current_path, folder_bytes);
-            scratch_path[folder_bytes] = '\0';
-            copy_utf8_clean(persist_state.last_artist, sizeof persist_state.last_artist, scratch_path);
-            persist_state.last_duration_ms = 0U;
+        if (!is_alarm) {
+            separator = strrchr(current_path, '/');
+            filename = separator != NULL ? separator + 1 : current_path;
+            folder_bytes = separator != NULL ? (size_t)(separator - current_path) : 0U;
+            if (!was_preloaded_same) {
+                copy_utf8_clean(persist_state.last_title, sizeof persist_state.last_title, filename);
+                memcpy(scratch_path, current_path, folder_bytes);
+                scratch_path[folder_bytes] = '\0';
+                copy_utf8_clean(persist_state.last_artist, sizeof persist_state.last_artist, scratch_path);
+                persist_state.last_duration_ms = 0U;
+            }
+            persist_state.last_track_hash = current_track_hash;
+            persist_state.last_position_ms = start_ms;
+            persist_dirty_bkp = true;
         }
-        persist_state.last_track_hash = current_track_hash;
-        persist_state.last_position_ms = start_ms;
-        persist_dirty_bkp = true;
         last_checkpoint_tick = lv_tick_get();
 
         player_get_diagnostics(&after);
@@ -4397,8 +4632,10 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
         if (!pending_switch) {
             synced_generation = after.generation;
         }
-        pending_track_qspi_flush = true;
-        track_qspi_deadline = lv_tick_get() + 120U;
+        if (!is_alarm) {
+            pending_track_qspi_flush = true;
+            track_qspi_deadline = lv_tick_get() + 120U;
+        }
         pending_from_generation = before.generation;
         cover_ready_at = lv_tick_get() + 80U;
         if (active_screen == SCREEN_LIBRARY) {
@@ -4406,6 +4643,11 @@ static bool start_track_core(uint32_t index, uint32_t start_ms)
         }
     }
     return true;
+}
+
+static bool start_track_core(uint32_t index, uint32_t start_ms)
+{
+    return start_track_core_ex(index, start_ms, false);
 }
 
 static void sync_external_track(uint32_t index, const char *path, uint64_t hash)
@@ -4435,15 +4677,17 @@ static void sync_external_track(uint32_t index, const char *path, uint64_t hash)
     }
 }
 
-static void start_queue_slot(uint32_t slot)
+static bool start_queue_slot(uint32_t slot)
 {
     if (slot >= active_queue_count) {
-        return;
+        return false;
     }
     if (start_track_core(active_queue[slot], 0U)) {
         active_queue_pos = (int32_t)slot;
         removed_queue_slot = slot;
+        return true;
     }
+    return false;
 }
 
 static void handle_container_item_click(const RowItem *item)
@@ -4489,12 +4733,12 @@ static void handle_track_item_click(const RowItem *item)
     if (item == NULL || item->kind != ROW_KIND_TRACK) {
         return;
     }
-    notify_alarm_manual_transport(false);
     track_index = item->item_index;
     queue_offset = item->queue_offset;
     if (!start_track_core(track_index, 0U)) {
         return;
     }
+    notify_alarm_manual_transport(false);
     if (active_tab == BROWSER_TAB_FORMATS && opened_format != AUDIO_FORMAT_UNKNOWN) {
         uint32_t count = view_track_count <= LIBRARY_MAX_TRACKS ? view_track_count : LIBRARY_MAX_TRACKS;
         if (count > 0U) {
@@ -4783,35 +5027,41 @@ static void mode_event(lv_event_t *event)
 
 static void step_previous_track(void)
 {
+    bool started = false;
     if (!can_step_prev()) {
         return;
     }
-    notify_alarm_manual_transport(false);
     if (play_mode == PLAY_MODE_SHUFFLE) {
         ensure_shuffle_ready();
         if (shuffle_count > 0U) {
-            shuffle_pos = shuffle_pos > 0U ? shuffle_pos - 1U : shuffle_count - 1U;
-            start_queue_slot(shuffle_order[shuffle_pos]);
+            uint32_t next_pos = shuffle_pos > 0U ? shuffle_pos - 1U : shuffle_count - 1U;
+            started = start_queue_slot(shuffle_order[next_pos]);
+            if (started) {
+                shuffle_pos = next_pos;
+            }
         }
     } else if (play_mode == PLAY_MODE_REPEAT_ALL) {
         uint32_t slot = active_queue_pos >= 0 ?
                         ((uint32_t)active_queue_pos + active_queue_count - 1U) % active_queue_count :
                         (removed_queue_slot + active_queue_count - 1U) % active_queue_count;
-        start_queue_slot(slot);
+        started = start_queue_slot(slot);
     } else {
         uint32_t slot = active_queue_pos >= 0 ?
                         (uint32_t)(active_queue_pos - 1) :
                         (removed_queue_slot - 1U);
-        start_queue_slot(slot);
+        started = start_queue_slot(slot);
+    }
+    if (started) {
+        notify_alarm_manual_transport(false);
     }
 }
 
 static void step_next_track(void)
 {
+    bool started = false;
     if (!can_step_next()) {
         return;
     }
-    notify_alarm_manual_transport(false);
     if (play_mode == PLAY_MODE_SHUFFLE) {
         ensure_shuffle_ready();
         if (shuffle_count > 0U) {
@@ -4820,18 +5070,21 @@ static void step_next_track(void)
                 build_shuffle_cycle(active_queue_count, -1, active_queue_pos);
                 shuffle_queue_revision = active_queue_revision;
             }
-            start_queue_slot(shuffle_order[shuffle_pos]);
+            started = start_queue_slot(shuffle_order[shuffle_pos]);
         }
     } else if (play_mode == PLAY_MODE_REPEAT_ALL) {
         uint32_t slot = active_queue_pos >= 0 ?
                         ((uint32_t)active_queue_pos + 1U) % active_queue_count :
                         (removed_queue_slot % active_queue_count);
-        start_queue_slot(slot);
+        started = start_queue_slot(slot);
     } else {
         uint32_t slot = active_queue_pos >= 0 ?
                         (uint32_t)(active_queue_pos + 1) :
                         removed_queue_slot;
-        start_queue_slot(slot);
+        started = start_queue_slot(slot);
+    }
+    if (started) {
+        notify_alarm_manual_transport(false);
     }
 }
 
@@ -4845,15 +5098,18 @@ static void toggle_play_pause_action(const PlayerDiagnostics *player)
     } else if (player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING) {
         command = PLAYER_COMMAND_PAUSE;
     } else {
+        bool started = false;
         if (player->state == PLAYER_STARTING || player->command_pending) {
             return;
         }
-        notify_alarm_manual_transport(false);
         if (selected >= 0) {
             uint32_t start_ms = preloaded_resume ? resume_position_ms : 0U;
-            (void)start_track_core((uint32_t)selected, start_ms);
+            started = start_track_core((uint32_t)selected, start_ms);
         } else if (active_queue_count > 0U) {
-            start_queue_slot(0U);
+            started = start_queue_slot(0U);
+        }
+        if (started) {
+            notify_alarm_manual_transport(false);
         }
         return;
     }
@@ -4894,19 +5150,22 @@ static void control_event(lv_event_t *event)
         toggle_play_pause_action(&player);
         return;
     }
-    notify_alarm_manual_transport(true);
     seek_in_flight = false;
     result = player_request(PLAYER_COMMAND_STOP, NULL, 0);
     notify_result(result);
     if (result == PLAYER_CONTROL_OK) {
-        preloaded_resume = false;
-        resume_position_ms = 0U;
-        persist_state.last_position_ms = 0U;
-        if (player.duration_ms != 0U) {
-            persist_state.last_duration_ms = player.duration_ms;
+        bool was_alarm_playback = alarm_playback_active;
+        notify_alarm_manual_transport(true);
+        if (!was_alarm_playback) {
+            preloaded_resume = false;
+            resume_position_ms = 0U;
+            persist_state.last_position_ms = 0U;
+            if (player.duration_ms != 0U) {
+                persist_state.last_duration_ms = player.duration_ms;
+            }
+            persist_dirty_bkp = true;
+            persist_dirty_flash = true;
         }
-        persist_dirty_bkp = true;
-        persist_dirty_flash = true;
     }
 }
 
@@ -5028,6 +5287,7 @@ static void volume_event(lv_event_t *event)
     if (value > 100) value = 100;
     edge_vol_active = false;
     alarm_clock_on_manual_volume(&alarm_clock);
+    alarm_pending_restore_vol = false;
     if (code == LV_EVENT_VALUE_CHANGED) {
         notify_result(player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)value));
         persist_state.volume = (uint8_t)value;
@@ -5813,6 +6073,8 @@ static void reset_selection_for_rescan(void)
 {
     uint32_t tab_i;
     selected = -1;
+    alarm_playback_active = false;
+    alarm_resume_snapshot.valid = false;
     preloaded_resume = false;
     preserve_resumed_meta = false;
     persisted_meta_generation = UINT32_MAX;
@@ -7192,7 +7454,9 @@ static void update(uint32_t elapsed_ms)
                        active_screen == SCREEN_USB ||
                        player.usb_msc.active;
     {
-        uint8_t cur_vol = edge_vol_active ? (uint8_t)edge_vol_target : (uint8_t)player.volume;
+        uint8_t cur_vol = (sleep_timer_is_fading(&sleep_timer) || volume_restore_pending)
+                          ? persist_state.volume
+                          : (edge_vol_active ? (uint8_t)edge_vol_target : (uint8_t)player.volume);
         AlarmAction alarm_act = alarm_clock_tick(&alarm_clock,
                                                  elapsed_ms,
                                                  clock_summary.utc_epoch,
@@ -7208,6 +7472,8 @@ static void update(uint32_t elapsed_ms)
                                                  player.muted);
         if (alarm_act.kind != ALARM_ACTION_NONE || alarm_act.restore_audio) {
             execute_alarm_action(&alarm_act, &player, &library);
+            player_get_diagnostics(&player);
+        } else if (retry_pending_alarm_commands(&player)) {
             player_get_diagnostics(&player);
         }
     }
@@ -7234,7 +7500,7 @@ static void update(uint32_t elapsed_ms)
         if (alarm_clock_on_track_end(&alarm_clock).kind == ALARM_ACTION_REPLAY) {
             int32_t replay_idx = alarm_track_index >= 0 ? alarm_track_index : selected;
             if (replay_idx >= 0) {
-                (void)start_track_core((uint32_t)replay_idx, 0U);
+                (void)start_track_core_ex((uint32_t)replay_idx, 0U, true);
             }
             return;
         }
@@ -7332,7 +7598,7 @@ static void update(uint32_t elapsed_ms)
                 }
                 set_track_artist_text(chosen_artist);
 
-                if (selected >= 0) {
+                if (selected >= 0 && !alarm_playback_active) {
                     copy_utf8_clean(persist_state.last_title, sizeof persist_state.last_title,
                                     chosen_title);
                     copy_utf8_clean(persist_state.last_artist, sizeof persist_state.last_artist,
@@ -7340,10 +7606,10 @@ static void update(uint32_t elapsed_ms)
                 }
             }
         }
-        if (selected >= 0 && !pending_switch && player.duration_ms != 0U) {
+        if (selected >= 0 && !pending_switch && player.duration_ms != 0U && !alarm_playback_active) {
             persist_state.last_duration_ms = player.duration_ms;
         }
-        if (!pending_switch && !player.command_pending && selected >= 0) {
+        if (!pending_switch && !player.command_pending && selected >= 0 && !alarm_playback_active) {
             if (metadata != NULL && !holding_resumed_meta &&
                 persisted_meta_generation != player.generation) {
                 persisted_meta_generation = player.generation;
@@ -7358,7 +7624,7 @@ static void update(uint32_t elapsed_ms)
             }
         }
         if (player.state == PLAYER_PLAYING && !pending_switch &&
-            player.sample_rate != 0U && selected >= 0 &&
+            player.sample_rate != 0U && selected >= 0 && !alarm_playback_active &&
             (uint32_t)(lv_tick_get() - last_checkpoint_tick) >= LIVE_CHECKPOINT_MS) {
             persist_state.last_position_ms =
                 (uint32_t)((player.consumed_frames * 1000ULL) / player.sample_rate);
@@ -7611,6 +7877,14 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     pending_time_set_ntp = false;
     pending_time_ntp_server_ip = 0U;
     alarm_track_index = -1;
+    alarm_playback_active = false;
+    memset(&alarm_resume_snapshot, 0, sizeof alarm_resume_snapshot);
+    alarm_pending_pause = false;
+    alarm_pending_stop = false;
+    alarm_pending_restore_vol = false;
+    alarm_pending_restore_vol_val = 0U;
+    alarm_pending_restore_mute = false;
+    alarm_pending_restore_mute_val = false;
     alarm_banner_track_buf[0] = '\0';
     drawn_ambient_standby_valid = false;
     drawn_ambient_standby_active = false;
@@ -9529,6 +9803,7 @@ static void process_pending_gestures(void)
         result = player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)next_vol);
         if (result == PLAYER_CONTROL_OK) {
             alarm_clock_on_manual_volume(&alarm_clock);
+            alarm_pending_restore_vol = false;
             edge_vol_active = true;
             edge_vol_target = next_vol;
             edge_vol_settle_deadline_ms = lv_tick_get() + EDGE_VOL_SETTLE_MS;
@@ -9650,13 +9925,17 @@ void player_ui_step(uint32_t elapsed_ms)
             AlarmAction sup_act;
             player_get_diagnostics(&snap);
             player_get_library(&lib_snap);
-            cur_vol = edge_vol_active ? (uint8_t)edge_vol_target : (uint8_t)snap.volume;
+            cur_vol = (sleep_timer_is_fading(&sleep_timer) || volume_restore_pending)
+                      ? persist_state.volume
+                      : (edge_vol_active ? (uint8_t)edge_vol_target : (uint8_t)snap.volume);
             sup_act = alarm_clock_tick(&alarm_clock, 0U, clock_summary.utc_epoch,
                                        clock_summary.year, clock_summary.month, clock_summary.day,
                                        clock_summary.hour, clock_summary.minute, clock_summary.weekday,
                                        clock_summary.valid, true, cur_vol, snap.muted);
             if (sup_act.kind != ALARM_ACTION_NONE || sup_act.restore_audio) {
                 execute_alarm_action(&sup_act, &snap, &lib_snap);
+            } else {
+                (void)retry_pending_alarm_commands(&snap);
             }
             if (drawn_alarm_banner_visible) {
                 drawn_alarm_banner_visible = false;
