@@ -59,7 +59,7 @@ static bool preempt_polling_tx;
 static bool stuck_abort;
 static bool irq_tx_error;
 static uint16_t timeout_remaining;
-static unsigned char sent[16];
+static unsigned char sent[8192];
 static uint16_t sent_count;
 static uint32_t pins;
 static uint32_t ticks;
@@ -694,6 +694,137 @@ static void scenario(const char *name)
             console_signal_external_rx_from_isr();
             test_ipsr = 0U;
             assert(!console_wait_rx(10U));
+        } else if (strcmp(name, "mirror-boot") == 0) {
+            static const char msg1[] = "[boot] clock ok\r\n";
+            static const char msg2[] = "[boot] sdram ok\r\n";
+            uint8_t buf[128];
+            uint32_t cur = 0U;
+            uint32_t dropped = 99U;
+            size_t n;
+            size_t total = (sizeof msg1 - 1U) + (sizeof msg2 - 1U);
+
+            console_mirror_reset();
+            assert(console_mirror_head_seq() == 0U);
+            assert(console_write((const unsigned char *)msg1, sizeof msg1 - 1U));
+            assert(console_write((const unsigned char *)msg2, sizeof msg2 - 1U));
+            assert(console_mirror_head_seq() == (uint32_t)total);
+
+            n = console_mirror_read(&cur, buf, sizeof buf, &dropped);
+            assert(n == total);
+            assert(cur == (uint32_t)total);
+            assert(dropped == 0U);
+            assert(memcmp(buf, msg1, sizeof msg1 - 1U) == 0);
+            assert(memcmp(buf + (sizeof msg1 - 1U), msg2, sizeof msg2 - 1U) == 0);
+        } else if (strcmp(name, "mirror-wrap") == 0) {
+            static uint8_t pattern[6000];
+            static uint8_t buf[CONSOLE_MIRROR_CAPACITY];
+            uint32_t cur;
+            uint32_t dropped;
+            size_t off;
+            size_t n;
+            size_t i;
+
+            for (i = 0U; i < sizeof pattern; ++i) {
+                pattern[i] = (uint8_t)((i * 131U + (i >> 8)) & 0xFFU);
+            }
+
+            /* Incremental writes totaling 6000 bytes wrap cleanly across 4096. */
+            console_mirror_reset();
+            for (off = 0U; off < sizeof pattern; off += 100U) {
+                assert(console_write(&pattern[off], 100U));
+            }
+            assert(console_mirror_head_seq() == 6000U);
+            cur = 0U;
+            dropped = 0U;
+            n = console_mirror_read(&cur, buf, sizeof buf, &dropped);
+            assert(n == CONSOLE_MIRROR_CAPACITY);
+            assert(cur == 6000U);
+            assert(dropped == 6000U - CONSOLE_MIRROR_CAPACITY);
+            assert(memcmp(buf, &pattern[6000U - CONSOLE_MIRROR_CAPACITY], CONSOLE_MIRROR_CAPACITY) == 0);
+
+            /* Single large write >= CONSOLE_MIRROR_CAPACITY plus partial reads. */
+            console_mirror_reset();
+            assert(console_write(&pattern[0], 300U));
+            assert(console_write(&pattern[300], 5700U));
+            assert(console_mirror_head_seq() == 6000U);
+            cur = 0U;
+            dropped = 0U;
+            n = console_mirror_read(&cur, buf, 1000U, &dropped);
+            assert(n == 1000U);
+            assert(dropped == 6000U - CONSOLE_MIRROR_CAPACITY);
+            assert(cur == (6000U - CONSOLE_MIRROR_CAPACITY) + 1000U);
+            assert(memcmp(buf, &pattern[6000U - CONSOLE_MIRROR_CAPACITY], 1000U) == 0);
+
+            n = console_mirror_read(&cur, buf, sizeof buf, &dropped);
+            assert(n == CONSOLE_MIRROR_CAPACITY - 1000U);
+            assert(dropped == 0U);
+            assert(cur == 6000U);
+            assert(memcmp(buf, &pattern[(6000U - CONSOLE_MIRROR_CAPACITY) + 1000U],
+                          CONSOLE_MIRROR_CAPACITY - 1000U) == 0);
+        } else if (strcmp(name, "mirror-tx-fail") == 0) {
+            static const char poll_err[] = "uart err line\r\n";
+            static const char irq_err[] = "irq err\r\n";
+            uint8_t buf[64];
+            uint32_t cur = 0U;
+            uint32_t dropped = 99U;
+            size_t n;
+
+            console_mirror_reset();
+            tx_result = HAL_ERROR;
+            tx_error = HAL_UART_ERROR_ORE;
+            assert(!console_write((const unsigned char *)poll_err, sizeof poll_err - 1U));
+            tx_result = HAL_OK;
+            tx_error = 0U;
+            assert(console_mirror_head_seq() == sizeof poll_err - 1U);
+            n = console_mirror_read(&cur, buf, sizeof buf, &dropped);
+            assert(n == sizeof poll_err - 1U);
+            assert(cur == sizeof poll_err - 1U);
+            assert(dropped == 0U);
+            assert(memcmp(buf, poll_err, sizeof poll_err - 1U) == 0);
+
+            assert(console_enable_task_tx());
+            irq_tx_error = true;
+            tx_error = HAL_UART_ERROR_FE;
+            assert(!console_write((const unsigned char *)irq_err, sizeof irq_err - 1U));
+            irq_tx_error = false;
+            tx_error = 0U;
+            assert(console_mirror_head_seq() == (sizeof poll_err - 1U) + (sizeof irq_err - 1U));
+            n = console_mirror_read(&cur, buf, sizeof buf, &dropped);
+            assert(n == sizeof irq_err - 1U);
+            assert(cur == (sizeof poll_err - 1U) + (sizeof irq_err - 1U));
+            assert(dropped == 0U);
+            assert(memcmp(buf, irq_err, sizeof irq_err - 1U) == 0);
+        } else if (strcmp(name, "mirror-edge") == 0) {
+            static const char msg[] = "hello";
+            uint8_t buf[16];
+            uint32_t cur;
+            uint32_t dropped;
+
+            console_mirror_reset();
+            assert(console_write((const unsigned char *)msg, sizeof msg - 1U));
+            assert(console_mirror_head_seq() == 5U);
+
+            cur = console_mirror_head_seq();
+            dropped = 99U;
+            assert(console_mirror_read(&cur, buf, sizeof buf, &dropped) == 0U);
+            assert(cur == 5U && dropped == 0U);
+
+            cur = 0U;
+            dropped = 99U;
+            assert(console_mirror_read(&cur, buf, 0U, &dropped) == 0U);
+            assert(cur == 0U && dropped == 0U);
+
+            dropped = 99U;
+            assert(console_mirror_read(NULL, buf, sizeof buf, &dropped) == 0U);
+            assert(dropped == 0U);
+
+            dropped = 99U;
+            assert(console_mirror_read(&cur, NULL, sizeof buf, &dropped) == 0U);
+            assert(cur == 0U && dropped == 0U);
+
+            assert(console_mirror_read(&cur, buf, sizeof buf, NULL) == 5U);
+            assert(cur == 5U && memcmp(buf, msg, 5U) == 0);
+            assert(console_mirror_head_seq() == 5U);
         } else if (strcmp(name, "emergency-mid-tx") == 0) {
             static const unsigned char fatal_msg[] = "fatal";
             assert(console_enable_task_tx());
@@ -788,7 +919,8 @@ int main(int argc, char **argv)
     static const char *cases[] = {
         "not-ready", "init-error", "init-context", "stdio", "arguments", "context",
         "timeout", "tick-wrap", "tx-error", "library-exit",
-        "task-tx", "task-rx", "task-ext-wake", "task-timeout-abort", "task-stuck-reinit", "emergency-mid-tx"
+        "task-tx", "task-rx", "task-ext-wake", "task-timeout-abort", "task-stuck-reinit", "emergency-mid-tx",
+        "mirror-boot", "mirror-wrap", "mirror-tx-fail", "mirror-edge"
     };
     size_t index;
     bool failed = false;
