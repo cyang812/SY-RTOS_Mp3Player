@@ -1209,6 +1209,7 @@ static void handle_time(const char *cursor)
                 send_error("time", "invalid");
                 return;
             }
+            net_service_set_pending_ntp_ip(ip);
             net_service_request_time_sync();
             send_reply("[cmd] ok time sync ntp=%s\r\n", is_auto ? "auto" : arg);
         }

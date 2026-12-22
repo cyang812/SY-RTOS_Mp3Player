@@ -136,6 +136,11 @@ static AlarmConfig s_last_alarm_cfg;
 static bool s_alarm_set_ok;
 static uint32_t s_time_prefs_calls;
 static bool s_time_prefs_ok;
+static bool s_async_time_prefs;
+static bool s_deferred_tz_valid;
+static int16_t s_deferred_tz;
+static bool s_deferred_ntp_valid;
+static uint32_t s_deferred_ntp_ip;
 
 static uint32_t s_dhcp_opt_dns_ip;
 static uint32_t s_dhcp_opt_ntp_ip;
@@ -601,6 +606,17 @@ bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, 
     if (!s_time_prefs_ok) {
         return false;
     }
+    if (s_async_time_prefs) {
+        if (set_tz) {
+            s_deferred_tz_valid = true;
+            s_deferred_tz = tz_offset_min;
+        }
+        if (set_ntp) {
+            s_deferred_ntp_valid = true;
+            s_deferred_ntp_ip = ntp_server_ip;
+        }
+        return true;
+    }
     if (set_tz) {
         s_alarm_snap.tz_offset_min = tz_offset_min;
     }
@@ -608,6 +624,18 @@ bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, 
         s_alarm_snap.ntp_server_ip = ntp_server_ip;
     }
     return true;
+}
+
+static void flush_deferred_time_prefs(void)
+{
+    if (s_deferred_tz_valid) {
+        s_alarm_snap.tz_offset_min = s_deferred_tz;
+        s_deferred_tz_valid = false;
+    }
+    if (s_deferred_ntp_valid) {
+        s_alarm_snap.ntp_server_ip = s_deferred_ntp_ip;
+        s_deferred_ntp_valid = false;
+    }
 }
 
 uint32_t console_mirror_head_seq(void)
@@ -1005,6 +1033,49 @@ static void send_http_raw(uint16_t port, const char *req)
     ack_pending_tx(port);
 }
 
+static void close_conn_nodrain(uint16_t port)
+{
+    if (s_saw_fin) {
+        inject_tcp(port, s_client_seq, s_board_seq, 0x11U, NULL, 0U);
+        pump_ms(1U);
+        s_client_seq++;
+    }
+    s_capture_tcp = false;
+}
+
+static const char *http_get_nodrain(const char *path)
+{
+    static char req[512];
+    static char resp[TX_STREAM_MAX + 1U];
+    uint16_t port = open_conn();
+    int n = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: mp3player.local\r\n\r\n", path);
+    assert(n > 0 && (size_t)n < sizeof req);
+    send_http_raw(port, req);
+    assert(s_tcp_rx_len < sizeof resp);
+    memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+    resp[s_tcp_rx_len] = '\0';
+    close_conn_nodrain(port);
+    return resp;
+}
+
+static const char *http_post_json_nodrain(const char *path, const char *body)
+{
+    static char req[1024];
+    static char resp[TX_STREAM_MAX + 1U];
+    uint16_t port = open_conn();
+    int n = snprintf(req, sizeof req,
+                     "POST %s HTTP/1.1\r\nHost: mp3player.local\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %u\r\n\r\n%s",
+                     path, (unsigned)strlen(body), body);
+    assert(n > 0 && (size_t)n < sizeof req);
+    send_http_raw(port, req);
+    assert(s_tcp_rx_len < sizeof resp);
+    memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+    resp[s_tcp_rx_len] = '\0';
+    close_conn_nodrain(port);
+    return resp;
+}
+
 static const char *http_get(const char *path)
 {
     static char req[512];
@@ -1150,6 +1221,11 @@ static void reset_env(bool init_ok)
     s_alarm_set_ok = true;
     s_time_prefs_calls = 0U;
     s_time_prefs_ok = true;
+    s_async_time_prefs = false;
+    s_deferred_tz_valid = false;
+    s_deferred_tz = 0;
+    s_deferred_ntp_valid = false;
+    s_deferred_ntp_ip = 0U;
 
     s_dhcp_opt_dns_ip = 0U;
     s_dhcp_opt_ntp_ip = 0U;
@@ -1970,6 +2046,97 @@ static void test_rest_time_alarm_and_extended_status_stats(void)
     puts("PASS: REST /api/time, /api/alarm, and extended /api/status + /api/stats");
 }
 
+static void test_async_pending_ntp_override_and_cli_handoff(void)
+{
+    const char *r;
+
+    /* A+B: POST /api/time overrides before UI drain, GET reports pending IP, expires after 1000 ms. */
+    reset_env(true);
+    s_auto_arp_reply = true;
+    s_dhcp_opt_ntp_ip = 0xC0A80103U;
+    s_async_time_prefs = true;
+    bring_up_dhcp();
+    s_sntp_tx_count = 0U;
+    s_last_sntp_dst_ip = 0U;
+
+    r = http_post_json_nodrain("/api/time", "{\"ntpIp\":\"192.168.1.9\",\"sync\":true}");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+    assert(s_alarm_snap.ntp_server_ip == 0U);
+    assert(s_deferred_ntp_valid && s_deferred_ntp_ip == 0xC0A80109U);
+    pump_ms(10U);
+    assert(s_sntp_tx_count >= 1U && s_last_sntp_dst_ip == 0xC0A80109U);
+
+    r = http_get_nodrain("/api/time");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+    assert(strstr(r, "\"customNtpIp\":\"192.168.1.9\"") != NULL);
+
+    /* Without UI draining, override expires after 1000 ms and falls back to snapshot IP (0). */
+    pump_ms(1000U);
+    r = http_get_nodrain("/api/time");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+    assert(strstr(r, "\"customNtpIp\":\"\"") != NULL);
+
+    /* C: Fresh POST pending IP overridden immediately by CLI IP, then by CLI auto before UI drains. */
+    reset_env(true);
+    s_auto_arp_reply = true;
+    s_dhcp_opt_ntp_ip = 0xC0A80103U;
+    s_async_time_prefs = true;
+    bring_up_dhcp();
+    s_sntp_tx_count = 0U;
+    s_last_sntp_dst_ip = 0U;
+
+    r = http_post_json_nodrain("/api/time", "{\"ntpIp\":\"192.168.1.9\",\"sync\":true}");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+    pump_ms(10U);
+    assert(s_last_sntp_dst_ip == 0xC0A80109U);
+
+    /* CLI: time sync 192.168.1.10 before UI drains. */
+    s_sntp_tx_count = 0U;
+    s_last_sntp_dst_ip = 0U;
+    assert(player_ui_set_time_prefs(false, 0, true, 0xC0A8010AU));
+    net_service_set_pending_ntp_ip(0xC0A8010AU);
+    net_service_request_time_sync();
+    pump_ms(10U);
+    assert(s_alarm_snap.ntp_server_ip == 0U);
+    assert(s_sntp_tx_count >= 1U && s_last_sntp_dst_ip == 0xC0A8010AU);
+    r = http_get_nodrain("/api/time");
+    assert(strstr(r, "\"customNtpIp\":\"192.168.1.10\"") != NULL);
+
+    /* CLI: time sync auto while 192.168.1.10 override is still fresh (< 1000 ms). */
+    s_sntp_tx_count = 0U;
+    s_last_sntp_dst_ip = 0U;
+    assert(player_ui_set_time_prefs(false, 0, true, 0U));
+    net_service_set_pending_ntp_ip(0U);
+    net_service_request_time_sync();
+    pump_ms(10U);
+    assert(s_sntp_tx_count >= 1U && s_last_sntp_dst_ip == 0xC0A80103U);
+    r = http_get_nodrain("/api/time");
+    assert(strstr(r, "\"customNtpIp\":\"\"") != NULL);
+
+    /* D: Non-zero snapshot IP overridden immediately by CLI time sync auto before UI drains. */
+    reset_env(true);
+    s_auto_arp_reply = true;
+    s_dhcp_opt_ntp_ip = 0xC0A80103U;
+    s_async_time_prefs = true;
+    s_alarm_snap.ntp_server_ip = 0xC0A80109U;
+    bring_up_dhcp();
+    s_sntp_tx_count = 0U;
+    s_last_sntp_dst_ip = 0U;
+    assert(player_ui_set_time_prefs(false, 0, true, 0U));
+    net_service_set_pending_ntp_ip(0U);
+    net_service_request_time_sync();
+    pump_ms(10U);
+    assert(s_alarm_snap.ntp_server_ip == 0xC0A80109U);
+    assert(s_sntp_tx_count >= 1U && s_last_sntp_dst_ip == 0xC0A80103U);
+    r = http_get_nodrain("/api/time");
+    assert(strstr(r, "\"customNtpIp\":\"\"") != NULL);
+
+    /* Flushing deferred UI prefs commits 0U to snapshot cleanly. */
+    flush_deferred_time_prefs();
+    assert(s_alarm_snap.ntp_server_ip == 0U);
+    puts("PASS: async pending NTP override, 1000 ms expiry, and CLI handoff");
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -1987,6 +2154,7 @@ int main(void)
     test_rest_console_incremental_and_dropped();
     test_dhcp_sntp_manual_hold_and_linklocal();
     test_rest_time_alarm_and_extended_status_stats();
+    test_async_pending_ntp_override_and_cli_handoff();
     puts("PASS: net_service integration");
     return 0;
 }

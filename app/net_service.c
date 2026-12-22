@@ -2051,9 +2051,7 @@ static int http_handle_time(void *ctx, const char *body, size_t body_len,
             return json_reply_err(409, "ui busy", resp_json, resp_cap);
         }
         if (has_ntp) {
-            s_pending_ntp_valid = true;
-            s_pending_ntp_ip = ntp_ip;
-            s_pending_ntp_set_ms = s_last_now_ms;
+            net_service_set_pending_ntp_ip(ntp_ip);
         }
     }
 
@@ -2440,6 +2438,16 @@ void net_service_poll(uint32_t now_ms)
 bool net_service_active_fast_poll(void)
 {
     return s_initialized && s_eth_ready && (s_cached_link_up || s_ota.reboot_pending);
+}
+
+void net_service_set_pending_ntp_ip(uint32_t ntp_server_ip)
+{
+    if (!s_initialized) {
+        return;
+    }
+    s_pending_ntp_valid = true;
+    s_pending_ntp_ip = ntp_server_ip;
+    s_pending_ntp_set_ms = s_last_now_ms;
 }
 
 void net_service_request_time_sync(void)

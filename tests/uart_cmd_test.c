@@ -64,6 +64,12 @@ static uint32_t last_prefs_ntp;
 
 static uint32_t time_sync_calls;
 static uint32_t manual_time_calls;
+static uint32_t pending_ntp_calls;
+static uint32_t last_pending_ntp_ip;
+static uint32_t time_call_seq;
+static uint32_t time_prefs_seq;
+static uint32_t pending_ntp_seq;
+static uint32_t time_sync_seq;
 
 static const char *const fake_tracks[3] = {
     "demo.mp3",
@@ -161,6 +167,12 @@ static void reset_env(void)
     last_prefs_ntp = 0U;
     time_sync_calls = 0U;
     manual_time_calls = 0U;
+    pending_ntp_calls = 0U;
+    last_pending_ntp_ip = 0U;
+    time_call_seq = 0U;
+    time_prefs_seq = 0U;
+    pending_ntp_seq = 0U;
+    time_sync_seq = 0U;
     next_request_result = PLAYER_CONTROL_OK;
     next_scan_result = PLAYER_CONTROL_OK;
     last_command = PLAYER_COMMAND_PLAY;
@@ -224,9 +236,17 @@ void net_service_get_diagnostics(NetServiceDiagnostics *out)
     }
 }
 
+void net_service_set_pending_ntp_ip(uint32_t ntp_server_ip)
+{
+    pending_ntp_calls++;
+    last_pending_ntp_ip = ntp_server_ip;
+    pending_ntp_seq = ++time_call_seq;
+}
+
 void net_service_request_time_sync(void)
 {
     time_sync_calls++;
+    time_sync_seq = ++time_call_seq;
 }
 
 void net_service_on_manual_time_set(void)
@@ -317,6 +337,7 @@ bool player_ui_set_alarm_config(const AlarmConfig *cfg)
 bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, uint32_t ntp_server_ip)
 {
     time_prefs_calls++;
+    time_prefs_seq = ++time_call_seq;
     last_prefs_set_tz = set_tz;
     last_prefs_tz = tz_offset_min;
     last_prefs_set_ntp = set_ntp;
@@ -324,11 +345,9 @@ bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, 
     if (!next_time_prefs_ok) {
         return false;
     }
+    /* Match production async contract: UI task drains pending NTP IP later. */
     if (set_tz) {
         fake_alarm_snap.tz_offset_min = tz_offset_min;
-    }
-    if (set_ntp) {
-        fake_alarm_snap.ntp_server_ip = ntp_server_ip;
     }
     return true;
 }
@@ -850,24 +869,37 @@ static void test_time_and_alarm_commands(void)
     /* time sync [auto|<ipv4>] */
     reset_env();
     uart_cmd_process_line("time sync");
-    assert(time_prefs_calls == 0U && time_sync_calls == 1U);
+    assert(time_prefs_calls == 0U && pending_ntp_calls == 0U && time_sync_calls == 1U);
     assert(strcmp(tx_buf, "[cmd] ok time sync\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("time sync 203.107.6.88");
     assert(time_prefs_calls == 1U && last_prefs_set_ntp && last_prefs_ntp == 0xCB6B0658U);
+    assert(pending_ntp_calls == 1U && last_pending_ntp_ip == 0xCB6B0658U);
     assert(time_sync_calls == 1U);
+    assert(time_prefs_seq < pending_ntp_seq && pending_ntp_seq < time_sync_seq);
+    assert(fake_alarm_snap.ntp_server_ip == 0U);
     assert(strcmp(tx_buf, "[cmd] ok time sync ntp=203.107.6.88\r\n") == 0);
 
     reset_env();
+    fake_alarm_snap.ntp_server_ip = 0xCB6B0658U;
     uart_cmd_process_line("time sync auto");
     assert(time_prefs_calls == 1U && last_prefs_set_ntp && last_prefs_ntp == 0U);
+    assert(pending_ntp_calls == 1U && last_pending_ntp_ip == 0U);
     assert(time_sync_calls == 1U);
+    assert(time_prefs_seq < pending_ntp_seq && pending_ntp_seq < time_sync_seq);
+    assert(fake_alarm_snap.ntp_server_ip == 0xCB6B0658U);
     assert(strcmp(tx_buf, "[cmd] ok time sync ntp=auto\r\n") == 0);
 
     reset_env();
+    next_time_prefs_ok = false;
+    uart_cmd_process_line("time sync 203.107.6.88");
+    assert(time_prefs_calls == 1U && pending_ntp_calls == 0U && time_sync_calls == 0U);
+    assert(strcmp(tx_buf, "[cmd] err time reason=invalid\r\n") == 0);
+
+    reset_env();
     uart_cmd_process_line("time sync 999.1.2.3");
-    assert(time_prefs_calls == 0U && time_sync_calls == 0U);
+    assert(time_prefs_calls == 0U && pending_ntp_calls == 0U && time_sync_calls == 0U);
     assert(strcmp(tx_buf, "[cmd] err time reason=bad_args\r\n") == 0);
 
     reset_env();
