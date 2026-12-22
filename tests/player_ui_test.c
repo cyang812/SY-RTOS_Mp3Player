@@ -6027,6 +6027,280 @@ static void task7_ambient_clock_and_alarm_check(const uint8_t *font, size_t font
         click("Dismiss");
         assert(player.state == PLAYER_STOPPED && player.volume == base_vol);
     }
+
+    /* 14. Final fix wave regressions: remote transport/volume alarm hooks,
+     *     sync_external_track defense-in-depth, suppressed SNOOZED after manual
+     *     volume override, redundant pref QSPI wear guard, and standby cover guard. */
+    {
+        lv_obj_t *amb_backdrop;
+
+        /* 14a. Remote STOP dismisses ringing alarm & restores pre-alarm audio without duplicate STOP. */
+        assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_NOW));
+        advance(2);
+        player.state = PLAYER_STOPPED;
+        player.completed = false;
+        player.volume = 38U;
+        player.muted = true;
+        cfg.enabled = true;
+        cfg.repeat = (uint8_t)ALARM_REPEAT_DAILY;
+        cfg.source = (uint8_t)ALARM_SOURCE_TRACK_INDEX;
+        cfg.track_index = 2U;
+        cfg.volume = 70U;
+        cfg.minute = 17U;
+        assert(player_ui_set_alarm_config(&cfg));
+        advance(2);
+        clk.minute = 17U;
+        clk.utc_epoch += 60U;
+        player_ui_set_clock_summary(&clk);
+        player_ui_step(50U);
+        assert(player.state == PLAYER_PLAYING && !player.muted);
+        assert(label(lv_screen_active(), "ALARM 08:17") != NULL);
+        stop_calls = 0U;
+        player.state = PLAYER_STOPPED;
+        player_ui_notify_remote_transport(true);
+        player_ui_step(50U);
+        assert(stop_calls == 0U && player.volume == 38U && player.muted);
+        assert(label(lv_screen_active(), "ALARM 08:17") == NULL);
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_IDLE);
+
+        /* 14b. Remote PAUSE dismisses ringing alarm without restoring audio or continuing fade. */
+        cfg.minute = 18U;
+        assert(player_ui_set_alarm_config(&cfg));
+        advance(2);
+        clk.minute = 18U;
+        clk.utc_epoch += 60U;
+        player_ui_set_clock_summary(&clk);
+        player_ui_step(50U);
+        assert(player.state == PLAYER_PLAYING && player.volume == ALARM_FADE_START_VOL);
+        stop_calls = 0U;
+        player.state = PLAYER_PAUSED;
+        player_ui_notify_remote_transport(false);
+        player_ui_step(50U);
+        assert(stop_calls == 0U && !player.muted && player.volume == ALARM_FADE_START_VOL);
+        assert(label(lv_screen_active(), "ALARM 08:18") == NULL);
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_IDLE);
+        for (i = 0U; i < 300U; ++i) {
+            player_ui_step(50U);
+        }
+        assert(player.volume == ALARM_FADE_START_VOL);
+
+        /* 14c. Remote volume cancels alarm fade and blocks pre-alarm volume restore on remote STOP. */
+        player.state = PLAYER_STOPPED;
+        player.volume = 38U;
+        player.muted = true;
+        cfg.minute = 19U;
+        assert(player_ui_set_alarm_config(&cfg));
+        advance(2);
+        clk.minute = 19U;
+        clk.utc_epoch += 60U;
+        player_ui_set_clock_summary(&clk);
+        player_ui_step(50U);
+        assert(player.state == PLAYER_PLAYING && player.volume == ALARM_FADE_START_VOL);
+        player.volume = 44U;
+        player_ui_notify_remote_volume();
+        player_ui_step(50U);
+        for (i = 0U; i < 300U; ++i) {
+            player_ui_step(50U);
+        }
+        assert(player.volume == 44U);
+        player.state = PLAYER_STOPPED;
+        player_ui_notify_remote_transport(true);
+        player_ui_step(50U);
+        assert(player.volume == 44U);
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_IDLE);
+
+        /* 14d. Remote PLAY dismisses alarm so EOF does not hijack back; sync_external_track also dismisses. */
+        cfg.minute = 20U;
+        assert(player_ui_set_alarm_config(&cfg));
+        advance(2);
+        clk.minute = 20U;
+        clk.utc_epoch += 60U;
+        player_ui_set_clock_summary(&clk);
+        player_ui_step(50U);
+        assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
+        player.generation++;
+        player.track_path_hash = playlist_path_hash(paths[0]);
+        strcpy_s(selected_path, sizeof selected_path, paths[0]);
+        player.state = PLAYER_PLAYING;
+        player_ui_notify_remote_transport(false);
+        player_ui_step(50U);
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_IDLE);
+        player.completed = true;
+        player.state = PLAYER_STOPPED;
+        player_ui_step(50U);
+        assert(strcmp(selected_path, paths[0]) != 0 || player.state == PLAYER_STOPPED);
+        assert(strcmp(selected_path, paths[2]) != 0);
+        player.completed = false;
+
+        /* Defense-in-depth: external track change without remote hook also dismisses alarm. */
+        cfg.minute = 21U;
+        assert(player_ui_set_alarm_config(&cfg));
+        advance(2);
+        clk.minute = 21U;
+        clk.utc_epoch += 60U;
+        player_ui_set_clock_summary(&clk);
+        player_ui_step(50U);
+        assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
+        player.generation++;
+        player.track_path_hash = playlist_path_hash(paths[0]);
+        strcpy_s(selected_path, sizeof selected_path, paths[0]);
+        player_ui_step(50U);
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_IDLE);
+
+        /* 14e. Suppressed SNOOZED after manual volume override cleans alarm_playback_active & restores snapshot. */
+        if (!player_ui_is_track_favorite(playlist_path_hash(paths[2]))) {
+            assert(player_ui_request_action(PLAYER_UI_ACTION_TOGGLE_FAV, 2U));
+            advance(2);
+        }
+        assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_LIBRARY));
+        advance(2);
+        assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 1U));
+        advance(2);
+        player.consumed_frames = 45ULL * 44100ULL;
+        click(LV_SYMBOL_PAUSE);
+        advance(2);
+        cfg.source = (uint8_t)ALARM_SOURCE_FAVORITES;
+        cfg.minute = 22U;
+        assert(player_ui_set_alarm_config(&cfg));
+        advance(2);
+        clk.minute = 22U;
+        clk.utc_epoch += 60U;
+        player_ui_set_clock_summary(&clk);
+        player_ui_step(50U);
+        assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
+        player.volume = 48U;
+        player_ui_notify_remote_volume();
+        player_ui_step(50U);
+        click("Snooze");
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_SNOOZED);
+        player.usb_msc.active = true;
+        player.state = PLAYER_STOPPED;
+        player_ui_step(50U);
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_IDLE);
+        player.usb_msc.active = false;
+        advance(2);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        memset(&loaded, 0, sizeof loaded);
+        assert(persist_load(&loaded));
+        assert(loaded.last_track_hash == playlist_path_hash(paths[1]));
+        assert(loaded.last_position_ms == 45000U);
+        last_play_start_ms = UINT32_MAX;
+        click(LV_SYMBOL_PLAY);
+        assert(strcmp(selected_path, paths[1]) == 0 && last_play_start_ms == 45000U);
+        assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_LIBRARY));
+        advance(2);
+        assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
+        advance(2);
+        player.consumed_frames = 7ULL * 44100ULL;
+        for (i = 0U; i < 140U; ++i) {
+            player_ui_step(50U);
+        }
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        memset(&loaded, 0, sizeof loaded);
+        assert(persist_load(&loaded));
+        assert(loaded.last_track_hash == playlist_path_hash(paths[0]));
+
+        /* Repeat via OTA early-return path. */
+        assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_LIBRARY));
+        advance(2);
+        assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 1U));
+        advance(2);
+        player.consumed_frames = 45ULL * 44100ULL;
+        click(LV_SYMBOL_PAUSE);
+        advance(2);
+        cfg.minute = 23U;
+        assert(player_ui_set_alarm_config(&cfg));
+        advance(2);
+        clk.minute = 23U;
+        clk.utc_epoch += 60U;
+        player_ui_set_clock_summary(&clk);
+        player_ui_step(50U);
+        assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
+        player.volume = 48U;
+        player_ui_notify_remote_volume();
+        player_ui_step(50U);
+        click("Snooze");
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_SNOOZED);
+        memset(&ota_state, 0, sizeof ota_state);
+        ota_state.active = true;
+        player.state = PLAYER_STOPPED;
+        strcpy_s(ota_state.status, sizeof ota_state.status, "OTA snooze clear");
+        player_ui_set_ota_state(&ota_state);
+        player_ui_step(50U);
+        player_ui_get_alarm_snapshot(&snap);
+        assert(snap.state == (uint8_t)ALARM_STATE_IDLE);
+        ota_state.active = false;
+        player_ui_set_ota_state(&ota_state);
+        advance(2);
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        memset(&loaded, 0, sizeof loaded);
+        assert(persist_load(&loaded));
+        assert(loaded.last_track_hash == playlist_path_hash(paths[1]));
+        assert(loaded.last_position_ms == 45000U);
+        last_play_start_ms = UINT32_MAX;
+        click(LV_SYMBOL_PLAY);
+        assert(strcmp(selected_path, paths[1]) == 0 && last_play_start_ms == 45000U);
+        assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_LIBRARY));
+        advance(2);
+        assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 0U));
+        advance(2);
+        player.consumed_frames = 7ULL * 44100ULL;
+        for (i = 0U; i < 140U; ++i) {
+            player_ui_step(50U);
+        }
+        memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+        memset(&loaded, 0, sizeof loaded);
+        assert(persist_load(&loaded));
+        assert(loaded.last_track_hash == playlist_path_hash(paths[0]));
+
+        /* 14f. Redundant alarm / TZ / NTP writes do not dirty QSPI. */
+        assert(player_ui_set_time_prefs(true, 480, true, 0xCB6B0658U));
+        assert(player_ui_set_alarm_config(&cfg));
+        for (i = 0U; i < 10U; ++i) {
+            player_ui_step(50U);
+        }
+        qspi_w0 = qspi_write_calls;
+        qspi_e0 = qspi_erase_calls;
+        assert(player_ui_set_time_prefs(true, 480, true, 0xCB6B0658U));
+        assert(player_ui_set_alarm_config(&cfg));
+        for (i = 0U; i < 12U; ++i) {
+            player_ui_step(50U);
+        }
+        assert(qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+
+        /* 14g. Late cover decode completing in Ambient standby must not un-hide backdrop. */
+        click(LV_SYMBOL_PAUSE);
+        advance(2);
+        assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_AMBIENT));
+        advance(4);
+        amb_view = find_visible_ambient_view();
+        assert(amb_view != NULL);
+        amb_backdrop = find_ambient_backdrop_img(amb_view);
+        assert(amb_backdrop != NULL && !lv_obj_is_visible(amb_backdrop));
+        metadata.picture_result = METADATA_READY;
+        metadata.picture_format = METADATA_PNG;
+        metadata.picture_width = 128;
+        metadata.picture_height = 128;
+        metadata.picture_bytes = (uint32_t)test_cover_png_solid(
+            metadata.picture, sizeof metadata.picture, 128, 128);
+        player.generation++;
+        player.track_path_hash = playlist_path_hash(paths[0]);
+        for (i = 0U; i < 6U; ++i) {
+            player_ui_step(50U);
+        }
+        assert(!lv_obj_is_visible(amb_backdrop));
+        player.state = PLAYER_PLAYING;
+        advance(4);
+        assert(lv_obj_is_visible(amb_backdrop));
+    }
 }
 
 int main(int argc, char **argv)

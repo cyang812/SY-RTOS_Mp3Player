@@ -408,6 +408,9 @@ static bool pending_time_set_tz;
 static int16_t pending_time_tz_offset_min;
 static bool pending_time_set_ntp;
 static uint32_t pending_time_ntp_server_ip;
+static bool pending_remote_transport_stop;
+static bool pending_remote_transport_other;
+static bool pending_remote_volume;
 typedef struct {
     bool valid;
     uint64_t last_track_hash;
@@ -3717,6 +3720,7 @@ static void execute_alarm_action(const AlarmAction *action,
 
 static void notify_alarm_manual_transport(bool stopping)
 {
+    AlarmState prev_state = alarm_clock_state(&alarm_clock);
     AlarmAction act;
     alarm_pending_pause = false;
     alarm_pending_stop = false;
@@ -3740,11 +3744,39 @@ static void notify_alarm_manual_transport(bool stopping)
         edge_vol_active = false;
     }
     if (alarm_clock_state(&alarm_clock) == ALARM_STATE_IDLE &&
-        (alarm_track_index >= 0 || act.restore_audio)) {
+        (prev_state != ALARM_STATE_IDLE || alarm_track_index >= 0 || act.restore_audio)) {
         alarm_track_index = -1;
         alarm_banner_track_buf[0] = '\0';
         refresh_alarm_snapshot();
     }
+}
+
+static bool process_pending_remote_alarm_hooks(void)
+{
+    bool do_vol;
+    bool do_stop;
+    bool do_other;
+    UiCritState crit;
+
+    crit = ui_crit_enter();
+    do_vol = pending_remote_volume;
+    do_stop = pending_remote_transport_stop;
+    do_other = pending_remote_transport_other;
+    pending_remote_volume = false;
+    pending_remote_transport_stop = false;
+    pending_remote_transport_other = false;
+    ui_crit_exit(crit);
+
+    if (do_vol) {
+        alarm_clock_on_manual_volume(&alarm_clock);
+        alarm_pending_restore_vol = false;
+    }
+    if (do_stop) {
+        notify_alarm_manual_transport(true);
+    } else if (do_other) {
+        notify_alarm_manual_transport(false);
+    }
+    return do_vol || do_stop || do_other;
 }
 
 static void handle_alarm_snooze(const PlayerDiagnostics *player, const PlayerLibrary *library)
@@ -3803,11 +3835,19 @@ static void apply_pending_alarm_and_time_prefs(const PlayerDiagnostics *player,
     ui_crit_exit(crit);
 
     if (have_alarm) {
+        bool alarm_changed =
+            (persist_state.alarm_enabled != (next_cfg.enabled ? 1U : 0U)) ||
+            (persist_state.alarm_hour != next_cfg.hour) ||
+            (persist_state.alarm_minute != next_cfg.minute) ||
+            (persist_state.alarm_repeat != next_cfg.repeat) ||
+            (persist_state.alarm_source != next_cfg.source) ||
+            (persist_state.alarm_volume != next_cfg.volume) ||
+            (persist_state.alarm_track_index != next_cfg.track_index);
         if (!next_cfg.enabled && alarm_clock_state(&alarm_clock) != ALARM_STATE_IDLE) {
             AlarmAction dismiss_act = alarm_clock_dismiss(&alarm_clock);
             execute_alarm_action(&dismiss_act, player, library);
         }
-        if (alarm_clock_set_config(&alarm_clock, &next_cfg)) {
+        if (alarm_clock_set_config(&alarm_clock, &next_cfg) && alarm_changed) {
             persist_state.alarm_enabled = next_cfg.enabled ? 1U : 0U;
             persist_state.alarm_hour = next_cfg.hour;
             persist_state.alarm_minute = next_cfg.minute;
@@ -3819,12 +3859,12 @@ static void apply_pending_alarm_and_time_prefs(const PlayerDiagnostics *player,
             persist_dirty_flash = true;
         }
     }
-    if (do_tz) {
+    if (do_tz && persist_state.tz_offset_min != tz_val) {
         persist_state.tz_offset_min = tz_val;
         persist_dirty_bkp = true;
         persist_dirty_flash = true;
     }
-    if (do_ntp) {
+    if (do_ntp && persist_state.ntp_server_ip != ntp_val) {
         persist_state.ntp_server_ip = ntp_val;
         persist_dirty_bkp = true;
         persist_dirty_flash = true;
@@ -4153,7 +4193,15 @@ static void start_ambient_cover_fade_in(bool animate)
 
 static void sync_ambient_cover(bool animate)
 {
+    PlayerDiagnostics snap;
     if (ambient_cover == NULL) {
+        return;
+    }
+    player_get_diagnostics(&snap);
+    if (ambient_mode_is_standby(&snap)) {
+        if (ambient_backdrop_img != NULL) {
+            lv_obj_add_flag(ambient_backdrop_img, LV_OBJ_FLAG_HIDDEN);
+        }
         return;
     }
     if (cover_pixels != NULL) {
@@ -4662,6 +4710,10 @@ static void sync_external_track(uint32_t index, const char *path, uint64_t hash)
     resume_duration_ms = 0U;
     memcpy(current_path, path, strlen(path) + 1U);
     current_track_hash = hash;
+    if (alarm_clock_state(&alarm_clock) != ALARM_STATE_IDLE &&
+        (!alarm_playback_active || (int32_t)index != alarm_track_index)) {
+        notify_alarm_manual_transport(false);
+    }
     for (slot = 0U; slot < active_queue_count; ++slot) {
         if (active_queue[slot] == (uint16_t)index) {
             active_queue_pos = (int32_t)slot;
@@ -7447,6 +7499,7 @@ static void update(uint32_t elapsed_ms)
     }
 
     process_pending_ui_action(&library);
+    (void)process_pending_remote_alarm_hooks();
     player_get_diagnostics(&player);
 
     alarm_suppressed = boot_active || ota_ui_active ||
@@ -7457,6 +7510,7 @@ static void update(uint32_t elapsed_ms)
         uint8_t cur_vol = (sleep_timer_is_fading(&sleep_timer) || volume_restore_pending)
                           ? persist_state.volume
                           : (edge_vol_active ? (uint8_t)edge_vol_target : (uint8_t)player.volume);
+        AlarmState prev_alarm_state = alarm_clock_state(&alarm_clock);
         AlarmAction alarm_act = alarm_clock_tick(&alarm_clock,
                                                  elapsed_ms,
                                                  clock_summary.utc_epoch,
@@ -7473,8 +7527,18 @@ static void update(uint32_t elapsed_ms)
         if (alarm_act.kind != ALARM_ACTION_NONE || alarm_act.restore_audio) {
             execute_alarm_action(&alarm_act, &player, &library);
             player_get_diagnostics(&player);
-        } else if (retry_pending_alarm_commands(&player)) {
-            player_get_diagnostics(&player);
+        } else {
+            if (prev_alarm_state != ALARM_STATE_IDLE &&
+                alarm_clock_state(&alarm_clock) == ALARM_STATE_IDLE) {
+                alarm_pending_pause = false;
+                alarm_track_index = -1;
+                alarm_banner_track_buf[0] = '\0';
+                restore_alarm_resume_snapshot();
+                refresh_alarm_snapshot();
+            }
+            if (retry_pending_alarm_commands(&player)) {
+                player_get_diagnostics(&player);
+            }
         }
     }
 
@@ -7876,6 +7940,9 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     pending_time_tz_offset_min = 0;
     pending_time_set_ntp = false;
     pending_time_ntp_server_ip = 0U;
+    pending_remote_transport_stop = false;
+    pending_remote_transport_other = false;
+    pending_remote_volume = false;
     alarm_track_index = -1;
     alarm_playback_active = false;
     memset(&alarm_resume_snapshot, 0, sizeof alarm_resume_snapshot);
@@ -9922,12 +9989,15 @@ void player_ui_step(uint32_t elapsed_ms)
             PlayerDiagnostics snap;
             PlayerLibrary lib_snap;
             uint8_t cur_vol;
+            AlarmState prev_alarm_state;
             AlarmAction sup_act;
+            (void)process_pending_remote_alarm_hooks();
             player_get_diagnostics(&snap);
             player_get_library(&lib_snap);
             cur_vol = (sleep_timer_is_fading(&sleep_timer) || volume_restore_pending)
                       ? persist_state.volume
                       : (edge_vol_active ? (uint8_t)edge_vol_target : (uint8_t)snap.volume);
+            prev_alarm_state = alarm_clock_state(&alarm_clock);
             sup_act = alarm_clock_tick(&alarm_clock, 0U, clock_summary.utc_epoch,
                                        clock_summary.year, clock_summary.month, clock_summary.day,
                                        clock_summary.hour, clock_summary.minute, clock_summary.weekday,
@@ -9935,6 +10005,14 @@ void player_ui_step(uint32_t elapsed_ms)
             if (sup_act.kind != ALARM_ACTION_NONE || sup_act.restore_audio) {
                 execute_alarm_action(&sup_act, &snap, &lib_snap);
             } else {
+                if (prev_alarm_state != ALARM_STATE_IDLE &&
+                    alarm_clock_state(&alarm_clock) == ALARM_STATE_IDLE) {
+                    alarm_pending_pause = false;
+                    alarm_track_index = -1;
+                    alarm_banner_track_buf[0] = '\0';
+                    restore_alarm_resume_snapshot();
+                    refresh_alarm_snapshot();
+                }
                 (void)retry_pending_alarm_commands(&snap);
             }
             if (drawn_alarm_banner_visible) {
@@ -10292,4 +10370,32 @@ bool player_ui_is_track_favorite(uint64_t path_hash)
     }
     ui_crit_exit(crit);
     return found;
+}
+
+void player_ui_notify_remote_transport(bool stopping)
+{
+    UiCritState crit;
+    if (!initialized) {
+        return;
+    }
+    crit = ui_crit_enter();
+    if (stopping) {
+        pending_remote_transport_stop = true;
+        pending_remote_transport_other = false;
+    } else {
+        pending_remote_transport_other = true;
+        pending_remote_transport_stop = false;
+    }
+    ui_crit_exit(crit);
+}
+
+void player_ui_notify_remote_volume(void)
+{
+    UiCritState crit;
+    if (!initialized) {
+        return;
+    }
+    crit = ui_crit_enter();
+    pending_remote_volume = true;
+    ui_crit_exit(crit);
 }

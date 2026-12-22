@@ -1659,6 +1659,7 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
 
     if (strcmp(cmd, "play") == 0) {
         int32_t start_ms = 0;
+        PlayerControlResult res;
         if (!net_http_json_get_int(body, "index", &val_int) || val_int < 0) {
             return json_reply_err(400, "bad index", resp_json, resp_cap);
         }
@@ -1671,17 +1672,32 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
         if (!player_library_path((uint32_t)val_int, s_path_scratch, sizeof s_path_scratch)) {
             return json_reply_err(404, "track not found", resp_json, resp_cap);
         }
-        return map_player_result(player_request(PLAYER_COMMAND_PLAY, s_path_scratch, (uint32_t)start_ms),
-                                 resp_json, resp_cap);
+        res = player_request(PLAYER_COMMAND_PLAY, s_path_scratch, (uint32_t)start_ms);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_transport(false);
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "pause") == 0) {
-        return map_player_result(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U), resp_json, resp_cap);
+        PlayerControlResult res = player_request(PLAYER_COMMAND_PAUSE, NULL, 0U);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_transport(false);
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "resume") == 0) {
-        return map_player_result(player_request(PLAYER_COMMAND_RESUME, NULL, 0U), resp_json, resp_cap);
+        PlayerControlResult res = player_request(PLAYER_COMMAND_RESUME, NULL, 0U);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_transport(false);
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "stop") == 0) {
-        return map_player_result(player_request(PLAYER_COMMAND_STOP, NULL, 0U), resp_json, resp_cap);
+        PlayerControlResult res = player_request(PLAYER_COMMAND_STOP, NULL, 0U);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_transport(true);
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "prev") == 0) {
         return map_ui_action_result(player_ui_request_action(PLAYER_UI_ACTION_PREV, 0U), resp_json, resp_cap);
@@ -1697,11 +1713,15 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
                                  resp_json, resp_cap);
     }
     if (strcmp(cmd, "volume") == 0) {
+        PlayerControlResult res;
         if (!net_http_json_get_int(body, "value", &val_int) || val_int < 0 || val_int > 100) {
             return json_reply_err(400, "bad volume", resp_json, resp_cap);
         }
-        return map_player_result(player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)val_int),
-                                 resp_json, resp_cap);
+        res = player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)val_int);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_volume();
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "mute") == 0) {
         uint32_t muted_val;
@@ -1862,11 +1882,14 @@ static int http_handle_console(void *ctx, const char *body, size_t body_len,
     uint32_t after_seq;
     uint32_t cursor;
     uint32_t max_bytes;
-    size_t pos = 0U;
+    size_t text_pos;
+    size_t text_len;
+    char hdr[NET_SERVICE_CONSOLE_HDR_RESV];
+    int hdr_len;
 
     (void)ctx;
     (void)body_len;
-    if (resp_json == NULL || resp_cap == 0U) {
+    if (resp_json == NULL || resp_cap <= NET_SERVICE_CONSOLE_HDR_RESV + 4U) {
         return 500;
     }
     if (http_ota_is_active()) {
@@ -1902,16 +1925,21 @@ static int http_handle_console(void *ctx, const char *body, size_t body_len,
         max_bytes = CONSOLE_MIRROR_CAPACITY;
     }
 
-    resp_json[0] = '\0';
-    if (!json_append_fmt(resp_json, resp_cap, &pos,
-                         "{\"ok\":true,\"seq\":%" PRIu32 ",\"output\":\"",
-                         after_seq)) {
+    text_pos = NET_SERVICE_CONSOLE_HDR_RESV;
+    resp_json[text_pos] = '\0';
+    json_append_console_stream(resp_json, resp_cap, &text_pos, &cursor, max_bytes, NULL);
+    text_len = text_pos - NET_SERVICE_CONSOLE_HDR_RESV;
+    hdr_len = snprintf(hdr, sizeof hdr,
+                       "{\"ok\":true,\"seq\":%" PRIu32 ",\"output\":\"",
+                       cursor);
+    if (hdr_len <= 0 || (size_t)hdr_len >= sizeof hdr) {
         return 500;
     }
-    json_append_console_stream(resp_json, resp_cap, &pos, &cursor, max_bytes, NULL);
-    if (!json_append_raw(resp_json, resp_cap, &pos, "\"}", 2U)) {
-        return 500;
-    }
+    memcpy(resp_json, hdr, (size_t)hdr_len);
+    memmove(resp_json + hdr_len, resp_json + NET_SERVICE_CONSOLE_HDR_RESV, text_len);
+    resp_json[(size_t)hdr_len + text_len] = '"';
+    resp_json[(size_t)hdr_len + text_len + 1U] = '}';
+    resp_json[(size_t)hdr_len + text_len + 2U] = '\0';
     return 200;
 }
 

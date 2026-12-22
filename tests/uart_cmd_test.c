@@ -54,6 +54,9 @@ static PlayerUiAlarmSnapshot fake_alarm_snap;
 static bool next_alarm_set_ok;
 static uint32_t alarm_set_calls;
 static AlarmConfig last_alarm_cfg;
+static uint32_t remote_transport_calls;
+static bool last_remote_transport_stopping;
+static uint32_t remote_volume_calls;
 
 static bool next_time_prefs_ok;
 static uint32_t time_prefs_calls;
@@ -159,6 +162,9 @@ static void reset_env(void)
     next_alarm_set_ok = true;
     alarm_set_calls = 0U;
     memset(&last_alarm_cfg, 0, sizeof last_alarm_cfg);
+    remote_transport_calls = 0U;
+    last_remote_transport_stopping = false;
+    remote_volume_calls = 0U;
     next_time_prefs_ok = true;
     time_prefs_calls = 0U;
     last_prefs_set_tz = false;
@@ -352,6 +358,17 @@ bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, 
     return true;
 }
 
+void player_ui_notify_remote_transport(bool stopping)
+{
+    remote_transport_calls++;
+    last_remote_transport_stopping = stopping;
+}
+
+void player_ui_notify_remote_volume(void)
+{
+    remote_volume_calls++;
+}
+
 void player_get_diagnostics(PlayerDiagnostics *snapshot)
 {
     *snapshot = fake_player;
@@ -496,31 +513,36 @@ static void test_playback_and_audio_commands(void)
     reset_env();
     uart_cmd_process_line("play 1 15000");
     assert(request_calls == 1U && last_command == PLAYER_COMMAND_PLAY);
+    assert(remote_transport_calls == 1U && !last_remote_transport_stopping);
     assert(strcmp(last_path, "dir/second track.mp3") == 0 && last_value == 15000U);
     assert(strcmp(tx_buf, "[cmd] ok play path=dir/second track.mp3 start_ms=15000\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("play \"music/my song.mp3\" 500");
     assert(request_calls == 1U && last_command == PLAYER_COMMAND_PLAY);
+    assert(remote_transport_calls == 1U && !last_remote_transport_stopping);
     assert(strcmp(last_path, "music/my song.mp3") == 0 && last_value == 500U);
     assert(strcmp(tx_buf, "[cmd] ok play path=music/my song.mp3 start_ms=500\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("play 99");
-    assert(request_calls == 0U);
+    assert(request_calls == 0U && remote_transport_calls == 0U);
     assert(strcmp(tx_buf, "[cmd] err play reason=not_found\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("pause");
     assert(last_command == PLAYER_COMMAND_PAUSE && strcmp(tx_buf, "[cmd] ok pause\r\n") == 0);
+    assert(remote_transport_calls == 1U && !last_remote_transport_stopping);
 
     reset_env();
     uart_cmd_process_line("resume");
     assert(last_command == PLAYER_COMMAND_RESUME && strcmp(tx_buf, "[cmd] ok resume\r\n") == 0);
+    assert(remote_transport_calls == 1U && !last_remote_transport_stopping);
 
     reset_env();
     uart_cmd_process_line("stop");
     assert(last_command == PLAYER_COMMAND_STOP && strcmp(tx_buf, "[cmd] ok stop\r\n") == 0);
+    assert(remote_transport_calls == 1U && last_remote_transport_stopping);
 
     reset_env();
     uart_cmd_process_line("seek 45000");
@@ -530,11 +552,13 @@ static void test_playback_and_audio_commands(void)
     reset_env();
     uart_cmd_process_line("volume 75");
     assert(last_command == PLAYER_COMMAND_VOLUME && last_value == 75U);
+    assert(remote_volume_calls == 1U);
     assert(strcmp(tx_buf, "[cmd] ok vol value=75\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("vol 101");
-    assert(request_calls == 0U && strcmp(tx_buf, "[cmd] err vol reason=bad_args\r\n") == 0);
+    assert(request_calls == 0U && remote_volume_calls == 0U);
+    assert(strcmp(tx_buf, "[cmd] err vol reason=bad_args\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("mute");
@@ -592,6 +616,7 @@ static void test_playback_and_audio_commands(void)
     reset_env();
     next_request_result = PLAYER_CONTROL_BUSY;
     uart_cmd_process_line("stop");
+    assert(remote_transport_calls == 0U);
     assert(strcmp(tx_buf, "[cmd] err stop reason=busy\r\n") == 0);
 
     reset_env();

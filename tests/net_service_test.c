@@ -101,6 +101,9 @@ static uint32_t s_ui_action_calls;
 static PlayerUiActionKind s_last_ui_action;
 static uint32_t s_last_ui_val;
 static bool s_next_ui_action_ok;
+static uint32_t s_remote_transport_calls;
+static bool s_last_remote_transport_stopping;
+static uint32_t s_remote_volume_calls;
 
 static uint32_t s_reboot_calls;
 static uint32_t s_wait_step_calls;
@@ -624,6 +627,17 @@ bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, 
         s_alarm_snap.ntp_server_ip = ntp_server_ip;
     }
     return true;
+}
+
+void player_ui_notify_remote_transport(bool stopping)
+{
+    s_remote_transport_calls++;
+    s_last_remote_transport_stopping = stopping;
+}
+
+void player_ui_notify_remote_volume(void)
+{
+    s_remote_volume_calls++;
 }
 
 static void flush_deferred_time_prefs(void)
@@ -1179,6 +1193,9 @@ static void reset_env(bool init_ok)
     s_last_ui_action = PLAYER_UI_ACTION_NONE;
     s_last_ui_val = 0U;
     s_next_ui_action_ok = true;
+    s_remote_transport_calls = 0U;
+    s_last_remote_transport_stopping = false;
+    s_remote_volume_calls = 0U;
 
     s_reboot_calls = 0U;
     s_wait_step_calls = 0U;
@@ -1438,17 +1455,21 @@ static void test_control_dispatch(void)
     r = http_post_json("/api/control", "{\"cmd\":\"play\",\"index\":2}");
     assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
     assert(s_last_player_cmd == PLAYER_COMMAND_PLAY);
+    assert(s_remote_transport_calls == 1U && !s_last_remote_transport_stopping);
     assert(strcmp(s_last_player_path, k_tracks[2]) == 0);
     assert(s_last_player_val == 0U);
 
     r = http_post_json("/api/control", "{\"cmd\":\"play\",\"index\":99}");
     assert(strstr(r, "HTTP/1.1 404 Not Found\r\n") == r);
+    assert(s_remote_transport_calls == 1U);
 
     r = http_post_json("/api/control", "{\"cmd\":\"pause\"}");
     assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r && s_last_player_cmd == PLAYER_COMMAND_PAUSE);
+    assert(s_remote_transport_calls == 2U && !s_last_remote_transport_stopping);
 
     r = http_post_json("/api/control", "{\"cmd\":\"resume\"}");
     assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r && s_last_player_cmd == PLAYER_COMMAND_RESUME);
+    assert(s_remote_transport_calls == 3U && !s_last_remote_transport_stopping);
 
     r = http_post_json("/api/control", "{\"cmd\":\"seek\",\"ms\":12345}");
     assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r && s_last_player_cmd == PLAYER_COMMAND_SEEK &&
@@ -1460,9 +1481,11 @@ static void test_control_dispatch(void)
     r = http_post_json("/api/control", "{\"cmd\":\"volume\",\"value\":80}");
     assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r && s_last_player_cmd == PLAYER_COMMAND_VOLUME &&
            s_last_player_val == 80U);
+    assert(s_remote_volume_calls == 1U);
 
     r = http_post_json("/api/control", "{\"cmd\":\"volume\",\"value\":101}");
     assert(strstr(r, "HTTP/1.1 400 Bad Request\r\n") == r);
+    assert(s_remote_volume_calls == 1U);
 
     r = http_post_json("/api/control", "{\"cmd\":\"mute\",\"value\":0}");
     assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r && s_last_player_cmd == PLAYER_COMMAND_MUTE &&
@@ -1511,10 +1534,12 @@ static void test_control_dispatch(void)
 
     r = http_post_json("/api/control", "{\"cmd\":\"stop\"}");
     assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r && s_last_player_cmd == PLAYER_COMMAND_STOP);
+    assert(s_remote_transport_calls == 4U && s_last_remote_transport_stopping);
 
     s_next_player_res = PLAYER_CONTROL_BUSY;
     r = http_post_json("/api/control", "{\"cmd\":\"pause\"}");
     assert(strstr(r, "HTTP/1.1 409 Conflict\r\n") == r);
+    assert(s_remote_transport_calls == 4U);
 
     r = http_post_json("/api/control", "{\"cmd\":\"unknown\"}");
     assert(strstr(r, "HTTP/1.1 400 Bad Request\r\n") == r);
@@ -1864,6 +1889,40 @@ static void test_rest_console_incremental_and_dropped(void)
     assert(s_uart_cmd_calls == 1U && strcmp(s_last_uart_cmd, "status") == 0);
     assert(strstr(r, "\"ok\":true,\"seq\":") != NULL);
     assert(strstr(r, "\"output\":\"[cmd] ok status state=PLAYING\\r\\n\"") != NULL);
+
+    /* POST /api/console truncating >4 KiB escaped output reports encoded cursor, not after_seq. */
+    {
+        static char esc_reply[901];
+        uint32_t before_seq;
+        uint32_t after_seq;
+        uint32_t seq_got;
+        uint32_t esc_count = 0U;
+        const char *scan;
+
+        memset(esc_reply, 0x1B, 900U);
+        esc_reply[900] = '\0';
+        before_seq = console_mirror_head_seq();
+        s_next_uart_reply = esc_reply;
+        r = http_post_json("/api/console", "{\"cmd\":\"status\"}");
+        s_next_uart_reply = NULL;
+        after_seq = console_mirror_head_seq();
+        assert(after_seq == before_seq + 900U);
+        assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+        end_p = strstr(r, "\"}");
+        assert(end_p != NULL && end_p[2] == '\0');
+        seq_p = strstr(r, "\"seq\":");
+        assert(seq_p != NULL);
+        seq_got = (uint32_t)strtoul(seq_p + 6, NULL, 10);
+        assert(seq_got > before_seq && seq_got < after_seq);
+        scan = strstr(r, "\"output\":\"");
+        assert(scan != NULL);
+        scan += 10;
+        while ((scan = strstr(scan, "\\u001b")) != NULL) {
+            esc_count++;
+            scan += 6;
+        }
+        assert(esc_count == seq_got - before_seq);
+    }
 
     /* Reject missing, empty, newline, and >255-char commands with 400. */
     r = http_post_json("/api/console", "{}");

@@ -136,6 +136,8 @@ bool player_ui_set_alarm_config(const AlarmConfig *cfg);
 bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, uint32_t ntp_server_ip);
 void player_ui_get_track_summary(PlayerUiTrackSummary *out);
 bool player_ui_is_track_favorite(uint64_t path_hash);
+void player_ui_notify_remote_transport(bool stopping);
+void player_ui_notify_remote_volume(void);
 BOARD_NORETURN void player_ui_assert_fault(void);
 BOARD_NORETURN void player_ui_assert_at(const char *file, uint32_t line);
 

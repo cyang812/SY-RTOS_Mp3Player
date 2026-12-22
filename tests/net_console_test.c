@@ -592,6 +592,17 @@ static void test_ota_pause_and_zombie_takeover(void)
     assert(ops.exec_count == 1U);
     assert(strcmp(ops.lines[0], "status") == 0);
 
+    /* Direct net_console_resume() clears ota_paused and restores accepts cleanly. */
+    capture_tx_reset(&tx);
+    net_console_set_ota_active(&con, true, now);
+    assert(net_console_client_count(&con) == 0U);
+    assert(!cli_connect(&core, &tx, &cli3, k_peer1_ip, k_peer1_mac, 50404U, 3500U, &now));
+    assert(cli3.got_rst);
+    net_console_resume(&con);
+    assert(!con.ota_paused);
+    assert(cli_connect(&core, &tx, &cli2, k_peer2_ip, k_peer2_mac, 50405U, 3600U, &now));
+    assert(net_console_client_count(&con) == 1U);
+
     /* Zombie peer holds dirty partial line + open IAC SB; Peer 3 takes over cleanly. */
     cli_send(&core, &tx, &cli2, k_peer2_mac, partial_dirty, sizeof(partial_dirty), &now);
     mock_ring_append_str(&ops, "L3\r\n");

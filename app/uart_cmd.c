@@ -881,6 +881,7 @@ static void handle_play(const char *cursor)
         send_error("play", control_error_reason(result));
         return;
     }
+    player_ui_notify_remote_transport(false);
     send_reply("[cmd] ok play path=%s start_ms=%" PRIu32 "\r\n", play_path, start_ms);
 }
 
@@ -895,6 +896,10 @@ static void handle_simple_player_cmd(const char *cmd, const char *cursor, Player
     if (result != PLAYER_CONTROL_OK) {
         send_error(cmd, control_error_reason(result));
         return;
+    }
+    if (command == PLAYER_COMMAND_STOP || command == PLAYER_COMMAND_PAUSE ||
+        command == PLAYER_COMMAND_RESUME) {
+        player_ui_notify_remote_transport(command == PLAYER_COMMAND_STOP);
     }
     send_reply("[cmd] ok %s\r\n", cmd);
 }
@@ -932,6 +937,7 @@ static void handle_vol(const char *cursor)
         send_error("vol", control_error_reason(result));
         return;
     }
+    player_ui_notify_remote_volume();
     send_reply("[cmd] ok vol value=%" PRIu32 "\r\n", value);
 }
 
