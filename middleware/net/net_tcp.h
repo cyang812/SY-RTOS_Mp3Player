@@ -9,6 +9,7 @@
 
 #define NET_TCP_MAX_CONNS       5U
 #define NET_TCP_MAX_LISTENERS   2U
+#define NET_TCP_CLIENT_LISTENER 0xFFU
 #define NET_TCP_MSS             1460U
 #define NET_TCP_TX_BUF_SIZE     1460U
 #define NET_TCP_HDR_LEN         20U
@@ -33,6 +34,7 @@ typedef struct {
 typedef enum {
     NET_TCP_CLOSED = 0,
     NET_TCP_SYN_RCVD,
+    NET_TCP_SYN_SENT,
     NET_TCP_ESTABLISHED,
     NET_TCP_CLOSE_WAIT,
     NET_TCP_LAST_ACK,
@@ -99,6 +101,9 @@ typedef struct {
     NetCore *core;
     uint8_t listener_count;
     NetTcpListener listeners[NET_TCP_MAX_LISTENERS];
+    NetTcpCallbacks client_cbs;
+    void *client_app_ctx;
+    uint16_t next_ephemeral_port;
     uint32_t iss_seq;
     uint32_t last_now_ms;
     NetTcpConn conns[NET_TCP_MAX_CONNS];
@@ -112,6 +117,10 @@ bool net_tcp_add_listener(NetTcp *tcp, uint16_t port, uint8_t max_conns,
                           uint32_t idle_timeout_ms, bool takeover_on_full,
                           const NetTcpCallbacks *cbs, void *app_ctx);
 void net_tcp_close_listener_conns(NetTcp *tcp, uint16_t port, uint32_t now_ms);
+NetTcpConn *net_tcp_connect(NetTcp *tcp, uint32_t remote_ip,
+                            uint16_t remote_port, uint32_t idle_timeout_ms,
+                            const NetTcpCallbacks *cbs, void *app_ctx,
+                            uint32_t now_ms);
 bool net_tcp_can_send(const NetTcpConn *conn);
 bool net_tcp_send(NetTcp *tcp, NetTcpConn *conn, const uint8_t *data,
                   size_t len, uint32_t now_ms);

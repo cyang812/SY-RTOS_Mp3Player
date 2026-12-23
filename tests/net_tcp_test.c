@@ -1449,6 +1449,399 @@ static void test_close_listener_conns_selective(void)
     assert(net_tcp_can_send(hc2));
 }
 
+static void test_outbound_client_handshake_data_window_and_fin(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp http_app;
+    static TestApp cli_app;
+    static const uint8_t mss_opt[4] = { 0x02U, 0x04U, 0x01U, 0xF4U }; /* MSS = 500 */
+    static const uint8_t get_req[] = "GET /stream HTTP/1.0\r\nHost: x\r\n\r\n";
+    static const uint8_t chunk1[] = "ICY 200 OK\r\n\r\n";
+    static const uint8_t chunk2[] = "MP3DATA!";
+    NetTcpConn *c;
+    NetTcpConn *c2;
+    uint16_t eph1;
+    uint32_t cli_isn;
+    uint32_t srv_isn = 0x55000000U;
+    ParsedTcp p;
+
+    assert(NET_TCP_MAX_CONNS == 5U);
+    setup_stack(&core, &tcp, &tx, &http_app);
+    memset(&cli_app, 0, sizeof(cli_app));
+    cli_app.accept_next = true;
+    cli_app.rx_wnd_value = 2048U;
+
+    /* Invalid arguments are rejected. */
+    assert(net_tcp_connect(NULL, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 100U) == NULL);
+    assert(net_tcp_connect(&tcp, 0U, 8000U, 10000U, &k_cbs, &cli_app, 100U) == NULL);
+    assert(net_tcp_connect(&tcp, k_peer_ip, 0U, 10000U, &k_cbs, &cli_app, 100U) == NULL);
+    assert(net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, NULL, &cli_app, 100U) == NULL);
+
+    /* Link down rejects outbound connect; re-warm ARP after link bounce. */
+    net_core_set_link(&core, false);
+    assert(net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 100U) == NULL);
+    net_core_set_link(&core, true);
+    warm_arp(&core, &tx, k_peer_ip, k_peer_mac);
+
+    /* Valid connect emits pure SYN with MSS option from ephemeral port 49152..65535. */
+    capture_tx_reset(&tx);
+    c = net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 1000U);
+    assert(c != NULL);
+    assert(c->state == NET_TCP_SYN_SENT);
+    assert(c->listener_idx == NET_TCP_CLIENT_LISTENER);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.dst_ip == k_peer_ip);
+    assert(p.dst_port == 8000U);
+    assert(p.src_port >= 49152U);
+    assert(p.flags == TCP_FL_SYN);
+    assert(p.has_mss && p.mss == NET_TCP_MSS);
+    assert(p.wnd == 2048U);
+    eph1 = p.src_port;
+    cli_isn = p.seq;
+    assert(cli_app.accept_calls == 0U);
+
+    /* Second concurrent outbound client is rejected cleanly. */
+    assert(net_tcp_connect(&tcp, k_peer_ip, 8001U, 10000U, &k_cbs, &cli_app, 1005U) == NULL);
+
+    /* RTO timeout retransmits SYN (without ACK!) with MSS option. */
+    capture_tx_reset(&tx);
+    net_tcp_tick(&tcp, 1249U);
+    assert(tx.count == 0U);
+    net_tcp_tick(&tcp, 1250U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_SYN);
+    assert(p.seq == cli_isn);
+    assert(p.src_port == eph1 && p.dst_port == 8000U);
+    assert(p.has_mss && p.mss == NET_TCP_MSS);
+
+    /* SYN|ACK with bogus ACK elicits RST and stays in SYN_SENT. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 8000U, eph1, srv_isn, cli_isn + 99U,
+               TCP_FL_SYN | TCP_FL_ACK, 4096U, mss_opt, sizeof(mss_opt),
+               NULL, 0U, 1260U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_RST) != 0U);
+    assert(c->state == NET_TCP_SYN_SENT);
+    assert(cli_app.accept_calls == 0U);
+
+    /* Valid SYN|ACK completes handshake, sends ACK, and calls on_accept(). */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 8000U, eph1, srv_isn, cli_isn + 1U,
+               TCP_FL_SYN | TCP_FL_ACK, 4096U, mss_opt, sizeof(mss_opt),
+               NULL, 0U, 1270U);
+    assert(c->state == NET_TCP_ESTABLISHED);
+    assert(c->peer_mss == 500U);
+    assert(cli_app.accept_calls == 1U);
+    assert(cli_app.accepted[0] == c);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+    assert(p.src_port == eph1 && p.dst_port == 8000U);
+    assert(p.seq == cli_isn + 1U);
+    assert(p.ack == srv_isn + 1U);
+    assert(p.wnd == 2048U);
+
+    /* Send HTTP GET payload and verify peer ACK invokes on_tx_ready(). */
+    capture_tx_reset(&tx);
+    assert(net_tcp_send(&tcp, c, get_req, sizeof(get_req) - 1U, 1280U));
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.src_port == eph1 && p.dst_port == 8000U);
+    assert(p.seq == cli_isn + 1U);
+    assert(p.payload_len == sizeof(get_req) - 1U);
+    assert(memcmp(p.payload, get_req, sizeof(get_req) - 1U) == 0);
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 8000U, eph1, srv_isn + 1U,
+               cli_isn + 1U + (uint32_t)(sizeof(get_req) - 1U),
+               TCP_FL_ACK, 4096U, NULL, 0U, NULL, 0U, 1290U);
+    assert(cli_app.tx_ready_calls == 1U);
+
+    /* Receive data chunks with rx_window() backpressure and window update. */
+    cli_app.rx_wnd_value = 0U;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 8000U, eph1, srv_isn + 1U,
+               cli_isn + 1U + (uint32_t)(sizeof(get_req) - 1U),
+               TCP_FL_PSH | TCP_FL_ACK, 4096U, NULL, 0U,
+               chunk1, sizeof(chunk1) - 1U, 1300U);
+    assert(cli_app.rx_total == sizeof(chunk1) - 1U);
+    assert(memcmp(cli_app.rx_buf, chunk1, sizeof(chunk1) - 1U) == 0);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK && p.wnd == 0U);
+    assert(p.ack == srv_isn + 1U + (uint32_t)(sizeof(chunk1) - 1U));
+
+    cli_app.rx_wnd_value = 1460U;
+    capture_tx_reset(&tx);
+    net_tcp_send_window_update(&tcp, c, 1310U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK && p.wnd == 1460U);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 8000U, eph1, srv_isn + 1U + (uint32_t)(sizeof(chunk1) - 1U),
+               cli_isn + 1U + (uint32_t)(sizeof(get_req) - 1U),
+               TCP_FL_PSH | TCP_FL_ACK, 4096U, NULL, 0U,
+               chunk2, sizeof(chunk2) - 1U, 1320U);
+    assert(cli_app.rx_total == (sizeof(chunk1) - 1U) + (sizeof(chunk2) - 1U));
+    assert(memcmp(cli_app.rx_buf + (sizeof(chunk1) - 1U), chunk2, sizeof(chunk2) - 1U) == 0);
+
+    /* Peer FIN -> CLOSE_WAIT -> net_tcp_close() -> LAST_ACK -> peer ACK -> CLOSED. */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 8000U, eph1,
+               srv_isn + 1U + (uint32_t)(sizeof(chunk1) - 1U) + (uint32_t)(sizeof(chunk2) - 1U),
+               cli_isn + 1U + (uint32_t)(sizeof(get_req) - 1U),
+               TCP_FL_FIN | TCP_FL_ACK, 4096U, NULL, 0U, NULL, 0U, 1330U);
+    assert(c->state == NET_TCP_CLOSE_WAIT);
+    assert(cli_app.close_calls == 0U);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_ACK);
+
+    capture_tx_reset(&tx);
+    net_tcp_close(&tcp, c, 1340U);
+    assert(c->state == NET_TCP_LAST_ACK);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert((p.flags & TCP_FL_FIN) != 0U);
+
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 8000U, eph1,
+               srv_isn + 2U + (uint32_t)(sizeof(chunk1) - 1U) + (uint32_t)(sizeof(chunk2) - 1U),
+               cli_isn + 2U + (uint32_t)(sizeof(get_req) - 1U),
+               TCP_FL_ACK, 4096U, NULL, 0U, NULL, 0U, 1350U);
+    assert(c->state == NET_TCP_CLOSED);
+    assert(cli_app.close_calls == 1U);
+    assert(cli_app.closed[0] == c && cli_app.closed_aborted[0] == false);
+    assert(http_app.accept_calls == 0U && http_app.close_calls == 0U);
+
+    /* Next outbound connect allocates a distinct ephemeral port in 49152..65535. */
+    capture_tx_reset(&tx);
+    c2 = net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 1400U);
+    assert(c2 != NULL);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.src_port >= 49152U && p.src_port != eph1);
+    net_tcp_abort(&tcp, c2);
+}
+
+static void test_outbound_client_rst_rto_abort_and_close(void)
+{
+    static const uint32_t backoffs[5] = { 250U, 500U, 1000U, 2000U, 4000U };
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp http_app;
+    static TestApp cli_app;
+    NetTcpConn *c;
+    ParsedTcp p;
+    uint32_t t;
+    uint16_t eph;
+    uint32_t isn;
+    size_t i;
+
+    setup_stack(&core, &tcp, &tx, &http_app);
+    memset(&cli_app, 0, sizeof(cli_app));
+    cli_app.accept_next = true;
+    cli_app.rx_wnd_value = 1460U;
+
+    /* A: RST|ACK with mismatched ACK is ignored; matching ACK aborts cleanly. */
+    capture_tx_reset(&tx);
+    c = net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 100U);
+    assert(c != NULL);
+    p = parse_tx_tcp(&tx, 0U);
+    eph = p.src_port;
+    isn = p.seq;
+    inject_tcp(&core, 8000U, eph, 0U, isn + 77U, TCP_FL_RST | TCP_FL_ACK,
+               0U, NULL, 0U, NULL, 0U, 110U);
+    assert(c->state == NET_TCP_SYN_SENT);
+    assert(cli_app.close_calls == 0U);
+
+    inject_tcp(&core, 8000U, eph, 0U, isn + 1U, TCP_FL_RST | TCP_FL_ACK,
+               0U, NULL, 0U, NULL, 0U, 120U);
+    assert(c->state == NET_TCP_CLOSED);
+    assert(cli_app.close_calls == 1U);
+    assert(cli_app.closed[0] == c && cli_app.closed_aborted[0] == true);
+
+    /* B: Bare RST (without ACK) in SYN_SENT also aborts cleanly. */
+    capture_tx_reset(&tx);
+    c = net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 200U);
+    assert(c != NULL);
+    p = parse_tx_tcp(&tx, 0U);
+    eph = p.src_port;
+    inject_tcp(&core, 8000U, eph, 12345U, 0U, TCP_FL_RST, 0U,
+               NULL, 0U, NULL, 0U, 210U);
+    assert(c->state == NET_TCP_CLOSED);
+    assert(cli_app.close_calls == 2U);
+    assert(cli_app.closed_aborted[1] == true);
+
+    /* C: Exhausting NET_TCP_MAX_RETRIES calls on_close(aborted=true) and frees slot. */
+    t = 1000U;
+    capture_tx_reset(&tx);
+    c = net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, t);
+    assert(c != NULL);
+    p = parse_tx_tcp(&tx, 0U);
+    isn = p.seq;
+    for (i = 0U; i < NET_TCP_MAX_RETRIES; i++) {
+        capture_tx_reset(&tx);
+        net_tcp_tick(&tcp, t + backoffs[i] - 1U);
+        assert(tx.count == 0U);
+        t += backoffs[i];
+        net_tcp_tick(&tcp, t);
+        assert(tx.count == 1U);
+        p = parse_tx_tcp(&tx, 0U);
+        assert(p.flags == TCP_FL_SYN && p.seq == isn);
+        assert(p.has_mss && p.mss == NET_TCP_MSS);
+        assert(cli_app.close_calls == 2U);
+    }
+    capture_tx_reset(&tx);
+    net_tcp_tick(&tcp, t + 4000U);
+    assert(c->state == NET_TCP_CLOSED);
+    assert(cli_app.close_calls == 3U);
+    assert(cli_app.closed_aborted[2] == true);
+
+    /* D: net_tcp_close() while in SYN_SENT releases slot cleanly without stranding. */
+    capture_tx_reset(&tx);
+    c = net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 9000U);
+    assert(c != NULL && c->state == NET_TCP_SYN_SENT);
+    capture_tx_reset(&tx);
+    net_tcp_close(&tcp, c, 9010U);
+    assert(c->state == NET_TCP_CLOSED);
+    assert(cli_app.close_calls == 4U);
+    assert(cli_app.closed_aborted[3] == true);
+
+    /* E: net_tcp_abort() while in SYN_SENT emits RST (no ACK) and frees slot. */
+    capture_tx_reset(&tx);
+    c = net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 9100U);
+    assert(c != NULL && c->state == NET_TCP_SYN_SENT);
+    capture_tx_reset(&tx);
+    net_tcp_abort(&tcp, c);
+    assert(c->state == NET_TCP_CLOSED);
+    assert(cli_app.close_calls == 5U);
+    assert(cli_app.closed_aborted[4] == true);
+    assert(tx.count == 1U);
+    p = parse_tx_tcp(&tx, 0U);
+    assert(p.flags == TCP_FL_RST);
+}
+
+static void test_outbound_client_pool_coexistence_and_dynamic_cap(void)
+{
+    static const uint8_t k_peer2_mac[6] = { 0xAAU, 0xBBU, 0xCCU, 0xDDU, 0xEEU, 0x02U };
+    static const uint32_t k_peer2_ip = TEST_IP(192, 168, 1, 101);
+    static NetCore core;
+    static NetTcp tcp;
+    static CaptureTx tx;
+    static TestApp http_app;
+    static TestApp con_app;
+    static TestApp cli_app;
+    NetTcpConn *http_conns[4];
+    uint32_t http_isn[4];
+    NetTcpConn *con1;
+    NetTcpConn *con2;
+    NetTcpConn *cli;
+    uint32_t con1_isn = 0U;
+    uint32_t con2_isn = 0U;
+    uint32_t cli_isn;
+    uint16_t cli_eph;
+    ParsedTcp p0;
+    ParsedTcp p1;
+    size_t i;
+
+    setup_stack(&core, &tcp, &tx, &http_app);
+    warm_arp(&core, &tx, k_peer2_ip, k_peer2_mac);
+    memset(&con_app, 0, sizeof(con_app));
+    con_app.accept_next = true;
+    con_app.rx_wnd_value = 1460U;
+    memset(&cli_app, 0, sizeof(cli_app));
+    cli_app.accept_next = true;
+    cli_app.rx_wnd_value = 1460U;
+
+    assert(net_tcp_add_listener(&tcp, 2323U, 1U, 0U, true, &k_cbs, &con_app));
+
+    /* Establish 1 outbound client first; HTTP must dynamically cap at 3 even before Console connects. */
+    capture_tx_reset(&tx);
+    cli = net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 100U);
+    assert(cli != NULL);
+    p0 = parse_tx_tcp(&tx, 0U);
+    cli_eph = p0.src_port;
+    cli_isn = p0.seq;
+    capture_tx_reset(&tx);
+    inject_tcp(&core, 8000U, cli_eph, 7000U, cli_isn + 1U,
+               TCP_FL_SYN | TCP_FL_ACK, 4096U, NULL, 0U, NULL, 0U, 105U);
+    assert(cli->state == NET_TCP_ESTABLISHED);
+    assert(cli_app.accept_calls == 1U);
+
+    for (i = 0U; i < 3U; i++) {
+        http_conns[i] = handshake_port_ip(&core, &tx, &http_app, k_peer_ip,
+                                          (uint16_t)(60000U + i), 80U,
+                                          (uint32_t)(1000U + i * 500U),
+                                          &http_isn[i], 110U);
+        assert(http_conns[i] != NULL);
+    }
+
+    /* 4th HTTP SYN gets RST while outbound client is active (leaving 5th slot for Console). */
+    capture_tx_reset(&tx);
+    inject_tcp_from(&core, k_peer_ip, 60099U, 80U, 50000U, 0U, TCP_FL_SYN,
+                    8192U, NULL, 0U, 120U);
+    assert(tx.count == 1U);
+    p0 = parse_tx_tcp(&tx, 0U);
+    assert(p0.flags == (TCP_FL_RST | TCP_FL_ACK));
+    assert(p0.src_port == 80U && p0.dst_port == 60099U);
+
+    /* Console still acquires the 5th slot cleanly (3 HTTP + 1 Client + 1 Console = 5). */
+    con1 = handshake_port_ip(&core, &tx, &con_app, k_peer_ip, 60100U, 2323U,
+                             9000U, &con1_isn, 130U);
+    assert(con1 != NULL);
+    assert(net_tcp_can_send(cli));
+
+    /* Console takeover evicts ONLY old Console, never touching Client or HTTP. */
+    capture_tx_reset(&tx);
+    inject_tcp_from(&core, k_peer2_ip, 60101U, 2323U, 12000U, 0U, TCP_FL_SYN,
+                    8192U, NULL, 0U, 200U);
+    assert(con_app.close_calls == 1U);
+    assert(con_app.closed[0] == con1 && con_app.closed_aborted[0] == true);
+    assert(cli_app.close_calls == 0U);
+    assert(http_app.close_calls == 0U);
+    assert(tx.count == 2U);
+    p0 = parse_tx_tcp(&tx, 0U);
+    p1 = parse_tx_tcp(&tx, 1U);
+    assert(p0.flags == (TCP_FL_RST | TCP_FL_ACK) && p0.dst_port == 60100U);
+    assert(p1.flags == (TCP_FL_SYN | TCP_FL_ACK) && p1.dst_port == 60101U);
+    con2_isn = p1.seq;
+    capture_tx_reset(&tx);
+    inject_tcp_from(&core, k_peer2_ip, 60101U, 2323U, 12001U, con2_isn + 1U,
+                    TCP_FL_ACK, 8192U, NULL, 0U, 205U);
+    con2 = con_app.accepted[1];
+    assert(net_tcp_can_send(con2));
+    assert(net_tcp_can_send(cli));
+    for (i = 0U; i < 3U; i++) {
+        assert(net_tcp_can_send(http_conns[i]));
+    }
+
+    /* Close Client into TIME_WAIT; HTTP immediately regains 4 concurrent slots. */
+    capture_tx_reset(&tx);
+    net_tcp_close(&tcp, cli, 300U);
+    inject_tcp(&core, 8000U, cli_eph, 7001U, cli_isn + 2U,
+               TCP_FL_FIN | TCP_FL_ACK, 4096U, NULL, 0U, NULL, 0U, 305U);
+    assert(cli_app.close_calls == 1U);
+    assert(cli->state == NET_TCP_TIME_WAIT);
+
+    http_conns[3] = handshake_port_ip(&core, &tx, &http_app, k_peer_ip,
+                                      60003U, 80U, 2500U, &http_isn[3], 310U);
+    assert(http_conns[3] != NULL);
+    assert(http_app.accept_calls == 4U);
+    assert(net_tcp_can_send(con2));
+    for (i = 0U; i < 4U; i++) {
+        assert(net_tcp_can_send(http_conns[i]));
+    }
+
+    /* With all 5 slots occupied (4 HTTP + 1 Console), net_tcp_connect() returns NULL. */
+    assert(net_tcp_connect(&tcp, k_peer_ip, 8000U, 10000U, &k_cbs, &cli_app, 320U) == NULL);
+}
+
 int main(void)
 {
     test_handshake_in_order_rx_and_reject();
@@ -1465,6 +1858,9 @@ int main(void)
     test_listener_zero_idle_timeout_survives();
     test_listener_takeover_on_full();
     test_close_listener_conns_selective();
-    puts("PASS: net_tcp handshake, flow control, retransmit, pool recycling, multi-listener, and FIN verified");
+    test_outbound_client_handshake_data_window_and_fin();
+    test_outbound_client_rst_rto_abort_and_close();
+    test_outbound_client_pool_coexistence_and_dynamic_cap();
+    puts("PASS: net_tcp handshake, flow control, retransmit, pool recycling, multi-listener, outbound client, and FIN verified");
     return 0;
 }
