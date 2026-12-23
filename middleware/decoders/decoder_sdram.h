@@ -23,6 +23,8 @@
 #define APE_PRED_HISTORY_SIZE    512U
 #define APE_PRED_BUF_LEN         (APE_PRED_HISTORY_SIZE + 8U)
 
+#define NET_PCM_RING_FRAMES      16384U
+
 typedef struct {
     int16_t coeffs[APE_FILTER_MAX_ORDER];
     int16_t adaptcoeffs[APE_FILTER_DELAY_LEN];
@@ -58,6 +60,9 @@ typedef union {
         } codec;
     } m4a;
     ApeDecoderSdram ape;
+    struct {
+        int16_t pcm_ring[NET_PCM_RING_FRAMES * PLAYER_PCM_CHANNELS];
+    } net_pcm;
 } DecoderSdramScratch;
 
 extern DecoderSdramScratch decoder_sdram;
