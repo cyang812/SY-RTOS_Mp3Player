@@ -134,6 +134,7 @@ if ($Suite -eq 'Boot') {
 } elseif ($Suite -eq 'Net') {
     $tests = @(
         @{ Name = 'net-pcm-ring'; Sources = @('tests\net_pcm_ring_test.c', 'middleware\net_pcm_ring.c', 'middleware\decoders\decoder_sdram.c') },
+        @{ Name = 'net-audio'; Sources = @('tests\net_audio_test.c', 'middleware\net\net_audio.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-core'; Sources = @('tests\net_core_test.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-dhcp-mdns'; Sources = @('tests\net_dhcp_mdns_test.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-dns'; Sources = @('tests\net_dns_test.c', 'middleware\net\net_dns.c', 'middleware\net\net_core.c') },
