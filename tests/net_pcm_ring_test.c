@@ -38,7 +38,7 @@ static void test_prefill_and_wraparound(void)
 {
     static int16_t tx[PLAYER_PCM_FRAMES * 2U];
     static int16_t rx[PLAYER_PCM_FRAMES * 2U];
-    NetPcmRing ring;
+    NetPcmRing ring = {0};
     NetPcmRingStats stats;
     uint32_t wseq = 0U;
     uint32_t rseq = 0U;
@@ -116,7 +116,7 @@ static void test_overrun_drops_oldest(void)
     static int16_t storage[256U * 2U];
     static int16_t tx[200U * 2U];
     static int16_t rx[256U * 2U];
-    NetPcmRing ring;
+    NetPcmRing ring = {0};
     uint32_t i;
     bool underrun = false;
     int8_t drift = 0;
@@ -174,7 +174,7 @@ static void test_underrun_plc_and_fade_in(void)
 {
     static int16_t tx[PLAYER_PCM_FRAMES * 2U];
     static int16_t rx[PLAYER_PCM_FRAMES * 2U];
-    NetPcmRing ring;
+    NetPcmRing ring = {0};
     NetPcmRingStats stats;
     uint32_t i;
     bool underrun = false;
@@ -242,7 +242,7 @@ static void test_adaptive_clock_drift(void)
 {
     static int16_t tx[8000U * 2U];
     static int16_t rx[PLAYER_PCM_FRAMES * 2U];
-    NetPcmRing ring;
+    NetPcmRing ring = {0};
     NetPcmRingStats stats;
     uint32_t target = 3840U;
     uint32_t i;

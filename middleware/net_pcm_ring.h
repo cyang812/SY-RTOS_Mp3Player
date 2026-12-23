@@ -31,6 +31,18 @@ typedef struct {
     bool ready;
 } NetPcmRingStats;
 
+/*
+ * Single-core SPSC stereo int16_t PCM jitter ring.
+ *
+ * Concurrency invariant:
+ * - Single producer (net_pcm_ring_write / net_pcm_ring_write_silence) and
+ *   single consumer (net_pcm_ring_read_block).
+ * - On SY-RTOS, the consumer (player_audio_task) runs at strictly higher
+ *   priority than the producer so an active read is never preempted by a
+ *   producer overrun or concurrent reset.
+ * - net_pcm_ring_init() must be called while quiescent (no concurrent reads
+ *   or writes).
+ */
 void net_pcm_ring_init(NetPcmRing *ring, int16_t *storage, uint32_t capacity_frames,
                        uint32_t target_frames, bool drift_enabled);
 void net_pcm_ring_reset(NetPcmRing *ring);

@@ -159,21 +159,11 @@ void net_pcm_ring_init(NetPcmRing *ring, int16_t *storage, uint32_t capacity_fra
     if (target_frames > cap) {
         target_frames = cap;
     }
+    memset(ring, 0, sizeof(*ring));
     ring->storage = storage;
     ring->capacity_frames = cap;
     ring->target_frames = target_frames;
-    ring->head = 0U;
-    ring->tail = 0U;
-    ring->used_frames = 0U;
-    ring->overruns = 0U;
-    ring->underruns = 0U;
-    ring->drift_samples = 0;
-    ring->last_l = 0;
-    ring->last_r = 0;
-    ring->ready = false;
     ring->drift_enabled = drift_enabled;
-    ring->plc_fade_in = false;
-    ring->reset_epoch++;
     net_pcm_crit_exit(crit);
 }
 
@@ -287,9 +277,15 @@ bool net_pcm_ring_read_block(NetPcmRing *ring, int16_t *dst, uint32_t frames,
     uint32_t used;
     uint32_t target;
     uint32_t consume;
+    int16_t last_l;
+    int16_t last_r;
+    int16_t next_last_l;
+    int16_t next_last_r;
     uint8_t epoch;
     bool ready;
     bool drift_en;
+    bool plc_fade_in;
+    bool next_plc_fade_in;
     bool underrun;
     int8_t drift;
 
@@ -311,6 +307,9 @@ bool net_pcm_ring_read_block(NetPcmRing *ring, int16_t *dst, uint32_t frames,
     target = ring->target_frames;
     ready = ring->ready;
     drift_en = ring->drift_enabled;
+    last_l = ring->last_l;
+    last_r = ring->last_r;
+    plc_fade_in = ring->plc_fade_in;
     epoch = ring->reset_epoch;
     net_pcm_crit_exit(crit);
 
@@ -355,8 +354,8 @@ bool net_pcm_ring_read_block(NetPcmRing *ring, int16_t *dst, uint32_t frames,
     } else if (frames == 2U) {
         int16_t l0 = ring->storage[(size_t)tail * NET_PCM_CHANNELS];
         int16_t r0 = ring->storage[(size_t)tail * NET_PCM_CHANNELS + 1U];
-        dst[0] = avg_sample(ring->last_l, l0);
-        dst[1] = avg_sample(ring->last_r, r0);
+        dst[0] = avg_sample(last_l, l0);
+        dst[1] = avg_sample(last_r, r0);
         dst[2] = l0;
         dst[3] = r0;
     } else {
@@ -372,21 +371,7 @@ bool net_pcm_ring_read_block(NetPcmRing *ring, int16_t *dst, uint32_t frames,
         dst[(size_t)(frames - 1U) * NET_PCM_CHANNELS + 1U] = rb;
     }
 
-    crit = net_pcm_crit_enter();
-    if (ring->reset_epoch != epoch) {
-        net_pcm_crit_exit(crit);
-        memset(dst, 0, (size_t)frames * NET_PCM_CHANNELS * sizeof(int16_t));
-        return false;
-    }
-    ring->tail = (tail + consume) % cap;
-    ring->used_frames -= consume;
-    if (underrun) {
-        ring->underruns++;
-    }
-    ring->drift_samples += (int32_t)drift;
-    net_pcm_crit_exit(crit);
-
-    if (ring->plc_fade_in && consume > 0U) {
+    if (plc_fade_in && consume > 0U) {
         uint32_t fade_len = (frames < NET_PCM_PLC_FADE_FRAMES)
                           ? frames : NET_PCM_PLC_FADE_FRAMES;
         uint32_t apply = (consume < fade_len) ? consume : fade_len;
@@ -401,16 +386,16 @@ bool net_pcm_ring_read_block(NetPcmRing *ring, int16_t *dst, uint32_t frames,
     }
 
     if (!underrun) {
-        ring->last_l = dst[(size_t)(frames - 1U) * NET_PCM_CHANNELS];
-        ring->last_r = dst[(size_t)(frames - 1U) * NET_PCM_CHANNELS + 1U];
-        ring->plc_fade_in = false;
+        next_last_l = dst[(size_t)(frames - 1U) * NET_PCM_CHANNELS];
+        next_last_r = dst[(size_t)(frames - 1U) * NET_PCM_CHANNELS + 1U];
+        next_plc_fade_in = false;
     } else {
         int32_t tail_l = (consume > 0U)
                        ? (int32_t)dst[(size_t)(consume - 1U) * NET_PCM_CHANNELS]
-                       : (int32_t)ring->last_l;
+                       : (int32_t)last_l;
         int32_t tail_r = (consume > 0U)
                        ? (int32_t)dst[(size_t)(consume - 1U) * NET_PCM_CHANNELS + 1U]
-                       : (int32_t)ring->last_r;
+                       : (int32_t)last_r;
         uint32_t rem = frames - consume;
         uint32_t ramp = (rem < NET_PCM_PLC_FADE_FRAMES) ? rem : NET_PCM_PLC_FADE_FRAMES;
         uint32_t i;
@@ -426,10 +411,27 @@ bool net_pcm_ring_read_block(NetPcmRing *ring, int16_t *dst, uint32_t frames,
             memset(&dst[(size_t)(consume + ramp) * NET_PCM_CHANNELS], 0,
                    (size_t)(rem - ramp) * NET_PCM_CHANNELS * sizeof(int16_t));
         }
-        ring->last_l = 0;
-        ring->last_r = 0;
-        ring->plc_fade_in = true;
+        next_last_l = 0;
+        next_last_r = 0;
+        next_plc_fade_in = true;
     }
+
+    crit = net_pcm_crit_enter();
+    if (ring->reset_epoch != epoch) {
+        net_pcm_crit_exit(crit);
+        memset(dst, 0, (size_t)frames * NET_PCM_CHANNELS * sizeof(int16_t));
+        return false;
+    }
+    ring->tail = (tail + consume) % cap;
+    ring->used_frames -= consume;
+    if (underrun) {
+        ring->underruns++;
+    }
+    ring->drift_samples += (int32_t)drift;
+    ring->last_l = next_last_l;
+    ring->last_r = next_last_r;
+    ring->plc_fade_in = next_plc_fade_in;
+    net_pcm_crit_exit(crit);
 
     if (underrun_out != NULL) {
         *underrun_out = underrun;
