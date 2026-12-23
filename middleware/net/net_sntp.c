@@ -1,4 +1,5 @@
 #include "net_sntp.h"
+#include "net_dns.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -27,16 +28,6 @@
 #define SNTP_FALLBACK_ALIYUN  0xCB6B0658U /* 203.107.6.88 */
 #define SNTP_FALLBACK_CF      0xA29FC801U /* 162.159.200.1 */
 
-#define DNS_HDR_LEN           12U
-#define DNS_FLAG_QR           0x8000U
-#define DNS_FLAG_OPCODE_MASK  0x7800U
-#define DNS_FLAG_TC           0x0200U
-#define DNS_FLAG_RD           0x0100U
-#define DNS_FLAG_RCODE_MASK   0x000FU
-#define DNS_TYPE_A            1U
-#define DNS_CLASS_IN          1U
-#define DNS_MAX_PTR_HOPS      16U
-#define DNS_MAX_LABELS        128U
 #define DNS_QUERY_BUF_LEN     64U
 
 static const char *step_dns_name(uint8_t step)
@@ -97,194 +88,19 @@ static bool network_usable(const NetSntp *sntp)
     return sntp->link_up && (sntp->bound || sntp->custom_ntp_ip != 0U);
 }
 
-static size_t dns_encode_name(uint8_t *out, size_t cap, const char *dotted)
-{
-    size_t pos = 0U;
-    const char *p = dotted;
-
-    if (out == NULL || dotted == NULL || cap < 2U) {
-        return 0U;
-    }
-
-    while (*p != '\0') {
-        size_t label_len = 0U;
-        while (p[label_len] != '\0' && p[label_len] != '.') {
-            label_len++;
-        }
-        if (label_len == 0U || label_len > 63U || label_len + 2U > cap - pos) {
-            return 0U;
-        }
-        out[pos++] = (uint8_t)label_len;
-        memcpy(out + pos, p, label_len);
-        pos += label_len;
-        if (p[label_len] == '\0') {
-            break;
-        }
-        p += label_len + 1U;
-    }
-
-    if (pos >= cap) {
-        return 0U;
-    }
-    out[pos++] = 0U;
-    return pos;
-}
-
-static bool dns_skip_name(const uint8_t *pkt, size_t len, size_t start_off,
-                          size_t *next_off_out)
-{
-    size_t pos = start_off;
-    size_t next_off = 0U;
-    bool jumped = false;
-    uint32_t hops = 0U;
-    uint32_t labels = 0U;
-
-    while (pos < len) {
-        uint8_t tag = pkt[pos];
-
-        if (tag == 0U) {
-            if (!jumped) {
-                next_off = pos + 1U;
-            }
-            *next_off_out = next_off;
-            return true;
-        }
-
-        if ((tag & 0xC0U) == 0xC0U) {
-            uint16_t ptr;
-            if (pos + 1U >= len) {
-                return false;
-            }
-            if (!jumped) {
-                next_off = pos + 2U;
-                jumped = true;
-            }
-            ptr = (uint16_t)((((uint16_t)(tag & 0x3FU)) << 8) |
-                             (uint16_t)pkt[pos + 1U]);
-            if ((size_t)ptr >= len || (size_t)ptr < DNS_HDR_LEN ||
-                (size_t)ptr == pos) {
-                return false;
-            }
-            hops++;
-            if (hops > DNS_MAX_PTR_HOPS) {
-                return false;
-            }
-            pos = (size_t)ptr;
-            continue;
-        }
-
-        if ((tag & 0xC0U) != 0U) {
-            return false;
-        }
-        if ((size_t)tag > len - (pos + 1U)) {
-            return false;
-        }
-        labels++;
-        if (labels > DNS_MAX_LABELS) {
-            return false;
-        }
-        pos += 1U + (size_t)tag;
-    }
-
-    return false;
-}
-
-static bool dns_parse_first_a(const uint8_t *pkt, size_t len,
-                              uint16_t expected_id, uint32_t *ip_out)
-{
-    uint16_t flags;
-    uint16_t qdcount;
-    uint16_t ancount;
-    uint16_t i;
-    size_t off = DNS_HDR_LEN;
-
-    if (pkt == NULL || len < DNS_HDR_LEN) {
-        return false;
-    }
-    if (net_be16(pkt + 0U) != expected_id) {
-        return false;
-    }
-
-    flags = net_be16(pkt + 2U);
-    if ((flags & DNS_FLAG_QR) == 0U ||
-        (flags & DNS_FLAG_OPCODE_MASK) != 0U ||
-        (flags & DNS_FLAG_TC) != 0U ||
-        (flags & DNS_FLAG_RCODE_MASK) != 0U) {
-        return false;
-    }
-
-    qdcount = net_be16(pkt + 4U);
-    ancount = net_be16(pkt + 6U);
-    if (qdcount == 0U || ancount == 0U) {
-        return false;
-    }
-
-    for (i = 0U; i < qdcount; i++) {
-        size_t next_off = 0U;
-        if (!dns_skip_name(pkt, len, off, &next_off)) {
-            return false;
-        }
-        if (next_off > len || len - next_off < 4U) {
-            return false;
-        }
-        off = next_off + 4U;
-    }
-
-    for (i = 0U; i < ancount; i++) {
-        size_t next_off = 0U;
-        uint16_t rr_type;
-        uint16_t rr_class;
-        uint16_t rdlen;
-
-        if (!dns_skip_name(pkt, len, off, &next_off)) {
-            return false;
-        }
-        if (next_off > len || len - next_off < 10U) {
-            return false;
-        }
-        rr_type = net_be16(pkt + next_off + 0U);
-        rr_class = net_be16(pkt + next_off + 2U);
-        rdlen = net_be16(pkt + next_off + 8U);
-        off = next_off + 10U;
-        if ((size_t)rdlen > len - off) {
-            return false;
-        }
-        if (rr_type == DNS_TYPE_A && rr_class == DNS_CLASS_IN && rdlen == 4U) {
-            uint32_t ip = net_be32(pkt + off);
-            if (ip != 0U && ip != 0xFFFFFFFFU) {
-                *ip_out = ip;
-                return true;
-            }
-        }
-        off += (size_t)rdlen;
-    }
-
-    return false;
-}
-
 static void send_dns_query(NetSntp *sntp, uint32_t dns_ip,
                            const char *hostname, uint32_t now_ms)
 {
     uint8_t pkt[DNS_QUERY_BUF_LEN];
-    size_t pos = DNS_HDR_LEN;
-    size_t name_len;
+    size_t pkt_len;
 
-    memset(pkt, 0, DNS_HDR_LEN);
-    net_put_be16(pkt + 0U, sntp->dns_tx_id);
-    net_put_be16(pkt + 2U, DNS_FLAG_RD);
-    net_put_be16(pkt + 4U, 1U); /* QDCOUNT = 1 */
-
-    name_len = dns_encode_name(pkt + pos, sizeof(pkt) - pos - 4U, hostname);
-    if (name_len == 0U) {
+    pkt_len = net_dns_build_query(pkt, sizeof(pkt), sntp->dns_tx_id, hostname);
+    if (pkt_len == 0U) {
         return;
     }
-    pos += name_len;
-    net_put_be16(pkt + pos + 0U, DNS_TYPE_A);
-    net_put_be16(pkt + pos + 2U, DNS_CLASS_IN);
-    pos += 4U;
 
     (void)net_core_send_udp(sntp->core, dns_ip, NET_DNS_CLIENT_PORT,
-                            NET_DNS_SERVER_PORT, pkt, pos, now_ms);
+                            NET_DNS_SERVER_PORT, pkt, pkt_len, now_ms);
 }
 
 static void send_sntp_query(NetSntp *sntp, uint32_t server_ip, uint32_t now_ms)
@@ -395,7 +211,7 @@ static void dns_udp_rx(void *ctx, uint32_t src_ip, uint16_t src_port,
     if (src_port != NET_DNS_SERVER_PORT || src_ip != sntp->active_server_ip) {
         return;
     }
-    if (!dns_parse_first_a(payload, len, sntp->dns_tx_id, &resolved_ip)) {
+    if (!net_dns_parse_first_a(payload, len, sntp->dns_tx_id, &resolved_ip)) {
         return;
     }
 
