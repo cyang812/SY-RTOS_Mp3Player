@@ -615,6 +615,35 @@ static void test_ota_pause_and_zombie_takeover(void)
     assert(strcmp(ops.lines[1], "pause") == 0);
 }
 
+static void test_peer_fin_closes_console_cleanly(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetConsole con;
+    static CaptureTx tx;
+    static MockConsoleOps ops;
+    static FakeClient cli;
+    uint32_t now = 100U;
+
+    setup_env(&core, &tcp, &con, &tx, &ops);
+    assert(cli_connect(&core, &tx, &cli, k_peer1_ip, k_peer1_mac, 50500U, 1000U, &now));
+    assert(net_console_client_count(&con) == 1U);
+
+    /* Peer closes cleanly with FIN|ACK while mirror ring is idle (zero new bytes). */
+    capture_tx_reset(&tx);
+    inject_tcp(&core, k_peer1_ip, k_peer1_mac, cli.port, NET_CONSOLE_PORT,
+               cli.cli_seq, cli.srv_seq, TCP_FL_FIN | TCP_FL_ACK, NULL, 0U, now);
+    cli.cli_seq += 1U;
+    now += 10U;
+
+    /* Next console poll must respond with FIN so the slot returns cleanly to CLOSED. */
+    capture_tx_reset(&tx);
+    net_console_poll(&con, now);
+    absorb_and_ack(&core, &tx, &cli, k_peer1_mac, &now);
+    assert(cli.got_fin);
+    assert(net_console_client_count(&con) == 0U);
+}
+
 int main(void)
 {
     test_connect_greeting_replay_and_live_stream();
@@ -622,6 +651,7 @@ int main(void)
     test_telnet_iac_stripping();
     test_line_editing_endings_empty_and_overflow();
     test_ota_pause_and_zombie_takeover();
+    test_peer_fin_closes_console_cleanly();
     puts("PASS: net_console greeting, replay, overflow, Telnet IAC, line editor, OTA pause, and takeover verified");
     return 0;
 }

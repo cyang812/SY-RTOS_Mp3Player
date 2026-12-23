@@ -324,6 +324,10 @@ void net_console_poll(NetConsole *con, uint32_t now_ms)
     if (con == NULL || con->tcp == NULL || con->conn == NULL || con->ota_paused) {
         return;
     }
+    if (con->conn->state == NET_TCP_CLOSE_WAIT) {
+        net_tcp_close(con->tcp, con->conn, now_ms);
+        return;
+    }
     pump_tx(con, now_ms);
 }
 
