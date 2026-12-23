@@ -62,8 +62,10 @@ typedef struct {
     bool has_seq;
     uint16_t sender_port;
     uint16_t last_pkt_frames;
+    uint16_t meta_port;
     uint32_t sample_rate;
     uint32_t sender_ip;
+    uint32_t meta_ip;
     uint32_t expected_seq;
     uint32_t last_rx_ms;
     uint32_t packets_rx;

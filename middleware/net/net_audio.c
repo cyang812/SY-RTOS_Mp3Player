@@ -107,20 +107,35 @@ static void extract_meta_field(const uint8_t *buf, size_t len, size_t *pos,
     *pos = (end < len) ? (end + 1U) : len;
 }
 
-static void clear_meta(NetAudio *aud)
+static bool has_meta(const NetAudio *aud)
 {
+    return aud->title[0] != '\0' || aud->artist[0] != '\0' ||
+           aud->source[0] != '\0';
+}
+
+static void clear_meta(NetAudio *aud, bool notify)
+{
+    bool had_meta = has_meta(aud);
+
+    aud->meta_ip = 0U;
+    aud->meta_port = 0U;
     aud->title[0] = '\0';
     aud->artist[0] = '\0';
     aud->source[0] = '\0';
+
+    if (notify && had_meta && aud->ops.on_meta != NULL) {
+        aud->ops.on_meta(aud->ops_ctx, "", "", "");
+    }
 }
 
 static void stop_session(NetAudio *aud, bool notify)
 {
-    clear_meta(aud);
     if (!aud->active) {
+        clear_meta(aud, notify);
         return;
     }
 
+    clear_meta(aud, false);
     aud->active = false;
     aud->has_seq = false;
     aud->sender_ip = 0U;
@@ -188,6 +203,8 @@ static void handle_meta(NetAudio *aud, uint32_t src_ip, uint16_t src_port,
         return;
     }
 
+    aud->meta_ip = src_ip;
+    aud->meta_port = src_port;
     extract_meta_field(payload, payload_len, &pos, aud->title,
                        sizeof(aud->title));
     extract_meta_field(payload, payload_len, &pos, aud->artist,
@@ -227,12 +244,17 @@ static void handle_pcm(NetAudio *aud, uint32_t src_ip, uint16_t src_port,
     }
 
     if (!aud->active || aud->sample_rate != sample_rate) {
+        bool was_active = aud->active;
         if (aud->ops.on_start != NULL &&
             !aud->ops.on_start(aud->ops_ctx, sample_rate, src_ip)) {
-            if (aud->active) {
+            if (was_active) {
                 stop_session(aud, true);
             }
             return;
+        }
+        if (!was_active && aud->meta_ip != 0U &&
+            (aud->meta_ip != src_ip || aud->meta_port != src_port)) {
+            clear_meta(aud, true);
         }
         aud->active = true;
         aud->sender_ip = src_ip;
@@ -336,6 +358,9 @@ static void on_udp_rx(void *ctx, uint32_t src_ip, uint16_t src_port,
         if (aud->active && src_ip == aud->sender_ip &&
             src_port == aud->sender_port) {
             stop_session(aud, true);
+        } else if (!aud->active && aud->meta_ip != 0U &&
+                   src_ip == aud->meta_ip && src_port == aud->meta_port) {
+            clear_meta(aud, true);
         }
         break;
     case NET_AUDIO_PKT_PING:

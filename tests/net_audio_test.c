@@ -563,16 +563,63 @@ static void test_meta_and_ping_synr(void)
     inject_syna(&core, k_sender_mac, k_sender_ip, 51000U, pkt, plen, 125U);
     assert(strlen(sink.title) == 93U);
 
-    /* Start active session and PING -> state 1 (ACTIVE), fill_pct 67, rate 48000. */
+    /* Start active session from same sender (k_sender_ip:51000) -> pre-PCM META preserved. */
     sink.fill_pct = 67U;
     plen = build_pcm_body(pcm_body, 64U, 10);
     plen = build_syna_pkt(pkt, 1U, NET_AUDIO_PKT_PCM, 0U, 1U, 48000U, pcm_body, plen);
     inject_syna(&core, k_sender_mac, k_sender_ip, 51000U, pkt, plen, 130U);
+    assert(strlen(sink.title) == 93U);
+    net_audio_get_stats(&aud, &stats);
+    assert(strlen(stats.title) == 93U);
 
     plen = build_syna_pkt(pkt, 1U, NET_AUDIO_PKT_PING, 0U, 0xCAFEBABEU, 0U, NULL, 0U);
     inject_syna(&core, k_sender_mac, k_sender_ip, 51001U, pkt, plen, 140U);
     assert(tx.count == 2U);
     assert_synr_reply(&tx, 1U, 1U, 67U, 48000U, 0xCAFEBABEU, 51001U);
+
+    /* Stop, send pre-PCM META from Sender A, then start PCM from Sender B -> stale META cleared. */
+    net_audio_stop(&aud);
+    plen = build_syna_pkt(pkt, 1U, NET_AUDIO_PKT_META, 0U, 3U, 0U,
+                          (const uint8_t *)meta1, sizeof(meta1));
+    inject_syna(&core, k_sender_mac, k_sender_ip, 51000U, pkt, plen, 150U);
+    assert(strcmp(sink.title, "Midnight City") == 0);
+    assert(strcmp(sink.artist, "M83") == 0);
+    assert(strcmp(sink.source, "WASAPI Loopback") == 0);
+
+    {
+        uint32_t meta_before = sink.meta_calls;
+        plen = build_pcm_body(pcm_body, 64U, 20);
+        plen = build_syna_pkt(pkt, 1U, NET_AUDIO_PKT_PCM, 0U, 1U, 48000U, pcm_body, plen);
+        inject_syna(&core, k_other_mac, k_other_ip, 52000U, pkt, plen, 160U);
+        assert(net_audio_is_active(&aud));
+        assert(sink.meta_calls == meta_before + 1U);
+        assert(sink.title[0] == '\0');
+        assert(sink.artist[0] == '\0');
+        assert(sink.source[0] == '\0');
+        net_audio_get_stats(&aud, &stats);
+        assert(stats.sender_ip == k_other_ip);
+        assert(stats.title[0] == '\0');
+        assert(stats.artist[0] == '\0');
+        assert(stats.source[0] == '\0');
+    }
+
+    /* Stop, send pre-PCM META from Sender A, then STOP from Sender A -> pending META cleared. */
+    net_audio_stop(&aud);
+    plen = build_syna_pkt(pkt, 1U, NET_AUDIO_PKT_META, 0U, 4U, 0U,
+                          (const uint8_t *)meta1, sizeof(meta1));
+    inject_syna(&core, k_sender_mac, k_sender_ip, 51000U, pkt, plen, 170U);
+    assert(strcmp(sink.title, "Midnight City") == 0);
+    {
+        uint32_t meta_before = sink.meta_calls;
+        plen = build_syna_pkt(pkt, 1U, NET_AUDIO_PKT_STOP, 0U, 5U, 0U, NULL, 0U);
+        inject_syna(&core, k_sender_mac, k_sender_ip, 51000U, pkt, plen, 180U);
+        assert(sink.meta_calls == meta_before + 1U);
+        assert(sink.title[0] == '\0');
+        assert(sink.artist[0] == '\0');
+        assert(sink.source[0] == '\0');
+        net_audio_get_stats(&aud, &stats);
+        assert(stats.title[0] == '\0');
+    }
 }
 
 static void test_sender_lock_stop_timeout_and_rate_change(void)
