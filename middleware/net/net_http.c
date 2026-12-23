@@ -1308,7 +1308,7 @@ static void close_ws_audio_conn(NetHttp *http, NetHttpConn *hc,
 {
     NetTcpConn *tc;
 
-    if (http == NULL || hc == NULL) {
+    if (http == NULL || hc == NULL || hc->state != NET_HTTP_CONN_WS_AUDIO) {
         return;
     }
     tc = hc->tcp_conn;
@@ -1341,10 +1341,20 @@ static void close_ws_audio_conn(NetHttp *http, NetHttpConn *hc,
     }
 }
 
+static bool ws_feed_active(WsFeedCtx *fc)
+{
+    if (fc->closed || fc->http->ws_conn != fc->hc ||
+        fc->hc->state != NET_HTTP_CONN_WS_AUDIO) {
+        fc->closed = true;
+        return false;
+    }
+    return true;
+}
+
 static void ws_cb_text(void *ctx, const char *text, size_t len)
 {
     WsFeedCtx *fc = (WsFeedCtx *)ctx;
-    if (!fc->closed && fc->http->ops.ws_audio_text != NULL) {
+    if (ws_feed_active(fc) && fc->http->ops.ws_audio_text != NULL) {
         fc->http->ops.ws_audio_text(fc->http->app_ctx, text, len);
     }
 }
@@ -1352,7 +1362,7 @@ static void ws_cb_text(void *ctx, const char *text, size_t len)
 static void ws_cb_pcm(void *ctx, const int16_t *pcm, uint32_t frames)
 {
     WsFeedCtx *fc = (WsFeedCtx *)ctx;
-    if (!fc->closed && fc->http->ops.ws_audio_pcm != NULL) {
+    if (ws_feed_active(fc) && fc->http->ops.ws_audio_pcm != NULL) {
         fc->http->ops.ws_audio_pcm(fc->http->app_ctx, pcm, frames);
     }
 }
@@ -1364,8 +1374,7 @@ static void ws_cb_ping(void *ctx, const uint8_t *payload, size_t len)
     size_t flen;
     uint32_t now_ms;
 
-    if (fc->closed || fc->http->ws_conn != fc->hc ||
-        fc->hc->tcp_conn == NULL || fc->http->tcp == NULL) {
+    if (!ws_feed_active(fc) || fc->hc->tcp_conn == NULL || fc->http->tcp == NULL) {
         return;
     }
     if (!net_tcp_can_send(fc->hc->tcp_conn)) {
@@ -1387,7 +1396,7 @@ static void ws_cb_close(void *ctx, uint16_t code)
     uint32_t now_ms = (fc->http->tcp != NULL) ? fc->http->tcp->last_now_ms : 0U;
 
     (void)code;
-    if (fc->closed) {
+    if (!ws_feed_active(fc)) {
         return;
     }
     fc->closed = true;
@@ -1412,7 +1421,8 @@ static void feed_ws_bytes(NetHttp *http, NetHttpConn *hc,
     fc.http = http;
     fc.hc = hc;
     fc.closed = false;
-    if (!net_ws_feed(&http->ws_parser, data, len, &k_ws_cbs, &fc) && !fc.closed) {
+    if (!net_ws_feed(&http->ws_parser, data, len, &k_ws_cbs, &fc) &&
+        !fc.closed && http->ws_conn == hc && hc->state == NET_HTTP_CONN_WS_AUDIO) {
         uint32_t now_ms = (http->tcp != NULL) ? http->tcp->last_now_ms : 0U;
         close_ws_audio_conn(http, hc, 1002U, now_ms);
     }

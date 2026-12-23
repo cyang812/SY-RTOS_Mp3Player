@@ -135,6 +135,9 @@ typedef struct {
     uint32_t ws_close_calls;
     char ws_events[128];
     size_t ws_events_len;
+    NetHttp *ws_close_on_text_http;
+    bool ws_close_on_text;
+    uint32_t ws_close_on_text_now;
 } MockApp;
 
 static const uint8_t k_our_mac[6] = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
@@ -375,6 +378,10 @@ static void mock_ws_text(void *ctx, const char *text, size_t len)
     assert(len < sizeof(app->ws_last_text));
     memcpy(app->ws_last_text, text, len);
     app->ws_last_text[len] = '\0';
+    if (app->ws_close_on_text && app->ws_close_on_text_http != NULL) {
+        app->ws_close_on_text = false;
+        net_http_close_ws_audio(app->ws_close_on_text_http, app->ws_close_on_text_now);
+    }
 }
 
 static void mock_ws_pcm(void *ctx, const int16_t *pcm, uint32_t frames)
@@ -1785,6 +1792,65 @@ static void test_ws_audio_and_stream_routes(void)
     body = find_http_body(&c1, &hdr_len, &body_len);
     assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 101 Switching Protocols\r\n"));
     assert(app.ws_text_calls == 1U && strcmp(app.ws_last_text, "{\"rate\":44100}") == 0);
+
+    /* Reentrant net_http_close_ws_audio() from ws_audio_text suppresses trailing frames + CLOSE. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40708U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    c1.rx_len = 0U;
+    c1.got_fin = false;
+    app.ws_close_on_text = true;
+    app.ws_close_on_text_http = &http;
+    app.ws_close_on_text_now = now;
+    {
+        uint8_t batch[128];
+        uint8_t close_body[2] = { 0x03U, 0xE8U };
+        size_t pos = 0U;
+        pos += build_ws_masked_frame(batch + pos, 0x1U, mask,
+                                     (const uint8_t *)"{\"cmd\":\"stop\"}", 14U);
+        pos += build_ws_masked_frame(batch + pos, 0x2U, mask, pcm_bytes, 4U);
+        pos += build_ws_masked_frame(batch + pos, 0x1U, mask,
+                                     (const uint8_t *)"{\"late\":1}", 10U);
+        pos += build_ws_masked_frame(batch + pos, 0x9U, mask,
+                                     (const uint8_t *)"hi", 2U);
+        pos += build_ws_masked_frame(batch + pos, 0x8U, mask, close_body, 2U);
+        client_send(&core, &tx, &c1, batch, pos, true, &now);
+    }
+    assert(http.ws_conn == NULL && c1.got_fin);
+    assert(app.ws_text_calls == 1U && app.ws_pcm_calls == 0U && app.ws_close_calls == 1U);
+    assert(c1.rx_len == 4U && c1.rx_buf[0] == 0x88U && c1.rx_buf[1] == 2U &&
+           c1.rx_buf[2] == 0x03U && c1.rx_buf[3] == 0xE8U);
+
+    /* Reentrant net_http_close_ws_audio() from ws_audio_text ignores trailing unmasked protocol error. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40709U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    c1.rx_len = 0U;
+    c1.got_fin = false;
+    app.ws_close_on_text = true;
+    app.ws_close_on_text_http = &http;
+    app.ws_close_on_text_now = now;
+    {
+        uint8_t batch[64];
+        size_t pos = 0U;
+        pos += build_ws_masked_frame(batch + pos, 0x1U, mask,
+                                     (const uint8_t *)"{\"cmd\":\"stop\"}", 14U);
+        batch[pos++] = 0x81U; /* unmasked client text frame -> protocol error */
+        batch[pos++] = 0x02U;
+        batch[pos++] = 'o';
+        batch[pos++] = 'k';
+        client_send(&core, &tx, &c1, batch, pos, true, &now);
+    }
+    assert(http.ws_conn == NULL && c1.got_fin);
+    assert(app.ws_text_calls == 1U && app.ws_close_calls == 1U);
+    assert(c1.rx_len == 4U && c1.rx_buf[0] == 0x88U && c1.rx_buf[1] == 2U &&
+           c1.rx_buf[2] == 0x03U && c1.rx_buf[3] == 0xE8U);
 
     /* 6. Missing WS headers -> 400; non-GET -> 405; OTA active -> 409; accept=false -> 409. */
     setup_env(&core, &tcp, &http, &tx, &app);
