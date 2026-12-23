@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "net_tcp.h"
+#include "net_ws.h"
 
 #define NET_HTTP_MAX_CONNS        4U
 #define NET_HTTP_MAX_HDR_LEN      1024U
@@ -16,6 +17,7 @@
 #define NET_HTTP_METHOD_MAX       8U
 #define NET_HTTP_PATH_MAX         64U
 #define NET_HTTP_QUERY_MAX        128U
+#define NET_HTTP_WS_IDLE_MS       60000U
 
 typedef struct {
     size_t (*build_status_json)(void *ctx, char *out, size_t cap);
@@ -40,6 +42,14 @@ typedef struct {
     size_t (*build_alarm_json)(void *ctx, char *out, size_t cap);
     int (*handle_alarm)(void *ctx, const char *body, size_t body_len,
                         char *resp_json, size_t resp_cap);
+    size_t (*build_stream_json)(void *ctx, char *out, size_t cap);
+    int (*handle_stream)(void *ctx, const char *body, size_t body_len,
+                         char *resp_json, size_t resp_cap);
+    bool (*ws_audio_accept)(void *ctx, int *http_status_out);
+    void (*ws_audio_text)(void *ctx, const char *text, size_t len);
+    void (*ws_audio_pcm)(void *ctx, const int16_t *pcm, uint32_t frames);
+    uint16_t (*ws_audio_rx_window)(void *ctx);
+    void (*ws_audio_close)(void *ctx);
 } NetHttpAppOps;
 
 typedef struct {
@@ -58,6 +68,7 @@ typedef enum {
     NET_HTTP_CONN_RECV_HDR,
     NET_HTTP_CONN_RECV_BODY,
     NET_HTTP_CONN_RECV_OTA,
+    NET_HTTP_CONN_WS_AUDIO,
     NET_HTTP_CONN_WAIT_TX_BUF,
     NET_HTTP_CONN_SEND_RESP,
     NET_HTTP_CONN_CLOSING
@@ -75,7 +86,9 @@ typedef enum {
     NET_HTTP_ROUTE_TIME_GET,
     NET_HTTP_ROUTE_TIME_POST,
     NET_HTTP_ROUTE_ALARM_GET,
-    NET_HTTP_ROUTE_ALARM_POST
+    NET_HTTP_ROUTE_ALARM_POST,
+    NET_HTTP_ROUTE_STREAM_GET,
+    NET_HTTP_ROUTE_STREAM_POST
 } NetHttpRoute;
 
 typedef struct {
@@ -113,6 +126,8 @@ typedef struct {
     size_t webui_len;
     NetHttpConn *json_owner;
     NetHttpConn *ota_conn;
+    NetHttpConn *ws_conn;
+    NetWsParser ws_parser;
     NetHttpConn conns[NET_HTTP_MAX_CONNS];
     char json_scratch[NET_HTTP_RESP_SCRATCH_LEN];
     uint8_t tx_chunk[NET_HTTP_TX_CHUNK_SIZE];
@@ -126,6 +141,16 @@ size_t net_http_json_escape(char *dst, size_t dst_cap, const char *src);
 bool net_http_query_param(const char *query, const char *key, char *out, size_t cap);
 bool net_http_json_get_str(const char *json, const char *key, char *out, size_t cap);
 bool net_http_json_get_int(const char *json, const char *key, int32_t *out);
+/*
+ * Closes the active /ws/audio connection if any.
+ * Clears http->ws_conn and transitions the slot to CLOSING before closing TCP
+ * and invoking ops.ws_audio_close(); callbacks must not call this recursively.
+ * On a 2nd /ws/audio upgrade, the old ws_conn is closed (invoking
+ * ops.ws_audio_close()) before ops.ws_audio_accept() is called for the new one.
+ */
+void net_http_close_ws_audio(NetHttp *http, uint32_t now_ms);
+/* Emits a TCP window update if /ws/audio is open and rx_window() > 0. */
+void net_http_ws_audio_wake_window(NetHttp *http, uint32_t now_ms);
 const NetHttpStats *net_http_stats(const NetHttp *http);
 
 #endif /* NET_HTTP_H */

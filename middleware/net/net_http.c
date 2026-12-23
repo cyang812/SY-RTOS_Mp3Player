@@ -670,6 +670,22 @@ static void pump_tx(NetHttp *http, NetHttpConn *hc)
         return;
     }
 
+    if (hc->state == NET_HTTP_CONN_WS_AUDIO) {
+        if (hc->hdr_off < hc->hdr_len) {
+            take = hc->hdr_len - hc->hdr_off;
+            if (take > NET_HTTP_TX_CHUNK_SIZE) {
+                take = NET_HTTP_TX_CHUNK_SIZE;
+            }
+            if (net_tcp_send(http->tcp, hc->tcp_conn,
+                             (const uint8_t *)(hc->resp_hdr + hc->hdr_off),
+                             take, now_ms)) {
+                hc->hdr_off += take;
+                http->stats.bytes_tx += (uint32_t)take;
+            }
+        }
+        return;
+    }
+
     if (hc->state != NET_HTTP_CONN_SEND_RESP) {
         return;
     }
@@ -934,6 +950,23 @@ static void execute_json_route(NetHttp *http, NetHttpConn *hc, NetHttpRoute rout
         break;
     case NET_HTTP_ROUTE_ALARM_POST:
         if (!run_post_json_route(http, hc, http->ops.handle_alarm,
+                                 501, "not implemented",
+                                 "request rejected", &status, &len)) {
+            return;
+        }
+        break;
+    case NET_HTTP_ROUTE_STREAM_GET:
+        if (http->ops.build_stream_json == NULL) {
+            http->json_owner = NULL;
+            send_json_error(http, hc, 501, "not implemented");
+            wake_json_waiters(http);
+            return;
+        }
+        len = http->ops.build_stream_json(http->app_ctx, http->json_scratch,
+                                          sizeof(http->json_scratch));
+        break;
+    case NET_HTTP_ROUTE_STREAM_POST:
+        if (!run_post_json_route(http, hc, http->ops.handle_stream,
                                  501, "not implemented",
                                  "request rejected", &status, &len)) {
             return;
@@ -1264,7 +1297,282 @@ static bool parse_headers(NetHttpConn *hc, size_t hdr_end, int *err_status,
     return true;
 }
 
-static void dispatch_request(NetHttp *http, NetHttpConn *hc,
+typedef struct {
+    NetHttp *http;
+    NetHttpConn *hc;
+    bool closed;
+} WsFeedCtx;
+
+static void close_ws_audio_conn(NetHttp *http, NetHttpConn *hc,
+                                uint16_t close_code, uint32_t now_ms)
+{
+    NetTcpConn *tc;
+
+    if (http == NULL || hc == NULL) {
+        return;
+    }
+    tc = hc->tcp_conn;
+    if (http->ws_conn == hc) {
+        http->ws_conn = NULL;
+    }
+    hc->state = NET_HTTP_CONN_CLOSING;
+    hc->hdr_len = 0U;
+    hc->hdr_off = 0U;
+
+    if (tc != NULL && http->tcp != NULL) {
+        uint8_t close_payload[2];
+        uint8_t frame[4];
+        size_t flen;
+
+        close_payload[0] = (uint8_t)((close_code >> 8) & 0xFFU);
+        close_payload[1] = (uint8_t)(close_code & 0xFFU);
+        flen = net_ws_build_frame(frame, sizeof(frame), NET_WS_OP_CLOSE,
+                                  close_payload, sizeof(close_payload));
+        if (flen > 0U && net_tcp_can_send(tc)) {
+            if (net_tcp_send(http->tcp, tc, frame, flen, now_ms)) {
+                http->stats.bytes_tx += (uint32_t)flen;
+            }
+        }
+        net_tcp_close(http->tcp, tc, now_ms);
+    }
+
+    if (http->ops.ws_audio_close != NULL) {
+        http->ops.ws_audio_close(http->app_ctx);
+    }
+}
+
+static void ws_cb_text(void *ctx, const char *text, size_t len)
+{
+    WsFeedCtx *fc = (WsFeedCtx *)ctx;
+    if (!fc->closed && fc->http->ops.ws_audio_text != NULL) {
+        fc->http->ops.ws_audio_text(fc->http->app_ctx, text, len);
+    }
+}
+
+static void ws_cb_pcm(void *ctx, const int16_t *pcm, uint32_t frames)
+{
+    WsFeedCtx *fc = (WsFeedCtx *)ctx;
+    if (!fc->closed && fc->http->ops.ws_audio_pcm != NULL) {
+        fc->http->ops.ws_audio_pcm(fc->http->app_ctx, pcm, frames);
+    }
+}
+
+static void ws_cb_ping(void *ctx, const uint8_t *payload, size_t len)
+{
+    WsFeedCtx *fc = (WsFeedCtx *)ctx;
+    uint8_t frame[4U + NET_WS_CTRL_MAX];
+    size_t flen;
+    uint32_t now_ms;
+
+    if (fc->closed || fc->http->ws_conn != fc->hc ||
+        fc->hc->tcp_conn == NULL || fc->http->tcp == NULL) {
+        return;
+    }
+    if (!net_tcp_can_send(fc->hc->tcp_conn)) {
+        return;
+    }
+    flen = net_ws_build_frame(frame, sizeof(frame), NET_WS_OP_PONG, payload, len);
+    if (flen == 0U) {
+        return;
+    }
+    now_ms = fc->http->tcp->last_now_ms;
+    if (net_tcp_send(fc->http->tcp, fc->hc->tcp_conn, frame, flen, now_ms)) {
+        fc->http->stats.bytes_tx += (uint32_t)flen;
+    }
+}
+
+static void ws_cb_close(void *ctx, uint16_t code)
+{
+    WsFeedCtx *fc = (WsFeedCtx *)ctx;
+    uint32_t now_ms = (fc->http->tcp != NULL) ? fc->http->tcp->last_now_ms : 0U;
+
+    (void)code;
+    if (fc->closed) {
+        return;
+    }
+    fc->closed = true;
+    close_ws_audio_conn(fc->http, fc->hc, 1000U, now_ms);
+}
+
+static const NetWsCallbacks k_ws_cbs = {
+    ws_cb_text,
+    ws_cb_pcm,
+    ws_cb_ping,
+    ws_cb_close
+};
+
+static void feed_ws_bytes(NetHttp *http, NetHttpConn *hc,
+                          const uint8_t *data, size_t len)
+{
+    WsFeedCtx fc;
+
+    if (hc->state != NET_HTTP_CONN_WS_AUDIO || http->ws_conn != hc || len == 0U) {
+        return;
+    }
+    fc.http = http;
+    fc.hc = hc;
+    fc.closed = false;
+    if (!net_ws_feed(&http->ws_parser, data, len, &k_ws_cbs, &fc) && !fc.closed) {
+        uint32_t now_ms = (http->tcp != NULL) ? http->tcp->last_now_ms : 0U;
+        close_ws_audio_conn(http, hc, 1002U, now_ms);
+    }
+}
+
+static bool header_value_has_token_ci(const char *val, size_t val_len,
+                                      const char *token)
+{
+    const char *p = val;
+    const char *end = val + val_len;
+
+    while (p < end) {
+        const char *comma;
+        const char *t_end;
+
+        while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) {
+            p++;
+        }
+        comma = p;
+        while (comma < end && *comma != ',') {
+            comma++;
+        }
+        t_end = comma;
+        while (t_end > p && (t_end[-1] == ' ' || t_end[-1] == '\t')) {
+            t_end--;
+        }
+        if (str_eq_ci(p, (size_t)(t_end - p), token)) {
+            return true;
+        }
+        p = comma;
+    }
+    return false;
+}
+
+static bool extract_ws_upgrade_headers(const NetHttpConn *hc, size_t hdr_end,
+                                       char *ws_key, size_t ws_key_cap)
+{
+    const char *cur = (const char *)hc->buf;
+    const char *end = cur + hdr_end;
+    const char *line_end = find_crlf(cur, end);
+    bool has_upgrade = false;
+    bool has_conn_upgrade = false;
+    bool has_key = false;
+
+    ws_key[0] = '\0';
+    if (line_end == NULL) {
+        return false;
+    }
+    cur = line_end + 2U;
+    while (cur + 1 < end) {
+        const char *colon;
+        const char *val;
+        size_t name_len;
+        size_t val_len;
+
+        if (cur[0] == '\r' && cur[1] == '\n') {
+            break;
+        }
+        line_end = find_crlf(cur, end);
+        if (line_end == NULL) {
+            break;
+        }
+        colon = (const char *)memchr(cur, ':', (size_t)(line_end - cur));
+        if (colon == NULL) {
+            return false;
+        }
+        name_len = (size_t)(colon - cur);
+        val = colon + 1U;
+        while (val < line_end && (*val == ' ' || *val == '\t')) {
+            val++;
+        }
+        val_len = (size_t)(line_end - val);
+        while (val_len > 0U && (val[val_len - 1U] == ' ' || val[val_len - 1U] == '\t')) {
+            val_len--;
+        }
+
+        if (str_eq_ci(cur, name_len, "Upgrade")) {
+            has_upgrade = str_eq_ci(val, val_len, "websocket");
+        } else if (str_eq_ci(cur, name_len, "Connection")) {
+            if (header_value_has_token_ci(val, val_len, "upgrade")) {
+                has_conn_upgrade = true;
+            }
+        } else if (str_eq_ci(cur, name_len, "Sec-WebSocket-Key")) {
+            if (val_len > 0U && val_len < ws_key_cap) {
+                memcpy(ws_key, val, val_len);
+                ws_key[val_len] = '\0';
+                has_key = true;
+            }
+        }
+        cur = line_end + 2U;
+    }
+    return has_upgrade && has_conn_upgrade && has_key;
+}
+
+static void handle_ws_upgrade(NetHttp *http, NetHttpConn *hc, size_t hdr_end,
+                              const uint8_t *tail1, size_t tail1_len,
+                              const uint8_t *tail2, size_t tail2_len)
+{
+    char ws_key[65];
+    char accept[NET_WS_ACCEPT_LEN];
+    int accept_status = 409;
+    size_t pos = 0U;
+    uint32_t now_ms = (http->tcp != NULL) ? http->tcp->last_now_ms : 0U;
+
+    if (!extract_ws_upgrade_headers(hc, hdr_end, ws_key, sizeof(ws_key)) ||
+        !net_ws_compute_accept(ws_key, accept)) {
+        send_json_error(http, hc, 400, "bad websocket upgrade");
+        return;
+    }
+    if (http->ota_conn != NULL) {
+        send_json_error(http, hc, 409, "ota busy");
+        return;
+    }
+    if (http->ops.ws_audio_accept == NULL) {
+        send_json_error(http, hc, 501, "not implemented");
+        return;
+    }
+    if (http->ws_conn != NULL) {
+        close_ws_audio_conn(http, http->ws_conn, 1000U, now_ms);
+    }
+    if (!http->ops.ws_audio_accept(http->app_ctx, &accept_status)) {
+        if (accept_status < 400 || accept_status > 599) {
+            accept_status = 409;
+        }
+        send_json_error(http, hc, accept_status, "ws rejected");
+        return;
+    }
+
+    hc->resp_hdr[0] = '\0';
+    (void)buf_append_str(hc->resp_hdr, sizeof(hc->resp_hdr), &pos,
+                         "HTTP/1.1 101 Switching Protocols\r\n"
+                         "Upgrade: websocket\r\n"
+                         "Connection: Upgrade\r\n"
+                         "Sec-WebSocket-Accept: ");
+    (void)buf_append_str(hc->resp_hdr, sizeof(hc->resp_hdr), &pos, accept);
+    (void)buf_append_str(hc->resp_hdr, sizeof(hc->resp_hdr), &pos, "\r\n\r\n");
+
+    hc->hdr_len = pos;
+    hc->hdr_off = 0U;
+    hc->body_ptr = NULL;
+    hc->body_len = 0U;
+    hc->body_off = 0U;
+    hc->state = NET_HTTP_CONN_WS_AUDIO;
+    http->ws_conn = hc;
+    net_ws_init(&http->ws_parser);
+    if (hc->tcp_conn != NULL) {
+        hc->tcp_conn->idle_timeout_ms = NET_HTTP_WS_IDLE_MS;
+    }
+    pump_tx(http, hc);
+
+    if (tail1_len > 0U) {
+        feed_ws_bytes(http, hc, tail1, tail1_len);
+    }
+    if (http->ws_conn == hc && hc->state == NET_HTTP_CONN_WS_AUDIO &&
+        tail2_len > 0U) {
+        feed_ws_bytes(http, hc, tail2, tail2_len);
+    }
+}
+
+static void dispatch_request(NetHttp *http, NetHttpConn *hc, size_t hdr_end,
                              const uint8_t *tail1, size_t tail1_len,
                              const uint8_t *tail2, size_t tail2_len)
 {
@@ -1375,6 +1683,27 @@ static void dispatch_request(NetHttp *http, NetHttpConn *hc,
         } else {
             send_json_error(http, hc, 405, "method not allowed");
         }
+        return;
+    }
+
+    if (strcmp(hc->path, "/api/stream") == 0) {
+        if (is_get) {
+            execute_json_route(http, hc, NET_HTTP_ROUTE_STREAM_GET);
+        } else if (is_post) {
+            begin_json_post(http, hc, NET_HTTP_ROUTE_STREAM_POST,
+                            tail1, tail1_len, tail2, tail2_len);
+        } else {
+            send_json_error(http, hc, 405, "method not allowed");
+        }
+        return;
+    }
+
+    if (strcmp(hc->path, "/ws/audio") == 0) {
+        if (!is_get) {
+            send_json_error(http, hc, 405, "method not allowed");
+            return;
+        }
+        handle_ws_upgrade(http, hc, hdr_end, tail1, tail1_len, tail2, tail2_len);
         return;
     }
 
@@ -1534,8 +1863,13 @@ static void http_on_rx(void *app_ctx, NetTcpConn *c,
                 send_json_error(http, hc, err_status, err_msg);
                 return;
             }
-            dispatch_request(http, hc, tail1, tail1_len, tail2, tail2_len);
+            dispatch_request(http, hc, hdr_end, tail1, tail1_len, tail2, tail2_len);
         }
+        return;
+    }
+
+    if (hc->state == NET_HTTP_CONN_WS_AUDIO) {
+        feed_ws_bytes(http, hc, data, len);
         return;
     }
 
@@ -1569,7 +1903,16 @@ static uint16_t http_rx_window(void *app_ctx, const NetTcpConn *c)
 {
     NetHttp *http = (NetHttp *)app_ctx;
 
-    (void)c;
+    if (http != NULL && c != NULL) {
+        const NetHttpConn *hc = (const NetHttpConn *)c->user_ctx;
+        if (hc != NULL && hc->state == NET_HTTP_CONN_WS_AUDIO) {
+            if (http->ops.ws_audio_rx_window != NULL) {
+                uint16_t w = http->ops.ws_audio_rx_window(http->app_ctx);
+                return (w > NET_TCP_MSS) ? NET_TCP_MSS : w;
+            }
+            return NET_TCP_MSS;
+        }
+    }
     if (http != NULL && http->ops.ota_busy_window_zero != NULL &&
         http->ops.ota_busy_window_zero(http->app_ctx)) {
         return 0U;
@@ -1582,6 +1925,7 @@ static void http_on_close(void *app_ctx, NetTcpConn *c, bool aborted)
     NetHttp *http = (NetHttp *)app_ctx;
     NetHttpConn *hc;
     bool had_json;
+    bool had_ws;
 
     (void)aborted;
     if (http == NULL || c == NULL) {
@@ -1594,6 +1938,11 @@ static void http_on_close(void *app_ctx, NetTcpConn *c, bool aborted)
 
     abort_active_ota(http, hc);
 
+    had_ws = (http->ws_conn == hc);
+    if (had_ws) {
+        http->ws_conn = NULL;
+    }
+
     had_json = hc->uses_json_scratch && (http->json_owner == hc);
     if (had_json) {
         http->json_owner = NULL;
@@ -1602,6 +1951,9 @@ static void http_on_close(void *app_ctx, NetTcpConn *c, bool aborted)
     reset_http_conn(hc);
     c->user_ctx = NULL;
 
+    if (had_ws && http->ops.ws_audio_close != NULL) {
+        http->ops.ws_audio_close(http->app_ctx);
+    }
     if (had_json) {
         wake_json_waiters(http);
     }
@@ -1640,6 +1992,32 @@ void net_http_set_webui_asset(NetHttp *http, const uint8_t *gzip_data, size_t gz
     }
     http->webui_gz = gzip_data;
     http->webui_len = gzip_len;
+}
+
+void net_http_close_ws_audio(NetHttp *http, uint32_t now_ms)
+{
+    if (http == NULL || http->ws_conn == NULL) {
+        return;
+    }
+    close_ws_audio_conn(http, http->ws_conn, 1000U, now_ms);
+}
+
+void net_http_ws_audio_wake_window(NetHttp *http, uint32_t now_ms)
+{
+    NetHttpConn *hc;
+
+    if (http == NULL || http->tcp == NULL) {
+        return;
+    }
+    hc = http->ws_conn;
+    if (hc == NULL || hc->state != NET_HTTP_CONN_WS_AUDIO || hc->tcp_conn == NULL) {
+        return;
+    }
+    if (http->ops.ws_audio_rx_window != NULL &&
+        http->ops.ws_audio_rx_window(http->app_ctx) == 0U) {
+        return;
+    }
+    net_tcp_send_window_update(http->tcp, hc->tcp_conn, now_ms);
 }
 
 const NetHttpStats *net_http_stats(const NetHttp *http)
