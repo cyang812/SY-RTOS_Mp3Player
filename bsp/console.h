@@ -32,11 +32,16 @@ typedef struct {
     uint32_t rx_errors;
 } ConsoleDiagnostics;
 
+#define CONSOLE_MIRROR_CAPACITY 4096U
+
 bool console_init(void);
 bool console_enable_task_tx(void);
 void console_enter_emergency(void);
 /* Nonempty writes require thread mode with every interrupt mask clear. */
 bool console_write(const unsigned char *bytes, size_t count);
+uint32_t console_mirror_head_seq(void);
+size_t console_mirror_read(uint32_t *cursor, uint8_t *dst, size_t cap, uint32_t *dropped_out);
+void console_mirror_reset(void);
 bool console_read_byte(uint8_t *byte);
 bool console_wait_rx(uint32_t timeout_ms);
 void console_signal_external_rx_from_isr(void);

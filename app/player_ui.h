@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "decoders/audio_format.h"
+#include "alarm_clock.h"
 #include "board.h"
 #include "persist_store.h"
 #include "ui_list_window.h"
@@ -35,7 +36,9 @@ typedef enum {
     PLAYER_UI_ACTION_PREV,
     PLAYER_UI_ACTION_PLAY_MODE,
     PLAYER_UI_ACTION_TOGGLE_FAV,
-    PLAYER_UI_ACTION_SCREEN
+    PLAYER_UI_ACTION_SCREEN,
+    PLAYER_UI_ACTION_ALARM_SNOOZE,
+    PLAYER_UI_ACTION_ALARM_DISMISS
 } PlayerUiActionKind;
 
 typedef enum {
@@ -62,6 +65,33 @@ typedef struct {
     char ip[20];
     char state[16];
 } PlayerUiNetSummary;
+
+typedef struct {
+    bool valid;
+    uint32_t utc_epoch;
+    uint16_t year;
+    uint8_t month;
+    uint8_t day;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+    uint8_t weekday;
+    int16_t tz_offset_min;
+    char sntp_state[12];
+} PlayerUiClockSummary;
+
+typedef struct {
+    bool enabled;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t repeat;
+    uint8_t source;
+    uint8_t volume;
+    uint16_t track_index;
+    uint8_t state; /* AlarmState */
+    int16_t tz_offset_min;
+    uint32_t ntp_server_ip;
+} PlayerUiAlarmSnapshot;
 
 typedef struct {
     uint8_t play_mode;
@@ -100,8 +130,14 @@ void player_ui_get_browse_state(PlayerUiBrowseState *snapshot);
 void player_ui_set_ota_state(const PlayerUiOtaState *state);
 bool player_ui_is_ota_quiesced(void);
 void player_ui_set_net_summary(const PlayerUiNetSummary *summary);
+void player_ui_set_clock_summary(const PlayerUiClockSummary *summary);
+void player_ui_get_alarm_snapshot(PlayerUiAlarmSnapshot *out);
+bool player_ui_set_alarm_config(const AlarmConfig *cfg);
+bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, uint32_t ntp_server_ip);
 void player_ui_get_track_summary(PlayerUiTrackSummary *out);
 bool player_ui_is_track_favorite(uint64_t path_hash);
+void player_ui_notify_remote_transport(bool stopping);
+void player_ui_notify_remote_volume(void);
 BOARD_NORETURN void player_ui_assert_fault(void);
 BOARD_NORETURN void player_ui_assert_at(const char *file, uint32_t line);
 

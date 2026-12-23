@@ -122,27 +122,46 @@ possible calls emit_frame [net_core.o] : core_tx_cb [net_service.o];
 possible calls net_core_rx_frame :
     dhcp_udp_rx [net_dhcp.o],
     mdns_udp_rx [net_mdns.o],
+    sntp_udp_rx [net_sntp.o],
+    dns_udp_rx [net_sntp.o],
     on_tcp_segment [net_tcp.o];
 possible calls notify_change [net_dhcp.o] : on_ip_changed [net_service.o];
-possible calls close_conn_slot [net_tcp.o] : http_on_close [net_http.o];
-possible calls enter_time_wait [net_tcp.o] : http_on_close [net_http.o];
+possible calls close_conn_slot [net_tcp.o] : http_on_close [net_http.o], console_on_close [net_console.o];
+possible calls enter_time_wait [net_tcp.o] : http_on_close [net_http.o], console_on_close [net_console.o];
 possible calls handle_conn_rx_data [net_tcp.o] :
     http_on_rx [net_http.o],
-    http_rx_window [net_http.o];
+    http_rx_window [net_http.o],
+    console_on_rx [net_console.o],
+    console_rx_window [net_console.o];
 possible calls on_tcp_segment [net_tcp.o] :
     http_on_accept [net_http.o],
     http_on_tx_ready [net_http.o],
-    http_rx_window [net_http.o];
-possible calls retransmit_conn [net_tcp.o] : http_rx_window [net_http.o];
-possible calls send_fin [net_tcp.o] : http_rx_window [net_http.o];
-possible calls send_next_tx_chunk [net_tcp.o] : http_rx_window [net_http.o];
+    http_rx_window [net_http.o],
+    console_on_accept [net_console.o],
+    console_on_tx_ready [net_console.o],
+    console_rx_window [net_console.o];
+possible calls retransmit_conn [net_tcp.o] : http_rx_window [net_http.o], console_rx_window [net_console.o];
+possible calls send_fin [net_tcp.o] : http_rx_window [net_http.o], console_rx_window [net_console.o];
+possible calls send_next_tx_chunk [net_tcp.o] : http_rx_window [net_http.o], console_rx_window [net_console.o];
+possible calls query_rx_window [net_tcp.o] : http_rx_window [net_http.o], console_rx_window [net_console.o];
 possible calls abort_active_ota [net_http.o] : http_ota_abort [net_service.o];
 possible calls execute_json_route [net_http.o] :
     http_build_status_json [net_service.o],
     http_build_tracks_json [net_service.o],
     http_build_stats_json [net_service.o],
     http_build_ota_status_json [net_service.o],
-    http_handle_control [net_service.o];
+    http_build_console_json [net_service.o],
+    http_build_time_json [net_service.o],
+    http_build_alarm_json [net_service.o];
+possible calls run_post_json_route [net_http.o] :
+    http_handle_control [net_service.o],
+    http_handle_console [net_service.o],
+    http_handle_time [net_service.o],
+    http_handle_alarm [net_service.o];
+possible calls pump_tx [net_console.o] : console_op_read [net_service.o];
+possible calls console_on_accept [net_console.o] : console_op_head_seq [net_service.o];
+possible calls console_on_rx [net_console.o] : console_op_exec_line [net_service.o];
+possible calls sntp_udp_rx [net_sntp.o] : on_sntp_sync [net_service.o];
 possible calls feed_ota_bytes [net_http.o] :
     http_ota_write [net_service.o],
     http_ota_finish [net_service.o];

@@ -44,6 +44,8 @@ typedef struct {
     uint32_t ip;
     uint32_t mask;
     uint32_t gw;
+    uint32_t dns_ip;
+    uint32_t ntp_ip;
     uint32_t ll_ip;
     uint32_t offered_ip;
     uint32_t server_id;
@@ -62,5 +64,7 @@ void net_dhcp_init(NetDhcp *dhcp, NetCore *core, uint32_t seed,
 void net_dhcp_on_link(NetDhcp *dhcp, bool up, uint32_t now_ms);
 void net_dhcp_tick(NetDhcp *dhcp, uint32_t now_ms);
 NetDhcpState net_dhcp_state(const NetDhcp *dhcp);
+uint32_t net_dhcp_dns_ip(const NetDhcp *dhcp);
+uint32_t net_dhcp_ntp_ip(const NetDhcp *dhcp);
 
 #endif /* NET_DHCP_H */

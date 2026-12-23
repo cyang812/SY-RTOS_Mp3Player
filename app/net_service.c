@@ -10,17 +10,22 @@
 #include "stm32f7xx_hal.h"
 #endif
 
+#include "alarm_clock.h"
 #include "app_version.h"
 #include "audio_eq.h"
 #include "board.h"
+#include "calendar_time.h"
+#include "console.h"
 #include "decoders/audio_format.h"
 #include "display.h"
 #include "eth_net.h"
+#include "net_console.h"
 #include "net_core.h"
 #include "net_dhcp.h"
 #include "net_http.h"
 #include "net_mdns.h"
 #include "net_ota.h"
+#include "net_sntp.h"
 #include "net_tcp.h"
 #include "net_webui_asset.h"
 #include "os.h"
@@ -28,6 +33,8 @@
 #include "player_config.h"
 #include "player_ui.h"
 #include "playlist.h"
+#include "rtc_clock.h"
+#include "uart_cmd.h"
 
 #define NET_SERVICE_HTTP_PORT        80U
 #define NET_SERVICE_LINK_POLL_MS     500U
@@ -35,13 +42,21 @@
 #define NET_SERVICE_DEFAULT_LIMIT    16U
 #define NET_SERVICE_MAX_LIMIT        32U
 #define NET_SERVICE_TRACKS_HDR_RESV  80U
+#define NET_SERVICE_CONSOLE_HDR_RESV 64U
+#define NET_SERVICE_CONSOLE_CHUNK    256U
+#define NET_SERVICE_CAL_EPOCH_MIN    946684800U
+#define NET_SERVICE_CAL_EPOCH_MAX    4102444799U
+#define NET_SERVICE_LL_PREFIX        0xA9FE0000U
+#define NET_SERVICE_NTP_OVERRIDE_MS  1000U
 #define NET_SERVICE_HOSTNAME         "mp3player"
 
-/* Small core protocol instances stay in internal RAM (~11.6 KiB). */
+/* Small core protocol instances stay in internal RAM (SRAM1; .sdram delta 0 B). */
 static NetCore s_core;
 static NetDhcp s_dhcp;
 static NetMdns s_mdns;
+static NetSntp s_sntp;
 static NetTcp s_tcp;
+static NetConsole s_console;
 
 /* Large post-display_init() task-only objects live in .sdram (~19.7 KiB). */
 #ifdef __ICCARM__
@@ -74,6 +89,11 @@ static uint32_t s_last_link_poll_ms;
 static uint32_t s_last_now_ms;
 static bool s_ui_summary_pushed;
 static PlayerUiNetSummary s_last_ui_summary;
+static bool s_clock_summary_pushed;
+static PlayerUiClockSummary s_last_clock_summary;
+static bool s_pending_ntp_valid;
+static uint32_t s_pending_ntp_ip;
+static uint32_t s_pending_ntp_set_ms;
 
 #ifdef TEST_NET_SERVICE
 static NetServiceTestHooks s_test_hooks;
@@ -306,6 +326,302 @@ static bool parse_u32_strict(const char *text, uint32_t *out)
     return true;
 }
 
+static bool parse_ipv4_strict(const char *text, uint32_t *out)
+{
+    const char *p = text;
+    uint32_t ip = 0U;
+    uint32_t part;
+
+    if (text == NULL || text[0] == '\0' || out == NULL) {
+        return false;
+    }
+    for (part = 0U; part < 4U; ++part) {
+        uint32_t octet = 0U;
+        size_t digits = 0U;
+        const char *start = p;
+
+        while (*p >= '0' && *p <= '9') {
+            if (digits >= 3U) {
+                return false;
+            }
+            octet = octet * 10U + (uint32_t)(unsigned char)(*p - '0');
+            digits++;
+            p++;
+        }
+        if (digits == 0U || octet > 255U || (digits > 1U && start[0] == '0')) {
+            return false;
+        }
+        ip = (ip << 8) | octet;
+        if (part < 3U) {
+            if (*p != '.') {
+                return false;
+            }
+            p++;
+        } else if (*p != '\0') {
+            return false;
+        }
+    }
+    if (ip == 0U || ip == 0xFFFFFFFFU) {
+        return false;
+    }
+    *out = ip;
+    return true;
+}
+
+static const char *alarm_source_token(uint8_t source)
+{
+    switch ((AlarmSource)source) {
+    case ALARM_SOURCE_FAVORITES:   return "fav";
+    case ALARM_SOURCE_LAST_TRACK:  return "last";
+    case ALARM_SOURCE_TRACK_INDEX: return "index";
+    default:                       return "fav";
+    }
+}
+
+static bool is_json_ws_ch(char ch)
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+static const char *skip_json_ws_ptr(const char *p)
+{
+    while (is_json_ws_ch(*p)) {
+        p++;
+    }
+    return p;
+}
+
+static const char *json_skip_string_local(const char *p, char *key_out, size_t key_cap, bool *ok)
+{
+    size_t w = 0U;
+
+    *ok = false;
+    if (*p != '"') {
+        return p;
+    }
+    p++;
+    while (*p != '\0' && *p != '"') {
+        if ((uint8_t)*p < 0x20U) {
+            return p;
+        }
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') {
+                return p;
+            }
+            if (*p == 'u') {
+                size_t i;
+                p++;
+                for (i = 0U; i < 4U; ++i) {
+                    if (p[i] == '\0') {
+                        return p;
+                    }
+                }
+                if (key_out != NULL) {
+                    return p;
+                }
+                p += 4U;
+                continue;
+            }
+            if (key_out != NULL) {
+                if (w + 1U >= key_cap) {
+                    return p;
+                }
+                key_out[w++] = *p;
+            }
+            p++;
+        } else {
+            if (key_out != NULL) {
+                if (w + 1U >= key_cap) {
+                    return p;
+                }
+                key_out[w++] = *p;
+            }
+            p++;
+        }
+    }
+    if (*p != '"') {
+        return p;
+    }
+    if (key_out != NULL && key_cap > 0U) {
+        key_out[w] = '\0';
+    }
+    *ok = true;
+    return p + 1U;
+}
+
+static const char *json_skip_val_local(const char *p, bool *ok)
+{
+    uint32_t depth = 0U;
+
+    *ok = false;
+    p = skip_json_ws_ptr(p);
+    if (*p == '"') {
+        return json_skip_string_local(p, NULL, 0U, ok);
+    }
+    if (*p == '{' || *p == '[') {
+        while (*p != '\0') {
+            if (*p == '"') {
+                bool sok = false;
+                p = json_skip_string_local(p, NULL, 0U, &sok);
+                if (!sok) {
+                    return p;
+                }
+                continue;
+            }
+            if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                if (depth == 0U) {
+                    return p;
+                }
+                depth--;
+                if (depth == 0U) {
+                    *ok = true;
+                    return p + 1U;
+                }
+            }
+            p++;
+        }
+        return p;
+    }
+    if (*p == '\0') {
+        return p;
+    }
+    while (*p != '\0' && *p != ',' && *p != '}' && !is_json_ws_ch(*p)) {
+        p++;
+    }
+    *ok = true;
+    return p;
+}
+
+static const char *json_find_val_local(const char *json, const char *key)
+{
+    const char *p;
+    char kbuf[32];
+
+    if (json == NULL || key == NULL) {
+        return NULL;
+    }
+    p = skip_json_ws_ptr(json);
+    if (*p != '{') {
+        return NULL;
+    }
+    p = skip_json_ws_ptr(p + 1U);
+    if (*p == '}') {
+        return NULL;
+    }
+    while (*p != '\0') {
+        bool ok = false;
+        p = json_skip_string_local(p, kbuf, sizeof kbuf, &ok);
+        if (!ok) {
+            return NULL;
+        }
+        p = skip_json_ws_ptr(p);
+        if (*p != ':') {
+            return NULL;
+        }
+        p = skip_json_ws_ptr(p + 1U);
+        if (strcmp(kbuf, key) == 0) {
+            return p;
+        }
+        p = json_skip_val_local(p, &ok);
+        if (!ok) {
+            return NULL;
+        }
+        p = skip_json_ws_ptr(p);
+        if (*p == ',') {
+            p = skip_json_ws_ptr(p + 1U);
+            continue;
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+static bool json_parse_u32_field(const char *json, const char *key,
+                                 bool *present, uint32_t *out)
+{
+    const char *p = json_find_val_local(json, key);
+    uint32_t acc = 0U;
+    size_t digits = 0U;
+
+    *present = (p != NULL);
+    if (p == NULL) {
+        return false;
+    }
+    while (*p >= '0' && *p <= '9') {
+        uint32_t d = (uint32_t)(unsigned char)(*p - '0');
+        if (acc > (UINT32_MAX - d) / 10U) {
+            return false;
+        }
+        acc = acc * 10U + d;
+        digits++;
+        p++;
+    }
+    if (digits == 0U) {
+        return false;
+    }
+    p = skip_json_ws_ptr(p);
+    if (*p != ',' && *p != '}' && *p != '\0') {
+        return false;
+    }
+    *out = acc;
+    return true;
+}
+
+static bool json_parse_i32_field(const char *json, const char *key,
+                                 bool *present, int32_t *out)
+{
+    const char *p = json_find_val_local(json, key);
+
+    *present = (p != NULL);
+    if (p == NULL) {
+        return false;
+    }
+    return net_http_json_get_int(json, key, out);
+}
+
+static bool json_parse_bool_field(const char *json, const char *key,
+                                  bool *present, bool *out)
+{
+    const char *p = json_find_val_local(json, key);
+
+    *present = (p != NULL);
+    if (p == NULL) {
+        return false;
+    }
+    if (strncmp(p, "true", 4U) == 0) {
+        p = skip_json_ws_ptr(p + 4U);
+        if (*p == ',' || *p == '}' || *p == '\0') {
+            *out = true;
+            return true;
+        }
+        return false;
+    }
+    if (strncmp(p, "false", 5U) == 0) {
+        p = skip_json_ws_ptr(p + 5U);
+        if (*p == ',' || *p == '}' || *p == '\0') {
+            *out = false;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool json_parse_str_field(const char *json, const char *key,
+                                 bool *present, char *out, size_t cap)
+{
+    const char *p = json_find_val_local(json, key);
+
+    *present = (p != NULL);
+    if (p == NULL || *p != '"') {
+        return false;
+    }
+    return net_http_json_get_str(json, key, out, cap);
+}
+
 /* ---- Bounded JSON builder helpers ---- */
 static bool json_append_raw(char *dst, size_t cap, size_t *pos,
                             const char *src, size_t len)
@@ -429,6 +745,154 @@ static bool json_append_escaped_field(char *dst, size_t cap, size_t *pos,
                                      max_out_bytes);
 }
 
+static int utf8_check_len(const uint8_t *p, size_t avail)
+{
+    uint8_t ch = p[0];
+
+    if (ch < 0x80U) {
+        return 1;
+    }
+    if (ch >= 0xC2U && ch <= 0xDFU) {
+        if (avail < 2U) {
+            return 0;
+        }
+        return ((p[1] & 0xC0U) == 0x80U) ? 2 : -1;
+    }
+    if (ch >= 0xE0U && ch <= 0xEFU) {
+        if (avail >= 2U && (p[1] & 0xC0U) != 0x80U) {
+            return -1;
+        }
+        if (avail < 3U) {
+            return 0;
+        }
+        return ((p[2] & 0xC0U) == 0x80U) ? 3 : -1;
+    }
+    if (ch >= 0xF0U && ch <= 0xF4U) {
+        if (avail >= 2U && (p[1] & 0xC0U) != 0x80U) {
+            return -1;
+        }
+        if (avail >= 3U && (p[2] & 0xC0U) != 0x80U) {
+            return -1;
+        }
+        if (avail < 4U) {
+            return 0;
+        }
+        return ((p[3] & 0xC0U) == 0x80U) ? 4 : -1;
+    }
+    return -1;
+}
+
+static void json_append_console_stream(char *dst, size_t cap, size_t *pos,
+                                       uint32_t *cursor, uint32_t max_raw_bytes,
+                                       uint32_t *dropped_out)
+{
+    static const char k_hex[] = "0123456789abcdef";
+    const size_t reserve_tail = 3U; /* closing quote, brace, NUL */
+    uint8_t chunk[NET_SERVICE_CONSOLE_CHUNK];
+    uint32_t total_raw = 0U;
+    uint32_t total_dropped = 0U;
+    bool stop = false;
+
+    while (!stop && total_raw < max_raw_bytes) {
+        uint32_t rem_raw = max_raw_bytes - total_raw;
+        size_t take = (rem_raw < sizeof chunk) ? (size_t)rem_raw : sizeof chunk;
+        uint32_t chunk_cursor = *cursor;
+        uint32_t chunk_dropped = 0U;
+        size_t n = console_mirror_read(&chunk_cursor, chunk, take, &chunk_dropped);
+        size_t i = 0U;
+        bool may_have_more;
+
+        if (chunk_dropped > 0U) {
+            if (UINT32_MAX - total_dropped < chunk_dropped) {
+                total_dropped = UINT32_MAX;
+            } else {
+                total_dropped += chunk_dropped;
+            }
+        }
+        if (n == 0U) {
+            *cursor = chunk_cursor;
+            break;
+        }
+        may_have_more = (n == take) && (total_raw + (uint32_t)n < max_raw_bytes);
+
+        while (i < n) {
+            uint8_t ch = chunk[i];
+            char esc[6];
+            size_t elen;
+
+            if (ch < 0x20U || ch == '"' || ch == '\\') {
+                switch (ch) {
+                case '"':  esc[0] = '\\'; esc[1] = '"';  elen = 2U; break;
+                case '\\': esc[0] = '\\'; esc[1] = '\\'; elen = 2U; break;
+                case '\b': esc[0] = '\\'; esc[1] = 'b';  elen = 2U; break;
+                case '\f': esc[0] = '\\'; esc[1] = 'f';  elen = 2U; break;
+                case '\n': esc[0] = '\\'; esc[1] = 'n';  elen = 2U; break;
+                case '\r': esc[0] = '\\'; esc[1] = 'r';  elen = 2U; break;
+                case '\t': esc[0] = '\\'; esc[1] = 't';  elen = 2U; break;
+                default:
+                    esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+                    esc[4] = k_hex[(ch >> 4) & 0x0FU];
+                    esc[5] = k_hex[ch & 0x0FU];
+                    elen = 6U;
+                    break;
+                }
+                if (*pos + elen + reserve_tail > cap) {
+                    stop = true;
+                    break;
+                }
+                memcpy(dst + *pos, esc, elen);
+                *pos += elen;
+                i++;
+            } else if (ch >= 0x80U) {
+                int ulen = utf8_check_len(chunk + i, n - i);
+                if (ulen == 0 && i > 0U && may_have_more) {
+                    break;
+                }
+                if (ulen > 1) {
+                    size_t slen = (size_t)ulen;
+                    if (*pos + slen + reserve_tail > cap) {
+                        stop = true;
+                        break;
+                    }
+                    memcpy(dst + *pos, chunk + i, slen);
+                    *pos += slen;
+                    i += slen;
+                } else {
+                    esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+                    esc[4] = k_hex[(ch >> 4) & 0x0FU];
+                    esc[5] = k_hex[ch & 0x0FU];
+                    elen = 6U;
+                    if (*pos + elen + reserve_tail > cap) {
+                        stop = true;
+                        break;
+                    }
+                    memcpy(dst + *pos, esc, elen);
+                    *pos += elen;
+                    i++;
+                }
+            } else {
+                if (*pos + 1U + reserve_tail > cap) {
+                    stop = true;
+                    break;
+                }
+                dst[(*pos)++] = (char)ch;
+                i++;
+            }
+        }
+
+        *cursor = chunk_cursor - (uint32_t)(n - i);
+        total_raw += (uint32_t)i;
+        if (i < n || n < take) {
+            break;
+        }
+    }
+
+    dst[*pos] = '\0';
+    if (dropped_out != NULL) {
+        *dropped_out = total_dropped;
+    }
+}
+
 static int json_reply_ok(char *out, size_t cap)
 {
     copy_str(out, cap, "{\"ok\":true}");
@@ -491,6 +955,116 @@ static void push_ui_summary_if_changed(void)
     }
 }
 
+static uint32_t effective_custom_ntp_ip(const PlayerUiAlarmSnapshot *snap)
+{
+    if (s_pending_ntp_valid) {
+        if (snap->ntp_server_ip == s_pending_ntp_ip ||
+            (uint32_t)(s_last_now_ms - s_pending_ntp_set_ms) >= NET_SERVICE_NTP_OVERRIDE_MS) {
+            s_pending_ntp_valid = false;
+        } else {
+            return s_pending_ntp_ip;
+        }
+    }
+    return snap->ntp_server_ip;
+}
+
+static void update_sntp_servers(bool bound)
+{
+    PlayerUiAlarmSnapshot snap;
+    uint32_t custom_ip;
+
+    player_ui_get_alarm_snapshot(&snap);
+    custom_ip = effective_custom_ntp_ip(&snap);
+    if (!bound && (custom_ip & NET_DHCP_LL_MASK) != NET_SERVICE_LL_PREFIX) {
+        custom_ip = 0U;
+    }
+    net_sntp_set_servers(&s_sntp, custom_ip,
+                         net_dhcp_ntp_ip(&s_dhcp),
+                         net_dhcp_dns_ip(&s_dhcp));
+}
+
+static void build_ui_clock_summary(PlayerUiClockSummary *out)
+{
+    PlayerUiAlarmSnapshot alm;
+    RtcDateTime local_dt;
+    uint32_t utc_epoch = 0U;
+    bool valid;
+
+    memset(out, 0, sizeof *out);
+    memset(&local_dt, 0, sizeof local_dt);
+    player_ui_get_alarm_snapshot(&alm);
+    out->tz_offset_min = alm.tz_offset_min;
+    copy_str(out->sntp_state, sizeof out->sntp_state,
+             net_sntp_state_name(net_sntp_state(&s_sntp)));
+
+    valid = rtc_clock_is_valid() && rtc_clock_get_utc(&utc_epoch) &&
+            calendar_utc_to_local(utc_epoch, alm.tz_offset_min, &local_dt);
+    if (valid) {
+        out->valid = true;
+        out->utc_epoch = utc_epoch;
+        out->year = local_dt.year;
+        out->month = local_dt.month;
+        out->day = local_dt.day;
+        out->hour = local_dt.hour;
+        out->minute = local_dt.minute;
+        out->second = local_dt.second;
+        out->weekday = local_dt.weekday;
+    }
+}
+
+static void push_ui_clock_summary_if_changed(void)
+{
+    PlayerUiClockSummary next;
+
+    build_ui_clock_summary(&next);
+    if (!s_clock_summary_pushed ||
+        memcmp(&s_last_clock_summary, &next, sizeof next) != 0) {
+        s_last_clock_summary = next;
+        s_clock_summary_pushed = true;
+        player_ui_set_clock_summary(&next);
+    }
+}
+
+static uint32_t console_op_head_seq(void *ctx)
+{
+    (void)ctx;
+    return console_mirror_head_seq();
+}
+
+static size_t console_op_read(void *ctx, uint32_t *cursor, uint8_t *dst,
+                              size_t cap, uint32_t *dropped_out)
+{
+    (void)ctx;
+    return console_mirror_read(cursor, dst, cap, dropped_out);
+}
+
+static void console_op_exec_line(void *ctx, const char *line)
+{
+    (void)ctx;
+    uart_cmd_process_line(line);
+}
+
+static const NetConsoleOps k_console_ops = {
+    console_op_head_seq,
+    console_op_read,
+    console_op_exec_line
+};
+
+static void on_sntp_sync(void *ctx, uint32_t utc_epoch, uint32_t server_ip)
+{
+    (void)ctx;
+    (void)server_ip;
+    (void)rtc_clock_set_utc(utc_epoch, RTC_TIME_SRC_SNTP);
+    push_ui_clock_summary_if_changed();
+}
+
+static bool http_ota_is_active(void)
+{
+    return s_ota.state == NET_OTA_HEADER ||
+           s_ota.state == NET_OTA_STAGING ||
+           s_ota.state == NET_OTA_REBOOT_PENDING;
+}
+
 /* ---- Lower-layer callbacks ---- */
 static bool core_tx_cb(void *ctx, const uint8_t *frame, size_t len)
 {
@@ -504,6 +1078,8 @@ static bool core_tx_cb(void *ctx, const uint8_t *frame, size_t len)
 static void on_ip_changed(void *ctx, uint32_t ip, uint32_t mask,
                           uint32_t gw, NetDhcpState state)
 {
+    bool bound = (state == NET_DHCP_BOUND);
+
     (void)ctx;
     (void)mask;
     (void)gw;
@@ -511,6 +1087,8 @@ static void on_ip_changed(void *ctx, uint32_t ip, uint32_t mask,
     if (ip != 0U && (state == NET_DHCP_BOUND || state == NET_DHCP_LINKLOCAL)) {
         net_mdns_announce(&s_mdns, s_last_now_ms);
     }
+    update_sntp_servers(bound);
+    net_sntp_on_network(&s_sntp, bound, s_eth_ready && s_cached_link_up, s_last_now_ms);
 }
 
 /* ---- NetOtaIo callbacks ---- */
@@ -698,10 +1276,16 @@ static size_t http_build_status_json(void *ctx, char *out, size_t cap)
 {
     PlayerDiagnostics player;
     PlayerUiTrackSummary ts;
+    PlayerUiAlarmSnapshot alm;
+    RtcDateTime local_dt;
     NetOtaStatus ota_st;
     const AppVersionDescriptor *ver = app_version_descriptor();
     int8_t eq_bands[AUDIO_EQ_BANDS];
     char ip_buf[16];
+    char clock_buf[8];
+    char alarm_buf[8];
+    uint32_t utc_epoch = 0U;
+    bool clock_valid;
     uint32_t pos_ms = 0U;
     uint32_t sample_rate;
     uint32_t bitrate_kbps;
@@ -713,9 +1297,22 @@ static size_t http_build_status_json(void *ctx, char *out, size_t cap)
     }
     player_get_diagnostics(&player);
     player_ui_get_track_summary(&ts);
+    player_ui_get_alarm_snapshot(&alm);
     net_ota_get_status(&s_ota, &ota_st);
     audio_eq_preset_bands((uint8_t)player.eq_preset, player.custom_eq_bands, eq_bands);
     format_ipv4(s_core.ip, ip_buf, sizeof ip_buf);
+
+    memset(&local_dt, 0, sizeof local_dt);
+    clock_valid = rtc_clock_is_valid() && rtc_clock_get_utc(&utc_epoch) &&
+                  calendar_utc_to_local(utc_epoch, alm.tz_offset_min, &local_dt);
+    if (clock_valid) {
+        (void)snprintf(clock_buf, sizeof clock_buf, "%02u:%02u",
+                       (unsigned)local_dt.hour, (unsigned)local_dt.minute);
+    } else {
+        clock_buf[0] = '\0';
+    }
+    (void)snprintf(alarm_buf, sizeof alarm_buf, "%02u:%02u",
+                   (unsigned)alm.hour, (unsigned)alm.minute);
 
     if (player.sample_rate > 0U) {
         uint64_t ms = (player.consumed_frames * 1000ULL) / player.sample_rate;
@@ -762,12 +1359,20 @@ static size_t http_build_status_json(void *ctx, char *out, size_t cap)
                          ip_buf) ||
         !json_append_escaped_field(out, cap, &pos, ver->text, 32U) ||
         !json_append_fmt(out, cap, &pos,
-                         ",\"sec\":%u,\"ota\":\"%s\",\"seekable\":%s,\"usb\":%s,\"gen\":%" PRIu32 "}",
+                         ",\"sec\":%u,\"ota\":\"%s\",\"seekable\":%s,\"usb\":%s"
+                         ",\"gen\":%" PRIu32
+                         ",\"clock\":\"%s\",\"clockValid\":%s"
+                         ",\"alarmEnabled\":%s,\"alarmTime\":\"%s\",\"alarmState\":\"%s\"}",
                          (unsigned)ver->security_counter,
                          net_ota_state_name(ota_st.state),
                          player.seekable ? "true" : "false",
                          player.usb_msc.active ? "true" : "false",
-                         player.generation)) {
+                         player.generation,
+                         clock_buf,
+                         clock_valid ? "true" : "false",
+                         alm.enabled ? "true" : "false",
+                         alarm_buf,
+                         alarm_clock_state_name((AlarmState)alm.state))) {
         return 0U;
     }
     return pos;
@@ -897,6 +1502,7 @@ static size_t http_build_stats_json(void *ctx, char *out, size_t cap)
 {
     NetServiceDiagnostics d;
     PlayerDiagnostics player;
+    RtcClockDiagnostics rtc_diag;
     const AppVersionDescriptor *ver = app_version_descriptor();
     char ip_buf[16];
     char mask_buf[16];
@@ -914,6 +1520,7 @@ static size_t http_build_stats_json(void *ctx, char *out, size_t cap)
     }
     net_service_get_diagnostics(&d);
     player_get_diagnostics(&player);
+    rtc_clock_get_diagnostics(&rtc_diag);
     format_ipv4(d.ip, ip_buf, sizeof ip_buf);
     format_ipv4(d.mask, mask_buf, sizeof mask_buf);
     format_ipv4(d.gw, gw_buf, sizeof gw_buf);
@@ -928,7 +1535,9 @@ static size_t http_build_stats_json(void *ctx, char *out, size_t cap)
                          ",\"http\":%" PRIu32 ",\"ethErr\":%" PRIu32
                          ",\"ota\":\"%s\",\"underrun\":%" PRIu32
                          ",\"decErr\":%" PRIu32 ",\"sdErr\":%" PRIu32
-                         ",\"uptimeMs\":%" PRIu32 ",\"stacks\":[",
+                         ",\"uptimeMs\":%" PRIu32
+                         ",\"rtc\":\"%s\",\"sntp\":\"%s\",\"conClients\":%" PRIu32
+                         ",\"stacks\":[",
                          (unsigned)ver->security_counter,
                          d.link_up ? "true" : "false",
                          d.speed_mbps,
@@ -940,7 +1549,10 @@ static size_t http_build_stats_json(void *ctx, char *out, size_t cap)
                          player.underruns,
                          player.decoder_errors,
                          player.storage_errors,
-                         s_last_now_ms)) {
+                         s_last_now_ms,
+                         rtc_clock_osc_name(rtc_diag.osc),
+                         d.sntp_state != NULL ? d.sntp_state : "IDLE",
+                         d.console_clients)) {
         return 0U;
     }
 
@@ -1047,6 +1659,7 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
 
     if (strcmp(cmd, "play") == 0) {
         int32_t start_ms = 0;
+        PlayerControlResult res;
         if (!net_http_json_get_int(body, "index", &val_int) || val_int < 0) {
             return json_reply_err(400, "bad index", resp_json, resp_cap);
         }
@@ -1059,17 +1672,32 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
         if (!player_library_path((uint32_t)val_int, s_path_scratch, sizeof s_path_scratch)) {
             return json_reply_err(404, "track not found", resp_json, resp_cap);
         }
-        return map_player_result(player_request(PLAYER_COMMAND_PLAY, s_path_scratch, (uint32_t)start_ms),
-                                 resp_json, resp_cap);
+        res = player_request(PLAYER_COMMAND_PLAY, s_path_scratch, (uint32_t)start_ms);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_transport(false);
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "pause") == 0) {
-        return map_player_result(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U), resp_json, resp_cap);
+        PlayerControlResult res = player_request(PLAYER_COMMAND_PAUSE, NULL, 0U);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_transport(false);
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "resume") == 0) {
-        return map_player_result(player_request(PLAYER_COMMAND_RESUME, NULL, 0U), resp_json, resp_cap);
+        PlayerControlResult res = player_request(PLAYER_COMMAND_RESUME, NULL, 0U);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_transport(false);
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "stop") == 0) {
-        return map_player_result(player_request(PLAYER_COMMAND_STOP, NULL, 0U), resp_json, resp_cap);
+        PlayerControlResult res = player_request(PLAYER_COMMAND_STOP, NULL, 0U);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_transport(true);
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "prev") == 0) {
         return map_ui_action_result(player_ui_request_action(PLAYER_UI_ACTION_PREV, 0U), resp_json, resp_cap);
@@ -1085,11 +1713,15 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
                                  resp_json, resp_cap);
     }
     if (strcmp(cmd, "volume") == 0) {
+        PlayerControlResult res;
         if (!net_http_json_get_int(body, "value", &val_int) || val_int < 0 || val_int > 100) {
             return json_reply_err(400, "bad volume", resp_json, resp_cap);
         }
-        return map_player_result(player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)val_int),
-                                 resp_json, resp_cap);
+        res = player_request(PLAYER_COMMAND_VOLUME, NULL, (uint32_t)val_int);
+        if (res == PLAYER_CONTROL_OK) {
+            player_ui_notify_remote_volume();
+        }
+        return map_player_result(res, resp_json, resp_cap);
     }
     if (strcmp(cmd, "mute") == 0) {
         uint32_t muted_val;
@@ -1194,11 +1826,459 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
     return json_reply_err(400, "unknown cmd", resp_json, resp_cap);
 }
 
+static size_t http_build_console_json(void *ctx, const char *query, char *out, size_t cap)
+{
+    char since_param[16];
+    uint32_t since = 0U;
+    bool has_since;
+    uint32_t cursor;
+    uint32_t dropped = 0U;
+    size_t text_pos;
+    size_t text_len;
+    char hdr[NET_SERVICE_CONSOLE_HDR_RESV];
+    int hdr_len;
+
+    (void)ctx;
+    if (out == NULL || cap <= NET_SERVICE_CONSOLE_HDR_RESV + 4U) {
+        return 0U;
+    }
+
+    has_since = net_http_query_param(query, "since", since_param, sizeof since_param) &&
+                parse_u32_strict(since_param, &since);
+    if (!has_since || since == 0U) {
+        uint32_t head = console_mirror_head_seq();
+        cursor = (head > NET_CONSOLE_REPLAY_BYTES) ? (head - NET_CONSOLE_REPLAY_BYTES) : 0U;
+    } else {
+        cursor = since;
+    }
+
+    text_pos = NET_SERVICE_CONSOLE_HDR_RESV;
+    out[text_pos] = '\0';
+    json_append_console_stream(out, cap, &text_pos, &cursor,
+                               NET_CONSOLE_REPLAY_BYTES, &dropped);
+    text_len = text_pos - NET_SERVICE_CONSOLE_HDR_RESV;
+    hdr_len = snprintf(hdr, sizeof hdr,
+                       "{\"seq\":%" PRIu32 ",\"dropped\":%" PRIu32 ",\"text\":\"",
+                       cursor, dropped);
+    if (hdr_len <= 0 || (size_t)hdr_len >= sizeof hdr) {
+        return 0U;
+    }
+    memcpy(out, hdr, (size_t)hdr_len);
+    memmove(out + hdr_len, out + NET_SERVICE_CONSOLE_HDR_RESV, text_len);
+    out[(size_t)hdr_len + text_len] = '"';
+    out[(size_t)hdr_len + text_len + 1U] = '}';
+    out[(size_t)hdr_len + text_len + 2U] = '\0';
+    return (size_t)hdr_len + text_len + 2U;
+}
+
+static int http_handle_console(void *ctx, const char *body, size_t body_len,
+                               char *resp_json, size_t resp_cap)
+{
+    char cmd[NET_CONSOLE_LINE_MAX];
+    size_t start;
+    size_t end;
+    size_t i;
+    uint32_t before_seq;
+    uint32_t after_seq;
+    uint32_t cursor;
+    uint32_t max_bytes;
+    size_t text_pos;
+    size_t text_len;
+    char hdr[NET_SERVICE_CONSOLE_HDR_RESV];
+    int hdr_len;
+
+    (void)ctx;
+    (void)body_len;
+    if (resp_json == NULL || resp_cap <= NET_SERVICE_CONSOLE_HDR_RESV + 4U) {
+        return 500;
+    }
+    if (http_ota_is_active()) {
+        return json_reply_err(409, "ota active", resp_json, resp_cap);
+    }
+    if (body == NULL || !net_http_json_get_str(body, "cmd", cmd, sizeof cmd)) {
+        return json_reply_err(400, "bad cmd", resp_json, resp_cap);
+    }
+    start = 0U;
+    while (cmd[start] == ' ' || cmd[start] == '\t') {
+        start++;
+    }
+    end = strlen(cmd);
+    while (end > start && (cmd[end - 1U] == ' ' || cmd[end - 1U] == '\t')) {
+        end--;
+    }
+    if (end <= start) {
+        return json_reply_err(400, "empty cmd", resp_json, resp_cap);
+    }
+    cmd[end] = '\0';
+    for (i = start; i < end; ++i) {
+        if ((uint8_t)cmd[i] < 0x20U && cmd[i] != '\t') {
+            return json_reply_err(400, "bad cmd", resp_json, resp_cap);
+        }
+    }
+
+    before_seq = console_mirror_head_seq();
+    uart_cmd_process_line(cmd + start);
+    after_seq = console_mirror_head_seq();
+    cursor = before_seq;
+    max_bytes = after_seq - before_seq;
+    if (max_bytes > CONSOLE_MIRROR_CAPACITY) {
+        max_bytes = CONSOLE_MIRROR_CAPACITY;
+    }
+
+    text_pos = NET_SERVICE_CONSOLE_HDR_RESV;
+    resp_json[text_pos] = '\0';
+    json_append_console_stream(resp_json, resp_cap, &text_pos, &cursor, max_bytes, NULL);
+    text_len = text_pos - NET_SERVICE_CONSOLE_HDR_RESV;
+    hdr_len = snprintf(hdr, sizeof hdr,
+                       "{\"ok\":true,\"seq\":%" PRIu32 ",\"output\":\"",
+                       cursor);
+    if (hdr_len <= 0 || (size_t)hdr_len >= sizeof hdr) {
+        return 500;
+    }
+    memcpy(resp_json, hdr, (size_t)hdr_len);
+    memmove(resp_json + hdr_len, resp_json + NET_SERVICE_CONSOLE_HDR_RESV, text_len);
+    resp_json[(size_t)hdr_len + text_len] = '"';
+    resp_json[(size_t)hdr_len + text_len + 1U] = '}';
+    resp_json[(size_t)hdr_len + text_len + 2U] = '\0';
+    return 200;
+}
+
+static size_t http_build_time_json(void *ctx, char *out, size_t cap)
+{
+    PlayerUiAlarmSnapshot alm;
+    RtcClockDiagnostics rtc_diag;
+    RtcDateTime utc_dt;
+    RtcDateTime local_dt;
+    uint32_t utc_epoch = 0U;
+    uint32_t last_ntp;
+    uint32_t custom_ntp;
+    bool valid;
+    char utc_buf[24];
+    char local_buf[24];
+    char hhmm_buf[8];
+    char date_buf[12];
+    char ntp_buf[16];
+    char custom_buf[16];
+    unsigned wday = 0U;
+    size_t pos = 0U;
+
+    (void)ctx;
+    if (out == NULL || cap == 0U) {
+        return 0U;
+    }
+    player_ui_get_alarm_snapshot(&alm);
+    rtc_clock_get_diagnostics(&rtc_diag);
+    memset(&utc_dt, 0, sizeof utc_dt);
+    memset(&local_dt, 0, sizeof local_dt);
+    valid = rtc_clock_is_valid() && rtc_clock_get_utc(&utc_epoch) &&
+            calendar_utc_to_datetime(utc_epoch, &utc_dt) &&
+            calendar_utc_to_local(utc_epoch, alm.tz_offset_min, &local_dt);
+    if (valid) {
+        (void)snprintf(utc_buf, sizeof utc_buf, "%04u-%02u-%02uT%02u:%02u:%02uZ",
+                       (unsigned)utc_dt.year, (unsigned)utc_dt.month, (unsigned)utc_dt.day,
+                       (unsigned)utc_dt.hour, (unsigned)utc_dt.minute, (unsigned)utc_dt.second);
+        (void)snprintf(local_buf, sizeof local_buf, "%04u-%02u-%02u %02u:%02u:%02u",
+                       (unsigned)local_dt.year, (unsigned)local_dt.month, (unsigned)local_dt.day,
+                       (unsigned)local_dt.hour, (unsigned)local_dt.minute, (unsigned)local_dt.second);
+        (void)snprintf(hhmm_buf, sizeof hhmm_buf, "%02u:%02u",
+                       (unsigned)local_dt.hour, (unsigned)local_dt.minute);
+        (void)snprintf(date_buf, sizeof date_buf, "%04u-%02u-%02u",
+                       (unsigned)local_dt.year, (unsigned)local_dt.month, (unsigned)local_dt.day);
+        wday = (unsigned)local_dt.weekday;
+    } else {
+        utc_buf[0] = '\0';
+        local_buf[0] = '\0';
+        hhmm_buf[0] = '\0';
+        date_buf[0] = '\0';
+    }
+    last_ntp = net_sntp_last_server_ip(&s_sntp);
+    if (last_ntp != 0U) {
+        format_ipv4(last_ntp, ntp_buf, sizeof ntp_buf);
+    } else {
+        ntp_buf[0] = '\0';
+    }
+    custom_ntp = effective_custom_ntp_ip(&alm);
+    if (custom_ntp != 0U) {
+        format_ipv4(custom_ntp, custom_buf, sizeof custom_buf);
+    } else {
+        custom_buf[0] = '\0';
+    }
+
+    out[0] = '\0';
+    if (!json_append_fmt(out, cap, &pos,
+                         "{\"valid\":%s,\"utc\":\"%s\",\"local\":\"%s\""
+                         ",\"hhmm\":\"%s\",\"date\":\"%s\",\"wday\":%u"
+                         ",\"tzMin\":%d,\"rtc\":\"%s\",\"src\":\"%s\""
+                         ",\"sntp\":\"%s\",\"ntpIp\":\"%s\",\"customNtpIp\":\"%s\"}",
+                         valid ? "true" : "false",
+                         utc_buf, local_buf, hhmm_buf, date_buf, wday,
+                         (int)alm.tz_offset_min,
+                         rtc_clock_osc_name(rtc_diag.osc),
+                         rtc_clock_source_name(rtc_diag.time_source),
+                         net_sntp_state_name(net_sntp_state(&s_sntp)),
+                         ntp_buf, custom_buf)) {
+        return 0U;
+    }
+    return pos;
+}
+
+static int http_handle_time(void *ctx, const char *body, size_t body_len,
+                            char *resp_json, size_t resp_cap)
+{
+    bool has_tz = false;
+    bool has_epoch = false;
+    bool has_ntp = false;
+    bool has_sync = false;
+    int32_t tz_val = 0;
+    uint32_t epoch_val = 0U;
+    uint32_t ntp_ip = 0U;
+    bool sync_val = false;
+    char ntp_str[32];
+
+    (void)ctx;
+    (void)body_len;
+    if (resp_json == NULL || resp_cap == 0U) {
+        return 500;
+    }
+    if (body == NULL) {
+        return json_reply_err(400, "missing body", resp_json, resp_cap);
+    }
+
+    if (!json_parse_i32_field(body, "tzMin", &has_tz, &tz_val) && has_tz) {
+        return json_reply_err(400, "bad tzMin", resp_json, resp_cap);
+    }
+    if (has_tz && (tz_val < RTC_CLOCK_TZ_MIN_OFFSET || tz_val > RTC_CLOCK_TZ_MAX_OFFSET)) {
+        return json_reply_err(400, "bad tzMin", resp_json, resp_cap);
+    }
+
+    if (!json_parse_u32_field(body, "epoch", &has_epoch, &epoch_val) && has_epoch) {
+        return json_reply_err(400, "bad epoch", resp_json, resp_cap);
+    }
+    if (has_epoch &&
+        (epoch_val < NET_SERVICE_CAL_EPOCH_MIN || epoch_val > NET_SERVICE_CAL_EPOCH_MAX)) {
+        return json_reply_err(400, "bad epoch", resp_json, resp_cap);
+    }
+
+    if (!json_parse_str_field(body, "ntpIp", &has_ntp, ntp_str, sizeof ntp_str) && has_ntp) {
+        return json_reply_err(400, "bad ntpIp", resp_json, resp_cap);
+    }
+    if (has_ntp && ntp_str[0] != '\0' && !parse_ipv4_strict(ntp_str, &ntp_ip)) {
+        return json_reply_err(400, "bad ntpIp", resp_json, resp_cap);
+    }
+
+    if (!json_parse_bool_field(body, "sync", &has_sync, &sync_val) && has_sync) {
+        return json_reply_err(400, "bad sync", resp_json, resp_cap);
+    }
+
+    if (!has_tz && !has_epoch && !has_ntp && !has_sync) {
+        return json_reply_err(400, "no fields", resp_json, resp_cap);
+    }
+
+    if (has_tz || has_ntp) {
+        if (!player_ui_set_time_prefs(has_tz, (int16_t)tz_val, has_ntp, ntp_ip)) {
+            return json_reply_err(409, "ui busy", resp_json, resp_cap);
+        }
+        if (has_ntp) {
+            net_service_set_pending_ntp_ip(ntp_ip);
+        }
+    }
+
+    if (has_epoch) {
+        if (!rtc_clock_set_utc(epoch_val, RTC_TIME_SRC_MANUAL)) {
+            return json_reply_err(500, "rtc unavailable", resp_json, resp_cap);
+        }
+        if (!(has_sync && sync_val)) {
+            net_service_on_manual_time_set();
+        }
+    }
+
+    if (has_sync && sync_val) {
+        net_service_request_time_sync();
+    } else if (has_tz) {
+        push_ui_clock_summary_if_changed();
+    }
+    return json_reply_ok(resp_json, resp_cap);
+}
+
+static size_t http_build_alarm_json(void *ctx, char *out, size_t cap)
+{
+    PlayerUiAlarmSnapshot alm;
+    size_t pos = 0U;
+
+    (void)ctx;
+    if (out == NULL || cap == 0U) {
+        return 0U;
+    }
+    player_ui_get_alarm_snapshot(&alm);
+    out[0] = '\0';
+    if (!json_append_fmt(out, cap, &pos,
+                         "{\"enabled\":%s,\"hour\":%u,\"minute\":%u"
+                         ",\"repeat\":\"%s\",\"source\":\"%s\""
+                         ",\"index\":%u,\"volume\":%u,\"state\":\"%s\"}",
+                         alm.enabled ? "true" : "false",
+                         (unsigned)alm.hour, (unsigned)alm.minute,
+                         alarm_clock_repeat_name(alm.repeat),
+                         alarm_source_token(alm.source),
+                         (unsigned)alm.track_index,
+                         (unsigned)alm.volume,
+                         alarm_clock_state_name((AlarmState)alm.state))) {
+        return 0U;
+    }
+    return pos;
+}
+
+static int http_handle_alarm(void *ctx, const char *body, size_t body_len,
+                             char *resp_json, size_t resp_cap)
+{
+    bool has_action = false;
+    char action_str[16];
+    PlayerUiAlarmSnapshot snap;
+    AlarmConfig cfg;
+    bool has_enabled = false;
+    bool has_hour = false;
+    bool has_minute = false;
+    bool has_repeat = false;
+    bool has_source = false;
+    bool has_index = false;
+    bool has_volume = false;
+    bool enabled_val = false;
+    int32_t int_val = 0;
+    char str_val[24];
+
+    (void)ctx;
+    (void)body_len;
+    if (resp_json == NULL || resp_cap == 0U) {
+        return 500;
+    }
+    if (body == NULL) {
+        return json_reply_err(400, "missing body", resp_json, resp_cap);
+    }
+
+    if (!json_parse_str_field(body, "action", &has_action, action_str, sizeof action_str) &&
+        has_action) {
+        return json_reply_err(400, "bad action", resp_json, resp_cap);
+    }
+    if (has_action) {
+        if (strcmp(action_str, "snooze") == 0) {
+            return map_ui_action_result(
+                player_ui_request_action(PLAYER_UI_ACTION_ALARM_SNOOZE, 0U),
+                resp_json, resp_cap);
+        }
+        if (strcmp(action_str, "dismiss") == 0) {
+            return map_ui_action_result(
+                player_ui_request_action(PLAYER_UI_ACTION_ALARM_DISMISS, 0U),
+                resp_json, resp_cap);
+        }
+        return json_reply_err(400, "bad action", resp_json, resp_cap);
+    }
+
+    player_ui_get_alarm_snapshot(&snap);
+    cfg.enabled = snap.enabled;
+    cfg.hour = snap.hour;
+    cfg.minute = snap.minute;
+    cfg.repeat = snap.repeat;
+    cfg.source = snap.source;
+    cfg.volume = snap.volume;
+    cfg.track_index = snap.track_index;
+
+    if (!json_parse_bool_field(body, "enabled", &has_enabled, &enabled_val) && has_enabled) {
+        return json_reply_err(400, "bad enabled", resp_json, resp_cap);
+    }
+    if (has_enabled) {
+        cfg.enabled = enabled_val;
+    }
+
+    if (!json_parse_i32_field(body, "hour", &has_hour, &int_val) && has_hour) {
+        return json_reply_err(400, "bad hour", resp_json, resp_cap);
+    }
+    if (has_hour) {
+        if (int_val < 0 || int_val > 23) {
+            return json_reply_err(400, "bad hour", resp_json, resp_cap);
+        }
+        cfg.hour = (uint8_t)int_val;
+    }
+
+    if (!json_parse_i32_field(body, "minute", &has_minute, &int_val) && has_minute) {
+        return json_reply_err(400, "bad minute", resp_json, resp_cap);
+    }
+    if (has_minute) {
+        if (int_val < 0 || int_val > 59) {
+            return json_reply_err(400, "bad minute", resp_json, resp_cap);
+        }
+        cfg.minute = (uint8_t)int_val;
+    }
+
+    if (!json_parse_str_field(body, "repeat", &has_repeat, str_val, sizeof str_val) && has_repeat) {
+        return json_reply_err(400, "bad repeat", resp_json, resp_cap);
+    }
+    if (has_repeat) {
+        if (strcmp(str_val, "once") == 0) {
+            cfg.repeat = (uint8_t)ALARM_REPEAT_ONCE;
+        } else if (strcmp(str_val, "daily") == 0) {
+            cfg.repeat = (uint8_t)ALARM_REPEAT_DAILY;
+        } else if (strcmp(str_val, "weekdays") == 0) {
+            cfg.repeat = (uint8_t)ALARM_REPEAT_WEEKDAYS;
+        } else {
+            return json_reply_err(400, "bad repeat", resp_json, resp_cap);
+        }
+    }
+
+    if (!json_parse_str_field(body, "source", &has_source, str_val, sizeof str_val) && has_source) {
+        return json_reply_err(400, "bad source", resp_json, resp_cap);
+    }
+    if (has_source) {
+        if (strcmp(str_val, "fav") == 0) {
+            cfg.source = (uint8_t)ALARM_SOURCE_FAVORITES;
+        } else if (strcmp(str_val, "last") == 0) {
+            cfg.source = (uint8_t)ALARM_SOURCE_LAST_TRACK;
+        } else if (strcmp(str_val, "index") == 0) {
+            cfg.source = (uint8_t)ALARM_SOURCE_TRACK_INDEX;
+        } else {
+            return json_reply_err(400, "bad source", resp_json, resp_cap);
+        }
+    }
+
+    if (!json_parse_i32_field(body, "index", &has_index, &int_val) && has_index) {
+        return json_reply_err(400, "bad index", resp_json, resp_cap);
+    }
+    if (has_index) {
+        if (int_val < 0 || int_val > (int32_t)UINT16_MAX) {
+            return json_reply_err(400, "bad index", resp_json, resp_cap);
+        }
+        cfg.track_index = (uint16_t)int_val;
+    }
+
+    if (!json_parse_i32_field(body, "volume", &has_volume, &int_val) && has_volume) {
+        return json_reply_err(400, "bad volume", resp_json, resp_cap);
+    }
+    if (has_volume) {
+        if (int_val < (int32_t)ALARM_MIN_VOLUME || int_val > (int32_t)ALARM_MAX_VOLUME) {
+            return json_reply_err(400, "bad volume", resp_json, resp_cap);
+        }
+        cfg.volume = (uint8_t)int_val;
+    }
+
+    if (!has_enabled && !has_hour && !has_minute && !has_repeat &&
+        !has_source && !has_index && !has_volume) {
+        return json_reply_err(400, "no fields", resp_json, resp_cap);
+    }
+    if (!alarm_clock_config_valid(&cfg)) {
+        return json_reply_err(400, "invalid alarm", resp_json, resp_cap);
+    }
+    return map_ui_action_result(player_ui_set_alarm_config(&cfg), resp_json, resp_cap);
+}
+
 static int http_ota_begin(void *ctx, uint32_t content_length,
                           char *err_msg, size_t err_cap)
 {
+    int status;
+
     (void)ctx;
-    return net_ota_begin(&s_ota, content_length, err_msg, err_cap);
+    status = net_ota_begin(&s_ota, content_length, err_msg, err_cap);
+    if (status >= 200 && status < 300) {
+        net_console_set_ota_active(&s_console, true, net_service_now_ms());
+    }
+    return status;
 }
 
 static int http_ota_write(void *ctx, const uint8_t *data, size_t len,
@@ -1220,6 +2300,8 @@ static int http_ota_finish(void *ctx, char *resp_json, size_t resp_cap)
         s_last_now_ms = post_ms;
         s_ota.reboot_start_ms = post_ms;
         s_tcp.last_now_ms = post_ms;
+    } else {
+        net_console_resume(&s_console);
     }
     return status;
 }
@@ -1228,6 +2310,7 @@ static void http_ota_abort(void *ctx)
 {
     (void)ctx;
     net_ota_abort(&s_ota);
+    net_console_resume(&s_console);
 }
 
 static bool http_ota_busy_window_zero(void *ctx)
@@ -1246,7 +2329,13 @@ static const NetHttpAppOps k_http_ops = {
     http_ota_write,
     http_ota_finish,
     http_ota_abort,
-    http_ota_busy_window_zero
+    http_ota_busy_window_zero,
+    http_build_console_json,
+    http_handle_console,
+    http_build_time_json,
+    http_handle_time,
+    http_build_alarm_json,
+    http_handle_alarm
 };
 
 /* ---- Public service API ---- */
@@ -1254,6 +2343,7 @@ bool net_service_init(void)
 {
     uint8_t mac[6] = { 0U, 0U, 0U, 0U, 0U, 0U };
     uint32_t dhcp_seed;
+    RtcClockDiagnostics rtc_diag;
 
     s_initialized = false;
     s_eth_ready = false;
@@ -1264,6 +2354,11 @@ bool net_service_init(void)
     s_last_now_ms = 0U;
     s_ui_summary_pushed = false;
     memset(&s_last_ui_summary, 0, sizeof s_last_ui_summary);
+    s_clock_summary_pushed = false;
+    memset(&s_last_clock_summary, 0, sizeof s_last_clock_summary);
+    s_pending_ntp_valid = false;
+    s_pending_ntp_ip = 0U;
+    s_pending_ntp_set_ms = 0U;
     memset(s_rx_frame_buf, 0, sizeof s_rx_frame_buf);
     memset(s_path_scratch, 0, sizeof s_path_scratch);
 
@@ -1283,7 +2378,15 @@ bool net_service_init(void)
     net_core_init(&s_core, mac, core_tx_cb, NULL);
     net_dhcp_init(&s_dhcp, &s_core, dhcp_seed, on_ip_changed, NULL);
     net_mdns_init(&s_mdns, &s_core, NET_SERVICE_HOSTNAME);
+    net_sntp_init(&s_sntp, &s_core, dhcp_seed ^ 0xA55A3C3CU, on_sntp_sync, NULL);
+    rtc_clock_get_diagnostics(&rtc_diag);
+    if (rtc_diag.valid && rtc_diag.time_source == RTC_TIME_SRC_MANUAL) {
+        net_sntp_set_manual_hold(&s_sntp, true);
+    }
     net_tcp_init(&s_tcp, &s_core, NET_SERVICE_HTTP_PORT, net_http_tcp_callbacks(), &s_http);
+    net_console_init(&s_console, &s_tcp, &k_console_ops, NULL);
+    (void)net_tcp_add_listener(&s_tcp, NET_CONSOLE_PORT, 1U, 0U, true,
+                               net_console_tcp_callbacks(), &s_console);
     net_http_init(&s_http, &s_tcp, &k_http_ops, NULL);
     net_http_set_webui_asset(&s_http, net_webui_html_gz, NET_WEBUI_HTML_GZ_LEN);
     net_ota_init(&s_ota, &k_ota_io, NULL);
@@ -1302,6 +2405,7 @@ bool net_service_enable_task_sync(void)
 void net_service_poll(uint32_t now_ms)
 {
     uint32_t i;
+    bool bound;
 
     if (!s_initialized) {
         return;
@@ -1309,6 +2413,7 @@ void net_service_poll(uint32_t now_ms)
     s_last_now_ms = now_ms;
     if (!s_eth_ready) {
         net_ota_tick(&s_ota, now_ms);
+        push_ui_clock_summary_if_changed();
         return;
     }
 
@@ -1330,6 +2435,8 @@ void net_service_poll(uint32_t now_ms)
             net_dhcp_on_link(&s_dhcp, up, now_ms);
             if (!up) {
                 net_tcp_on_link(&s_tcp, false);
+                update_sntp_servers(false);
+                net_sntp_on_network(&s_sntp, false, false, now_ms);
             }
         }
     }
@@ -1345,14 +2452,54 @@ void net_service_poll(uint32_t now_ms)
     net_core_tick(&s_core, s_last_now_ms);
     net_dhcp_tick(&s_dhcp, s_last_now_ms);
     net_mdns_tick(&s_mdns, s_last_now_ms);
+    bound = (net_dhcp_state(&s_dhcp) == NET_DHCP_BOUND);
+    update_sntp_servers(bound);
+    net_sntp_on_network(&s_sntp, bound, s_cached_link_up, s_last_now_ms);
+    net_sntp_tick(&s_sntp, s_last_now_ms);
     net_tcp_tick(&s_tcp, s_last_now_ms);
+    net_console_poll(&s_console, s_last_now_ms);
     net_ota_tick(&s_ota, s_last_now_ms);
     push_ui_summary_if_changed();
+    push_ui_clock_summary_if_changed();
 }
 
 bool net_service_active_fast_poll(void)
 {
     return s_initialized && s_eth_ready && (s_cached_link_up || s_ota.reboot_pending);
+}
+
+void net_service_set_pending_ntp_ip(uint32_t ntp_server_ip)
+{
+    if (!s_initialized) {
+        return;
+    }
+    s_pending_ntp_valid = true;
+    s_pending_ntp_ip = ntp_server_ip;
+    s_pending_ntp_set_ms = s_last_now_ms;
+}
+
+void net_service_request_time_sync(void)
+{
+    bool bound;
+
+    if (!s_initialized) {
+        return;
+    }
+    bound = (net_dhcp_state(&s_dhcp) == NET_DHCP_BOUND);
+    update_sntp_servers(bound);
+    net_sntp_set_manual_hold(&s_sntp, true);
+    net_sntp_on_network(&s_sntp, bound, s_eth_ready && s_cached_link_up, s_last_now_ms);
+    net_sntp_request_sync(&s_sntp, s_last_now_ms);
+    push_ui_clock_summary_if_changed();
+}
+
+void net_service_on_manual_time_set(void)
+{
+    if (!s_initialized) {
+        return;
+    }
+    net_sntp_set_manual_hold(&s_sntp, true);
+    push_ui_clock_summary_if_changed();
 }
 
 void net_service_get_diagnostics(NetServiceDiagnostics *out)
@@ -1368,6 +2515,7 @@ void net_service_get_diagnostics(NetServiceDiagnostics *out)
     if (!s_initialized) {
         out->dhcp_state = "IDLE";
         out->ota_state = "IDLE";
+        out->sntp_state = "IDLE";
         return;
     }
     eth_net_get_diagnostics(&eth_diag);
@@ -1387,6 +2535,9 @@ void net_service_get_diagnostics(NetServiceDiagnostics *out)
     out->tx_frames = s_core.stats.tx_frames;
     out->eth_errors = eth_diag.rx_drops + eth_diag.tx_errors;
     out->http_requests = (hstats != NULL) ? hstats->requests : 0U;
+    out->console_clients = net_console_client_count(&s_console);
+    out->sntp_state = net_sntp_state_name(net_sntp_state(&s_sntp));
+    out->ntp_server_ip = net_sntp_last_server_ip(&s_sntp);
 }
 
 int net_service_format_status(char *buf, size_t cap)

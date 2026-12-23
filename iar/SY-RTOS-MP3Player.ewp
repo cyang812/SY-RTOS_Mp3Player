@@ -261,6 +261,7 @@
     <file><name>$PROJ_DIR$\..\bsp\stm32f7xx_it.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\audio_dma_state.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\audio_out.c</name></file>
+    <file><name>$PROJ_DIR$\..\bsp\rtc_clock.c</name></file>
     <file><name>$PROJ_DIR$\..\bsp\usb_msc_device.c</name></file>
     <file>
       <name>$PROJ_DIR$\..\bsp\eth_net.c</name>
@@ -441,6 +442,8 @@
     <file><name>$PROJ_DIR$\..\middleware\net\net_tcp.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\net\net_http.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\net\net_ota.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_console.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_sntp.c</name></file>
   </group>
   <group>
     <name>Codec</name>
@@ -469,6 +472,8 @@
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_pcd_ex.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_ll_usb.c</name></file>
     <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_eth.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_rtc.c</name></file>
+    <file><name>$PROJ_DIR$\..\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Src\stm32f7xx_hal_rtc_ex.c</name></file>
   </group>
   <group>
     <name>Player UI and metadata</name>
@@ -614,6 +619,8 @@
     <file><name>$PROJ_DIR$\..\middleware\persist_store.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\audio_eq.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\sleep_timer.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\alarm_clock.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\calendar_time.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\lyrics.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\track_metadata.c</name></file>
     <file>

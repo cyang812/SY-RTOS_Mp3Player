@@ -1,6 +1,7 @@
 #include "console.h"
 #include <assert.h>
 #include <limits.h>
+#include <string.h>
 #include "board.h"
 #include "os.h"
 #include "stm32f7xx_hal.h"
@@ -34,6 +35,9 @@ static OsEventFlags rx_events;
 static uint8_t rx_ring[CONSOLE_RX_CAPACITY];
 static volatile uint32_t rx_head;
 static volatile uint32_t rx_tail;
+static uint8_t mirror_ring[CONSOLE_MIRROR_CAPACITY];
+static volatile uint32_t mirror_write_seq;
+static volatile uint32_t mirror_stored;
 static volatile bool task_tx;
 static volatile bool polling_busy;
 static volatile TransferPhase phase;
@@ -497,6 +501,48 @@ static bool interrupt_write(const unsigned char *bytes, uint16_t count)
     return status == HAL_OK;
 }
 
+static void mirror_append(const uint8_t *bytes, size_t count)
+{
+    uint32_t mask;
+    uint32_t start_seq;
+    size_t copy_count;
+    uint32_t pos;
+    size_t first;
+
+    if (bytes == NULL || count == 0U) {
+        return;
+    }
+    mask = __get_PRIMASK();
+    __disable_irq();
+    if (count >= CONSOLE_MIRROR_CAPACITY) {
+        bytes += count - CONSOLE_MIRROR_CAPACITY;
+        copy_count = CONSOLE_MIRROR_CAPACITY;
+        mirror_write_seq += (uint32_t)count;
+        mirror_stored = CONSOLE_MIRROR_CAPACITY;
+        start_seq = mirror_write_seq - CONSOLE_MIRROR_CAPACITY;
+    } else {
+        uint32_t n = (uint32_t)count;
+        copy_count = count;
+        start_seq = mirror_write_seq;
+        mirror_write_seq += n;
+        if (mirror_stored + n >= CONSOLE_MIRROR_CAPACITY) {
+            mirror_stored = CONSOLE_MIRROR_CAPACITY;
+        } else {
+            mirror_stored += n;
+        }
+    }
+    pos = start_seq & (CONSOLE_MIRROR_CAPACITY - 1U);
+    first = (size_t)(CONSOLE_MIRROR_CAPACITY - pos);
+    if (first > copy_count) {
+        first = copy_count;
+    }
+    memcpy(&mirror_ring[pos], bytes, first);
+    if (copy_count > first) {
+        memcpy(&mirror_ring[0], bytes + first, copy_count - first);
+    }
+    __set_PRIMASK(mask);
+}
+
 bool console_write(const unsigned char *bytes, size_t count)
 {
     OsResult os_result;
@@ -514,6 +560,7 @@ bool console_write(const unsigned char *bytes, size_t count)
     if (!diagnostics.ready) {
         return fail(CONSOLE_FAULT_NOT_READY, 0, 0);
     }
+    mirror_append(bytes, count);
     if (task_tx) {
         os_result = os_mutex_lock(&mutex, CONSOLE_LOCK_TIMEOUT_MS);
         if (os_result != OS_SUCCESS) {
@@ -567,4 +614,77 @@ void console_get_diagnostics(ConsoleDiagnostics *snapshot)
     __disable_irq();
     *snapshot = diagnostics;
     __set_PRIMASK(mask);
+}
+
+uint32_t console_mirror_head_seq(void)
+{
+    uint32_t mask = __get_PRIMASK();
+    uint32_t head;
+    __disable_irq();
+    head = mirror_write_seq;
+    __set_PRIMASK(mask);
+    return head;
+}
+
+void console_mirror_reset(void)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    mirror_write_seq = 0U;
+    mirror_stored = 0U;
+    __set_PRIMASK(mask);
+}
+
+size_t console_mirror_read(uint32_t *cursor, uint8_t *dst, size_t cap, uint32_t *dropped_out)
+{
+    uint32_t mask;
+    uint32_t head;
+    uint32_t stored;
+    uint32_t tail;
+    uint32_t cur;
+    uint32_t lag;
+    uint32_t dropped = 0U;
+    size_t to_copy;
+    uint32_t pos;
+    size_t first;
+
+    if (cursor == NULL || dst == NULL || cap == 0U) {
+        if (dropped_out != NULL) {
+            *dropped_out = 0U;
+        }
+        return 0U;
+    }
+
+    mask = __get_PRIMASK();
+    __disable_irq();
+    head = mirror_write_seq;
+    stored = mirror_stored;
+    tail = head - stored;
+    cur = *cursor;
+    lag = head - cur;
+    if (lag > stored) {
+        dropped = lag - stored;
+        cur = tail;
+        lag = stored;
+    }
+    to_copy = (cap < (size_t)lag) ? cap : (size_t)lag;
+    if (to_copy > 0U) {
+        pos = cur & (CONSOLE_MIRROR_CAPACITY - 1U);
+        first = (size_t)(CONSOLE_MIRROR_CAPACITY - pos);
+        if (first > to_copy) {
+            first = to_copy;
+        }
+        memcpy(dst, &mirror_ring[pos], first);
+        if (to_copy > first) {
+            memcpy(dst + first, &mirror_ring[0], to_copy - first);
+        }
+        cur += (uint32_t)to_copy;
+    }
+    *cursor = cur;
+    __set_PRIMASK(mask);
+
+    if (dropped_out != NULL) {
+        *dropped_out = dropped;
+    }
+    return to_copy;
 }

@@ -17,7 +17,9 @@
 #define DHCP_OPT_PAD         0U
 #define DHCP_OPT_SUBNET_MASK 1U
 #define DHCP_OPT_ROUTER      3U
+#define DHCP_OPT_DNS         6U
 #define DHCP_OPT_HOSTNAME    12U
+#define DHCP_OPT_NTP         42U
 #define DHCP_OPT_REQ_IP      50U
 #define DHCP_OPT_LEASE_TIME  51U
 #define DHCP_OPT_MSG_TYPE    53U
@@ -43,6 +45,10 @@ typedef struct {
     uint32_t mask;
     bool has_gw;
     uint32_t gw;
+    bool has_dns_ip;
+    uint32_t dns_ip;
+    bool has_ntp_ip;
+    uint32_t ntp_ip;
     bool has_server_id;
     uint32_t server_id;
     bool has_lease_s;
@@ -148,10 +154,11 @@ static void send_dhcp_packet(NetDhcp *dhcp, uint8_t msg_type, uint32_t dst_ip,
     pos += sizeof(k_hostname) - 1U;
 
     pkt[pos++] = DHCP_OPT_PARAM_LIST;
-    pkt[pos++] = 3U;
+    pkt[pos++] = 4U;
     pkt[pos++] = DHCP_OPT_SUBNET_MASK;
     pkt[pos++] = DHCP_OPT_ROUTER;
-    pkt[pos++] = 6U; /* DNS server */
+    pkt[pos++] = DHCP_OPT_DNS;
+    pkt[pos++] = DHCP_OPT_NTP;
 
     pkt[pos] = DHCP_OPT_END;
 
@@ -192,6 +199,8 @@ static void start_selecting(NetDhcp *dhcp, bool clear_ip, uint32_t now_ms)
     dhcp->state = NET_DHCP_SELECTING;
     dhcp->ll_active = false;
     dhcp->ll_ip = 0U;
+    dhcp->dns_ip = 0U;
+    dhcp->ntp_ip = 0U;
     dhcp->offered_ip = 0U;
     dhcp->server_id = 0U;
     dhcp->lease_s = 0U;
@@ -312,6 +321,18 @@ static bool parse_options(const uint8_t *pkt, size_t len, DhcpOptions *out)
                 out->gw = net_be32(pkt + i);
             }
             break;
+        case DHCP_OPT_DNS:
+            if (opt_len >= 4U && (opt_len % 4U) == 0U) {
+                out->has_dns_ip = true;
+                out->dns_ip = net_be32(pkt + i);
+            }
+            break;
+        case DHCP_OPT_NTP:
+            if (opt_len >= 4U && (opt_len % 4U) == 0U) {
+                out->has_ntp_ip = true;
+                out->ntp_ip = net_be32(pkt + i);
+            }
+            break;
         case DHCP_OPT_LEASE_TIME:
             if (opt_len == 4U) {
                 out->has_lease_s = true;
@@ -405,8 +426,12 @@ static void dhcp_udp_rx(void *ctx, uint32_t src_ip, uint16_t src_port,
         uint32_t prev_ip = dhcp->ip;
         uint32_t prev_mask = dhcp->mask;
         uint32_t prev_gw = dhcp->gw;
+        uint32_t prev_dns_ip = dhcp->dns_ip;
+        uint32_t prev_ntp_ip = dhcp->ntp_ip;
         uint32_t new_mask;
         uint32_t new_gw;
+        uint32_t new_dns_ip;
+        uint32_t new_ntp_ip;
 
         if (yiaddr == 0U) {
             return;
@@ -428,6 +453,22 @@ static void dhcp_udp_rx(void *ctx, uint32_t src_ip, uint16_t src_port,
             new_gw = 0U;
         }
 
+        if (opts.has_dns_ip) {
+            new_dns_ip = opts.dns_ip;
+        } else if (prev_state == NET_DHCP_RENEWING) {
+            new_dns_ip = prev_dns_ip;
+        } else {
+            new_dns_ip = 0U;
+        }
+
+        if (opts.has_ntp_ip) {
+            new_ntp_ip = opts.ntp_ip;
+        } else if (prev_state == NET_DHCP_RENEWING) {
+            new_ntp_ip = prev_ntp_ip;
+        } else {
+            new_ntp_ip = 0U;
+        }
+
         if (opts.has_server_id && opts.server_id != 0U) {
             dhcp->server_id = opts.server_id;
         }
@@ -441,6 +482,8 @@ static void dhcp_udp_rx(void *ctx, uint32_t src_ip, uint16_t src_port,
         dhcp->ip = yiaddr;
         dhcp->mask = new_mask;
         dhcp->gw = new_gw;
+        dhcp->dns_ip = new_dns_ip;
+        dhcp->ntp_ip = new_ntp_ip;
         dhcp->ll_active = false;
         dhcp->ll_ip = 0U;
         dhcp->offered_ip = 0U;
@@ -451,7 +494,8 @@ static void dhcp_udp_rx(void *ctx, uint32_t src_ip, uint16_t src_port,
 
         net_core_set_ipv4(dhcp->core, dhcp->ip, dhcp->mask, dhcp->gw);
         if (prev_state != NET_DHCP_BOUND || dhcp->ip != prev_ip ||
-            dhcp->mask != prev_mask || dhcp->gw != prev_gw) {
+            dhcp->mask != prev_mask || dhcp->gw != prev_gw ||
+            dhcp->dns_ip != prev_dns_ip || dhcp->ntp_ip != prev_ntp_ip) {
             notify_change(dhcp);
         }
         if (prev_state == NET_DHCP_REQUESTING || dhcp->ip != prev_ip) {
@@ -503,6 +547,8 @@ void net_dhcp_on_link(NetDhcp *dhcp, bool up, uint32_t now_ms)
         dhcp->ip = 0U;
         dhcp->mask = 0U;
         dhcp->gw = 0U;
+        dhcp->dns_ip = 0U;
+        dhcp->ntp_ip = 0U;
         dhcp->offered_ip = 0U;
         dhcp->server_id = 0U;
         dhcp->lease_s = 0U;
@@ -627,4 +673,20 @@ NetDhcpState net_dhcp_state(const NetDhcp *dhcp)
         return NET_DHCP_IDLE;
     }
     return dhcp->state;
+}
+
+uint32_t net_dhcp_dns_ip(const NetDhcp *dhcp)
+{
+    if (dhcp == NULL) {
+        return 0U;
+    }
+    return dhcp->dns_ip;
+}
+
+uint32_t net_dhcp_ntp_ip(const NetDhcp *dhcp)
+{
+    if (dhcp == NULL) {
+        return 0U;
+    }
+    return dhcp->ntp_ip;
 }

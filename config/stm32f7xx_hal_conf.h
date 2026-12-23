@@ -19,6 +19,7 @@
 #define HAL_QSPI_MODULE_ENABLED
 #define HAL_PCD_MODULE_ENABLED
 #define HAL_ETH_MODULE_ENABLED
+#define HAL_RTC_MODULE_ENABLED
 
 #define HSE_VALUE                 25000000U
 #define HSE_STARTUP_TIMEOUT       100U
@@ -44,6 +45,7 @@
 #define USE_HAL_SD_REGISTER_CALLBACKS  0U
 #define USE_HAL_TIM_REGISTER_CALLBACKS 0U
 #define USE_HAL_UART_REGISTER_CALLBACKS 0U
+#define USE_HAL_RTC_REGISTER_CALLBACKS 0U
 
 #include "stm32f7xx_hal_rcc.h"
 #include "stm32f7xx_hal_gpio.h"
@@ -62,6 +64,7 @@
 #include "stm32f7xx_hal_qspi.h"
 #include "stm32f7xx_hal_pcd.h"
 #include "stm32f7xx_hal_eth.h"
+#include "stm32f7xx_hal_rtc.h"
 
 #define assert_param(expression) ((void)0U)
 

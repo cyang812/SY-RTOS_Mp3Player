@@ -107,6 +107,7 @@ static const char *status_reason(int status)
     case 411: return "Length Required";
     case 413: return "Payload Too Large";
     case 431: return "Request Header Fields Too Large";
+    case 501: return "Not Implemented";
     case 503: return "Service Unavailable";
     default:  return "Internal Server Error";
     }
@@ -786,6 +787,42 @@ static void send_json_error(NetHttp *http, NetHttpConn *hc, int status, const ch
                    hc->buf, len, false);
 }
 
+static bool run_post_json_route(NetHttp *http, NetHttpConn *hc,
+                                int (*handler)(void *, const char *, size_t,
+                                               char *, size_t),
+                                int null_status, const char *null_msg,
+                                const char *reject_msg,
+                                int *out_status, size_t *out_len)
+{
+    int status;
+    size_t len;
+
+    if (handler == NULL) {
+        http->json_owner = NULL;
+        send_json_error(http, hc, null_status, null_msg);
+        wake_json_waiters(http);
+        return false;
+    }
+    hc->buf[hc->buf_len] = '\0';
+    status = normalize_status(handler(http->app_ctx,
+                                      (const char *)hc->buf,
+                                      hc->buf_len,
+                                      http->json_scratch,
+                                      sizeof(http->json_scratch)));
+    http->json_scratch[sizeof(http->json_scratch) - 1U] = '\0';
+    len = strlen(http->json_scratch);
+    if (len == 0U) {
+        http->json_owner = NULL;
+        send_json_error(http, hc, (status >= 400) ? status : 500,
+                        (status >= 400) ? reject_msg : "empty response");
+        wake_json_waiters(http);
+        return false;
+    }
+    *out_status = status;
+    *out_len = len;
+    return true;
+}
+
 static void execute_json_route(NetHttp *http, NetHttpConn *hc, NetHttpRoute route)
 {
     size_t len = 0U;
@@ -844,25 +881,61 @@ static void execute_json_route(NetHttp *http, NetHttpConn *hc, NetHttpRoute rout
                                               sizeof(http->json_scratch));
         break;
     case NET_HTTP_ROUTE_CONTROL:
-        if (http->ops.handle_control == NULL) {
+        if (!run_post_json_route(http, hc, http->ops.handle_control,
+                                 500, "handler unavailable",
+                                 "control rejected", &status, &len)) {
+            return;
+        }
+        break;
+    case NET_HTTP_ROUTE_CONSOLE_GET:
+        if (http->ops.build_console_json == NULL) {
             http->json_owner = NULL;
-            send_json_error(http, hc, 500, "handler unavailable");
+            send_json_error(http, hc, 501, "not implemented");
             wake_json_waiters(http);
             return;
         }
-        hc->buf[hc->buf_len] = '\0';
-        status = normalize_status(http->ops.handle_control(http->app_ctx,
-                                                           (const char *)hc->buf,
-                                                           hc->buf_len,
-                                                           http->json_scratch,
-                                                           sizeof(http->json_scratch)));
-        http->json_scratch[sizeof(http->json_scratch) - 1U] = '\0';
-        len = strlen(http->json_scratch);
-        if (len == 0U) {
+        len = http->ops.build_console_json(http->app_ctx, hc->query,
+                                           http->json_scratch,
+                                           sizeof(http->json_scratch));
+        break;
+    case NET_HTTP_ROUTE_CONSOLE_POST:
+        if (!run_post_json_route(http, hc, http->ops.handle_console,
+                                 501, "not implemented",
+                                 "request rejected", &status, &len)) {
+            return;
+        }
+        break;
+    case NET_HTTP_ROUTE_TIME_GET:
+        if (http->ops.build_time_json == NULL) {
             http->json_owner = NULL;
-            send_json_error(http, hc, (status >= 400) ? status : 500,
-                            (status >= 400) ? "control rejected" : "empty response");
+            send_json_error(http, hc, 501, "not implemented");
             wake_json_waiters(http);
+            return;
+        }
+        len = http->ops.build_time_json(http->app_ctx, http->json_scratch,
+                                        sizeof(http->json_scratch));
+        break;
+    case NET_HTTP_ROUTE_TIME_POST:
+        if (!run_post_json_route(http, hc, http->ops.handle_time,
+                                 501, "not implemented",
+                                 "request rejected", &status, &len)) {
+            return;
+        }
+        break;
+    case NET_HTTP_ROUTE_ALARM_GET:
+        if (http->ops.build_alarm_json == NULL) {
+            http->json_owner = NULL;
+            send_json_error(http, hc, 501, "not implemented");
+            wake_json_waiters(http);
+            return;
+        }
+        len = http->ops.build_alarm_json(http->app_ctx, http->json_scratch,
+                                         sizeof(http->json_scratch));
+        break;
+    case NET_HTTP_ROUTE_ALARM_POST:
+        if (!run_post_json_route(http, hc, http->ops.handle_alarm,
+                                 501, "not implemented",
+                                 "request rejected", &status, &len)) {
             return;
         }
         break;
@@ -989,8 +1062,8 @@ static void feed_ota_bytes(NetHttp *http, NetHttpConn *hc,
     }
 }
 
-static void feed_control_bytes(NetHttp *http, NetHttpConn *hc,
-                               const uint8_t *data, size_t len)
+static void feed_body_bytes(NetHttp *http, NetHttpConn *hc,
+                            const uint8_t *data, size_t len)
 {
     size_t remaining;
     size_t take;
@@ -1005,7 +1078,36 @@ static void feed_control_bytes(NetHttp *http, NetHttpConn *hc,
         hc->buf_len += take;
     }
     if (hc->buf_len >= (size_t)hc->content_length) {
-        execute_json_route(http, hc, NET_HTTP_ROUTE_CONTROL);
+        execute_json_route(http, hc, hc->pending_route);
+    }
+}
+
+static void begin_json_post(NetHttp *http, NetHttpConn *hc, NetHttpRoute route,
+                            const uint8_t *tail1, size_t tail1_len,
+                            const uint8_t *tail2, size_t tail2_len)
+{
+    if (!hc->has_content_length) {
+        send_json_error(http, hc, 411, "missing content-length");
+        return;
+    }
+    if (hc->content_length > NET_HTTP_MAX_BODY_LEN) {
+        send_json_error(http, hc, 413, "body too large");
+        return;
+    }
+    hc->pending_route = route;
+    hc->buf_len = 0U;
+    hc->state = NET_HTTP_CONN_RECV_BODY;
+    if (tail1_len > 0U) {
+        size_t mv = (tail1_len > (size_t)hc->content_length)
+                    ? (size_t)hc->content_length
+                    : tail1_len;
+        memmove(hc->buf, tail1, mv);
+        hc->buf_len = mv;
+    }
+    if (hc->buf_len >= (size_t)hc->content_length) {
+        execute_json_route(http, hc, route);
+    } else if (tail2_len > 0U) {
+        feed_body_bytes(http, hc, tail2, tail2_len);
     }
 }
 
@@ -1235,27 +1337,43 @@ static void dispatch_request(NetHttp *http, NetHttpConn *hc,
             send_json_error(http, hc, 405, "method not allowed");
             return;
         }
-        if (!hc->has_content_length) {
-            send_json_error(http, hc, 411, "missing content-length");
-            return;
+        begin_json_post(http, hc, NET_HTTP_ROUTE_CONTROL,
+                        tail1, tail1_len, tail2, tail2_len);
+        return;
+    }
+
+    if (strcmp(hc->path, "/api/console") == 0) {
+        if (is_get) {
+            execute_json_route(http, hc, NET_HTTP_ROUTE_CONSOLE_GET);
+        } else if (is_post) {
+            begin_json_post(http, hc, NET_HTTP_ROUTE_CONSOLE_POST,
+                            tail1, tail1_len, tail2, tail2_len);
+        } else {
+            send_json_error(http, hc, 405, "method not allowed");
         }
-        if (hc->content_length > NET_HTTP_MAX_BODY_LEN) {
-            send_json_error(http, hc, 413, "body too large");
-            return;
+        return;
+    }
+
+    if (strcmp(hc->path, "/api/time") == 0) {
+        if (is_get) {
+            execute_json_route(http, hc, NET_HTTP_ROUTE_TIME_GET);
+        } else if (is_post) {
+            begin_json_post(http, hc, NET_HTTP_ROUTE_TIME_POST,
+                            tail1, tail1_len, tail2, tail2_len);
+        } else {
+            send_json_error(http, hc, 405, "method not allowed");
         }
-        hc->buf_len = 0U;
-        hc->state = NET_HTTP_CONN_RECV_BODY;
-        if (tail1_len > 0U) {
-            size_t mv = (tail1_len > (size_t)hc->content_length)
-                        ? (size_t)hc->content_length
-                        : tail1_len;
-            memmove(hc->buf, tail1, mv);
-            hc->buf_len = mv;
-        }
-        if (hc->buf_len >= (size_t)hc->content_length) {
-            execute_json_route(http, hc, NET_HTTP_ROUTE_CONTROL);
-        } else if (tail2_len > 0U) {
-            feed_control_bytes(http, hc, tail2, tail2_len);
+        return;
+    }
+
+    if (strcmp(hc->path, "/api/alarm") == 0) {
+        if (is_get) {
+            execute_json_route(http, hc, NET_HTTP_ROUTE_ALARM_GET);
+        } else if (is_post) {
+            begin_json_post(http, hc, NET_HTTP_ROUTE_ALARM_POST,
+                            tail1, tail1_len, tail2, tail2_len);
+        } else {
+            send_json_error(http, hc, 405, "method not allowed");
         }
         return;
     }
@@ -1422,7 +1540,7 @@ static void http_on_rx(void *app_ctx, NetTcpConn *c,
     }
 
     if (hc->state == NET_HTTP_CONN_RECV_BODY) {
-        feed_control_bytes(http, hc, data, len);
+        feed_body_bytes(http, hc, data, len);
         return;
     }
 

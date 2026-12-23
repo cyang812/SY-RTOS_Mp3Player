@@ -44,10 +44,36 @@ static uint32_t alloc_iss(NetTcp *tcp, uint32_t now_ms)
     return tcp->iss_seq + (now_ms * TCP_ISS_MS_RATE);
 }
 
+static int find_listener_idx(const NetTcp *tcp, uint16_t port)
+{
+    uint8_t i;
+
+    if (port == 0U) {
+        return -1;
+    }
+    for (i = 0U; i < tcp->listener_count; i++) {
+        if (tcp->listeners[i].port == port) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static const NetTcpListener *conn_listener(const NetTcp *tcp,
+                                           const NetTcpConn *conn)
+{
+    if (conn->listener_idx < tcp->listener_count) {
+        return &tcp->listeners[conn->listener_idx];
+    }
+    return NULL;
+}
+
 static uint16_t query_rx_window(const NetTcp *tcp, const NetTcpConn *conn)
 {
-    if (tcp->cbs.rx_window != NULL) {
-        return tcp->cbs.rx_window(tcp->app_ctx, conn);
+    const NetTcpListener *l = conn_listener(tcp, conn);
+
+    if (l != NULL && l->cbs.rx_window != NULL) {
+        return l->cbs.rx_window(l->app_ctx, conn);
     }
     return NET_TCP_MSS;
 }
@@ -61,12 +87,16 @@ static void reset_conn_slot(NetTcpConn *conn)
 static void close_conn_slot(NetTcp *tcp, NetTcpConn *conn, bool aborted)
 {
     bool was_open = conn->app_open;
+    uint8_t listener_idx = conn->listener_idx;
     void *saved_user_ctx = conn->user_ctx;
+    const NetTcpListener *l = (listener_idx < tcp->listener_count)
+                              ? &tcp->listeners[listener_idx]
+                              : NULL;
 
     reset_conn_slot(conn);
-    if (was_open && tcp->cbs.on_close != NULL) {
+    if (was_open && l != NULL && l->cbs.on_close != NULL) {
         conn->user_ctx = saved_user_ctx;
-        tcp->cbs.on_close(tcp->app_ctx, conn, aborted);
+        l->cbs.on_close(l->app_ctx, conn, aborted);
         conn->user_ctx = NULL;
     }
 }
@@ -74,7 +104,11 @@ static void close_conn_slot(NetTcp *tcp, NetTcpConn *conn, bool aborted)
 static void enter_time_wait(NetTcp *tcp, NetTcpConn *conn, uint32_t now_ms)
 {
     bool was_open = conn->app_open;
+    uint8_t listener_idx = conn->listener_idx;
     void *saved_user_ctx = conn->user_ctx;
+    const NetTcpListener *l = (listener_idx < tcp->listener_count)
+                              ? &tcp->listeners[listener_idx]
+                              : NULL;
 
     conn->state = NET_TCP_TIME_WAIT;
     conn->app_open = false;
@@ -89,9 +123,9 @@ static void enter_time_wait(NetTcp *tcp, NetTcpConn *conn, uint32_t now_ms)
     conn->last_activity_ms = now_ms;
     conn->user_ctx = NULL;
 
-    if (was_open && tcp->cbs.on_close != NULL) {
+    if (was_open && l != NULL && l->cbs.on_close != NULL) {
         conn->user_ctx = saved_user_ctx;
-        tcp->cbs.on_close(tcp->app_ctx, conn, false);
+        l->cbs.on_close(l->app_ctx, conn, false);
         conn->user_ctx = NULL;
     }
 }
@@ -369,10 +403,12 @@ static NetTcpConn *alloc_conn_slot(NetTcp *tcp, uint32_t now_ms)
     return oldest_tw;
 }
 
-static void handle_syn(NetTcp *tcp, NetTcpConn *existing, uint32_t src_ip,
-                       uint16_t src_port, uint16_t dst_port, uint32_t seq,
-                       uint16_t wnd, uint16_t peer_mss, uint32_t now_ms)
+static void handle_syn(NetTcp *tcp, NetTcpConn *existing, uint8_t listener_idx,
+                       uint32_t src_ip, uint16_t src_port, uint16_t dst_port,
+                       uint32_t seq, uint16_t wnd, uint16_t peer_mss,
+                       uint32_t now_ms)
 {
+    const NetTcpListener *l = &tcp->listeners[listener_idx];
     NetTcpConn *conn;
     uint32_t iss;
 
@@ -390,7 +426,53 @@ static void handle_syn(NetTcp *tcp, NetTcpConn *existing, uint32_t src_ip,
         reset_conn_slot(existing);
         conn = existing;
     } else {
-        conn = alloc_conn_slot(tcp, now_ms);
+        size_t i;
+        uint8_t active_count = 0U;
+        uint8_t listener_tw_count = 0U;
+        NetTcpConn *oldest_active = NULL;
+        uint32_t oldest_active_age = 0U;
+        NetTcpConn *listener_oldest_tw = NULL;
+        uint32_t oldest_tw_age = 0U;
+
+        for (i = 0U; i < NET_TCP_MAX_CONNS; i++) {
+            NetTcpConn *c = &tcp->conns[i];
+            if (c->state == NET_TCP_CLOSED || c->listener_idx != listener_idx) {
+                continue;
+            }
+            if (c->state == NET_TCP_TIME_WAIT) {
+                uint32_t tw_age = (uint32_t)(now_ms - c->time_wait_start_ms);
+                listener_tw_count++;
+                if (listener_oldest_tw == NULL || tw_age >= oldest_tw_age) {
+                    listener_oldest_tw = c;
+                    oldest_tw_age = tw_age;
+                }
+            } else {
+                uint32_t age = (uint32_t)(now_ms - c->last_activity_ms);
+                active_count++;
+                if (oldest_active == NULL || age > oldest_active_age) {
+                    oldest_active = c;
+                    oldest_active_age = age;
+                }
+            }
+        }
+        if (active_count >= l->max_conns) {
+            if (!l->takeover_on_full || oldest_active == NULL) {
+                send_rst_for_segment(tcp, src_ip, dst_port, src_port,
+                                     seq, 0U, 1U, TCP_FLAG_SYN, now_ms);
+                return;
+            }
+            abort_conn_at(tcp, oldest_active, now_ms);
+            active_count--;
+        }
+
+        if ((uint16_t)active_count + (uint16_t)listener_tw_count >= l->max_conns &&
+            listener_oldest_tw != NULL) {
+            tcp->stats.tw_reclaimed++;
+            reset_conn_slot(listener_oldest_tw);
+            conn = listener_oldest_tw;
+        } else {
+            conn = alloc_conn_slot(tcp, now_ms);
+        }
         if (conn == NULL) {
             send_rst_for_segment(tcp, src_ip, dst_port, src_port,
                                  seq, 0U, 1U, TCP_FLAG_SYN, now_ms);
@@ -400,8 +482,9 @@ static void handle_syn(NetTcp *tcp, NetTcpConn *existing, uint32_t src_ip,
 
     iss = alloc_iss(tcp, now_ms);
     reset_conn_slot(conn);
+    conn->listener_idx = listener_idx;
     conn->user_ctx = NULL;
-    conn->idle_timeout_ms = NET_TCP_IDLE_TIMEOUT_MS;
+    conn->idle_timeout_ms = l->idle_timeout_ms;
     conn->state = NET_TCP_SYN_RCVD;
     conn->remote_ip = src_ip;
     conn->remote_port = src_port;
@@ -489,10 +572,12 @@ static void handle_conn_rx_data(NetTcp *tcp, NetTcpConn *conn, uint32_t seq,
     }
 
     if (deliver_len > 0U) {
+        const NetTcpListener *l = conn_listener(tcp, conn);
+
         conn->rcv_nxt += (uint32_t)deliver_len;
         conn->last_activity_ms = now_ms;
-        if (tcp->cbs.on_rx != NULL) {
-            tcp->cbs.on_rx(tcp->app_ctx, conn, deliver, deliver_len);
+        if (l != NULL && l->cbs.on_rx != NULL) {
+            l->cbs.on_rx(l->app_ctx, conn, deliver, deliver_len);
             if (conn->state == NET_TCP_CLOSED) {
                 return;
             }
@@ -612,6 +697,8 @@ static void on_tcp_segment(void *ctx, uint32_t src_ip, uint32_t dst_ip,
     const uint8_t *payload;
     size_t payload_len;
     uint32_t seg_len;
+    int listener_idx;
+    const NetTcpListener *l;
     NetTcpConn *conn;
     bool tx_ready = false;
 
@@ -649,7 +736,8 @@ static void on_tcp_segment(void *ctx, uint32_t src_ip, uint32_t dst_ip,
               (((flags & TCP_FLAG_SYN) != 0U) ? 1U : 0U) +
               (((flags & TCP_FLAG_FIN) != 0U) ? 1U : 0U);
 
-    if (tcp->listen_port == 0U || dst_port != tcp->listen_port) {
+    listener_idx = find_listener_idx(tcp, dst_port);
+    if (listener_idx < 0) {
         send_rst_for_segment(tcp, src_ip, dst_port, src_port,
                              seq, ack, seg_len, flags, now_ms);
         return;
@@ -660,8 +748,8 @@ static void on_tcp_segment(void *ctx, uint32_t src_ip, uint32_t dst_ip,
     if ((flags & TCP_FLAG_SYN) != 0U &&
         (flags & (TCP_FLAG_RST | TCP_FLAG_ACK)) == 0U) {
         uint16_t peer_mss = parse_mss_option(seg, hdr_len);
-        handle_syn(tcp, conn, src_ip, src_port, dst_port, seq,
-                   wnd, peer_mss, now_ms);
+        handle_syn(tcp, conn, (uint8_t)listener_idx, src_ip, src_port,
+                   dst_port, seq, wnd, peer_mss, now_ms);
         return;
     }
 
@@ -699,8 +787,9 @@ static void on_tcp_segment(void *ctx, uint32_t src_ip, uint32_t dst_ip,
         conn->state = NET_TCP_ESTABLISHED;
         conn->last_activity_ms = now_ms;
 
-        if (tcp->cbs.on_accept != NULL) {
-            bool accepted = tcp->cbs.on_accept(tcp->app_ctx, conn);
+        l = conn_listener(tcp, conn);
+        if (l != NULL && l->cbs.on_accept != NULL) {
+            bool accepted = l->cbs.on_accept(l->app_ctx, conn);
             if (conn->state == NET_TCP_CLOSED) {
                 return;
             }
@@ -732,12 +821,13 @@ static void on_tcp_segment(void *ctx, uint32_t src_ip, uint32_t dst_ip,
     handle_conn_rx_data(tcp, conn, seq, (flags & TCP_FLAG_FIN) != 0U,
                         payload, payload_len, now_ms);
 
+    l = conn_listener(tcp, conn);
     if (tx_ready &&
         (conn->state == NET_TCP_ESTABLISHED ||
          conn->state == NET_TCP_CLOSE_WAIT) &&
         !conn->tx_in_flight && !conn->fin_pending &&
-        tcp->cbs.on_tx_ready != NULL) {
-        tcp->cbs.on_tx_ready(tcp->app_ctx, conn);
+        l != NULL && l->cbs.on_tx_ready != NULL) {
+        l->cbs.on_tx_ready(l->app_ctx, conn);
     }
 }
 
@@ -749,15 +839,69 @@ void net_tcp_init(NetTcp *tcp, NetCore *core, uint16_t listen_port,
     }
     memset(tcp, 0, sizeof(*tcp));
     tcp->core = core;
-    tcp->listen_port = listen_port;
-    if (cbs != NULL) {
-        tcp->cbs = *cbs;
-    }
-    tcp->app_ctx = app_ctx;
     tcp->iss_seq = TCP_ISS_BASE;
+
+    if (listen_port != 0U) {
+        (void)net_tcp_add_listener(tcp, listen_port, 4U,
+                                   NET_TCP_IDLE_TIMEOUT_MS, false,
+                                   cbs, app_ctx);
+    }
 
     if (core != NULL) {
         net_core_set_tcp_handler(core, on_tcp_segment, tcp);
+    }
+}
+
+bool net_tcp_add_listener(NetTcp *tcp, uint16_t port, uint8_t max_conns,
+                          uint32_t idle_timeout_ms, bool takeover_on_full,
+                          const NetTcpCallbacks *cbs, void *app_ctx)
+{
+    NetTcpListener *l;
+
+    if (tcp == NULL || port == 0U || max_conns == 0U ||
+        max_conns > NET_TCP_MAX_CONNS) {
+        return false;
+    }
+    if (find_listener_idx(tcp, port) >= 0) {
+        return false;
+    }
+    if (tcp->listener_count >= NET_TCP_MAX_LISTENERS) {
+        return false;
+    }
+    l = &tcp->listeners[tcp->listener_count];
+    memset(l, 0, sizeof(*l));
+    l->port = port;
+    l->max_conns = max_conns;
+    l->idle_timeout_ms = idle_timeout_ms;
+    l->takeover_on_full = takeover_on_full;
+    if (cbs != NULL) {
+        l->cbs = *cbs;
+    }
+    l->app_ctx = app_ctx;
+    tcp->listener_count++;
+    return true;
+}
+
+void net_tcp_close_listener_conns(NetTcp *tcp, uint16_t port, uint32_t now_ms)
+{
+    int idx;
+    size_t i;
+
+    if (tcp == NULL) {
+        return;
+    }
+    idx = find_listener_idx(tcp, port);
+    if (idx < 0) {
+        return;
+    }
+    tcp->last_now_ms = now_ms;
+    for (i = 0U; i < NET_TCP_MAX_CONNS; i++) {
+        NetTcpConn *c = &tcp->conns[i];
+        if (c->state != NET_TCP_CLOSED &&
+            c->state != NET_TCP_TIME_WAIT &&
+            c->listener_idx == (uint8_t)idx) {
+            net_tcp_close(tcp, c, now_ms);
+        }
     }
 }
 

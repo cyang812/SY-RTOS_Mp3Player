@@ -11,6 +11,14 @@
 #define PERSIST_MAX_FAVORITES 208U
 #define PERSIST_EQ_BANDS 5U
 #define PERSIST_MAX_FORMAT_FILTER 6U
+#define PERSIST_DEFAULT_TZ_MIN 480
+#define PERSIST_MIN_TZ_MIN (-720)
+#define PERSIST_MAX_TZ_MIN 840
+#define PERSIST_TIME_FLAG_TZ_VALID 0x01U
+#define PERSIST_DEFAULT_ALARM_HOUR 7U
+#define PERSIST_DEFAULT_ALARM_MINUTE 30U
+#define PERSIST_DEFAULT_ALARM_VOLUME 55U
+#define PERSIST_MIN_ALARM_VOLUME 10U
 
 typedef enum {
     PERSIST_QUEUE_ALL = 0,
@@ -49,7 +57,18 @@ typedef struct {
     int8_t stereo_balance;
     uint8_t format_filter;
     uint8_t queue_format_filter;
-    uint8_t reserved1[74];
+    int16_t tz_offset_min;
+    uint32_t ntp_server_ip;
+    uint16_t alarm_track_index;
+    uint8_t time_flags;
+    uint8_t alarm_enabled;
+    uint8_t alarm_hour;
+    uint8_t alarm_minute;
+    uint8_t alarm_repeat;
+    uint8_t alarm_source;
+    uint8_t alarm_volume;
+    uint8_t alarm_reserved;
+    uint8_t reserved1[58];
     uint32_t crc32;
 } PersistRecord;
 
@@ -73,6 +92,15 @@ typedef struct {
     char last_title[128];
     char last_artist[128];
     uint64_t fav_hashes[PERSIST_MAX_FAVORITES];
+    int16_t tz_offset_min;
+    uint32_t ntp_server_ip;
+    uint16_t alarm_track_index;
+    uint8_t alarm_enabled;
+    uint8_t alarm_hour;
+    uint8_t alarm_minute;
+    uint8_t alarm_repeat;
+    uint8_t alarm_source;
+    uint8_t alarm_volume;
 } PersistState;
 
 void persist_defaults(PersistState *state);

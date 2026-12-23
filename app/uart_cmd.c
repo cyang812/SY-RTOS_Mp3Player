@@ -6,7 +6,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "alarm_clock.h"
 #include "app_version.h"
+#include "calendar_time.h"
 #include "console.h"
 #include "decoders/audio_format.h"
 #include "display.h"
@@ -14,6 +16,7 @@
 #include "player.h"
 #include "player_config.h"
 #include "player_ui.h"
+#include "rtc_clock.h"
 
 #define UART_CMD_LINE_CAPACITY 256U
 #define UART_CMD_REPLY_CAPACITY 768U
@@ -152,6 +155,211 @@ static bool parse_bool_strict(const char *text, bool *out)
         return true;
     }
     return false;
+}
+
+static bool parse_digits_u32(const char *text, size_t count, uint32_t *out)
+{
+    uint32_t val = 0U;
+    size_t i;
+
+    if (text == NULL || count == 0U || out == NULL) {
+        return false;
+    }
+    for (i = 0U; i < count; ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+            return false;
+        }
+        val = val * 10U + (uint32_t)(unsigned char)(text[i] - '0');
+    }
+    *out = val;
+    return true;
+}
+
+static bool parse_ipv4_strict(const char *text, uint32_t *out)
+{
+    const char *p = text;
+    uint32_t ip = 0U;
+    uint32_t part;
+
+    if (text == NULL || text[0] == '\0' || out == NULL) {
+        return false;
+    }
+    for (part = 0U; part < 4U; ++part) {
+        uint32_t octet = 0U;
+        size_t digits = 0U;
+        const char *start = p;
+
+        while (*p >= '0' && *p <= '9') {
+            if (digits >= 3U) {
+                return false;
+            }
+            octet = octet * 10U + (uint32_t)(unsigned char)(*p - '0');
+            digits++;
+            p++;
+        }
+        if (digits == 0U || octet > 255U || (digits > 1U && start[0] == '0')) {
+            return false;
+        }
+        ip = (ip << 8) | octet;
+        if (part < 3U) {
+            if (*p != '.') {
+                return false;
+            }
+            p++;
+        } else if (*p != '\0') {
+            return false;
+        }
+    }
+    if (ip == 0U || ip == 0xFFFFFFFFU) {
+        return false;
+    }
+    *out = ip;
+    return true;
+}
+
+static bool parse_date_ymd(const char *text, uint16_t *year, uint8_t *month, uint8_t *day)
+{
+    uint32_t y = 0U;
+    uint32_t m = 0U;
+    uint32_t d = 0U;
+
+    if (text == NULL || strlen(text) != 10U || text[4] != '-' || text[7] != '-') {
+        return false;
+    }
+    if (!parse_digits_u32(text, 4U, &y) ||
+        !parse_digits_u32(text + 5U, 2U, &m) ||
+        !parse_digits_u32(text + 8U, 2U, &d)) {
+        return false;
+    }
+    if (y < 2000U || y > 2099U || m < 1U || m > 12U || d < 1U || d > 31U) {
+        return false;
+    }
+    *year = (uint16_t)y;
+    *month = (uint8_t)m;
+    *day = (uint8_t)d;
+    return true;
+}
+
+static bool parse_time_hms(const char *text, uint8_t *hour, uint8_t *minute, uint8_t *second)
+{
+    uint32_t h = 0U;
+    uint32_t m = 0U;
+    uint32_t s = 0U;
+
+    if (text == NULL || strlen(text) != 8U || text[2] != ':' || text[5] != ':') {
+        return false;
+    }
+    if (!parse_digits_u32(text, 2U, &h) ||
+        !parse_digits_u32(text + 3U, 2U, &m) ||
+        !parse_digits_u32(text + 6U, 2U, &s)) {
+        return false;
+    }
+    if (h > 23U || m > 59U || s > 59U) {
+        return false;
+    }
+    *hour = (uint8_t)h;
+    *minute = (uint8_t)m;
+    *second = (uint8_t)s;
+    return true;
+}
+
+static bool parse_time_hm(const char *text, uint8_t *hour, uint8_t *minute)
+{
+    uint32_t h = 0U;
+    uint32_t m = 0U;
+
+    if (text == NULL || strlen(text) != 5U || text[2] != ':') {
+        return false;
+    }
+    if (!parse_digits_u32(text, 2U, &h) ||
+        !parse_digits_u32(text + 3U, 2U, &m)) {
+        return false;
+    }
+    if (h > 23U || m > 59U) {
+        return false;
+    }
+    *hour = (uint8_t)h;
+    *minute = (uint8_t)m;
+    return true;
+}
+
+static bool parse_tz_offset(const char *text, int16_t *out)
+{
+    const char *p = text;
+    bool neg = false;
+    const char *colon;
+    int32_t total = 0;
+
+    if (text == NULL || *p == '\0' || out == NULL) {
+        return false;
+    }
+    if (*p == '+') {
+        p++;
+    } else if (*p == '-') {
+        neg = true;
+        p++;
+    }
+    if (*p == '\0') {
+        return false;
+    }
+    colon = strchr(p, ':');
+    if (colon != NULL) {
+        size_t hdigits = (size_t)(colon - p);
+        uint32_t h = 0U;
+        uint32_t m = 0U;
+
+        if (hdigits < 1U || hdigits > 2U || strlen(colon + 1U) != 2U) {
+            return false;
+        }
+        if (!parse_digits_u32(p, hdigits, &h) || !parse_digits_u32(colon + 1U, 2U, &m)) {
+            return false;
+        }
+        if (h > 14U || m > 59U) {
+            return false;
+        }
+        total = (int32_t)(h * 60U + m);
+    } else {
+        size_t digits = strlen(p);
+        uint32_t mag = 0U;
+
+        if (digits < 1U || digits > 4U || !parse_digits_u32(p, digits, &mag)) {
+            return false;
+        }
+        if (mag <= 14U) {
+            total = (int32_t)(mag * 60U);
+        } else if (mag < 30U) {
+            return false;
+        } else {
+            total = (int32_t)mag;
+        }
+    }
+    if (neg) {
+        total = -total;
+    }
+    if (total < RTC_CLOCK_TZ_MIN_OFFSET || total > RTC_CLOCK_TZ_MAX_OFFSET) {
+        return false;
+    }
+    *out = (int16_t)total;
+    return true;
+}
+
+static void format_tz_offset(int16_t tz_min, char *buf, size_t cap)
+{
+    char sign = (tz_min < 0) ? '-' : '+';
+    int32_t abs_min = (tz_min < 0) ? -(int32_t)tz_min : (int32_t)tz_min;
+
+    (void)snprintf(buf, cap, "%c%02d:%02d",
+                   sign, (int)(abs_min / 60), (int)(abs_min % 60));
+}
+
+static const char *alarm_source_token(uint8_t source)
+{
+    switch ((AlarmSource)source) {
+    case ALARM_SOURCE_FAVORITES:   return "fav";
+    case ALARM_SOURCE_LAST_TRACK:  return "last";
+    case ALARM_SOURCE_TRACK_INDEX: return "index";
+    default:                       return "fav";
+    }
 }
 
 static void send_reply(const char *fmt, ...)
@@ -598,6 +806,25 @@ static void handle_ui(const char *cursor)
             return;
         }
         send_reply("[cmd] ok ui play=%" PRIu32 "\r\n", row);
+    } else if (equals_ci(sub, "screen")) {
+        PlayerUiScreenId screen;
+        if (equals_ci(arg, "lib") || equals_ci(arg, "library")) {
+            screen = PLAYER_UI_SCREEN_LIBRARY;
+        } else if (equals_ci(arg, "now")) {
+            screen = PLAYER_UI_SCREEN_NOW;
+        } else if (equals_ci(arg, "stats")) {
+            screen = PLAYER_UI_SCREEN_STATS;
+        } else if (equals_ci(arg, "ambient")) {
+            screen = PLAYER_UI_SCREEN_AMBIENT;
+        } else {
+            send_error("ui", "bad_args");
+            return;
+        }
+        if (!player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)screen)) {
+            send_error("ui", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok ui screen=%s\r\n", ui_screen_name(screen));
     } else {
         send_error("ui", "bad_args");
     }
@@ -654,6 +881,7 @@ static void handle_play(const char *cursor)
         send_error("play", control_error_reason(result));
         return;
     }
+    player_ui_notify_remote_transport(false);
     send_reply("[cmd] ok play path=%s start_ms=%" PRIu32 "\r\n", play_path, start_ms);
 }
 
@@ -668,6 +896,10 @@ static void handle_simple_player_cmd(const char *cmd, const char *cursor, Player
     if (result != PLAYER_CONTROL_OK) {
         send_error(cmd, control_error_reason(result));
         return;
+    }
+    if (command == PLAYER_COMMAND_STOP || command == PLAYER_COMMAND_PAUSE ||
+        command == PLAYER_COMMAND_RESUME) {
+        player_ui_notify_remote_transport(command == PLAYER_COMMAND_STOP);
     }
     send_reply("[cmd] ok %s\r\n", cmd);
 }
@@ -705,6 +937,7 @@ static void handle_vol(const char *cursor)
         send_error("vol", control_error_reason(result));
         return;
     }
+    player_ui_notify_remote_volume();
     send_reply("[cmd] ok vol value=%" PRIu32 "\r\n", value);
 }
 
@@ -866,6 +1099,273 @@ static void handle_net(const char *cursor)
         d.eth_errors);
 }
 
+static void handle_time(const char *cursor)
+{
+    PlayerUiAlarmSnapshot snap;
+    RtcClockDiagnostics rtc_diag;
+    NetServiceDiagnostics net_diag;
+    char sub[32];
+    char tz_buf[12];
+
+    player_ui_get_alarm_snapshot(&snap);
+    if (!has_more_tokens(cursor)) {
+        uint32_t utc_epoch = 0U;
+        RtcDateTime utc_dt;
+        RtcDateTime local_dt;
+        char utc_buf[24];
+        char local_buf[24];
+        bool valid;
+
+        memset(&utc_dt, 0, sizeof utc_dt);
+        memset(&local_dt, 0, sizeof local_dt);
+        rtc_clock_get_diagnostics(&rtc_diag);
+        net_service_get_diagnostics(&net_diag);
+        format_tz_offset(snap.tz_offset_min, tz_buf, sizeof tz_buf);
+        valid = rtc_clock_is_valid() && rtc_clock_get_utc(&utc_epoch) &&
+                calendar_utc_to_datetime(utc_epoch, &utc_dt) &&
+                calendar_utc_to_local(utc_epoch, snap.tz_offset_min, &local_dt);
+        if (valid) {
+            (void)snprintf(utc_buf, sizeof utc_buf, "%04u-%02u-%02uT%02u:%02u:%02uZ",
+                           (unsigned)utc_dt.year, (unsigned)utc_dt.month, (unsigned)utc_dt.day,
+                           (unsigned)utc_dt.hour, (unsigned)utc_dt.minute, (unsigned)utc_dt.second);
+            (void)snprintf(local_buf, sizeof local_buf, "%04u-%02u-%02u %02u:%02u:%02u",
+                           (unsigned)local_dt.year, (unsigned)local_dt.month, (unsigned)local_dt.day,
+                           (unsigned)local_dt.hour, (unsigned)local_dt.minute, (unsigned)local_dt.second);
+        } else {
+            utc_buf[0] = '-';
+            utc_buf[1] = '\0';
+            local_buf[0] = '-';
+            local_buf[1] = '\0';
+        }
+        send_reply("[cmd] ok time valid=%u utc=%s local=%s tz=%s src=%s rtc=%s sntp=%s\r\n",
+                   valid ? 1U : 0U, utc_buf, local_buf, tz_buf,
+                   rtc_clock_source_name(rtc_diag.time_source),
+                   rtc_clock_osc_name(rtc_diag.osc),
+                   net_diag.sntp_state != NULL ? net_diag.sntp_state : "IDLE");
+        return;
+    }
+
+    if (!next_token(&cursor, sub, sizeof sub)) {
+        send_error("time", "bad_args");
+        return;
+    }
+    if (equals_ci(sub, "set")) {
+        char date_tok[32];
+        char time_tok[32];
+        RtcDateTime local_dt;
+        RtcDateTime utc_dt;
+        uint32_t utc_epoch = 0U;
+
+        memset(&local_dt, 0, sizeof local_dt);
+        if (!next_token(&cursor, date_tok, sizeof date_tok) ||
+            !next_token(&cursor, time_tok, sizeof time_tok) ||
+            has_more_tokens(cursor) ||
+            !parse_date_ymd(date_tok, &local_dt.year, &local_dt.month, &local_dt.day) ||
+            !parse_time_hms(time_tok, &local_dt.hour, &local_dt.minute, &local_dt.second) ||
+            !calendar_local_to_utc(&local_dt, snap.tz_offset_min, &utc_epoch) ||
+            !calendar_utc_to_datetime(utc_epoch, &utc_dt)) {
+            send_error("time", "bad_args");
+            return;
+        }
+        if (!rtc_clock_set_utc(utc_epoch, RTC_TIME_SRC_MANUAL)) {
+            send_error("time", "rtc_error");
+            return;
+        }
+        net_service_on_manual_time_set();
+        send_reply("[cmd] ok time set utc=%04u-%02u-%02uT%02u:%02u:%02uZ"
+                   " local=%04u-%02u-%02u %02u:%02u:%02u\r\n",
+                   (unsigned)utc_dt.year, (unsigned)utc_dt.month, (unsigned)utc_dt.day,
+                   (unsigned)utc_dt.hour, (unsigned)utc_dt.minute, (unsigned)utc_dt.second,
+                   (unsigned)local_dt.year, (unsigned)local_dt.month, (unsigned)local_dt.day,
+                   (unsigned)local_dt.hour, (unsigned)local_dt.minute, (unsigned)local_dt.second);
+    } else if (equals_ci(sub, "tz")) {
+        char arg[32];
+        int16_t tz_min = 0;
+
+        if (!next_token(&cursor, arg, sizeof arg) || has_more_tokens(cursor) ||
+            !parse_tz_offset(arg, &tz_min)) {
+            send_error("time", "bad_args");
+            return;
+        }
+        if (!player_ui_set_time_prefs(true, tz_min, false, 0U)) {
+            send_error("time", "invalid");
+            return;
+        }
+        format_tz_offset(tz_min, tz_buf, sizeof tz_buf);
+        send_reply("[cmd] ok time tz=%s min=%d\r\n", tz_buf, (int)tz_min);
+    } else if (equals_ci(sub, "sync")) {
+        if (!has_more_tokens(cursor)) {
+            net_service_request_time_sync();
+            send_reply("[cmd] ok time sync\r\n");
+        } else {
+            char arg[32];
+            uint32_t ip = 0U;
+            bool is_auto;
+
+            if (!next_token(&cursor, arg, sizeof arg) || has_more_tokens(cursor)) {
+                send_error("time", "bad_args");
+                return;
+            }
+            is_auto = equals_ci(arg, "auto");
+            if (!is_auto && !parse_ipv4_strict(arg, &ip)) {
+                send_error("time", "bad_args");
+                return;
+            }
+            if (!player_ui_set_time_prefs(false, 0, true, ip)) {
+                send_error("time", "invalid");
+                return;
+            }
+            net_service_set_pending_ntp_ip(ip);
+            net_service_request_time_sync();
+            send_reply("[cmd] ok time sync ntp=%s\r\n", is_auto ? "auto" : arg);
+        }
+    } else {
+        send_error("time", "bad_args");
+    }
+}
+
+static void handle_alarm(const char *cursor)
+{
+    PlayerUiAlarmSnapshot snap;
+    AlarmConfig cfg;
+    char sub[32];
+
+    player_ui_get_alarm_snapshot(&snap);
+    if (!has_more_tokens(cursor)) {
+        send_reply("[cmd] ok alarm enabled=%u time=%02u:%02u repeat=%s source=%s"
+                   " index=%u vol=%u state=%s\r\n",
+                   snap.enabled ? 1U : 0U,
+                   (unsigned)snap.hour, (unsigned)snap.minute,
+                   alarm_clock_repeat_name(snap.repeat),
+                   alarm_source_token(snap.source),
+                   (unsigned)snap.track_index,
+                   (unsigned)snap.volume,
+                   alarm_clock_state_name((AlarmState)snap.state));
+        return;
+    }
+
+    if (!next_token(&cursor, sub, sizeof sub)) {
+        send_error("alarm", "bad_args");
+        return;
+    }
+    cfg.enabled = snap.enabled;
+    cfg.hour = snap.hour;
+    cfg.minute = snap.minute;
+    cfg.repeat = snap.repeat;
+    cfg.source = snap.source;
+    cfg.volume = (snap.volume >= ALARM_MIN_VOLUME && snap.volume <= ALARM_MAX_VOLUME)
+                 ? snap.volume : 55U;
+    cfg.track_index = snap.track_index;
+
+    if (equals_ci(sub, "set")) {
+        char tok[32];
+
+        if (!next_token(&cursor, tok, sizeof tok) ||
+            !parse_time_hm(tok, &cfg.hour, &cfg.minute)) {
+            send_error("alarm", "bad_args");
+            return;
+        }
+        cfg.enabled = true;
+        if (has_more_tokens(cursor)) {
+            if (!next_token(&cursor, tok, sizeof tok)) {
+                send_error("alarm", "bad_args");
+                return;
+            }
+            if (equals_ci(tok, "once")) {
+                cfg.repeat = (uint8_t)ALARM_REPEAT_ONCE;
+            } else if (equals_ci(tok, "daily")) {
+                cfg.repeat = (uint8_t)ALARM_REPEAT_DAILY;
+            } else if (equals_ci(tok, "weekdays")) {
+                cfg.repeat = (uint8_t)ALARM_REPEAT_WEEKDAYS;
+            } else {
+                send_error("alarm", "bad_args");
+                return;
+            }
+        }
+        if (has_more_tokens(cursor)) {
+            uint32_t idx = 0U;
+            if (!next_token(&cursor, tok, sizeof tok)) {
+                send_error("alarm", "bad_args");
+                return;
+            }
+            if (equals_ci(tok, "fav")) {
+                cfg.source = (uint8_t)ALARM_SOURCE_FAVORITES;
+            } else if (equals_ci(tok, "last")) {
+                cfg.source = (uint8_t)ALARM_SOURCE_LAST_TRACK;
+            } else if (parse_u32(tok, &idx) && idx <= UINT16_MAX) {
+                cfg.source = (uint8_t)ALARM_SOURCE_TRACK_INDEX;
+                cfg.track_index = (uint16_t)idx;
+            } else {
+                send_error("alarm", "bad_args");
+                return;
+            }
+        }
+        if (has_more_tokens(cursor)) {
+            uint32_t vol = 0U;
+            if (!next_token(&cursor, tok, sizeof tok) ||
+                !parse_u32(tok, &vol) ||
+                vol < ALARM_MIN_VOLUME || vol > ALARM_MAX_VOLUME) {
+                send_error("alarm", "bad_args");
+                return;
+            }
+            cfg.volume = (uint8_t)vol;
+        }
+        if (has_more_tokens(cursor) || !alarm_clock_config_valid(&cfg)) {
+            send_error("alarm", "bad_args");
+            return;
+        }
+        if (!player_ui_set_alarm_config(&cfg)) {
+            send_error("alarm", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok alarm enabled=%u time=%02u:%02u repeat=%s source=%s"
+                   " index=%u vol=%u\r\n",
+                   cfg.enabled ? 1U : 0U,
+                   (unsigned)cfg.hour, (unsigned)cfg.minute,
+                   alarm_clock_repeat_name(cfg.repeat),
+                   alarm_source_token(cfg.source),
+                   (unsigned)cfg.track_index,
+                   (unsigned)cfg.volume);
+    } else if (equals_ci(sub, "on") || equals_ci(sub, "off")) {
+        if (has_more_tokens(cursor)) {
+            send_error("alarm", "bad_args");
+            return;
+        }
+        cfg.enabled = equals_ci(sub, "on");
+        if (!alarm_clock_config_valid(&cfg)) {
+            send_error("alarm", "bad_args");
+            return;
+        }
+        if (!player_ui_set_alarm_config(&cfg)) {
+            send_error("alarm", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok alarm enabled=%u\r\n", cfg.enabled ? 1U : 0U);
+    } else if (equals_ci(sub, "snooze")) {
+        if (has_more_tokens(cursor)) {
+            send_error("alarm", "bad_args");
+            return;
+        }
+        if (!player_ui_request_action(PLAYER_UI_ACTION_ALARM_SNOOZE, 0U)) {
+            send_error("alarm", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok alarm snooze\r\n");
+    } else if (equals_ci(sub, "dismiss")) {
+        if (has_more_tokens(cursor)) {
+            send_error("alarm", "bad_args");
+            return;
+        }
+        if (!player_ui_request_action(PLAYER_UI_ACTION_ALARM_DISMISS, 0U)) {
+            send_error("alarm", "invalid");
+            return;
+        }
+        send_reply("[cmd] ok alarm dismiss\r\n");
+    } else {
+        send_error("alarm", "bad_args");
+    }
+}
+
 void uart_cmd_reset(void)
 {
     rx_length = 0U;
@@ -898,7 +1398,7 @@ void uart_cmd_process_line(const char *line)
             send_error("help", "bad_args");
         } else {
             send_reply("[cmd] ok help cmds=ping,status,tracks,playlists,play,pause,resume,"
-                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,net,formats,ui,version,help\r\n");
+                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,net,time,alarm,formats,ui,version,help\r\n");
         }
     } else if (equals_ci(verb, "version")) {
         if (has_more_tokens(cursor)) {
@@ -949,6 +1449,10 @@ void uart_cmd_process_line(const char *line)
         handle_usb(cursor);
     } else if (equals_ci(verb, "net")) {
         handle_net(cursor);
+    } else if (equals_ci(verb, "time")) {
+        handle_time(cursor);
+    } else if (equals_ci(verb, "alarm")) {
+        handle_alarm(cursor);
     } else {
         send_error(verb, "unknown_cmd");
     }

@@ -7,12 +7,15 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include "alarm_clock.h"
 #include "app_version.h"
+#include "calendar_time.h"
 #include "console.h"
 #include "display.h"
 #include "net_service.h"
 #include "player.h"
 #include "player_ui.h"
+#include "rtc_clock.h"
 #include "uart_cmd.h"
 
 static char tx_buf[4096];
@@ -39,6 +42,37 @@ static uint32_t ui_action_calls;
 static PlayerUiActionKind last_ui_action_kind;
 static uint32_t last_ui_action_value;
 static bool use_extended_tracks;
+
+static RtcClockDiagnostics fake_rtc_diag;
+static uint32_t fake_rtc_epoch;
+static bool fake_rtc_set_ok;
+static uint32_t rtc_set_calls;
+static uint32_t last_rtc_set_epoch;
+static RtcTimeSource last_rtc_set_src;
+
+static PlayerUiAlarmSnapshot fake_alarm_snap;
+static bool next_alarm_set_ok;
+static uint32_t alarm_set_calls;
+static AlarmConfig last_alarm_cfg;
+static uint32_t remote_transport_calls;
+static bool last_remote_transport_stopping;
+static uint32_t remote_volume_calls;
+
+static bool next_time_prefs_ok;
+static uint32_t time_prefs_calls;
+static bool last_prefs_set_tz;
+static int16_t last_prefs_tz;
+static bool last_prefs_set_ntp;
+static uint32_t last_prefs_ntp;
+
+static uint32_t time_sync_calls;
+static uint32_t manual_time_calls;
+static uint32_t pending_ntp_calls;
+static uint32_t last_pending_ntp_ip;
+static uint32_t time_call_seq;
+static uint32_t time_prefs_seq;
+static uint32_t pending_ntp_seq;
+static uint32_t time_sync_seq;
 
 static const char *const fake_tracks[3] = {
     "demo.mp3",
@@ -100,7 +134,51 @@ static void reset_env(void)
     fake_net.tx_frames = 45U;
     fake_net.eth_errors = 2U;
     fake_net.http_requests = 9U;
+    fake_net.console_clients = 1U;
+    fake_net.sntp_state = "SYNCED";
+    fake_net.ntp_server_ip = 0xCB6B0658U;
     fake_backlight = true;
+    memset(&fake_rtc_diag, 0, sizeof fake_rtc_diag);
+    fake_rtc_diag.ready = true;
+    fake_rtc_diag.valid = false;
+    fake_rtc_diag.osc = RTC_OSC_LSE;
+    fake_rtc_diag.time_source = RTC_TIME_SRC_NONE;
+    fake_rtc_epoch = 0U;
+    fake_rtc_set_ok = true;
+    rtc_set_calls = 0U;
+    last_rtc_set_epoch = 0U;
+    last_rtc_set_src = RTC_TIME_SRC_NONE;
+    memset(&fake_alarm_snap, 0, sizeof fake_alarm_snap);
+    fake_alarm_snap.enabled = true;
+    fake_alarm_snap.hour = 7U;
+    fake_alarm_snap.minute = 30U;
+    fake_alarm_snap.repeat = (uint8_t)ALARM_REPEAT_DAILY;
+    fake_alarm_snap.source = (uint8_t)ALARM_SOURCE_FAVORITES;
+    fake_alarm_snap.volume = 55U;
+    fake_alarm_snap.track_index = 0U;
+    fake_alarm_snap.state = (uint8_t)ALARM_STATE_IDLE;
+    fake_alarm_snap.tz_offset_min = RTC_CLOCK_DEFAULT_TZ_MIN;
+    fake_alarm_snap.ntp_server_ip = 0U;
+    next_alarm_set_ok = true;
+    alarm_set_calls = 0U;
+    memset(&last_alarm_cfg, 0, sizeof last_alarm_cfg);
+    remote_transport_calls = 0U;
+    last_remote_transport_stopping = false;
+    remote_volume_calls = 0U;
+    next_time_prefs_ok = true;
+    time_prefs_calls = 0U;
+    last_prefs_set_tz = false;
+    last_prefs_tz = 0;
+    last_prefs_set_ntp = false;
+    last_prefs_ntp = 0U;
+    time_sync_calls = 0U;
+    manual_time_calls = 0U;
+    pending_ntp_calls = 0U;
+    last_pending_ntp_ip = 0U;
+    time_call_seq = 0U;
+    time_prefs_seq = 0U;
+    pending_ntp_seq = 0U;
+    time_sync_seq = 0U;
     next_request_result = PLAYER_CONTROL_OK;
     next_scan_result = PLAYER_CONTROL_OK;
     last_command = PLAYER_COMMAND_PLAY;
@@ -162,6 +240,133 @@ void net_service_get_diagnostics(NetServiceDiagnostics *out)
     if (out != NULL) {
         *out = fake_net;
     }
+}
+
+void net_service_set_pending_ntp_ip(uint32_t ntp_server_ip)
+{
+    pending_ntp_calls++;
+    last_pending_ntp_ip = ntp_server_ip;
+    pending_ntp_seq = ++time_call_seq;
+}
+
+void net_service_request_time_sync(void)
+{
+    time_sync_calls++;
+    time_sync_seq = ++time_call_seq;
+}
+
+void net_service_on_manual_time_set(void)
+{
+    manual_time_calls++;
+}
+
+bool rtc_clock_is_valid(void)
+{
+    return fake_rtc_diag.valid;
+}
+
+bool rtc_clock_get_utc(uint32_t *utc_epoch_out)
+{
+    if (!fake_rtc_diag.valid || utc_epoch_out == NULL) {
+        return false;
+    }
+    *utc_epoch_out = fake_rtc_epoch;
+    return true;
+}
+
+bool rtc_clock_set_utc(uint32_t utc_epoch, RtcTimeSource src)
+{
+    rtc_set_calls++;
+    last_rtc_set_epoch = utc_epoch;
+    last_rtc_set_src = src;
+    if (!fake_rtc_set_ok) {
+        return false;
+    }
+    fake_rtc_epoch = utc_epoch;
+    fake_rtc_diag.valid = true;
+    fake_rtc_diag.time_source = src;
+    fake_rtc_diag.set_count++;
+    return true;
+}
+
+void rtc_clock_get_diagnostics(RtcClockDiagnostics *out)
+{
+    if (out != NULL) {
+        *out = fake_rtc_diag;
+    }
+}
+
+const char *rtc_clock_osc_name(RtcOscSource osc)
+{
+    switch (osc) {
+    case RTC_OSC_LSE: return "LSE";
+    case RTC_OSC_LSI: return "LSI";
+    default:          return "NONE";
+    }
+}
+
+const char *rtc_clock_source_name(RtcTimeSource src)
+{
+    switch (src) {
+    case RTC_TIME_SRC_SNTP:   return "SNTP";
+    case RTC_TIME_SRC_MANUAL: return "MANUAL";
+    default:                  return "NONE";
+    }
+}
+
+void player_ui_get_alarm_snapshot(PlayerUiAlarmSnapshot *out)
+{
+    if (out != NULL) {
+        *out = fake_alarm_snap;
+    }
+}
+
+bool player_ui_set_alarm_config(const AlarmConfig *cfg)
+{
+    alarm_set_calls++;
+    if (cfg != NULL) {
+        last_alarm_cfg = *cfg;
+    }
+    if (!next_alarm_set_ok || cfg == NULL) {
+        return false;
+    }
+    fake_alarm_snap.enabled = cfg->enabled;
+    fake_alarm_snap.hour = cfg->hour;
+    fake_alarm_snap.minute = cfg->minute;
+    fake_alarm_snap.repeat = cfg->repeat;
+    fake_alarm_snap.source = cfg->source;
+    fake_alarm_snap.track_index = cfg->track_index;
+    fake_alarm_snap.volume = cfg->volume;
+    return true;
+}
+
+bool player_ui_set_time_prefs(bool set_tz, int16_t tz_offset_min, bool set_ntp, uint32_t ntp_server_ip)
+{
+    time_prefs_calls++;
+    time_prefs_seq = ++time_call_seq;
+    last_prefs_set_tz = set_tz;
+    last_prefs_tz = tz_offset_min;
+    last_prefs_set_ntp = set_ntp;
+    last_prefs_ntp = ntp_server_ip;
+    if (!next_time_prefs_ok) {
+        return false;
+    }
+    /* Match production async contract: UI task drains pending NTP IP later. */
+    if (set_tz) {
+        fake_alarm_snap.tz_offset_min = tz_offset_min;
+    }
+    return true;
+}
+
+void player_ui_notify_remote_transport(bool stopping)
+{
+    remote_transport_calls++;
+    last_remote_transport_stopping = stopping;
+}
+
+void player_ui_notify_remote_volume(void)
+{
+    remote_volume_calls++;
 }
 
 void player_get_diagnostics(PlayerDiagnostics *snapshot)
@@ -308,31 +513,36 @@ static void test_playback_and_audio_commands(void)
     reset_env();
     uart_cmd_process_line("play 1 15000");
     assert(request_calls == 1U && last_command == PLAYER_COMMAND_PLAY);
+    assert(remote_transport_calls == 1U && !last_remote_transport_stopping);
     assert(strcmp(last_path, "dir/second track.mp3") == 0 && last_value == 15000U);
     assert(strcmp(tx_buf, "[cmd] ok play path=dir/second track.mp3 start_ms=15000\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("play \"music/my song.mp3\" 500");
     assert(request_calls == 1U && last_command == PLAYER_COMMAND_PLAY);
+    assert(remote_transport_calls == 1U && !last_remote_transport_stopping);
     assert(strcmp(last_path, "music/my song.mp3") == 0 && last_value == 500U);
     assert(strcmp(tx_buf, "[cmd] ok play path=music/my song.mp3 start_ms=500\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("play 99");
-    assert(request_calls == 0U);
+    assert(request_calls == 0U && remote_transport_calls == 0U);
     assert(strcmp(tx_buf, "[cmd] err play reason=not_found\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("pause");
     assert(last_command == PLAYER_COMMAND_PAUSE && strcmp(tx_buf, "[cmd] ok pause\r\n") == 0);
+    assert(remote_transport_calls == 1U && !last_remote_transport_stopping);
 
     reset_env();
     uart_cmd_process_line("resume");
     assert(last_command == PLAYER_COMMAND_RESUME && strcmp(tx_buf, "[cmd] ok resume\r\n") == 0);
+    assert(remote_transport_calls == 1U && !last_remote_transport_stopping);
 
     reset_env();
     uart_cmd_process_line("stop");
     assert(last_command == PLAYER_COMMAND_STOP && strcmp(tx_buf, "[cmd] ok stop\r\n") == 0);
+    assert(remote_transport_calls == 1U && last_remote_transport_stopping);
 
     reset_env();
     uart_cmd_process_line("seek 45000");
@@ -342,11 +552,13 @@ static void test_playback_and_audio_commands(void)
     reset_env();
     uart_cmd_process_line("volume 75");
     assert(last_command == PLAYER_COMMAND_VOLUME && last_value == 75U);
+    assert(remote_volume_calls == 1U);
     assert(strcmp(tx_buf, "[cmd] ok vol value=75\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("vol 101");
-    assert(request_calls == 0U && strcmp(tx_buf, "[cmd] err vol reason=bad_args\r\n") == 0);
+    assert(request_calls == 0U && remote_volume_calls == 0U);
+    assert(strcmp(tx_buf, "[cmd] err vol reason=bad_args\r\n") == 0);
 
     reset_env();
     uart_cmd_process_line("mute");
@@ -404,6 +616,7 @@ static void test_playback_and_audio_commands(void)
     reset_env();
     next_request_result = PLAYER_CONTROL_BUSY;
     uart_cmd_process_line("stop");
+    assert(remote_transport_calls == 0U);
     assert(strcmp(tx_buf, "[cmd] err stop reason=busy\r\n") == 0);
 
     reset_env();
@@ -568,6 +781,7 @@ static void test_net_command(void)
     reset_env();
     uart_cmd_process_line("help");
     assert(strstr(tx_buf, ",net,") != NULL);
+    assert(strstr(tx_buf, ",time,alarm,") != NULL);
 
     reset_env();
     uart_cmd_process_line("net");
@@ -581,6 +795,230 @@ static void test_net_command(void)
     assert(strcmp(tx_buf, "[cmd] err net reason=bad_args\r\n") == 0);
 }
 
+static void test_time_and_alarm_commands(void)
+{
+    uint32_t expected_utc = 0U;
+    RtcDateTime local_dt;
+
+    /* Invalid RTC prints '-' placeholders. */
+    reset_env();
+    uart_cmd_process_line("time");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok time valid=0 utc=- local=- tz=+08:00"
+                  " src=NONE rtc=LSE sntp=SYNCED\r\n") == 0);
+
+    /* Valid RTC prints UTC and TZ-adjusted local timestamps. */
+    reset_env();
+    fake_rtc_diag.valid = true;
+    fake_rtc_diag.time_source = RTC_TIME_SRC_SNTP;
+    fake_rtc_epoch = 1797941700U; /* 2026-12-22T12:15:00Z -> 2026-12-22 20:15:00 +08:00 */
+    uart_cmd_process_line("time");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok time valid=1 utc=2026-12-22T12:15:00Z"
+                  " local=2026-12-22 20:15:00 tz=+08:00"
+                  " src=SNTP rtc=LSE sntp=SYNCED\r\n") == 0);
+
+    /* time set converts local -> UTC via current TZ and enables manual hold. */
+    reset_env();
+    memset(&local_dt, 0, sizeof local_dt);
+    local_dt.year = 2026U;
+    local_dt.month = 12U;
+    local_dt.day = 22U;
+    local_dt.hour = 20U;
+    local_dt.minute = 15U;
+    local_dt.second = 0U;
+    assert(calendar_local_to_utc(&local_dt, 480, &expected_utc));
+    uart_cmd_process_line("time set 2026-12-22 20:15:00");
+    assert(rtc_set_calls == 1U && last_rtc_set_epoch == expected_utc);
+    assert(last_rtc_set_src == RTC_TIME_SRC_MANUAL);
+    assert(manual_time_calls == 1U);
+    assert(strstr(tx_buf, "[cmd] ok time set ") == tx_buf);
+
+    /* Malformed date/time rejected. */
+    reset_env();
+    uart_cmd_process_line("time set 2026-02-30 12:00:00");
+    assert(rtc_set_calls == 0U && manual_time_calls == 0U);
+    assert(strcmp(tx_buf, "[cmd] err time reason=bad_args\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time set 2026-12-22 25:00:00");
+    assert(rtc_set_calls == 0U);
+    assert(strcmp(tx_buf, "[cmd] err time reason=bad_args\r\n") == 0);
+
+    /* time tz supports +H, -H, +H:MM, -H:MM, 0, and raw minutes. */
+    reset_env();
+    uart_cmd_process_line("time tz +8");
+    assert(time_prefs_calls == 1U && last_prefs_set_tz && last_prefs_tz == 480 && !last_prefs_set_ntp);
+    assert(strcmp(tx_buf, "[cmd] ok time tz=+08:00 min=480\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time tz -5");
+    assert(time_prefs_calls == 1U && last_prefs_tz == -300);
+    assert(strcmp(tx_buf, "[cmd] ok time tz=-05:00 min=-300\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time tz +5:30");
+    assert(time_prefs_calls == 1U && last_prefs_tz == 330);
+    assert(strcmp(tx_buf, "[cmd] ok time tz=+05:30 min=330\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time tz -3:30");
+    assert(time_prefs_calls == 1U && last_prefs_tz == -210);
+    assert(strcmp(tx_buf, "[cmd] ok time tz=-03:30 min=-210\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time tz 0");
+    assert(time_prefs_calls == 1U && last_prefs_tz == 0);
+    assert(strcmp(tx_buf, "[cmd] ok time tz=+00:00 min=0\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time tz 480");
+    assert(time_prefs_calls == 1U && last_prefs_tz == 480);
+
+    reset_env();
+    uart_cmd_process_line("time tz -300");
+    assert(time_prefs_calls == 1U && last_prefs_tz == -300);
+
+    reset_env();
+    uart_cmd_process_line("time tz +15");
+    assert(time_prefs_calls == 0U && strcmp(tx_buf, "[cmd] err time reason=bad_args\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time tz -721");
+    assert(time_prefs_calls == 0U && strcmp(tx_buf, "[cmd] err time reason=bad_args\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time tz 841");
+    assert(time_prefs_calls == 0U && strcmp(tx_buf, "[cmd] err time reason=bad_args\r\n") == 0);
+
+    /* time sync [auto|<ipv4>] */
+    reset_env();
+    uart_cmd_process_line("time sync");
+    assert(time_prefs_calls == 0U && pending_ntp_calls == 0U && time_sync_calls == 1U);
+    assert(strcmp(tx_buf, "[cmd] ok time sync\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time sync 203.107.6.88");
+    assert(time_prefs_calls == 1U && last_prefs_set_ntp && last_prefs_ntp == 0xCB6B0658U);
+    assert(pending_ntp_calls == 1U && last_pending_ntp_ip == 0xCB6B0658U);
+    assert(time_sync_calls == 1U);
+    assert(time_prefs_seq < pending_ntp_seq && pending_ntp_seq < time_sync_seq);
+    assert(fake_alarm_snap.ntp_server_ip == 0U);
+    assert(strcmp(tx_buf, "[cmd] ok time sync ntp=203.107.6.88\r\n") == 0);
+
+    reset_env();
+    fake_alarm_snap.ntp_server_ip = 0xCB6B0658U;
+    uart_cmd_process_line("time sync auto");
+    assert(time_prefs_calls == 1U && last_prefs_set_ntp && last_prefs_ntp == 0U);
+    assert(pending_ntp_calls == 1U && last_pending_ntp_ip == 0U);
+    assert(time_sync_calls == 1U);
+    assert(time_prefs_seq < pending_ntp_seq && pending_ntp_seq < time_sync_seq);
+    assert(fake_alarm_snap.ntp_server_ip == 0xCB6B0658U);
+    assert(strcmp(tx_buf, "[cmd] ok time sync ntp=auto\r\n") == 0);
+
+    reset_env();
+    next_time_prefs_ok = false;
+    uart_cmd_process_line("time sync 203.107.6.88");
+    assert(time_prefs_calls == 1U && pending_ntp_calls == 0U && time_sync_calls == 0U);
+    assert(strcmp(tx_buf, "[cmd] err time reason=invalid\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time sync 999.1.2.3");
+    assert(time_prefs_calls == 0U && pending_ntp_calls == 0U && time_sync_calls == 0U);
+    assert(strcmp(tx_buf, "[cmd] err time reason=bad_args\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("time bogus");
+    assert(strcmp(tx_buf, "[cmd] err time reason=bad_args\r\n") == 0);
+
+    /* alarm status, set, on, off, snooze, dismiss, and rejections. */
+    reset_env();
+    uart_cmd_process_line("alarm");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok alarm enabled=1 time=07:30 repeat=daily"
+                  " source=fav index=0 vol=55 state=IDLE\r\n") == 0);
+
+    reset_env();
+    fake_alarm_snap.enabled = false;
+    uart_cmd_process_line("alarm set 07:30 daily fav 55");
+    assert(alarm_set_calls == 1U && last_alarm_cfg.enabled);
+    assert(last_alarm_cfg.hour == 7U && last_alarm_cfg.minute == 30U);
+    assert(last_alarm_cfg.repeat == (uint8_t)ALARM_REPEAT_DAILY);
+    assert(last_alarm_cfg.source == (uint8_t)ALARM_SOURCE_FAVORITES);
+    assert(last_alarm_cfg.volume == 55U);
+    assert(strstr(tx_buf, "[cmd] ok alarm enabled=1 time=07:30 repeat=daily source=fav") == tx_buf);
+
+    reset_env();
+    uart_cmd_process_line("alarm set 06:15 weekdays 12 60");
+    assert(alarm_set_calls == 1U && last_alarm_cfg.enabled);
+    assert(last_alarm_cfg.hour == 6U && last_alarm_cfg.minute == 15U);
+    assert(last_alarm_cfg.repeat == (uint8_t)ALARM_REPEAT_WEEKDAYS);
+    assert(last_alarm_cfg.source == (uint8_t)ALARM_SOURCE_TRACK_INDEX);
+    assert(last_alarm_cfg.track_index == 12U && last_alarm_cfg.volume == 60U);
+
+    reset_env();
+    uart_cmd_process_line("alarm set 08:00 once last");
+    assert(alarm_set_calls == 1U && last_alarm_cfg.repeat == (uint8_t)ALARM_REPEAT_ONCE);
+    assert(last_alarm_cfg.source == (uint8_t)ALARM_SOURCE_LAST_TRACK);
+
+    reset_env();
+    uart_cmd_process_line("alarm set 24:00 daily fav 55");
+    assert(alarm_set_calls == 0U && strcmp(tx_buf, "[cmd] err alarm reason=bad_args\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("alarm set 07:30 daily fav 5");
+    assert(alarm_set_calls == 0U && strcmp(tx_buf, "[cmd] err alarm reason=bad_args\r\n") == 0);
+
+    reset_env();
+    fake_alarm_snap.enabled = false;
+    uart_cmd_process_line("alarm on");
+    assert(alarm_set_calls == 1U && last_alarm_cfg.enabled);
+    assert(strcmp(tx_buf, "[cmd] ok alarm enabled=1\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("alarm off");
+    assert(alarm_set_calls == 1U && !last_alarm_cfg.enabled);
+    assert(strcmp(tx_buf, "[cmd] ok alarm enabled=0\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("alarm snooze");
+    assert(ui_action_calls == 1U && last_ui_action_kind == PLAYER_UI_ACTION_ALARM_SNOOZE);
+    assert(strcmp(tx_buf, "[cmd] ok alarm snooze\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("alarm dismiss");
+    assert(ui_action_calls == 1U && last_ui_action_kind == PLAYER_UI_ACTION_ALARM_DISMISS);
+    assert(strcmp(tx_buf, "[cmd] ok alarm dismiss\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("alarm bogus");
+    assert(strcmp(tx_buf, "[cmd] err alarm reason=bad_args\r\n") == 0);
+
+    /* ui screen <lib|now|stats|ambient> */
+    reset_env();
+    uart_cmd_process_line("ui screen ambient");
+    assert(ui_action_calls == 1U && last_ui_action_kind == PLAYER_UI_ACTION_SCREEN &&
+           last_ui_action_value == (uint32_t)PLAYER_UI_SCREEN_AMBIENT);
+    assert(strcmp(tx_buf, "[cmd] ok ui screen=ambient\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui screen lib");
+    assert(ui_action_calls == 1U && last_ui_action_value == (uint32_t)PLAYER_UI_SCREEN_LIBRARY);
+    assert(strcmp(tx_buf, "[cmd] ok ui screen=lib\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("ui screen now");
+    assert(ui_action_calls == 1U && last_ui_action_value == (uint32_t)PLAYER_UI_SCREEN_NOW);
+
+    reset_env();
+    uart_cmd_process_line("ui screen stats");
+    assert(ui_action_calls == 1U && last_ui_action_value == (uint32_t)PLAYER_UI_SCREEN_STATS);
+
+    reset_env();
+    uart_cmd_process_line("ui screen bogus");
+    assert(ui_action_calls == 0U && strcmp(tx_buf, "[cmd] err ui reason=bad_args\r\n") == 0);
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -592,6 +1030,7 @@ int main(void)
     test_playback_and_audio_commands();
     test_format_and_ui_commands();
     test_net_command();
+    test_time_and_alarm_commands();
     test_line_framing_and_overflow();
     puts("PASS: uart_cmd parser, board controls, and line framing");
     return 0;

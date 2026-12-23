@@ -19,6 +19,9 @@ typedef struct {
     uint32_t tx_frames;
     uint32_t eth_errors;
     uint32_t http_requests;
+    uint32_t console_clients;
+    const char *sntp_state;
+    uint32_t ntp_server_ip;
 } NetServiceDiagnostics;
 
 bool net_service_init(void);
@@ -27,6 +30,9 @@ void net_service_poll(uint32_t now_ms);
 bool net_service_active_fast_poll(void);
 void net_service_get_diagnostics(NetServiceDiagnostics *out);
 int net_service_format_status(char *buf, size_t cap);
+void net_service_set_pending_ntp_ip(uint32_t ntp_server_ip);
+void net_service_request_time_sync(void);
+void net_service_on_manual_time_set(void);
 
 #ifdef TEST_NET_SERVICE
 typedef struct {
