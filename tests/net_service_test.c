@@ -166,6 +166,8 @@ static uint32_t s_net_audio_summary_calls;
 static uint32_t s_stop_cmd_calls;
 static uint32_t s_net_pcm_cmd_calls;
 static uint32_t s_net_stream_cmd_calls;
+static bool s_hold_stop_pending;
+static PlayerCommand s_pending_player_cmd;
 
 static NetPcmRing s_pcm_ring;
 static int16_t s_pcm_storage[NET_PCM_RING_FRAMES * 2U];
@@ -603,6 +605,17 @@ bool player_library_path(uint32_t index, char *path, size_t capacity)
 
 PlayerControlResult player_request(PlayerCommand command, const char *path, uint32_t value)
 {
+    bool is_start = (command == PLAYER_COMMAND_PLAY ||
+                     command == PLAYER_COMMAND_NET_PCM ||
+                     command == PLAYER_COMMAND_NET_STREAM);
+    if (s_hold_stop_pending && s_player.command_pending) {
+        bool pending_is_start = (s_pending_player_cmd == PLAYER_COMMAND_PLAY ||
+                                 s_pending_player_cmd == PLAYER_COMMAND_NET_PCM ||
+                                 s_pending_player_cmd == PLAYER_COMMAND_NET_STREAM);
+        if (!(is_start && (pending_is_start || s_pending_player_cmd == PLAYER_COMMAND_STOP))) {
+            return PLAYER_CONTROL_BUSY;
+        }
+    }
     s_player_req_calls++;
     s_last_player_cmd = command;
     s_last_player_val = value;
@@ -615,13 +628,30 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
     }
     if (s_next_player_res == PLAYER_CONTROL_OK && command == PLAYER_COMMAND_STOP) {
         s_stop_cmd_calls++;
-        s_player.state = PLAYER_STOPPED;
-        s_pcm_active = false;
-        s_stream_active = false;
+        if (s_hold_stop_pending) {
+            s_player.command_pending = true;
+            s_pending_player_cmd = PLAYER_COMMAND_STOP;
+        } else {
+            s_player.state = PLAYER_STOPPED;
+            s_pcm_active = false;
+            s_stream_active = false;
+        }
     } else if (s_next_player_res == PLAYER_CONTROL_OK && command == PLAYER_COMMAND_NET_PCM) {
         s_net_pcm_cmd_calls++;
+        if (s_hold_stop_pending) {
+            s_player.command_pending = true;
+            s_pending_player_cmd = PLAYER_COMMAND_NET_PCM;
+        }
     } else if (s_next_player_res == PLAYER_CONTROL_OK && command == PLAYER_COMMAND_NET_STREAM) {
         s_net_stream_cmd_calls++;
+        if (s_hold_stop_pending) {
+            s_player.command_pending = true;
+            s_pending_player_cmd = PLAYER_COMMAND_NET_STREAM;
+        }
+    } else if (s_next_player_res == PLAYER_CONTROL_OK && command == PLAYER_COMMAND_PLAY &&
+               s_hold_stop_pending) {
+        s_player.command_pending = true;
+        s_pending_player_cmd = PLAYER_COMMAND_PLAY;
     }
     return s_next_player_res;
 }
@@ -1444,6 +1474,8 @@ static void reset_env(bool init_ok)
     s_stop_cmd_calls = 0U;
     s_net_pcm_cmd_calls = 0U;
     s_net_stream_cmd_calls = 0U;
+    s_hold_stop_pending = false;
+    s_pending_player_cmd = PLAYER_COMMAND_STOP;
 
     memset(s_pcm_storage, 0, sizeof s_pcm_storage);
     net_pcm_ring_init(&s_pcm_ring, s_pcm_storage, NET_PCM_RING_FRAMES, 1920U, true);
@@ -2596,7 +2628,7 @@ static void test_udp_dac_end_to_end(void)
     inject_syna_pkt(50000U, NET_AUDIO_PKT_META, 0U, 0U, meta, sizeof meta);
     inject_syna_pkt(50000U, NET_AUDIO_PKT_PCM, 1U, 48000U, pcm, sizeof pcm);
     pump_ms(1U);
-    assert(s_pcm_cfg_calls == 1U && s_pcm_cfg_target == 1920U && s_pcm_cfg_drift);
+    assert(s_pcm_cfg_calls == 1U && s_pcm_cfg_target == 3840U && s_pcm_cfg_drift);
     assert(s_net_pcm_cmd_calls == 1U);
     assert(s_last_player_cmd == PLAYER_COMMAND_NET_PCM && s_last_player_val == 48000U);
 
@@ -2750,6 +2782,45 @@ static void test_ws_cast_end_to_end(void)
     net_service_get_audio_status(&st);
     assert(st.mode == (uint8_t)PLAYER_UI_NET_AUDIO_IDLE);
     s_capture_tcp = false;
+
+    /* 44.1 kHz metadata-only update must preserve 44100 Hz without restarting playback. */
+    {
+        static const char cfg44[] = "{\"rate\":44100,\"title\":\"Track 1\"}";
+        static const char meta_only[] = "{\"title\":\"Next Track\"}";
+        static const char cfg32[] = "{\"rate\":32000,\"title\":\"Low Rate\"}";
+        uint32_t cmds_before;
+
+        reset_env(true);
+        s_auto_arp_reply = true;
+        bring_up_dhcp();
+        ws_port = open_ws_audio(ws_resp, sizeof ws_resp);
+        assert(strstr(ws_resp, "101 Switching Protocols") != NULL);
+        send_ws_masked_frame(ws_port, NET_WS_OP_TEXT, (const uint8_t *)cfg44, strlen(cfg44));
+        assert(s_pcm_cfg_target == 5292U && !s_pcm_cfg_drift);
+        assert(s_net_pcm_cmd_calls == 1U && s_last_player_val == 44100U);
+        latch_net_pcm(44100U);
+        cmds_before = s_net_pcm_cmd_calls;
+        send_ws_masked_frame(ws_port, NET_WS_OP_TEXT, (const uint8_t *)meta_only, strlen(meta_only));
+        assert(s_net_pcm_cmd_calls == cmds_before);
+        assert(s_last_net_audio_summary.sample_rate == 44100U);
+        assert(strcmp(s_last_net_audio_summary.title, "Next Track") == 0);
+        s_capture_tcp = false;
+
+        /* Failed start_ws_playback(32000) preserves negotiated pending rate for next PCM frame. */
+        reset_env(true);
+        s_auto_arp_reply = true;
+        bring_up_dhcp();
+        ws_port = open_ws_audio(ws_resp, sizeof ws_resp);
+        assert(strstr(ws_resp, "101 Switching Protocols") != NULL);
+        s_next_player_res = PLAYER_CONTROL_BUSY;
+        send_ws_masked_frame(ws_port, NET_WS_OP_TEXT, (const uint8_t *)cfg32, strlen(cfg32));
+        assert(s_net_pcm_cmd_calls == 0U);
+        s_next_player_res = PLAYER_CONTROL_OK;
+        send_ws_masked_frame(ws_port, NET_WS_OP_BINARY, pcm, sizeof pcm);
+        assert(s_pcm_cfg_target == 3840U && !s_pcm_cfg_drift);
+        assert(s_net_pcm_cmd_calls == 1U && s_last_player_val == 32000U);
+        s_capture_tcp = false;
+    }
     puts("PASS: WebSocket /ws/audio end-to-end (upgrade/JSON/backpressure/wake/stop)");
 }
 
@@ -2987,6 +3058,109 @@ static void test_arbitration_and_suppression(void)
     s_eth_link_changed = true;
     pump_ms(500U);
     assert(s_stop_cmd_calls == 1U);
+    net_service_get_audio_status(&st);
+    assert(st.mode == (uint8_t)PLAYER_UI_NET_AUDIO_IDLE);
+
+    /* 8. Pending STOP superseded cleanly on WS->Radio and UDP->WS takeover. */
+    reset_env(true);
+    s_auto_arp_reply = true;
+    bring_up_dhcp();
+    s_hold_stop_pending = true;
+    ws_port = open_ws_audio(ws_resp, sizeof ws_resp);
+    assert(strstr(ws_resp, "101 Switching Protocols") != NULL);
+    {
+        static const char cfg[] = "{\"rate\":48000,\"title\":\"WS\"}";
+        send_ws_masked_frame(ws_port, NET_WS_OP_TEXT, (const uint8_t *)cfg, strlen(cfg));
+    }
+    assert(s_net_pcm_cmd_calls == 1U);
+    latch_net_pcm(48000U);
+    s_capture_tcp = false;
+    s_stop_cmd_calls = 0U;
+    start_mock_radio_stream("http://192.168.1.9:8000/live.mp3", icy_hdr, NULL, 0U);
+    assert(s_stop_cmd_calls == 1U && s_net_stream_cmd_calls == 1U);
+    assert(s_last_player_cmd == PLAYER_COMMAND_NET_STREAM);
+    s_capture_radio = false;
+
+    reset_env(true);
+    s_auto_arp_reply = true;
+    bring_up_dhcp();
+    s_hold_stop_pending = true;
+    inject_syna_pkt(50017U, NET_AUDIO_PKT_PCM, 1U, 48000U, pcm, sizeof pcm);
+    pump_ms(1U);
+    assert(s_net_pcm_cmd_calls == 1U);
+    latch_net_pcm(48000U);
+    s_stop_cmd_calls = 0U;
+    ws_port = open_ws_audio(ws_resp, sizeof ws_resp);
+    assert(strstr(ws_resp, "101 Switching Protocols") != NULL);
+    {
+        static const char cfg[] = "{\"rate\":48000,\"title\":\"WS Takeover\"}";
+        send_ws_masked_frame(ws_port, NET_WS_OP_TEXT, (const uint8_t *)cfg, strlen(cfg));
+    }
+    assert(s_stop_cmd_calls == 1U && s_net_pcm_cmd_calls == 2U);
+    net_service_get_audio_status(&st);
+    assert(st.mode == (uint8_t)PLAYER_UI_NET_AUDIO_WS);
+    s_capture_tcp = false;
+
+    /* 9a. SD PLAY while Radio is CONNECTING (pre-stream) stops Radio without PLAYER_COMMAND_STOP. */
+    reset_env(true);
+    s_auto_arp_reply = true;
+    bring_up_dhcp();
+    s_capture_radio = true;
+    s_radio_local_port = 0U;
+    s_radio_board_seq = 0U;
+    s_radio_saw_syn = false;
+    s_radio_saw_fin = false;
+    s_radio_saw_rst = false;
+    s_radio_tx_len = 0U;
+    r = http_post_json("/api/stream", "{\"action\":\"radio_play\",\"url\":\"http://192.168.1.9:8000/c.mp3\"}");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r && s_radio_saw_syn);
+    s_stop_cmd_calls = 0U;
+    s_player.audio_source = PLAYER_AUDIO_SOURCE_SD;
+    s_player.state = PLAYER_PLAYING;
+    s_player.command_pending = false;
+    s_player.generation++;
+    pump_ms(1U);
+    assert(s_stop_cmd_calls == 0U);
+    assert(s_radio_saw_fin || s_radio_saw_rst);
+    net_service_get_audio_status(&st);
+    assert(st.mode == (uint8_t)PLAYER_UI_NET_AUDIO_IDLE);
+    s_capture_radio = false;
+
+    /* 9a-ws. SD PLAY while WS is upgraded but unstarted closes WS without PLAYER_COMMAND_STOP. */
+    reset_env(true);
+    s_auto_arp_reply = true;
+    bring_up_dhcp();
+    ws_port = open_ws_audio(ws_resp, sizeof ws_resp);
+    assert(strstr(ws_resp, "101 Switching Protocols") != NULL);
+    s_active_client_port = ws_port;
+    s_capture_tcp = true;
+    s_tcp_rx_len = 0U;
+    s_saw_fin = false;
+    s_stop_cmd_calls = 0U;
+    s_player.audio_source = PLAYER_AUDIO_SOURCE_SD;
+    s_player.state = PLAYER_PLAYING;
+    s_player.command_pending = false;
+    s_player.generation++;
+    pump_ms(1U);
+    assert(s_stop_cmd_calls == 0U);
+    assert(s_tcp_rx_len >= 2U && s_tcp_rx_buf[0] == 0x88U);
+    net_service_get_audio_status(&st);
+    assert(st.mode == (uint8_t)PLAYER_UI_NET_AUDIO_IDLE);
+    s_capture_tcp = false;
+
+    /* 9b. Fast PLAYER_ERROR before poll observes NET_PCM tears down UDP without PLAYER_COMMAND_STOP. */
+    reset_env(true);
+    s_auto_arp_reply = true;
+    bring_up_dhcp();
+    inject_syna_pkt(50018U, NET_AUDIO_PKT_PCM, 1U, 48000U, pcm, sizeof pcm);
+    pump_ms(1U);
+    s_stop_cmd_calls = 0U;
+    s_player.generation++;
+    s_player.audio_source = PLAYER_AUDIO_SOURCE_SD;
+    s_player.state = PLAYER_ERROR;
+    s_player.command_pending = false;
+    pump_ms(1U);
+    assert(s_stop_cmd_calls == 0U);
     net_service_get_audio_status(&st);
     assert(st.mode == (uint8_t)PLAYER_UI_NET_AUDIO_IDLE);
     puts("PASS: source arbitration, suppression (WS/Radio/SD/Alarm/USB/OTA), and link drop");

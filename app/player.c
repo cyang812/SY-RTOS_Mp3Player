@@ -599,7 +599,8 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
                      command == PLAYER_COMMAND_ROUTE ||
                      command == PLAYER_COMMAND_MUTE);
     lock_shared();
-    supersedes = (is_playback_start_command(requested_command) &&
+    supersedes = ((is_playback_start_command(requested_command) ||
+                   requested_command == PLAYER_COMMAND_STOP) &&
                   is_playback_start_command(command)) ||
                  (requested_command == PLAYER_COMMAND_SEEK && command == PLAYER_COMMAND_SEEK);
     if (command == PLAYER_COMMAND_USB_MSC) {

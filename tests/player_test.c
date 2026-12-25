@@ -1328,7 +1328,7 @@ static int16_t block_label(const int16_t *pcm)
     size_t index;
     if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
         control_scenario == 26 || control_scenario == 27 ||
-        control_scenario >= 30) {
+        control_scenario >= 30 && control_scenario <= 35) {
         for (index = 0; index < 2304; ++index) {
             if (pcm[index] != 0) {
                 return 1;
@@ -1347,7 +1347,7 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify callback, void *cont
     assert(!mutex_locked && callback != NULL);
     if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
         control_scenario == 26 || control_scenario == 27 ||
-        control_scenario >= 30) {
+        control_scenario >= 30 && control_scenario <= 35) {
         assert(rate == 32000U || rate == 44100U || rate == 48000U);
     } else {
         assert(rate == 44100U);
@@ -1371,7 +1371,7 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
 #ifdef PLAYER_USE_HELIX
     if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
         control_scenario == 26 || control_scenario == 27 ||
-        control_scenario >= 30) {
+        control_scenario >= 30 && control_scenario <= 35) {
         halves[0] = block_label(first);
         halves[1] = block_label(second);
     } else {
@@ -2564,6 +2564,8 @@ static void scenario(const char *name)
     } else if (strcmp(name, "net-stream-mp3-eof-rebuffer") == 0) {
         control_scenario = 35;
         build_net_mp3_stream_payload();
+    } else if (strcmp(name, "stop-superseded") == 0) {
+        control_scenario = 36;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -2678,6 +2680,7 @@ static void scenario(const char *name)
         assert(stats.target_frames == 0U && stats.used_frames == 0U);
         assert(player_request(PLAYER_COMMAND_NET_PCM, "UDP", 16000U) == PLAYER_CONTROL_INVALID);
         assert(player_net_pcm_configure(2304U, true));
+        assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_NET_PCM, "UDP", 48000U) == PLAYER_CONTROL_OK);
     } else if (control_scenario == 31) {
         assert(player_init(NULL));
@@ -2685,6 +2688,7 @@ static void scenario(const char *name)
         assert(player_net_stream_push(net_stream_payload, 100U) == 0U);
         assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
                               PLAYER_NET_STREAM_PARAM(TRACK_CODEC_FLAC, 2U, 44100U)) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
                               PLAYER_NET_STREAM_PARAM(TRACK_CODEC_MP3, 0U, 0U)) == PLAYER_CONTROL_OK);
     } else if (control_scenario == 32) {
@@ -2701,6 +2705,11 @@ static void scenario(const char *name)
         assert(player_init(NULL));
         assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
                               PLAYER_NET_STREAM_PARAM(TRACK_CODEC_MP3, 0U, 0U)) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 36) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_BUSY);
     } else if (strcmp(name, "unsupported-wav") == 0) {
         assert(player_init("unsupported.wav"));
     } else {
@@ -2966,6 +2975,12 @@ static void scenario(const char *name)
             assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
             assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
             assert(track_open_calls == 0U);
+        } else if (control_scenario == 36) {
+            static const uint32_t expected[] = {1, 2, 3};
+            assert(diagnostics.completed && diagnostics.generation == 1U);
+            assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
+            assert(starts == 1U && stops == 1U && played_count == 3U);
+            assert(memcmp(played, expected, sizeof expected) == 0);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -3090,7 +3105,7 @@ int main(int argc, char **argv)
         "metadata-ring-pump", "metadata-abort-switch",
         "net-pcm", "net-stream-mp3", "net-stream-wav",
         "net-stream-mp3-junk-limit", "net-stream-mp3-resync6k",
-        "net-stream-mp3-eof-rebuffer"
+        "net-stream-mp3-eof-rebuffer", "stop-superseded"
 #endif
     };
     size_t index;
