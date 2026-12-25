@@ -19,15 +19,19 @@
 #include "decoders/audio_format.h"
 #include "display.h"
 #include "eth_net.h"
+#include "net_audio.h"
 #include "net_console.h"
 #include "net_core.h"
 #include "net_dhcp.h"
 #include "net_http.h"
 #include "net_mdns.h"
 #include "net_ota.h"
+#include "net_pcm_ring.h"
+#include "net_radio.h"
 #include "net_sntp.h"
 #include "net_tcp.h"
 #include "net_webui_asset.h"
+#include "net_ws.h"
 #include "os.h"
 #include "player.h"
 #include "player_config.h"
@@ -49,6 +53,15 @@
 #define NET_SERVICE_LL_PREFIX        0xA9FE0000U
 #define NET_SERVICE_NTP_OVERRIDE_MS  1000U
 #define NET_SERVICE_HOSTNAME         "mp3player"
+#define NET_SERVICE_WS_PAUSE_BYTES   512U
+#define NET_SERVICE_WS_WAKE_BYTES    4096U
+
+typedef enum {
+    NET_AUDIO_OWNER_NONE = 0,
+    NET_AUDIO_OWNER_UDP = 1,
+    NET_AUDIO_OWNER_WS = 2,
+    NET_AUDIO_OWNER_RADIO = 3
+} NetAudioOwner;
 
 /* Small core protocol instances stay in internal RAM (SRAM1; .sdram delta 0 B). */
 static NetCore s_core;
@@ -57,6 +70,8 @@ static NetMdns s_mdns;
 static NetSntp s_sntp;
 static NetTcp s_tcp;
 static NetConsole s_console;
+static NetAudio s_audio;
+static NetRadio s_radio;
 
 /* Large post-display_init() task-only objects live in .sdram (~19.7 KiB). */
 #ifdef __ICCARM__
@@ -94,6 +109,24 @@ static PlayerUiClockSummary s_last_clock_summary;
 static bool s_pending_ntp_valid;
 static uint32_t s_pending_ntp_ip;
 static uint32_t s_pending_ntp_set_ms;
+
+static NetAudioOwner s_audio_owner;
+static uint32_t s_owner_start_gen;
+static bool s_owner_player_seen;
+static bool s_audio_enabled;
+static bool s_ws_active;
+static bool s_ws_started;
+static bool s_ws_window_paused;
+static bool s_ws_close_requested;
+static uint32_t s_ws_sample_rate;
+static char s_ws_title[NET_AUDIO_TITLE_MAX];
+static char s_ws_artist[NET_AUDIO_ARTIST_MAX];
+static char s_ws_source[NET_AUDIO_SOURCE_MAX];
+static uint32_t s_radio_sample_rate;
+static uint32_t s_last_underruns;
+static int32_t s_last_drift_samples;
+static bool s_net_audio_summary_pushed;
+static PlayerUiNetAudioSummary s_last_net_audio_summary;
 
 #ifdef TEST_NET_SERVICE
 static NetServiceTestHooks s_test_hooks;
@@ -1065,6 +1098,598 @@ static bool http_ota_is_active(void)
            s_ota.state == NET_OTA_REBOOT_PENDING;
 }
 
+static bool is_valid_pcm_rate(uint32_t rate)
+{
+    return rate == 32000U || rate == 44100U || rate == 48000U;
+}
+
+static bool is_hard_suppressed(const PlayerDiagnostics *diag, const PlayerUiAlarmSnapshot *alm)
+{
+    return http_ota_is_active() ||
+           (diag != NULL && diag->usb_msc.active) ||
+           (alm != NULL && alm->state == (uint8_t)ALARM_STATE_RINGING);
+}
+
+static bool radio_is_active(void)
+{
+    NetRadioState st = net_radio_state(&s_radio);
+    return st == NET_RADIO_DNS ||
+           st == NET_RADIO_CONNECTING ||
+           st == NET_RADIO_HTTP_HDR ||
+           st == NET_RADIO_STREAMING;
+}
+
+static PlayerUiNetAudioMode active_audio_mode(void)
+{
+    if (!s_initialized) {
+        return PLAYER_UI_NET_AUDIO_IDLE;
+    }
+    if (radio_is_active()) {
+        return PLAYER_UI_NET_AUDIO_RADIO;
+    }
+    if (s_ws_active && !s_ws_close_requested) {
+        return PLAYER_UI_NET_AUDIO_WS;
+    }
+    if (net_audio_is_active(&s_audio)) {
+        return PLAYER_UI_NET_AUDIO_UDP;
+    }
+    return PLAYER_UI_NET_AUDIO_IDLE;
+}
+
+static const char *net_audio_mode_name(PlayerUiNetAudioMode mode)
+{
+    switch (mode) {
+    case PLAYER_UI_NET_AUDIO_UDP:   return "UDP";
+    case PLAYER_UI_NET_AUDIO_WS:    return "WS";
+    case PLAYER_UI_NET_AUDIO_RADIO: return "RADIO";
+    case PLAYER_UI_NET_AUDIO_IDLE:
+    default:                        return "IDLE";
+    }
+}
+
+static void format_rate_subtitle(char *buf, size_t cap, const char *prefix, uint32_t rate)
+{
+    if (buf == NULL || cap == 0U) {
+        return;
+    }
+    if (rate == 0U) {
+        (void)snprintf(buf, cap, "%s", prefix);
+    } else if ((rate % 1000U) == 0U) {
+        (void)snprintf(buf, cap, "%s %lukHz", prefix, (unsigned long)(rate / 1000U));
+    } else {
+        uint32_t tenths = (rate + 50U) / 100U;
+        (void)snprintf(buf, cap, "%s %lu.%lukHz", prefix,
+                       (unsigned long)(tenths / 10U),
+                       (unsigned long)(tenths % 10U));
+    }
+}
+
+static void build_ui_net_audio_summary(PlayerUiNetAudioSummary *out)
+{
+    PlayerUiNetAudioMode mode;
+    NetAudioStats aud;
+    NetRadioInfo rinfo;
+    PlayerDiagnostics diag;
+
+    memset(out, 0, sizeof *out);
+    if (!s_initialized) {
+        return;
+    }
+    mode = active_audio_mode();
+    out->mode = (uint8_t)mode;
+    if (mode == PLAYER_UI_NET_AUDIO_IDLE) {
+        return;
+    }
+    if (mode == PLAYER_UI_NET_AUDIO_UDP) {
+        net_audio_get_stats(&s_audio, &aud);
+        out->sample_rate = aud.sample_rate;
+        out->fill_pct = player_net_pcm_fill_pct();
+        copy_str(out->badge, sizeof out->badge, "UDP");
+        copy_str(out->title, sizeof out->title,
+                 aud.title[0] != '\0' ? aud.title : "LAN DAC");
+        if (aud.artist[0] != '\0') {
+            copy_str(out->subtitle, sizeof out->subtitle, aud.artist);
+        } else {
+            format_rate_subtitle(out->subtitle, sizeof out->subtitle,
+                                 "LAN DAC \xC2\xB7 UDP", aud.sample_rate);
+        }
+    } else if (mode == PLAYER_UI_NET_AUDIO_WS) {
+        out->sample_rate = s_ws_sample_rate;
+        out->fill_pct = player_net_pcm_fill_pct();
+        copy_str(out->badge, sizeof out->badge, "WS");
+        copy_str(out->title, sizeof out->title,
+                 s_ws_title[0] != '\0' ? s_ws_title : "Web Cast");
+        if (s_ws_artist[0] != '\0') {
+            copy_str(out->subtitle, sizeof out->subtitle, s_ws_artist);
+        } else {
+            format_rate_subtitle(out->subtitle, sizeof out->subtitle,
+                                 "Web Cast \xC2\xB7", s_ws_sample_rate);
+        }
+    } else {
+        net_radio_get_info(&s_radio, &rinfo);
+        player_get_diagnostics(&diag);
+        out->sample_rate = (rinfo.sample_rate != 0U)
+                           ? rinfo.sample_rate
+                           : ((s_audio_owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen)
+                              ? diag.sample_rate : 0U);
+        out->fill_pct = 0U;
+        copy_str(out->badge, sizeof out->badge,
+                 (rinfo.codec == NET_RADIO_CODEC_WAV) ? "WAV" : "ICY");
+        if (rinfo.title[0] != '\0') {
+            copy_str(out->title, sizeof out->title, rinfo.title);
+        } else if (rinfo.station[0] != '\0') {
+            copy_str(out->title, sizeof out->title, rinfo.station);
+        } else {
+            copy_str(out->title, sizeof out->title, "Web Radio");
+        }
+        if (rinfo.station[0] != '\0') {
+            (void)snprintf(out->subtitle, sizeof out->subtitle,
+                           "HTTP Radio \xC2\xB7 %s", rinfo.station);
+        } else {
+            copy_str(out->subtitle, sizeof out->subtitle, "HTTP Radio");
+        }
+    }
+}
+
+static void push_ui_net_audio_summary_if_changed(void)
+{
+    PlayerUiNetAudioSummary next;
+
+    if (!s_initialized) {
+        return;
+    }
+    build_ui_net_audio_summary(&next);
+    if (!s_net_audio_summary_pushed ||
+        memcmp(&s_last_net_audio_summary, &next, sizeof next) != 0) {
+        s_last_net_audio_summary = next;
+        s_net_audio_summary_pushed = true;
+        player_ui_set_net_audio_summary(&next);
+    }
+}
+
+static void clear_owner_if(NetAudioOwner owner, bool send_player_stop)
+{
+    if (s_audio_owner != owner) {
+        return;
+    }
+    if (owner == NET_AUDIO_OWNER_UDP || owner == NET_AUDIO_OWNER_WS) {
+        NetPcmRingStats rstats;
+        player_net_pcm_get_stats(&rstats);
+        s_last_underruns = rstats.underruns;
+        s_last_drift_samples = rstats.drift_samples;
+    } else if (owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen) {
+        PlayerDiagnostics d;
+        player_get_diagnostics(&d);
+        s_last_underruns = d.underruns;
+        s_last_drift_samples = 0;
+    }
+    s_audio_owner = NET_AUDIO_OWNER_NONE;
+    s_owner_player_seen = false;
+    if (send_player_stop) {
+        PlayerDiagnostics diag;
+        PlayerUiAlarmSnapshot alm;
+        player_get_diagnostics(&diag);
+        player_ui_get_alarm_snapshot(&alm);
+        if (!diag.usb_msc.active && alm.state != (uint8_t)ALARM_STATE_RINGING) {
+            (void)player_request(PLAYER_COMMAND_STOP, NULL, 0U);
+        }
+    }
+}
+
+static void sync_udp_suppression(bool hard_suppressed)
+{
+    bool suppress = hard_suppressed || s_ws_active || s_ws_close_requested || radio_is_active();
+    net_audio_set_suppressed(&s_audio, suppress);
+}
+
+static void stop_all_net_audio(bool send_player_stop)
+{
+    bool had_owner = (s_audio_owner != NET_AUDIO_OWNER_NONE);
+    NetAudioOwner prev = s_audio_owner;
+
+    if (had_owner) {
+        clear_owner_if(prev, send_player_stop);
+    }
+    net_audio_stop(&s_audio);
+    if (radio_is_active()) {
+        net_radio_stop(&s_radio, s_last_now_ms);
+    }
+    if (s_ws_active) {
+        s_ws_started = false;
+        s_ws_window_paused = false;
+        s_ws_close_requested = true;
+    }
+    {
+        PlayerDiagnostics diag;
+        PlayerUiAlarmSnapshot alm;
+        player_get_diagnostics(&diag);
+        player_ui_get_alarm_snapshot(&alm);
+        sync_udp_suppression(is_hard_suppressed(&diag, &alm));
+    }
+    push_ui_net_audio_summary_if_changed();
+}
+
+static void enforce_arbitration(void)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+    bool hard;
+
+    if (!s_initialized) {
+        return;
+    }
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    hard = is_hard_suppressed(&diag, &alm);
+    if (hard) {
+        bool allow_stop = http_ota_is_active() &&
+                          !diag.usb_msc.active &&
+                          alm.state != (uint8_t)ALARM_STATE_RINGING;
+        stop_all_net_audio(allow_stop);
+        return;
+    }
+
+    if (s_audio_owner != NET_AUDIO_OWNER_NONE) {
+        PlayerAudioSource expected = (s_audio_owner == NET_AUDIO_OWNER_RADIO)
+                                     ? PLAYER_AUDIO_SOURCE_NET_STREAM
+                                     : PLAYER_AUDIO_SOURCE_NET_PCM;
+        if (diag.generation != s_owner_start_gen && diag.audio_source == expected) {
+            s_owner_player_seen = true;
+        }
+        if ((diag.audio_source == PLAYER_AUDIO_SOURCE_SD &&
+             (diag.state == PLAYER_PLAYING || diag.state == PLAYER_STARTING) &&
+             (s_owner_player_seen || (!diag.command_pending && diag.generation != s_owner_start_gen))) ||
+            (s_owner_player_seen && !diag.command_pending &&
+             (diag.state == PLAYER_STOPPED || diag.state == PLAYER_ERROR))) {
+            stop_all_net_audio(false);
+            return;
+        }
+    }
+
+    sync_udp_suppression(false);
+}
+
+/* ---- NetAudio callbacks (UDP 4010) ---- */
+static bool udp_on_start(void *ctx, uint32_t sample_rate, uint32_t sender_ip)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+
+    (void)ctx;
+    (void)sender_ip;
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    if (!s_audio_enabled || is_hard_suppressed(&diag, &alm) ||
+        s_ws_active || s_ws_close_requested || radio_is_active()) {
+        return false;
+    }
+    if (!player_net_pcm_configure((sample_rate * 40U) / 1000U, true)) {
+        return false;
+    }
+    if (player_request(PLAYER_COMMAND_NET_PCM, "UDP", sample_rate) != PLAYER_CONTROL_OK) {
+        return false;
+    }
+    s_audio_owner = NET_AUDIO_OWNER_UDP;
+    s_owner_start_gen = diag.generation;
+    s_owner_player_seen = false;
+    s_last_underruns = 0U;
+    s_last_drift_samples = 0;
+    push_ui_net_audio_summary_if_changed();
+    return true;
+}
+
+static void udp_on_pcm(void *ctx, const int16_t *pcm, uint32_t frames)
+{
+    (void)ctx;
+    (void)player_net_pcm_write(pcm, frames);
+}
+
+static void udp_on_silence(void *ctx, uint32_t frames)
+{
+    (void)ctx;
+    player_net_pcm_write_silence(frames);
+}
+
+static void udp_on_meta(void *ctx, const char *title, const char *artist, const char *source)
+{
+    (void)ctx;
+    (void)title;
+    (void)artist;
+    (void)source;
+    push_ui_net_audio_summary_if_changed();
+}
+
+static void udp_on_stop(void *ctx)
+{
+    (void)ctx;
+    clear_owner_if(NET_AUDIO_OWNER_UDP, true);
+    push_ui_net_audio_summary_if_changed();
+}
+
+static uint8_t udp_get_fill_pct(void *ctx)
+{
+    (void)ctx;
+    return player_net_pcm_fill_pct();
+}
+
+static const NetAudioOps k_audio_ops = {
+    udp_on_start,
+    udp_on_pcm,
+    udp_on_silence,
+    udp_on_meta,
+    udp_on_stop,
+    udp_get_fill_pct
+};
+
+/* ---- NetRadio callbacks (HTTP/ICY pull) ---- */
+static bool radio_on_stream_start(void *ctx, NetRadioCodec codec,
+                                  uint32_t sample_rate, uint8_t channels,
+                                  const char *station)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+    TrackCodec track_codec;
+    uint32_t param;
+
+    (void)ctx;
+    (void)station;
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    if (is_hard_suppressed(&diag, &alm)) {
+        return false;
+    }
+    if (codec == NET_RADIO_CODEC_MP3) {
+        track_codec = TRACK_CODEC_MP3;
+        param = PLAYER_NET_STREAM_PARAM(track_codec, channels <= 2U ? channels : 2U, 0U);
+    } else if (codec == NET_RADIO_CODEC_WAV) {
+        track_codec = TRACK_CODEC_WAV;
+        param = PLAYER_NET_STREAM_PARAM(track_codec, channels, sample_rate);
+    } else {
+        return false;
+    }
+    if (player_request(PLAYER_COMMAND_NET_STREAM,
+                       (codec == NET_RADIO_CODEC_WAV) ? "WAV" : "ICY",
+                       param) != PLAYER_CONTROL_OK) {
+        return false;
+    }
+    s_audio_owner = NET_AUDIO_OWNER_RADIO;
+    s_owner_start_gen = diag.generation;
+    s_owner_player_seen = false;
+    s_radio_sample_rate = sample_rate;
+    s_last_underruns = 0U;
+    s_last_drift_samples = 0;
+    push_ui_net_audio_summary_if_changed();
+    return true;
+}
+
+static size_t radio_stream_free(void *ctx)
+{
+    (void)ctx;
+    return player_net_stream_free();
+}
+
+static size_t radio_stream_push(void *ctx, const uint8_t *data, size_t len)
+{
+    (void)ctx;
+    return player_net_stream_push(data, len);
+}
+
+static void radio_stream_eof(void *ctx, bool error)
+{
+    (void)ctx;
+    player_net_stream_eof(error);
+    if (error) {
+        clear_owner_if(NET_AUDIO_OWNER_RADIO, true);
+    } else if (s_audio_owner == NET_AUDIO_OWNER_RADIO) {
+        s_audio_owner = NET_AUDIO_OWNER_NONE;
+        s_owner_player_seen = false;
+    }
+    push_ui_net_audio_summary_if_changed();
+}
+
+static void radio_on_meta(void *ctx, const char *title, const char *station)
+{
+    (void)ctx;
+    (void)title;
+    (void)station;
+    push_ui_net_audio_summary_if_changed();
+}
+
+static const NetRadioOps k_radio_ops = {
+    radio_on_stream_start,
+    radio_stream_free,
+    radio_stream_push,
+    radio_stream_eof,
+    radio_on_meta
+};
+
+/* ---- WebSocket /ws/audio callbacks (acyclic per Ruling #3) ---- */
+static bool start_ws_playback(uint32_t rate)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+
+    if (!s_ws_active || s_ws_close_requested || !is_valid_pcm_rate(rate)) {
+        return false;
+    }
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    if (is_hard_suppressed(&diag, &alm)) {
+        s_ws_close_requested = true;
+        return false;
+    }
+    if (!player_net_pcm_configure((rate * 120U) / 1000U, false)) {
+        return false;
+    }
+    if (player_request(PLAYER_COMMAND_NET_PCM, "WS", rate) != PLAYER_CONTROL_OK) {
+        return false;
+    }
+    s_ws_started = true;
+    s_ws_sample_rate = rate;
+    s_audio_owner = NET_AUDIO_OWNER_WS;
+    s_owner_start_gen = diag.generation;
+    s_owner_player_seen = false;
+    s_last_underruns = 0U;
+    s_last_drift_samples = 0;
+    push_ui_net_audio_summary_if_changed();
+    return true;
+}
+
+static bool ws_audio_accept(void *ctx, int *http_status_out)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+
+    (void)ctx;
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    if (is_hard_suppressed(&diag, &alm)) {
+        if (http_status_out != NULL) {
+            *http_status_out = 409;
+        }
+        return false;
+    }
+
+    s_ws_close_requested = false;
+    net_audio_set_suppressed(&s_audio, true);
+    clear_owner_if(NET_AUDIO_OWNER_RADIO, true);
+    if (radio_is_active()) {
+        net_radio_stop(&s_radio, s_last_now_ms);
+    }
+
+    s_ws_active = true;
+    s_ws_started = false;
+    s_ws_window_paused = false;
+    s_ws_sample_rate = 0U;
+    s_ws_title[0] = '\0';
+    s_ws_artist[0] = '\0';
+    copy_str(s_ws_source, sizeof s_ws_source, "Web Cast");
+    s_last_underruns = 0U;
+    s_last_drift_samples = 0;
+    push_ui_net_audio_summary_if_changed();
+    return true;
+}
+
+static void ws_audio_text(void *ctx, const char *text, size_t len)
+{
+    char local[NET_WS_TEXT_MAX + 1U];
+    char cmd[16];
+    char str_buf[NET_AUDIO_TITLE_MAX];
+    bool has_field = false;
+    int32_t rate_i32 = 48000;
+    uint32_t rate = 48000U;
+    size_t copy_len;
+
+    (void)ctx;
+    if (!s_ws_active || s_ws_close_requested || text == NULL || len == 0U) {
+        return;
+    }
+    copy_len = (len > NET_WS_TEXT_MAX) ? NET_WS_TEXT_MAX : len;
+    memcpy(local, text, copy_len);
+    local[copy_len] = '\0';
+
+    if (net_http_json_get_str(local, "cmd", cmd, sizeof cmd)) {
+        if (strcmp(cmd, "ping") == 0) {
+            return;
+        }
+        if (strcmp(cmd, "stop") == 0) {
+            s_ws_started = false;
+            s_ws_window_paused = false;
+            clear_owner_if(NET_AUDIO_OWNER_WS, true);
+            s_ws_close_requested = true;
+            push_ui_net_audio_summary_if_changed();
+            return;
+        }
+        return;
+    }
+
+    if (json_parse_i32_field(local, "rate", &has_field, &rate_i32) && has_field) {
+        if (rate_i32 <= 0 || !is_valid_pcm_rate((uint32_t)rate_i32)) {
+            return;
+        }
+        rate = (uint32_t)rate_i32;
+    } else if (has_field) {
+        return;
+    }
+
+    if (net_http_json_get_str(local, "title", str_buf, sizeof str_buf)) {
+        copy_str(s_ws_title, sizeof s_ws_title, str_buf);
+    }
+    if (net_http_json_get_str(local, "artist", str_buf, sizeof str_buf)) {
+        copy_str(s_ws_artist, sizeof s_ws_artist, str_buf);
+    }
+    if (net_http_json_get_str(local, "source", str_buf, sizeof str_buf)) {
+        copy_str(s_ws_source, sizeof s_ws_source, str_buf);
+    } else if (s_ws_source[0] == '\0') {
+        copy_str(s_ws_source, sizeof s_ws_source, "Web Cast");
+    }
+
+    if (!s_ws_started || s_ws_sample_rate != rate) {
+        (void)start_ws_playback(rate);
+    } else {
+        push_ui_net_audio_summary_if_changed();
+    }
+}
+
+static void ws_audio_pcm(void *ctx, const int16_t *pcm, uint32_t frames)
+{
+    (void)ctx;
+    if (!s_ws_active || s_ws_close_requested || pcm == NULL || frames == 0U) {
+        return;
+    }
+    if (!s_ws_started) {
+        if (s_ws_source[0] == '\0') {
+            copy_str(s_ws_source, sizeof s_ws_source, "Web Cast");
+        }
+        if (!start_ws_playback(48000U)) {
+            return;
+        }
+    }
+    (void)player_net_pcm_write(pcm, frames);
+}
+
+static uint16_t ws_audio_rx_window(void *ctx)
+{
+    uint32_t free_bytes;
+
+    (void)ctx;
+    if (!s_ws_active || s_ws_close_requested) {
+        return 0U;
+    }
+    if (!s_ws_started) {
+        return NET_TCP_MSS;
+    }
+    free_bytes = player_net_pcm_free_frames() * 4U;
+    if (free_bytes < NET_SERVICE_WS_PAUSE_BYTES) {
+        s_ws_window_paused = true;
+        return 0U;
+    }
+    s_ws_window_paused = false;
+    return (uint16_t)(free_bytes > NET_TCP_MSS ? NET_TCP_MSS : free_bytes);
+}
+
+static void ws_audio_close(void *ctx)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+
+    (void)ctx;
+    /* Pre-flight Ruling #3: never call net_http_close_ws_audio() from this callback. */
+    s_ws_active = false;
+    s_ws_started = false;
+    s_ws_window_paused = false;
+    s_ws_close_requested = false;
+    s_ws_sample_rate = 0U;
+    s_ws_title[0] = '\0';
+    s_ws_artist[0] = '\0';
+    s_ws_source[0] = '\0';
+    clear_owner_if(NET_AUDIO_OWNER_WS, true);
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    sync_udp_suppression(is_hard_suppressed(&diag, &alm));
+    push_ui_net_audio_summary_if_changed();
+}
+
 /* ---- Lower-layer callbacks ---- */
 static bool core_tx_cb(void *ctx, const uint8_t *frame, size_t len)
 {
@@ -1088,6 +1713,7 @@ static void on_ip_changed(void *ctx, uint32_t ip, uint32_t mask,
         net_mdns_announce(&s_mdns, s_last_now_ms);
     }
     update_sntp_servers(bound);
+    net_radio_set_dns(&s_radio, bound ? net_dhcp_dns_ip(&s_dhcp) : 0U);
     net_sntp_on_network(&s_sntp, bound, s_eth_ready && s_cached_link_up, s_last_now_ms);
 }
 
@@ -1362,7 +1988,8 @@ static size_t http_build_status_json(void *ctx, char *out, size_t cap)
                          ",\"sec\":%u,\"ota\":\"%s\",\"seekable\":%s,\"usb\":%s"
                          ",\"gen\":%" PRIu32
                          ",\"clock\":\"%s\",\"clockValid\":%s"
-                         ",\"alarmEnabled\":%s,\"alarmTime\":\"%s\",\"alarmState\":\"%s\"}",
+                         ",\"alarmEnabled\":%s,\"alarmTime\":\"%s\",\"alarmState\":\"%s\""
+                         ",\"netAudio\":\"%s\"}",
                          (unsigned)ver->security_counter,
                          net_ota_state_name(ota_st.state),
                          player.seekable ? "true" : "false",
@@ -1372,7 +1999,8 @@ static size_t http_build_status_json(void *ctx, char *out, size_t cap)
                          clock_valid ? "true" : "false",
                          alm.enabled ? "true" : "false",
                          alarm_buf,
-                         alarm_clock_state_name((AlarmState)alm.state))) {
+                         alarm_clock_state_name((AlarmState)alm.state),
+                         net_audio_mode_name(active_audio_mode()))) {
         return 0U;
     }
     return pos;
@@ -1674,6 +2302,7 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
         }
         res = player_request(PLAYER_COMMAND_PLAY, s_path_scratch, (uint32_t)start_ms);
         if (res == PLAYER_CONTROL_OK) {
+            stop_all_net_audio(false);
             player_ui_notify_remote_transport(false);
         }
         return map_player_result(res, resp_json, resp_cap);
@@ -1695,6 +2324,7 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
     if (strcmp(cmd, "stop") == 0) {
         PlayerControlResult res = player_request(PLAYER_COMMAND_STOP, NULL, 0U);
         if (res == PLAYER_CONTROL_OK) {
+            stop_all_net_audio(false);
             player_ui_notify_remote_transport(true);
         }
         return map_player_result(res, resp_json, resp_cap);
@@ -2268,6 +2898,127 @@ static int http_handle_alarm(void *ctx, const char *body, size_t body_len,
     return map_ui_action_result(player_ui_set_alarm_config(&cfg), resp_json, resp_cap);
 }
 
+static size_t http_build_stream_json(void *ctx, char *out, size_t cap)
+{
+    NetServiceAudioStatus st;
+    size_t pos = 0U;
+
+    (void)ctx;
+    if (out == NULL || cap == 0U) {
+        return 0U;
+    }
+    net_service_get_audio_status(&st);
+    out[0] = '\0';
+    if (!json_append_fmt(out, cap, &pos,
+                         "{\"mode\":\"%s\",\"enabled\":%s,\"rate\":%" PRIu32
+                         ",\"fillPct\":%u,\"pkts\":%" PRIu32 ",\"lost\":%" PRIu32
+                         ",\"underrun\":%" PRIu32 ",\"drift\":%" PRId32
+                         ",\"title\":",
+                         net_audio_mode_name((PlayerUiNetAudioMode)st.mode),
+                         st.enabled ? "true" : "false",
+                         st.sample_rate,
+                         (unsigned)st.fill_pct,
+                         st.packets_rx,
+                         st.packets_lost,
+                         st.underruns,
+                         st.drift_samples) ||
+        !json_append_escaped_field(out, cap, &pos, st.title, 288U) ||
+        !json_append_str(out, cap, &pos, ",\"artist\":") ||
+        !json_append_escaped_field(out, cap, &pos, st.artist, 192U) ||
+        !json_append_str(out, cap, &pos, ",\"source\":") ||
+        !json_append_escaped_field(out, cap, &pos, st.source, 96U) ||
+        !json_append_fmt(out, cap, &pos,
+                         ",\"radioState\":\"%s\",\"radioUrl\":",
+                         net_radio_state_name((NetRadioState)st.radio_state)) ||
+        !json_append_escaped_field(out, cap, &pos, st.radio_url, 512U) ||
+        !json_append_str(out, cap, &pos, ",\"radioStation\":") ||
+        !json_append_escaped_field(out, cap, &pos, st.radio_station, 288U) ||
+        !json_append_str(out, cap, &pos, ",\"radioErr\":") ||
+        !json_append_escaped_field(out, cap, &pos, st.radio_err, 144U) ||
+        !json_append_str(out, cap, &pos, "}")) {
+        return 0U;
+    }
+    return pos;
+}
+
+static int http_handle_stream(void *ctx, const char *body, size_t body_len,
+                              char *resp_json, size_t resp_cap)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+    bool has_action = false;
+    bool has_enabled = false;
+    bool has_url = false;
+    bool enabled_val = false;
+    char action_str[24];
+    char url_str[NET_RADIO_URL_MAX];
+
+    (void)ctx;
+    (void)body_len;
+    if (resp_json == NULL || resp_cap == 0U) {
+        return 500;
+    }
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    if (http_ota_is_active()) {
+        return json_reply_err(409, "ota active", resp_json, resp_cap);
+    }
+    if (diag.usb_msc.active) {
+        return json_reply_err(409, "usb msc active", resp_json, resp_cap);
+    }
+    if (body == NULL) {
+        return json_reply_err(400, "missing body", resp_json, resp_cap);
+    }
+    if (!json_parse_str_field(body, "action", &has_action, action_str, sizeof action_str) &&
+        has_action) {
+        return json_reply_err(400, "bad action", resp_json, resp_cap);
+    }
+    if (!json_parse_bool_field(body, "enabled", &has_enabled, &enabled_val) &&
+        has_enabled) {
+        return json_reply_err(400, "bad enabled", resp_json, resp_cap);
+    }
+    if (!json_parse_str_field(body, "url", &has_url, url_str, sizeof url_str) &&
+        has_url) {
+        return json_reply_err(400, "bad url", resp_json, resp_cap);
+    }
+
+    if (has_action) {
+        if (strcmp(action_str, "stop") == 0) {
+            net_service_stop_audio();
+            return json_reply_ok(resp_json, resp_cap);
+        }
+        if (strcmp(action_str, "udp_enable") == 0) {
+            if (!has_enabled) {
+                return json_reply_err(400, "missing enabled", resp_json, resp_cap);
+            }
+            net_service_set_audio_enabled(enabled_val);
+            return json_reply_ok(resp_json, resp_cap);
+        }
+        if (strcmp(action_str, "radio_play") == 0) {
+            char err_buf[NET_RADIO_ERR_MAX];
+            if (alm.state == (uint8_t)ALARM_STATE_RINGING) {
+                return json_reply_err(409, "alarm ringing", resp_json, resp_cap);
+            }
+            if (!has_url || url_str[0] == '\0') {
+                return json_reply_err(400, "missing url", resp_json, resp_cap);
+            }
+            err_buf[0] = '\0';
+            if (!net_service_radio_play(url_str, err_buf, sizeof err_buf)) {
+                return json_reply_err(400, err_buf[0] != '\0' ? err_buf : "invalid url",
+                                      resp_json, resp_cap);
+            }
+            return json_reply_ok(resp_json, resp_cap);
+        }
+        return json_reply_err(400, "bad action", resp_json, resp_cap);
+    }
+
+    if (has_enabled) {
+        net_service_set_audio_enabled(enabled_val);
+        return json_reply_ok(resp_json, resp_cap);
+    }
+    return json_reply_err(400, "no fields", resp_json, resp_cap);
+}
+
 static int http_ota_begin(void *ctx, uint32_t content_length,
                           char *err_msg, size_t err_cap)
 {
@@ -2276,6 +3027,7 @@ static int http_ota_begin(void *ctx, uint32_t content_length,
     (void)ctx;
     status = net_ota_begin(&s_ota, content_length, err_msg, err_cap);
     if (status >= 200 && status < 300) {
+        stop_all_net_audio(true);
         net_console_set_ota_active(&s_console, true, net_service_now_ms());
     }
     return status;
@@ -2335,7 +3087,14 @@ static const NetHttpAppOps k_http_ops = {
     http_build_time_json,
     http_handle_time,
     http_build_alarm_json,
-    http_handle_alarm
+    http_handle_alarm,
+    http_build_stream_json,
+    http_handle_stream,
+    ws_audio_accept,
+    ws_audio_text,
+    ws_audio_pcm,
+    ws_audio_rx_window,
+    ws_audio_close
 };
 
 /* ---- Public service API ---- */
@@ -2359,6 +3118,23 @@ bool net_service_init(void)
     s_pending_ntp_valid = false;
     s_pending_ntp_ip = 0U;
     s_pending_ntp_set_ms = 0U;
+    s_audio_owner = NET_AUDIO_OWNER_NONE;
+    s_owner_start_gen = 0U;
+    s_owner_player_seen = false;
+    s_audio_enabled = true;
+    s_ws_active = false;
+    s_ws_started = false;
+    s_ws_window_paused = false;
+    s_ws_close_requested = false;
+    s_ws_sample_rate = 0U;
+    s_ws_title[0] = '\0';
+    s_ws_artist[0] = '\0';
+    s_ws_source[0] = '\0';
+    s_radio_sample_rate = 0U;
+    s_last_underruns = 0U;
+    s_last_drift_samples = 0;
+    s_net_audio_summary_pushed = false;
+    memset(&s_last_net_audio_summary, 0, sizeof s_last_net_audio_summary);
     memset(s_rx_frame_buf, 0, sizeof s_rx_frame_buf);
     memset(s_path_scratch, 0, sizeof s_path_scratch);
 
@@ -2389,6 +3165,8 @@ bool net_service_init(void)
                                net_console_tcp_callbacks(), &s_console);
     net_http_init(&s_http, &s_tcp, &k_http_ops, NULL);
     net_http_set_webui_asset(&s_http, net_webui_html_gz, NET_WEBUI_HTML_GZ_LEN);
+    net_audio_init(&s_audio, &s_core, &k_audio_ops, NULL);
+    net_radio_init(&s_radio, &s_core, &s_tcp, dhcp_seed ^ 0x3C6EF372U, &k_radio_ops, NULL);
     net_ota_init(&s_ota, &k_ota_io, NULL);
     s_initialized = true;
     return s_eth_ready;
@@ -2413,8 +3191,15 @@ void net_service_poll(uint32_t now_ms)
     s_last_now_ms = now_ms;
     if (!s_eth_ready) {
         net_ota_tick(&s_ota, now_ms);
+        enforce_arbitration();
         push_ui_clock_summary_if_changed();
+        push_ui_net_audio_summary_if_changed();
         return;
+    }
+
+    if (s_ws_close_requested) {
+        s_ws_close_requested = false;
+        net_http_close_ws_audio(&s_http, now_ms);
     }
 
     if (!s_link_polled_once ||
@@ -2435,10 +3220,18 @@ void net_service_poll(uint32_t now_ms)
             net_dhcp_on_link(&s_dhcp, up, now_ms);
             if (!up) {
                 net_tcp_on_link(&s_tcp, false);
+                stop_all_net_audio(true);
                 update_sntp_servers(false);
+                net_radio_set_dns(&s_radio, 0U);
                 net_sntp_on_network(&s_sntp, false, false, now_ms);
             }
         }
+    }
+
+    enforce_arbitration();
+    if (s_ws_close_requested) {
+        s_ws_close_requested = false;
+        net_http_close_ws_audio(&s_http, now_ms);
     }
 
     for (i = 0U; i < NET_SERVICE_MAX_RX_PER_POLL; ++i) {
@@ -2454,18 +3247,176 @@ void net_service_poll(uint32_t now_ms)
     net_mdns_tick(&s_mdns, s_last_now_ms);
     bound = (net_dhcp_state(&s_dhcp) == NET_DHCP_BOUND);
     update_sntp_servers(bound);
+    net_radio_set_dns(&s_radio, bound ? net_dhcp_dns_ip(&s_dhcp) : 0U);
     net_sntp_on_network(&s_sntp, bound, s_cached_link_up, s_last_now_ms);
     net_sntp_tick(&s_sntp, s_last_now_ms);
     net_tcp_tick(&s_tcp, s_last_now_ms);
     net_console_poll(&s_console, s_last_now_ms);
+    net_audio_tick(&s_audio, s_last_now_ms);
+    net_radio_poll(&s_radio, s_last_now_ms);
     net_ota_tick(&s_ota, s_last_now_ms);
+
+    if (s_ws_close_requested) {
+        s_ws_close_requested = false;
+        net_http_close_ws_audio(&s_http, s_last_now_ms);
+    }
+    enforce_arbitration();
+    if (s_ws_close_requested) {
+        s_ws_close_requested = false;
+        net_http_close_ws_audio(&s_http, s_last_now_ms);
+    }
+
+    if (s_ws_active && s_ws_started && s_ws_window_paused &&
+        !s_ws_close_requested &&
+        (player_net_pcm_free_frames() * 4U >= NET_SERVICE_WS_WAKE_BYTES)) {
+        s_ws_window_paused = false;
+        net_http_ws_audio_wake_window(&s_http, s_last_now_ms);
+    }
+
     push_ui_summary_if_changed();
     push_ui_clock_summary_if_changed();
+    push_ui_net_audio_summary_if_changed();
 }
 
 bool net_service_active_fast_poll(void)
 {
-    return s_initialized && s_eth_ready && (s_cached_link_up || s_ota.reboot_pending);
+    if (!s_initialized) {
+        return false;
+    }
+    return (s_eth_ready && (s_cached_link_up ||
+                            net_audio_is_active(&s_audio) ||
+                            s_ws_active ||
+                            s_ws_close_requested ||
+                            radio_is_active())) ||
+           s_ota.reboot_pending;
+}
+
+void net_service_get_audio_status(NetServiceAudioStatus *out)
+{
+    PlayerUiNetAudioMode mode;
+    NetAudioStats aud;
+    NetRadioInfo rinfo;
+    NetPcmRingStats rstats;
+    PlayerDiagnostics diag;
+
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof *out);
+    if (!s_initialized) {
+        out->enabled = true;
+        return;
+    }
+    mode = active_audio_mode();
+    net_audio_get_stats(&s_audio, &aud);
+    net_radio_get_info(&s_radio, &rinfo);
+    player_get_diagnostics(&diag);
+
+    out->mode = (uint8_t)mode;
+    out->enabled = s_audio_enabled;
+    out->packets_rx = aud.packets_rx;
+    out->packets_lost = aud.packets_lost;
+    out->radio_state = (uint8_t)rinfo.state;
+    copy_str(out->radio_url, sizeof out->radio_url, rinfo.url);
+    copy_str(out->radio_station, sizeof out->radio_station, rinfo.station);
+    copy_str(out->radio_err, sizeof out->radio_err, rinfo.last_error);
+
+    if (s_audio_owner == NET_AUDIO_OWNER_UDP || s_audio_owner == NET_AUDIO_OWNER_WS) {
+        player_net_pcm_get_stats(&rstats);
+        out->underruns = rstats.underruns;
+        out->drift_samples = rstats.drift_samples;
+        out->fill_pct = player_net_pcm_fill_pct();
+    } else if (s_audio_owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen) {
+        out->underruns = diag.underruns;
+        out->drift_samples = 0;
+        out->fill_pct = 0U;
+    } else {
+        out->underruns = s_last_underruns;
+        out->drift_samples = s_last_drift_samples;
+        out->fill_pct = 0U;
+    }
+
+    if (mode == PLAYER_UI_NET_AUDIO_UDP) {
+        out->sample_rate = aud.sample_rate;
+        copy_str(out->title, sizeof out->title, aud.title);
+        copy_str(out->artist, sizeof out->artist, aud.artist);
+        copy_str(out->source, sizeof out->source, aud.source);
+    } else if (mode == PLAYER_UI_NET_AUDIO_WS) {
+        out->sample_rate = s_ws_sample_rate;
+        copy_str(out->title, sizeof out->title, s_ws_title);
+        copy_str(out->artist, sizeof out->artist, s_ws_artist);
+        copy_str(out->source, sizeof out->source, s_ws_source);
+    } else if (mode == PLAYER_UI_NET_AUDIO_RADIO) {
+        out->sample_rate = (rinfo.sample_rate != 0U)
+                           ? rinfo.sample_rate
+                           : ((s_audio_owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen)
+                              ? diag.sample_rate : s_radio_sample_rate);
+        copy_str(out->title, sizeof out->title, rinfo.title);
+        copy_str(out->artist, sizeof out->artist, rinfo.station);
+        copy_str(out->source, sizeof out->source, "HTTP Radio");
+    }
+}
+
+void net_service_set_audio_enabled(bool enabled)
+{
+    if (!s_initialized) {
+        return;
+    }
+    s_audio_enabled = enabled;
+    net_audio_set_enabled(&s_audio, enabled);
+    push_ui_net_audio_summary_if_changed();
+}
+
+void net_service_stop_audio(void)
+{
+    if (!s_initialized) {
+        return;
+    }
+    stop_all_net_audio(true);
+}
+
+bool net_service_radio_play(const char *url, char *err_out, size_t err_cap)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+
+    if (err_out != NULL && err_cap > 0U) {
+        err_out[0] = '\0';
+    }
+    if (!s_initialized || !s_eth_ready) {
+        copy_str(err_out, err_cap, "network unavailable");
+        return false;
+    }
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    if (http_ota_is_active()) {
+        copy_str(err_out, err_cap, "ota active");
+        return false;
+    }
+    if (diag.usb_msc.active) {
+        copy_str(err_out, err_cap, "usb msc active");
+        return false;
+    }
+    if (alm.state == (uint8_t)ALARM_STATE_RINGING) {
+        copy_str(err_out, err_cap, "alarm ringing");
+        return false;
+    }
+
+    if (!net_radio_start(&s_radio, url, s_last_now_ms, err_out, err_cap)) {
+        return false;
+    }
+
+    /* Valid radio start succeeded: suppress/stop UDP and defer-close any active WS. */
+    clear_owner_if(NET_AUDIO_OWNER_UDP, true);
+    clear_owner_if(NET_AUDIO_OWNER_WS, true);
+    net_audio_set_suppressed(&s_audio, true);
+    if (s_ws_active) {
+        s_ws_started = false;
+        s_ws_window_paused = false;
+        s_ws_close_requested = true;
+    }
+    push_ui_net_audio_summary_if_changed();
+    return true;
 }
 
 void net_service_set_pending_ntp_ip(uint32_t ntp_server_ip)
