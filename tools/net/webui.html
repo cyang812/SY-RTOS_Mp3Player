@@ -327,7 +327,7 @@ h3{margin:0 0 8px;font-size:14px}
 "use strict";
 var $=function(id){return document.getElementById(id)};
 var st={tab:"np",ip:"mp3player.local",pstate:"STOPPED",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0,cseq:0,cgen:0,cpaused:false,conT:0,conBusy:false,conRepoll:false,clines:[],cpart:false,chist:[],chidx:0,almDirty:false,almLoaded:false};
-var cst={pcm:null,frames:0,pos:0,name:"",ws:null,playing:false,timer:0,ka:0,scrub:false};
+var cst={pcm:null,frames:0,pos:0,name:"",ws:null,playing:false,timer:0,ka:0,scrub:false,gen:0};
 var eqLbl=["60Hz","230Hz","910Hz","3.6kHz","14kHz"];
 
 function setMsg(id,txt,cls){
@@ -771,6 +771,21 @@ function castPump(){
   castUi();
   if(cst.pos>=cst.frames&&w.bufferedAmount===0)castStop("Cast finished","ok");
 }
+function truncUtf8(s,max){
+  s=String(s||"");
+  var o="",b=0,i,c,c2,n;
+  for(i=0;i<s.length;i++){
+    c=s.charCodeAt(i);
+    if(c>=0xD800&&c<=0xDBFF&&i+1<s.length){
+      c2=s.charCodeAt(i+1);
+      if(c2>=0xDC00&&c2<=0xDFFF){n=4;if(b+n>max)break;o+=s[i]+s[i+1];b+=n;i++;continue}
+    }
+    n=c<0x80?1:c<0x800?2:3;
+    if(b+n>max)break;
+    o+=s[i];b+=n;
+  }
+  return o;
+}
 function castStart(){
   if(!cst.pcm)return;
   if(cst.ws&&cst.ws.readyState===1){
@@ -785,7 +800,11 @@ function castStart(){
   setMsg("castmsg","Connecting ws://...","");
   w.onopen=function(){
     if(cst.ws!==w)return;
-    w.send(JSON.stringify({cmd:"start",rate:48000,title:cst.name,source:"Web Cast"}));
+    var raw=cst.name.replace(/[\x00-\x1f]/g,""),tb=95,t=truncUtf8(raw,tb);
+    var msg=JSON.stringify({rate:48000,title:t,source:"Web Cast"});
+    var enc=new TextEncoder();
+    while(enc.encode(msg).length>256&&tb>0){tb=Math.max(0,tb-8);t=truncUtf8(raw,tb);msg=JSON.stringify({rate:48000,title:t,source:"Web Cast"})}
+    w.send(msg);
     cst.playing=true;$("castst").textContent="Casting";setMsg("castmsg","Streaming 48kHz PCM","ok");
     if(!cst.timer)cst.timer=setInterval(castPump,8);
     castUi();
@@ -794,7 +813,7 @@ function castStart(){
   w.onclose=function(){if(cst.ws===w)castStop("Cast closed","")};
   castUi();
 }
-$("sudp").onchange=function(){postMsg("/api/stream",{action:"udp_enable",enabled:this.checked},"smsg",this.checked?"UDP auto-accept ON":"UDP auto-accept OFF",refreshStream)};
+$("sudp").onchange=function(){postMsg("/api/stream",{enabled:this.checked},"smsg",this.checked?"UDP auto-accept ON":"UDP auto-accept OFF",refreshStream)};
 $("sstop").onclick=function(){castStop("","");postMsg("/api/stream",{action:"stop"},"smsg","Stream stopped",refreshStream)};
 $("rplay").onclick=function(){radioPlay($("rurl").value)};
 $("rstop").onclick=function(){postMsg("/api/stream",{action:"stop"},"rmsg","Radio stopped",refreshStream)};
@@ -804,19 +823,23 @@ $("cstop").onclick=function(){castStop("Stopped","")};
 $("cseek").oninput=function(){cst.scrub=true;$("cpos").textContent=fmtTime((+this.value/1000)*cst.frames/48)};
 $("cseek").onchange=function(){cst.scrub=false;cst.pos=Math.round((+this.value/1000)*cst.frames);castUi()};
 $("cfile").onchange=function(){
+  var gen=++cst.gen;
   var f=this.files&&this.files[0];if(!f)return;
   castStop("","");cst.pcm=null;cst.frames=0;cst.pos=0;cst.name=f.name.replace(/\.[^.]+$/,"");
   $("cname").textContent=f.name;$("castst").textContent="Decoding";setMsg("castmsg","Decoding audio...","");castUi();
   f.arrayBuffer().then(function(ab){
+    if(gen!==cst.gen)return null;
     var AC=window.AudioContext||window.webkitAudioContext;
     var ac=new AC();
-    return ac.decodeAudioData(ab).then(function(buf){try{ac.close()}catch(_){}return buf});
+    return ac.decodeAudioData(ab).then(function(buf){try{ac.close()}catch(_){}return buf},function(e){try{ac.close()}catch(_){}throw e});
   }).then(function(buf){
+    if(!buf||gen!==cst.gen)return null;
     var len=Math.max(1,Math.ceil(buf.duration*48000));
     var off=new OfflineAudioContext(2,len,48000);
     var src=off.createBufferSource();src.buffer=buf;src.connect(off.destination);src.start(0);
     return off.startRendering();
   }).then(function(rb){
+    if(!rb||gen!==cst.gen)return;
     var n=rb.length,l=rb.getChannelData(0),r=rb.numberOfChannels>1?rb.getChannelData(1):l;
     var out=new Int16Array(n*2),i,v;
     for(i=0;i<n;i++){
@@ -825,7 +848,7 @@ $("cfile").onchange=function(){
     }
     cst.pcm=out;cst.frames=n;cst.pos=0;$("castst").textContent="Ready";
     setMsg("castmsg","Ready ("+fmtTime(n/48)+" @ 48kHz)","ok");castUi();
-  }).catch(function(e){$("castst").textContent="Error";setMsg("castmsg","Decode err: "+(e&&e.message||e),"err");castUi()});
+  }).catch(function(e){if(gen!==cst.gen)return;$("castst").textContent="Error";setMsg("castmsg","Decode err: "+(e&&e.message||e),"err");castUi()});
 };
 
 refreshStatus();

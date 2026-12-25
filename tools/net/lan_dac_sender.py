@@ -219,11 +219,13 @@ def iter_ffmpeg_chunks(path: str, rate: int) -> Iterator[bytes]:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     chunk_bytes = MAX_PKT_FRAMES * BYTES_PER_FRAME
     carry = b""
+    eof_reached = False
     try:
         assert proc.stdout is not None
         while True:
             data = proc.stdout.read(chunk_bytes - len(carry))
             if not data:
+                eof_reached = True
                 break
             buf = carry + data
             usable = (len(buf) // BYTES_PER_FRAME) * BYTES_PER_FRAME
@@ -233,13 +235,17 @@ def iter_ffmpeg_chunks(path: str, rate: int) -> Iterator[bytes]:
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
-        if proc.poll() is None:
+        if proc.poll() is None and not eof_reached:
             proc.terminate()
             try:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+    if eof_reached:
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"ffmpeg exited with code {rc}")
 
 
 def iter_file_chunks(path: str, rate: int) -> Iterator[bytes]:
@@ -350,13 +356,12 @@ def stream_chunks(
     title: str,
     artist: str,
     source: str,
-    start_seq: int,
+    start_seq: int = 0,
     pace: bool = True,
 ) -> int:
-    seq = start_seq
+    seq = start_seq & 0xFFFFFFFF
     meta_payload = build_meta_payload(title, artist, source)
-    sock.sendto(build_packet(PKT_META, seq, rate, meta_payload), target)
-    seq = (seq + 1) & 0xFFFFFFFF
+    sock.sendto(build_packet(PKT_META, 0, rate, meta_payload), target)
 
     t0 = time.perf_counter()
     last_meta = t0
@@ -375,8 +380,7 @@ def stream_chunks(
 
                 now = time.perf_counter()
                 if now - last_meta >= META_INTERVAL_S:
-                    sock.sendto(build_packet(PKT_META, seq, rate, meta_payload), target)
-                    seq = (seq + 1) & 0xFFFFFFFF
+                    sock.sendto(build_packet(PKT_META, 0, rate, meta_payload), target)
                     last_meta = now
 
                 sock.sendto(build_packet(PKT_PCM, seq, rate, part), target)
@@ -394,12 +398,11 @@ def stream_chunks(
     except KeyboardInterrupt:
         print("\nInterrupted; sending STOP...", file=sys.stderr)
     finally:
-        stop_pkt = build_packet(PKT_STOP, seq, rate)
+        stop_pkt = build_packet(PKT_STOP, 0, rate)
         for idx in range(2):
             sock.sendto(stop_pkt, target)
             if idx == 0:
                 time.sleep(0.005)
-        seq = (seq + 1) & 0xFFFFFFFF
     return seq
 
 
@@ -474,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
             chunks = iter_loopback_chunks(args.rate, args.duration)
             print(f"Streaming WASAPI loopback to {target[0]}:{target[1]} @ {args.rate} Hz")
 
-        stream_chunks(sock, target, args.rate, chunks, title, artist, source, start_seq=1, pace=pace)
+        stream_chunks(sock, target, args.rate, chunks, title, artist, source, start_seq=0, pace=pace)
         return 0
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

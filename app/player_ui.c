@@ -2663,7 +2663,7 @@ static void refresh_audio_curtain_state(const PlayerDiagnostics *player)
     char hero_badge_buf[40];
     const char *codec_name;
     int8_t muted_val = player->muted ? 1 : 0;
-    bool net_active = is_net_audio_active(player);
+    bool net_active = !pending_ui_start && is_net_audio_active(player);
     uint32_t disp_rate;
 
     codec_name = net_active ? net_audio_badge_text(player) : codec_badge(player->codec);
@@ -6965,7 +6965,7 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     char time_buf[16];
     bool active;
     bool seek_dragging;
-    bool net_active = is_net_audio_active(player);
+    bool net_active = !pending_ui_start && is_net_audio_active(player);
     bool net_stream = (player->audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
     const char *state = pending_switch ? "Opening" :
                         player->state == PLAYER_PLAYING ? "Playing" :
@@ -7722,7 +7722,7 @@ static void update(uint32_t elapsed_ms)
         }
     }
 
-    net_active = is_net_audio_active(&player);
+    net_active = !pending_ui_start && is_net_audio_active(&player);
     if (net_active && !net_audio_ui_active) {
         net_audio_ui_active = true;
         net_audio_ui_is_stream = (player.audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
@@ -7733,6 +7733,7 @@ static void update(uint32_t elapsed_ms)
         net_audio_ui_is_stream = false;
         if (!alarm_playback_active &&
             (player.state == PLAYER_STOPPED || player.state == PLAYER_ERROR)) {
+            clear_visuals(false);
             if (selected >= 0 && persist_state.last_track_hash != 0ULL) {
                 const char *separator = strrchr(current_path, '/');
                 const char *filename = separator != NULL ? separator + 1 : current_path;

@@ -6483,7 +6483,8 @@ static void task8_net_audio_ui_check(const uint8_t *font, size_t font_bytes)
     click(LV_SYMBOL_PLAY);
     assert(player.state == PLAYER_PLAYING);
 
-    /* Return to SD / STOPPED: bookmark stays intact at track 1 @ 45000 ms. */
+    /* Return to SD / STOPPED: bookmark stays intact at track 1 @ 45000 ms,
+     * and stale Network Audio lyric status lines are cleared. */
     player.audio_source = PLAYER_AUDIO_SOURCE_SD;
     player.state = PLAYER_STOPPED;
     player.sample_rate = 44100U;
@@ -6494,6 +6495,16 @@ static void task8_net_audio_ui_check(const uint8_t *font, size_t font_bytes)
     player_ui_set_net_audio_summary(&net_sum);
     advance(4);
     assert(qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+    assert(label(lv_screen_active(), "Buffer 55%") == NULL);
+    assert(label(lv_screen_active(), "Live stream") == NULL);
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_AMBIENT));
+    advance(3);
+    amb_view = find_visible_ambient_view();
+    assert(amb_view != NULL);
+    assert(label(amb_view, "Buffer 55%") == NULL);
+    assert(label(amb_view, "Live stream") == NULL);
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_NOW));
+    advance(2);
 
     memset(&loaded, 0, sizeof loaded);
     memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
@@ -6603,9 +6614,26 @@ static void task8_net_audio_ui_check(const uint8_t *font, size_t font_bytes)
     assert(player_ui_set_alarm_config(&cfg));
     advance(2);
 
+    /* Simulate async PLAYER_COMMAND_PLAY: audio_source stays NET_PCM with command_pending=true
+     * for one update() tick before player_audio_task switches to SD. UI must not bounce back
+     * into Network Audio mode during the handoff tick. */
+    simulate_pending_switch = true;
     clk.minute = 30U;
     clk.utc_epoch += 60U;
     player_ui_set_clock_summary(&clk);
+    player_ui_step(50U);
+
+    assert(player.command_pending);
+    assert(player.audio_source == PLAYER_AUDIO_SOURCE_NET_PCM);
+    assert(label(lv_screen_active(), "Spotify - Track") == NULL);
+    assert(label(lv_screen_active(), "UDP") == NULL);
+    assert(label(lv_screen_active(), "ALARM 08:30") != NULL);
+
+    simulate_pending_switch = false;
+    player.command_pending = false;
+    player.audio_source = PLAYER_AUDIO_SOURCE_SD;
+    player.state = PLAYER_PLAYING;
+    player.generation++;
     player_ui_step(50U);
 
     assert(player.audio_source == PLAYER_AUDIO_SOURCE_SD);
