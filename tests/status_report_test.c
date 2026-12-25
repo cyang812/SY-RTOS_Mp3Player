@@ -25,6 +25,13 @@ static char phase_writes[4][768];
 static size_t phase_write_lengths[4];
 static unsigned int phase_write_count;
 static unsigned int total_write_calls;
+static char partial_line[768];
+static size_t partial_line_len;
+static uint32_t last_write_net_polls;
+static bool expect_net_poll_before_write;
+static size_t max_chunk_write_len;
+static unsigned int chunk_slice_calls;
+static unsigned int inter_chunk_net_polls;
 static unsigned int target_phases = 3U;
 static unsigned int phase;
 static unsigned int delays;
@@ -91,8 +98,46 @@ bool board_msp_stack_usage(uint32_t *used_bytes, uint32_t *total_bytes)
 bool console_write(const unsigned char *bytes, size_t count)
 {
     assert(bytes != NULL);
-    assert(count > 1U && count < 768U);
-    assert(bytes[count - 2U] == '\r' && bytes[count - 1U] == '\n');
+    assert(count > 0U && count < 768U);
+    if (fake_fast_poll) {
+        assert(count <= 96U);
+        if (expect_net_poll_before_write) {
+            assert(net_poll_calls > last_write_net_polls);
+            inter_chunk_net_polls += (net_poll_calls - last_write_net_polls);
+        }
+        chunk_slice_calls++;
+        if (count > max_chunk_write_len) {
+            max_chunk_write_len = count;
+        }
+        last_write_net_polls = net_poll_calls;
+        assert(partial_line_len + count < sizeof partial_line);
+        memcpy(partial_line + partial_line_len, bytes, count);
+        partial_line_len += count;
+        partial_line[partial_line_len] = '\0';
+        total_write_calls++;
+        if (io_failure && phase == 1U) {
+            return false;
+        }
+        assert(captured_bytes + count < sizeof captured);
+        memcpy(captured + captured_bytes, bytes, count);
+        captured_bytes += count;
+        captured[captured_bytes] = '\0';
+        if (partial_line_len >= 2U &&
+            partial_line[partial_line_len - 2U] == '\r' &&
+            partial_line[partial_line_len - 1U] == '\n') {
+            assert(phase_write_count < 4U);
+            memcpy(phase_writes[phase_write_count], partial_line, partial_line_len + 1U);
+            phase_write_lengths[phase_write_count] = partial_line_len;
+            phase_write_count++;
+            partial_line_len = 0U;
+            partial_line[0] = '\0';
+            expect_net_poll_before_write = false;
+        } else {
+            expect_net_poll_before_write = true;
+        }
+        return true;
+    }
+    assert(count > 1U && bytes[count - 2U] == '\r' && bytes[count - 1U] == '\n');
     assert(phase_write_count < 4U);
     memcpy(phase_writes[phase_write_count], bytes, count);
     phase_writes[phase_write_count][count] = '\0';
@@ -377,11 +422,14 @@ static void finish_report_period(void)
     }
 }
 
+static uint32_t fast_loop_polls;
+
 bool console_wait_rx(uint32_t timeout_ms)
 {
     static uint32_t fast_elapsed;
     if (fake_fast_poll) {
-        assert(timeout_ms <= 20U);
+        assert(timeout_ms <= 5U);
+        fast_loop_polls++;
         fake_now_ms += timeout_ms;
         fast_elapsed += timeout_ms;
         if (fast_elapsed >= 1000U) {
@@ -501,6 +549,11 @@ static void fallback_and_write_failure_count_check(void)
 
 static void fast_poll_check(void)
 {
+    PlayerDiagnostics player = playing();
+    ConsoleDiagnostics console = healthy_console();
+    char expected_status[768];
+    int expected_len;
+
     reset_fake_stacks();
     io_failure = false;
     force_msp_fail = false;
@@ -513,21 +566,35 @@ static void fast_poll_check(void)
     cmd_poll_calls = 0U;
     net_poll_calls = 0U;
     last_net_poll_ms = 0U;
+    last_write_net_polls = 0U;
+    expect_net_poll_before_write = false;
+    partial_line_len = 0U;
+    partial_line[0] = '\0';
+    max_chunk_write_len = 0U;
+    chunk_slice_calls = 0U;
+    inter_chunk_net_polls = 0U;
+    fast_loop_polls = 0U;
     wake_mid_period = false;
     phase_write_count = 0U;
     total_write_calls = 0U;
     captured_bytes = 0U;
     captured[0] = '\0';
+    expected_len = status_format(expected_status, sizeof expected_status,
+                                 &player, &console, SystemCoreClock);
+    assert(expected_len >= 320 && (size_t)expected_len < sizeof expected_status);
     if (setjmp(end_task) == 0) {
         status_report_task(NULL);
         assert(!"Reporter task returned");
     }
     fake_fast_poll = false;
-    assert(delays == 1U && total_write_calls == 4U);
-    assert(net_poll_calls == 50U);
-    assert(last_net_poll_ms == 980U);
+    assert(delays == 1U && fast_loop_polls == 200U);
+    assert(net_poll_calls == 200U + inter_chunk_net_polls);
+    assert(last_net_poll_ms == 995U);
+    assert(max_chunk_write_len == 96U);
+    assert(chunk_slice_calls > 4U && inter_chunk_net_polls > 0U);
+    assert(strncmp(captured, expected_status, (size_t)expected_len) == 0);
     assert(strstr(captured, "[net] link=1 speed=100 ip=192.168.1.42") != NULL);
-    puts("PASS: fast 20ms poll loop while Ethernet link is up");
+    puts("PASS: 5ms fast poll and <=96B chunked telemetry with interleaved net_service_poll");
 }
 
 int main(void)

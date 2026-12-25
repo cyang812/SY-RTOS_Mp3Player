@@ -152,16 +152,42 @@ int status_format_stacks(char *buffer, size_t capacity)
         msp_used, msp_total);
 }
 
+#define STATUS_FAST_POLL_CHUNK_BYTES 96U
+#define STATUS_FAST_POLL_WAIT_MS     5U
+
 static void emit_or_fallback(char *buffer, size_t capacity, int length, const char *label)
 {
+    size_t total;
     if (length < 0 || (size_t)length >= capacity) {
         report_failures++;
         length = snprintf(buffer, capacity,
                           "[console] %s format failed count=%" PRIu32 "\r\n",
                           label, report_failures);
     }
-    if (length <= 0 || (size_t)length >= capacity ||
-        !console_write((const unsigned char *)buffer, (size_t)length)) {
+    if (length <= 0 || (size_t)length >= capacity) {
+        report_failures++;
+        return;
+    }
+    total = (size_t)length;
+    if (net_service_active_fast_poll() && total > STATUS_FAST_POLL_CHUNK_BYTES) {
+        size_t offset = 0U;
+        while (offset < total) {
+            size_t chunk = total - offset;
+            if (chunk > STATUS_FAST_POLL_CHUNK_BYTES) {
+                chunk = STATUS_FAST_POLL_CHUNK_BYTES;
+            }
+            if (!console_write((const unsigned char *)buffer + offset, chunk)) {
+                report_failures++;
+                return;
+            }
+            offset += chunk;
+            if (offset < total) {
+                net_service_poll(os_time_ms());
+            }
+        }
+        return;
+    }
+    if (!console_write((const unsigned char *)buffer, total)) {
         report_failures++;
     }
 }
@@ -227,7 +253,9 @@ void status_report_task(void *argument)
                 break;
             }
             remaining = 1000U - elapsed;
-            wait_ms = (net_service_active_fast_poll() && remaining > 20U) ? 20U : remaining;
+            wait_ms = (net_service_active_fast_poll() && remaining > STATUS_FAST_POLL_WAIT_MS)
+                          ? STATUS_FAST_POLL_WAIT_MS
+                          : remaining;
             wait_start = os_time_ms();
             if (!console_wait_rx(wait_ms)) {
                 uint32_t now_after = os_time_ms();
