@@ -462,9 +462,8 @@ static uint32_t dns_server_for_attempt(const NetRadio *radio, uint8_t attempt)
     return servers[(size_t)attempt % count];
 }
 
-static void fail_radio(NetRadio *radio, const char *msg)
+static void fail_radio_closed(NetRadio *radio, const char *msg)
 {
-    NetTcpConn *c = radio->conn;
     bool was_started = radio->stream_started;
 
     radio->conn = NULL;
@@ -478,17 +477,24 @@ static void fail_radio(NetRadio *radio, const char *msg)
     radio->state = NET_RADIO_ERROR;
     copy_str(radio->last_error, sizeof(radio->last_error), msg);
 
-    if (c != NULL && radio->tcp != NULL) {
-        net_tcp_abort(radio->tcp, c);
-    }
     if (was_started && radio->ops.stream_eof != NULL) {
         radio->ops.stream_eof(radio->ops_ctx, true);
     }
 }
 
-static void close_graceful_eof(NetRadio *radio, uint32_t now_ms)
+static void fail_radio(NetRadio *radio, const char *msg)
 {
     NetTcpConn *c = radio->conn;
+
+    radio->conn = NULL;
+    if (c != NULL && radio->tcp != NULL) {
+        net_tcp_abort(radio->tcp, c);
+    }
+    fail_radio_closed(radio, msg);
+}
+
+static void close_graceful_eof_closed(NetRadio *radio)
+{
     bool was_started = radio->stream_started;
 
     radio->conn = NULL;
@@ -501,12 +507,20 @@ static void close_graceful_eof(NetRadio *radio, uint32_t now_ms)
     radio->dns_tx_id = 0U;
     radio->state = NET_RADIO_IDLE;
 
-    if (c != NULL && radio->tcp != NULL) {
-        net_tcp_close(radio->tcp, c, now_ms);
-    }
     if (was_started && radio->ops.stream_eof != NULL) {
         radio->ops.stream_eof(radio->ops_ctx, false);
     }
+}
+
+static void close_graceful_eof(NetRadio *radio, uint32_t now_ms)
+{
+    NetTcpConn *c = radio->conn;
+
+    radio->conn = NULL;
+    if (c != NULL && radio->tcp != NULL) {
+        net_tcp_close(radio->tcp, c, now_ms);
+    }
+    close_graceful_eof_closed(radio);
 }
 
 static void send_dns_query(NetRadio *radio, uint32_t now_ms)
@@ -517,7 +531,7 @@ static void send_dns_query(NetRadio *radio, uint32_t now_ms)
 
     if (radio->core == NULL || radio->host_len == 0U ||
         radio->host_len >= sizeof(radio->scratch.dns_host)) {
-        fail_radio(radio, "invalid host");
+        fail_radio_closed(radio, "invalid host");
         return;
     }
 
@@ -533,7 +547,7 @@ static void send_dns_query(NetRadio *radio, uint32_t now_ms)
     pkt_len = net_dns_build_query(pkt, sizeof(pkt), radio->dns_tx_id,
                                   radio->scratch.dns_host);
     if (pkt_len == 0U) {
-        fail_radio(radio, "dns query failed");
+        fail_radio_closed(radio, "dns query failed");
         return;
     }
 
@@ -561,7 +575,7 @@ static void try_connect(NetRadio *radio, uint32_t now_ms)
     NetTcpConn *c;
 
     if (radio->tcp == NULL || radio->core == NULL || !radio->core->link_up) {
-        fail_radio(radio, "link down");
+        fail_radio_closed(radio, "link down");
         return;
     }
 
@@ -614,7 +628,7 @@ static void prepare_target(NetRadio *radio, uint32_t now_ms, bool send_now)
 
     if (net_dns_parse_ipv4_literal(radio->scratch.dns_host, &ip)) {
         if (ip == 0U || ip == 0xFFFFFFFFU) {
-            fail_radio(radio, "invalid host");
+            fail_radio_closed(radio, "invalid host");
             return;
         }
         radio->target_ip = ip;
@@ -768,18 +782,18 @@ static uint16_t radio_rx_window(void *app_ctx, const NetTcpConn *conn)
 
 /* Peer finished sending (FIN seen -> CLOSE_WAIT, or slot closed gracefully).
  * All in-order bytes were already delivered through on_rx. */
-static void handle_peer_eof(NetRadio *radio, uint32_t now_ms)
+static void handle_peer_eof_closed(NetRadio *radio)
 {
     if (radio->state == NET_RADIO_STREAMING && radio->stream_started &&
         (!radio->chunked || radio->chunk_state == RADIO_CHUNK_TRAILER)) {
-        close_graceful_eof(radio, now_ms);
+        close_graceful_eof_closed(radio);
         return;
     }
     if (radio->state == NET_RADIO_STREAMING && radio->chunked) {
-        fail_radio(radio, "truncated chunk");
+        fail_radio_closed(radio, "truncated chunk");
         return;
     }
-    fail_radio(radio, "unexpected eof");
+    fail_radio_closed(radio, "unexpected eof");
 }
 
 static void radio_on_close(void *app_ctx, NetTcpConn *conn, bool aborted)
@@ -801,13 +815,13 @@ static void radio_on_close(void *app_ctx, NetTcpConn *conn, bool aborted)
     }
 
     if (aborted) {
-        fail_radio(radio, (radio->state == NET_RADIO_CONNECTING)
-                          ? "connect failed"
-                          : "connection aborted");
+        fail_radio_closed(radio, (radio->state == NET_RADIO_CONNECTING)
+                                 ? "connect failed"
+                                 : "connection aborted");
         return;
     }
 
-    handle_peer_eof(radio, (radio->tcp != NULL) ? radio->tcp->last_now_ms : 0U);
+    handle_peer_eof_closed(radio);
 }
 
 static void radio_dns_rx(void *ctx, uint32_t src_ip, uint16_t src_port,
@@ -1594,6 +1608,32 @@ void net_radio_set_dns(NetRadio *radio, uint32_t dhcp_dns_ip)
     radio->dhcp_dns_ip = dhcp_dns_ip;
 }
 
+bool net_radio_validate_url(const char *url, char *err_out, size_t err_cap)
+{
+    ParsedUrl parsed;
+    const char *err_msg = NULL;
+    char host[256];
+    uint32_t ip = 0U;
+
+    if (err_out != NULL && err_cap > 0U) {
+        err_out[0] = '\0';
+    }
+    if (!parse_url(url, &parsed, &err_msg)) {
+        copy_str(err_out, err_cap, err_msg);
+        return false;
+    }
+    if (parsed.host_len < sizeof(host)) {
+        memcpy(host, url + parsed.host_off, parsed.host_len);
+        host[parsed.host_len] = '\0';
+        if (net_dns_parse_ipv4_literal(host, &ip) &&
+            (ip == 0U || ip == 0xFFFFFFFFU)) {
+            copy_str(err_out, err_cap, "invalid host");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool net_radio_start(NetRadio *radio, const char *url, uint32_t now_ms,
                      char *err_out, size_t err_cap)
 {
@@ -1721,7 +1761,14 @@ void net_radio_poll(NetRadio *radio, uint32_t now_ms)
          radio->state == NET_RADIO_STREAMING) &&
         radio->conn != NULL && radio->conn->state == NET_TCP_CLOSE_WAIT) {
         /* net_tcp does not notify the app of a peer FIN; detect it here. */
-        handle_peer_eof(radio, now_ms);
+        if (radio->state == NET_RADIO_STREAMING && radio->stream_started &&
+            (!radio->chunked || radio->chunk_state == RADIO_CHUNK_TRAILER)) {
+            close_graceful_eof(radio, now_ms);
+        } else if (radio->state == NET_RADIO_STREAMING && radio->chunked) {
+            fail_radio(radio, "truncated chunk");
+        } else {
+            fail_radio(radio, "unexpected eof");
+        }
         return;
     }
 

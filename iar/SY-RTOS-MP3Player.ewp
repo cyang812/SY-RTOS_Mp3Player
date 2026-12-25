@@ -444,6 +444,11 @@
     <file><name>$PROJ_DIR$\..\middleware\net\net_ota.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\net\net_console.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\net\net_sntp.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_dns.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_audio.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_ws.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net\net_radio.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\net_pcm_ring.c</name></file>
   </group>
   <group>
     <name>Codec</name>

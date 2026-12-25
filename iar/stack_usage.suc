@@ -124,26 +124,51 @@ possible calls net_core_rx_frame :
     mdns_udp_rx [net_mdns.o],
     sntp_udp_rx [net_sntp.o],
     dns_udp_rx [net_sntp.o],
+    on_udp_rx [net_audio.o],
+    radio_dns_rx [net_radio.o],
     on_tcp_segment [net_tcp.o];
 possible calls notify_change [net_dhcp.o] : on_ip_changed [net_service.o];
-possible calls close_conn_slot [net_tcp.o] : http_on_close [net_http.o], console_on_close [net_console.o];
-possible calls enter_time_wait [net_tcp.o] : http_on_close [net_http.o], console_on_close [net_console.o];
+possible calls close_conn_slot [net_tcp.o] :
+    http_on_close [net_http.o],
+    console_on_close [net_console.o],
+    radio_on_close [net_radio.o];
+possible calls enter_time_wait [net_tcp.o] :
+    http_on_close [net_http.o],
+    console_on_close [net_console.o],
+    radio_on_close [net_radio.o];
 possible calls handle_conn_rx_data [net_tcp.o] :
     http_on_rx [net_http.o],
     http_rx_window [net_http.o],
     console_on_rx [net_console.o],
-    console_rx_window [net_console.o];
+    console_rx_window [net_console.o],
+    radio_on_rx [net_radio.o],
+    radio_rx_window [net_radio.o];
 possible calls on_tcp_segment [net_tcp.o] :
     http_on_accept [net_http.o],
     http_on_tx_ready [net_http.o],
     http_rx_window [net_http.o],
     console_on_accept [net_console.o],
     console_on_tx_ready [net_console.o],
-    console_rx_window [net_console.o];
-possible calls retransmit_conn [net_tcp.o] : http_rx_window [net_http.o], console_rx_window [net_console.o];
-possible calls send_fin [net_tcp.o] : http_rx_window [net_http.o], console_rx_window [net_console.o];
-possible calls send_next_tx_chunk [net_tcp.o] : http_rx_window [net_http.o], console_rx_window [net_console.o];
-possible calls query_rx_window [net_tcp.o] : http_rx_window [net_http.o], console_rx_window [net_console.o];
+    console_rx_window [net_console.o],
+    radio_on_accept [net_radio.o],
+    radio_on_tx_ready [net_radio.o],
+    radio_rx_window [net_radio.o];
+possible calls retransmit_conn [net_tcp.o] :
+    http_rx_window [net_http.o],
+    console_rx_window [net_console.o],
+    radio_rx_window [net_radio.o];
+possible calls send_fin [net_tcp.o] :
+    http_rx_window [net_http.o],
+    console_rx_window [net_console.o],
+    radio_rx_window [net_radio.o];
+possible calls send_next_tx_chunk [net_tcp.o] :
+    http_rx_window [net_http.o],
+    console_rx_window [net_console.o],
+    radio_rx_window [net_radio.o];
+possible calls query_rx_window [net_tcp.o] :
+    http_rx_window [net_http.o],
+    console_rx_window [net_console.o],
+    radio_rx_window [net_radio.o];
 possible calls abort_active_ota [net_http.o] : http_ota_abort [net_service.o];
 possible calls execute_json_route [net_http.o] :
     http_build_status_json [net_service.o],
@@ -152,12 +177,14 @@ possible calls execute_json_route [net_http.o] :
     http_build_ota_status_json [net_service.o],
     http_build_console_json [net_service.o],
     http_build_time_json [net_service.o],
-    http_build_alarm_json [net_service.o];
+    http_build_alarm_json [net_service.o],
+    http_build_stream_json [net_service.o];
 possible calls run_post_json_route [net_http.o] :
     http_handle_control [net_service.o],
     http_handle_console [net_service.o],
     http_handle_time [net_service.o],
-    http_handle_alarm [net_service.o];
+    http_handle_alarm [net_service.o],
+    http_handle_stream [net_service.o];
 possible calls pump_tx [net_console.o] : console_op_read [net_service.o];
 possible calls console_on_accept [net_console.o] : console_op_head_seq [net_service.o];
 possible calls console_on_rx [net_console.o] : console_op_exec_line [net_service.o];
@@ -165,8 +192,46 @@ possible calls sntp_udp_rx [net_sntp.o] : on_sntp_sync [net_service.o];
 possible calls feed_ota_bytes [net_http.o] :
     http_ota_write [net_service.o],
     http_ota_finish [net_service.o];
-possible calls http_on_rx [net_http.o] : http_ota_begin [net_service.o];
-possible calls http_rx_window [net_http.o] : http_ota_busy_window_zero [net_service.o];
+possible calls http_on_rx [net_http.o] :
+    http_ota_begin [net_service.o],
+    ws_audio_accept [net_service.o];
+possible calls http_rx_window [net_http.o] :
+    http_ota_busy_window_zero [net_service.o],
+    ws_audio_rx_window [net_service.o];
+possible calls http_on_close [net_http.o] : ws_audio_close [net_service.o];
+possible calls close_ws_audio_conn [net_http.o] : ws_audio_close [net_service.o];
+possible calls net_http_ws_audio_wake_window : ws_audio_rx_window [net_service.o];
+possible calls ws_cb_text [net_http.o] : ws_audio_text [net_service.o];
+possible calls ws_cb_pcm [net_http.o] : ws_audio_pcm [net_service.o];
+possible calls complete_frame [net_ws.o] :
+    ws_cb_ping [net_http.o],
+    ws_cb_close [net_http.o],
+    ws_cb_text [net_http.o];
+possible calls net_ws_feed : ws_cb_pcm [net_http.o];
+possible calls clear_meta [net_audio.o] : udp_on_meta [net_service.o];
+possible calls stop_session [net_audio.o] :
+    udp_on_meta [net_service.o],
+    udp_on_stop [net_service.o];
+possible calls on_udp_rx [net_audio.o] :
+    udp_on_start [net_service.o],
+    udp_on_pcm [net_service.o],
+    udp_on_silence [net_service.o],
+    udp_on_meta [net_service.o],
+    udp_on_stop [net_service.o],
+    udp_get_fill_pct [net_service.o];
+possible calls fail_radio_closed [net_radio.o] : radio_stream_eof [net_service.o];
+possible calls close_graceful_eof_closed [net_radio.o] : radio_stream_eof [net_service.o];
+possible calls net_radio_stop : radio_stream_eof [net_service.o];
+possible calls net_radio_poll : radio_stream_free [net_service.o];
+possible calls radio_rx_window [net_radio.o] : radio_stream_free [net_service.o];
+possible calls push_wav_frames [net_radio.o] :
+    radio_stream_free [net_service.o],
+    radio_stream_push [net_service.o];
+possible calls process_codec_bytes [net_radio.o] :
+    radio_on_stream_start [net_service.o],
+    radio_stream_push [net_service.o];
+possible calls process_icy_bytes [net_radio.o] : radio_on_meta [net_service.o];
+possible calls radio_on_rx [net_radio.o] : radio_on_stream_start [net_service.o];
 possible calls net_ota_begin : ota_io_is_usb_msc_active [net_service.o];
 possible calls net_ota_tick : ota_io_reboot [net_service.o];
 possible calls net_ota_write :

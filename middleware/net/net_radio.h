@@ -147,6 +147,7 @@ typedef struct {
 void net_radio_init(NetRadio *radio, NetCore *core, NetTcp *tcp,
                     uint32_t seed, const NetRadioOps *ops, void *ops_ctx);
 void net_radio_set_dns(NetRadio *radio, uint32_t dhcp_dns_ip);
+bool net_radio_validate_url(const char *url, char *err_out, size_t err_cap);
 bool net_radio_start(NetRadio *radio, const char *url, uint32_t now_ms,
                      char *err_out, size_t err_cap);
 void net_radio_stop(NetRadio *radio, uint32_t now_ms);

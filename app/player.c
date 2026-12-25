@@ -118,7 +118,6 @@ static bool net_stream_active;
 static bool net_stream_eof;
 static TrackCodec net_stream_codec;
 static uint8_t net_stream_channels;
-static uint32_t net_stream_rate;
 static bool net_stream_resyncing;
 static uint32_t net_stream_resync_bytes;
 static bool net_stream_rebuffering;
@@ -472,7 +471,6 @@ bool player_init(const char *path)
     net_stream_eof = false;
     net_stream_codec = TRACK_CODEC_MP3;
     net_stream_channels = 0U;
-    net_stream_rate = 0U;
     net_stream_resyncing = false;
     net_stream_resync_bytes = 0U;
     net_stream_rebuffering = false;
@@ -2828,7 +2826,6 @@ void player_audio_task(void *argument)
                 reader_active = false;
                 net_stream_codec = stream_codec;
                 net_stream_channels = stream_channels;
-                net_stream_rate = stream_sr;
                 net_stream_resyncing = (stream_codec == TRACK_CODEC_MP3);
                 probed_stream_info.codec = stream_codec;
                 probed_stream_info.seekable = false;
