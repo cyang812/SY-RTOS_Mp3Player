@@ -1746,17 +1746,26 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
                 (value == MP3_UNSUPPORTED || value == MP3_CORRUPT) &&
                 input_used > 0U && *resync_count < resync_limit) {
                 size_t step = 1U;
-                if (value == MP3_UNSUPPORTED && (size_t)(cursor - input) < input_used) {
+                if (value == MP3_CORRUPT && mp3_last_error() == -10002) {
+                    /* discard_junk() hit PLAYER_RESYNC_LIMIT; preserve any valid 0xFF at cursor. */
+                    step = (size_t)(cursor - input);
+                } else if (value == MP3_UNSUPPORTED && (size_t)(cursor - input) < input_used) {
                     step = (size_t)(cursor - input) + 1U;
                 } else {
                     while (step < input_used && input[step - 1U] != 0xFFU) {
                         step++;
                     }
                 }
-                if (*resync_count + step <= resync_limit) {
-                    memmove(input, input + step, input_used - step);
-                    input_used -= step;
-                    *resync_count += (uint32_t)step;
+                if (step <= resync_limit - *resync_count) {
+                    if (step > 0U) {
+                        memmove(input, input + step, input_used - step);
+                        input_used -= step;
+                        *resync_count += (uint32_t)step;
+                    }
+                    if (*resync_count >= resync_limit) {
+                        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
+                        return PCM_FAILED;
+                    }
                     if (value == MP3_CORRUPT && mp3_reset() != MP3_OK) {
                         record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, mp3_last_error());
                         return PCM_FAILED;
@@ -1798,6 +1807,14 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
                 return PCM_READY;
             }
             if (value == MP3_FRAME_SKIPPED && consumed != 0U) {
+                if (allow_resync) {
+                    if (consumed >= resync_limit - *resync_count) {
+                        *resync_count = resync_limit;
+                        record_error(PLAYER_ERROR_DECODER, PLAYER_SOURCE_DECODER, -10002);
+                        return PCM_FAILED;
+                    }
+                    *resync_count += (uint32_t)consumed;
+                }
                 continue;
             }
             if (value != MP3_NEED_INPUT) {
@@ -1843,9 +1860,19 @@ static PcmResult next_pcm(int16_t *pcm, bool active, uint32_t expected)
                 timeout = 1;
             }
             (void)await_events(EVENT_DATA | EVENT_DMA | EVENT_CONTROL, timeout);
-        } else if (await_events(EVENT_DATA | EVENT_CONTROL, 10000U) == OS_TIMEOUT) {
-            record_error(PLAYER_ERROR_STORAGE, PLAYER_SOURCE_READ, OS_TIMEOUT);
-            return PCM_FAILED;
+        } else {
+            OsResult wait_res = await_events(EVENT_DATA | EVENT_CONTROL, 10000U);
+            if (wait_res == OS_TIMEOUT) {
+                if (active_audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM) {
+                    return PCM_CANCELLED;
+                }
+                record_error(PLAYER_ERROR_STORAGE, PLAYER_SOURCE_READ, OS_TIMEOUT);
+                return PCM_FAILED;
+            }
+            if (active_audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM &&
+                !service_audio_controls()) {
+                return PCM_CANCELLED;
+            }
         }
     }
 }
@@ -2113,7 +2140,9 @@ static void play_track(void)
     bool seekable = false;
     bool did_initial_seek = false;
     bool is_net_stream = (active_audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
-    size_t prefill_target = is_net_stream ? NET_STREAM_PREFILL_BYTES : PLAYER_PREFILL_BYTES;
+    size_t prefill_target = !is_net_stream ? PLAYER_PREFILL_BYTES :
+                            (net_stream_codec == TRACK_CODEC_WAV ?
+                             WAV_BLOCK_BYTES : NET_STREAM_PREFILL_BYTES);
     AudioOutResult output;
     PlayerSource output_source = PLAYER_SOURCE_AUDIO_INIT;
     PcmResult pcm;
