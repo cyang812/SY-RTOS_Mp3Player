@@ -66,6 +66,22 @@ typedef struct {
     char state[16];
 } PlayerUiNetSummary;
 
+typedef enum {
+    PLAYER_UI_NET_AUDIO_IDLE = 0,
+    PLAYER_UI_NET_AUDIO_UDP = 1,
+    PLAYER_UI_NET_AUDIO_WS = 2,
+    PLAYER_UI_NET_AUDIO_RADIO = 3
+} PlayerUiNetAudioMode;
+
+typedef struct {
+    uint8_t mode;
+    uint32_t sample_rate;
+    uint8_t fill_pct;
+    char title[96];
+    char subtitle[64];
+    char badge[8];
+} PlayerUiNetAudioSummary;
+
 typedef struct {
     bool valid;
     uint32_t utc_epoch;
@@ -130,6 +146,7 @@ void player_ui_get_browse_state(PlayerUiBrowseState *snapshot);
 void player_ui_set_ota_state(const PlayerUiOtaState *state);
 bool player_ui_is_ota_quiesced(void);
 void player_ui_set_net_summary(const PlayerUiNetSummary *summary);
+void player_ui_set_net_audio_summary(const PlayerUiNetAudioSummary *summary);
 void player_ui_set_clock_summary(const PlayerUiClockSummary *summary);
 void player_ui_get_alarm_snapshot(PlayerUiAlarmSnapshot *out);
 bool player_ui_set_alarm_config(const AlarmConfig *cfg);

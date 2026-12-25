@@ -398,6 +398,11 @@ static PlayerUiOtaState ota_drawn;
 static bool ota_drawn_valid;
 static PlayerUiNetSummary net_summary;
 static bool net_summary_dirty;
+static PlayerUiNetAudioSummary net_audio_summary_req;
+static bool net_audio_summary_dirty;
+static PlayerUiNetAudioSummary net_audio_summary;
+static bool net_audio_ui_active;
+static bool net_audio_ui_is_stream;
 static PlayerUiClockSummary clock_summary_req;
 static bool clock_summary_dirty;
 static PlayerUiClockSummary clock_summary;
@@ -2379,12 +2384,96 @@ static void lyric_nudge_event(lv_event_t *event)
     refresh_lyric_offset_label();
 }
 
+static bool is_net_audio_active(const PlayerDiagnostics *player)
+{
+    return player != NULL && player->audio_source != PLAYER_AUDIO_SOURCE_SD;
+}
+
+static const char *net_audio_badge_text(const PlayerDiagnostics *player)
+{
+    if (net_audio_summary.badge[0] != '\0') {
+        return net_audio_summary.badge;
+    }
+    if (net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_UDP) {
+        return "UDP";
+    }
+    if (net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_WS) {
+        return "WS";
+    }
+    if (net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_RADIO) {
+        return "ICY";
+    }
+    if (player != NULL && player->audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM) {
+        return (player->codec == TRACK_CODEC_WAV || player->codec == TRACK_CODEC_WAV_EXT) ?
+               "WAV" : "ICY";
+    }
+    return "UDP";
+}
+
+static const char *net_audio_title_text(const PlayerDiagnostics *player)
+{
+    if (net_audio_summary.title[0] != '\0') {
+        return net_audio_summary.title;
+    }
+    if (net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_WS) {
+        return "Web Cast";
+    }
+    if (net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_RADIO ||
+        (player != NULL && player->audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM)) {
+        return "Web Radio";
+    }
+    return "LAN DAC";
+}
+
+static const char *net_audio_subtitle_text(const PlayerDiagnostics *player,
+                                           char *buf, size_t cap)
+{
+    const char *prefix;
+    const char *badge;
+    uint32_t rate;
+
+    if (net_audio_summary.subtitle[0] != '\0') {
+        return net_audio_summary.subtitle;
+    }
+    if (net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_WS) {
+        prefix = "Web Cast";
+    } else if (net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_RADIO ||
+               (player != NULL && player->audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM)) {
+        prefix = "Web Radio";
+    } else {
+        prefix = "LAN DAC";
+    }
+    badge = net_audio_badge_text(player);
+    rate = (player != NULL && player->sample_rate != 0U) ?
+           player->sample_rate : net_audio_summary.sample_rate;
+    if (rate != 0U) {
+        if ((rate % 1000U) == 0U) {
+            (void)snprintf(buf, cap, "%s \xC2\xB7 %s %lukHz",
+                           prefix, badge, (unsigned long)(rate / 1000U));
+        } else {
+            uint32_t tenths = (rate + 50U) / 100U;
+            (void)snprintf(buf, cap, "%s \xC2\xB7 %s %lu.%lukHz",
+                           prefix, badge,
+                           (unsigned long)(tenths / 10U),
+                           (unsigned long)(tenths % 10U));
+        }
+    } else {
+        (void)snprintf(buf, cap, "%s \xC2\xB7 %s", prefix, badge);
+    }
+    return buf;
+}
+
 static void lyric_line_seek_event(lv_event_t *event)
 {
     intptr_t rel = (intptr_t)lv_event_get_user_data(event);
+    PlayerDiagnostics snap;
     int32_t target_line;
     uint32_t target_ms;
     PlayerControlResult result;
+    player_get_diagnostics(&snap);
+    if (is_net_audio_active(&snap)) {
+        return;
+    }
     if (visuals == NULL || visuals->lyrics_result != LYRICS_OK || visuals->lyrics.count == 0U) {
         return;
     }
@@ -2572,8 +2661,14 @@ static void refresh_audio_curtain_state(const PlayerDiagnostics *player)
     uint32_t i;
     char codec_buf[40];
     char hero_badge_buf[40];
-    const char *codec_name = codec_badge(player->codec);
+    const char *codec_name;
     int8_t muted_val = player->muted ? 1 : 0;
+    bool net_active = is_net_audio_active(player);
+    uint32_t disp_rate;
+
+    codec_name = net_active ? net_audio_badge_text(player) : codec_badge(player->codec);
+    disp_rate = player->sample_rate != 0U ? player->sample_rate :
+                (net_active ? net_audio_summary.sample_rate : 0U);
 
     if (drawn_muted_state != muted_val) {
         drawn_muted_state = muted_val;
@@ -2696,7 +2791,18 @@ static void refresh_audio_curtain_state(const PlayerDiagnostics *player)
             set_button_accent(route_buttons[i], i == (uint32_t)player->output_route);
         }
     }
-    if (player->sample_rate != 0U) {
+    if (net_active) {
+        if (disp_rate != 0U) {
+            uint32_t out_tenths = (disp_rate + 50U) / 100U;
+            (void)snprintf(codec_buf, sizeof codec_buf, "%s %lu.%lu kHz",
+                           codec_name,
+                           (unsigned long)(out_tenths / 10U),
+                           (unsigned long)(out_tenths % 10U));
+        } else {
+            (void)snprintf(codec_buf, sizeof codec_buf, "%s --.- kHz", codec_name);
+        }
+        (void)snprintf(hero_badge_buf, sizeof hero_badge_buf, "%s", codec_name);
+    } else if (player->sample_rate != 0U) {
         uint32_t out_tenths = (player->sample_rate + 50U) / 100U;
         uint32_t src_rate = player->source_sample_rate != 0U ?
                             player->source_sample_rate : player->sample_rate;
@@ -3058,25 +3164,39 @@ static void refresh_track_summary_snapshot(const TrackMetadata *active_meta)
     UiCritState state;
     memset(&next, 0, sizeof next);
     next.play_mode = (uint8_t)play_mode;
-    next.track_index = selected;
-    next.is_favorite = (current_track_hash != 0ULL) &&
-                       persist_is_favorite(&persist_state, current_track_hash);
-    if (selected >= 0 && current_path[0] != '\0') {
-        const char *separator = strrchr(current_path, '/');
-        const char *filename = separator != NULL ? separator + 1 : current_path;
-        const char *src_title = (active_meta != NULL && active_meta->title[0] != '\0') ?
-                                active_meta->title : filename;
-        const char *src_artist = "";
-        const char *src_album = "";
-        if (active_meta != NULL) {
-            src_artist = active_meta->artist;
-            src_album = active_meta->album;
-        } else if (preloaded_resume) {
-            src_artist = persist_state.last_artist;
+    if (net_audio_ui_active) {
+        PlayerDiagnostics net_diag;
+        net_diag.audio_source = net_audio_ui_is_stream ?
+                                PLAYER_AUDIO_SOURCE_NET_STREAM : PLAYER_AUDIO_SOURCE_NET_PCM;
+        net_diag.sample_rate = net_audio_summary.sample_rate;
+        net_diag.codec = TRACK_CODEC_MP3;
+        next.track_index = -1;
+        next.is_favorite = false;
+        copy_utf8_clean(next.title, sizeof next.title, net_audio_title_text(&net_diag));
+        copy_utf8_clean(next.artist, sizeof next.artist,
+                        net_audio_subtitle_text(&net_diag, artist_album_scratch,
+                                                sizeof artist_album_scratch));
+    } else {
+        next.track_index = selected;
+        next.is_favorite = (current_track_hash != 0ULL) &&
+                           persist_is_favorite(&persist_state, current_track_hash);
+        if (selected >= 0 && current_path[0] != '\0') {
+            const char *separator = strrchr(current_path, '/');
+            const char *filename = separator != NULL ? separator + 1 : current_path;
+            const char *src_title = (active_meta != NULL && active_meta->title[0] != '\0') ?
+                                    active_meta->title : filename;
+            const char *src_artist = "";
+            const char *src_album = "";
+            if (active_meta != NULL) {
+                src_artist = active_meta->artist;
+                src_album = active_meta->album;
+            } else if (preloaded_resume) {
+                src_artist = persist_state.last_artist;
+            }
+            copy_utf8_clean(next.title, sizeof next.title, src_title);
+            copy_utf8_clean(next.artist, sizeof next.artist, src_artist);
+            copy_utf8_clean(next.album, sizeof next.album, src_album);
         }
-        copy_utf8_clean(next.title, sizeof next.title, src_title);
-        copy_utf8_clean(next.artist, sizeof next.artist, src_artist);
-        copy_utf8_clean(next.album, sizeof next.album, src_album);
     }
     state = ui_crit_enter();
     if (memcmp(&track_summary_snapshot, &next, sizeof next) != 0) {
@@ -3908,11 +4028,12 @@ static void update_tab_accents(void)
 
 static void refresh_header_fav_button(void)
 {
-    bool is_fav = current_track_hash != 0ULL &&
+    bool is_fav = !net_audio_ui_active &&
+                  current_track_hash != 0ULL &&
                   persist_is_favorite(&persist_state, current_track_hash);
     set_button_text(fav_button, is_fav ? "Fav *" : "Fav");
     set_button_warm(fav_button, is_fav);
-    enabled(fav_button, current_track_hash != 0ULL);
+    enabled(fav_button, !net_audio_ui_active && current_track_hash != 0ULL);
 }
 
 static uint32_t collect_favorite_tracks(uint16_t *out, uint32_t capacity)
@@ -3985,7 +4106,7 @@ static void sync_favorites_active_queue(void)
 
 static bool can_step_prev(void)
 {
-    if (selected < 0 || active_queue_count == 0U) {
+    if (net_audio_ui_active || selected < 0 || active_queue_count == 0U) {
         return false;
     }
     if (play_mode == PLAY_MODE_REPEAT_ALL || play_mode == PLAY_MODE_SHUFFLE) {
@@ -3996,7 +4117,7 @@ static bool can_step_prev(void)
 
 static bool can_step_next(void)
 {
-    if (selected < 0 || active_queue_count == 0U) {
+    if (net_audio_ui_active || selected < 0 || active_queue_count == 0U) {
         return false;
     }
     if (play_mode == PLAY_MODE_REPEAT_ALL || play_mode == PLAY_MODE_SHUFFLE) {
@@ -4631,6 +4752,8 @@ static bool start_track_core_ex(uint32_t index, uint32_t start_ms, bool is_alarm
             alarm_pending_pause = false;
             alarm_pending_stop = false;
         }
+        net_audio_ui_active = false;
+        net_audio_ui_is_stream = false;
 
         clear_visuals(true);
         preserve_resumed_meta = was_preloaded_same &&
@@ -4916,7 +5039,12 @@ static void toggle_favorite_by_hash(uint64_t track_hash)
 
 static void header_fav_event(lv_event_t *event)
 {
+    PlayerDiagnostics snap;
     (void)event;
+    player_get_diagnostics(&snap);
+    if (is_net_audio_active(&snap)) {
+        return;
+    }
     toggle_favorite_by_hash(current_track_hash);
 }
 
@@ -5145,6 +5273,33 @@ static void toggle_play_pause_action(const PlayerDiagnostics *player)
     PlayerCommand command;
     PlayerControlResult result;
 
+    if (player->audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM) {
+        if (player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING) {
+            result = player_request(PLAYER_COMMAND_STOP, NULL, 0);
+            notify_result(result);
+            if (result == PLAYER_CONTROL_OK) {
+                notify_alarm_manual_transport(true);
+            }
+        }
+        return;
+    }
+
+    if (player->audio_source == PLAYER_AUDIO_SOURCE_NET_PCM) {
+        if (player->state == PLAYER_PAUSED) {
+            command = PLAYER_COMMAND_RESUME;
+        } else if (player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING) {
+            command = PLAYER_COMMAND_PAUSE;
+        } else {
+            return;
+        }
+        result = player_request(command, NULL, 0);
+        notify_result(result);
+        if (result == PLAYER_CONTROL_OK) {
+            notify_alarm_manual_transport(false);
+        }
+        return;
+    }
+
     if (player->state == PLAYER_PAUSED) {
         command = PLAYER_COMMAND_RESUME;
     } else if (player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING) {
@@ -5207,8 +5362,9 @@ static void control_event(lv_event_t *event)
     notify_result(result);
     if (result == PLAYER_CONTROL_OK) {
         bool was_alarm_playback = alarm_playback_active;
+        bool was_net_audio = is_net_audio_active(&player);
         notify_alarm_manual_transport(true);
-        if (!was_alarm_playback) {
+        if (!was_alarm_playback && !was_net_audio) {
             preloaded_resume = false;
             resume_position_ms = 0U;
             persist_state.last_position_ms = 0U;
@@ -5284,6 +5440,9 @@ static void seek_event(lv_event_t *event)
     if (permille < 0) permille = 0;
     if (permille > 1000) permille = 1000;
     player_get_diagnostics(&player);
+    if (is_net_audio_active(&player)) {
+        return;
+    }
     duration_ms = preloaded_resume ? resume_duration_ms : player.duration_ms;
     if (duration_ms == 0U) {
         if (code == LV_EVENT_RELEASED) {
@@ -6806,6 +6965,8 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     char time_buf[16];
     bool active;
     bool seek_dragging;
+    bool net_active = is_net_audio_active(player);
+    bool net_stream = (player->audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
     const char *state = pending_switch ? "Opening" :
                         player->state == PLAYER_PLAYING ? "Playing" :
                         player->state == PLAYER_PAUSED ? "Paused" :
@@ -6843,45 +7004,55 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
     }
     active = player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING ||
              player->state == PLAYER_PAUSED;
-    enabled(rescan, !active && player->state != PLAYER_STARTING && !player->command_pending &&
-                    library->status != LIBRARY_SCANNING && !player->usb_msc.active);
-    enabled(usb_button, (player->state == PLAYER_STOPPED || player->state == PLAYER_ERROR) &&
+    enabled(rescan, !net_active && !active && player->state != PLAYER_STARTING &&
+                    !player->command_pending && library->status != LIBRARY_SCANNING &&
+                    !player->usb_msc.active);
+    enabled(usb_button, !net_active &&
+                        (player->state == PLAYER_STOPPED || player->state == PLAYER_ERROR) &&
                         !player->command_pending && library->status != LIBRARY_SCANNING &&
                         !player->usb_msc.active);
-    enabled(play_button, selected >= 0 && !player->command_pending &&
-                         player->state != PLAYER_STARTING && !player->usb_msc.active);
+    enabled(play_button, !player->command_pending && player->state != PLAYER_STARTING &&
+                         !player->usb_msc.active &&
+                         (net_active ? (active && (!net_stream || player->state != PLAYER_PAUSED))
+                                     : (selected >= 0)));
     enabled(stop_button, active && !player->command_pending);
-    enabled(previous_button, can_step_prev());
-    enabled(next_button, can_step_next());
+    enabled(previous_button, !net_active && can_step_prev());
+    enabled(next_button, !net_active && can_step_next());
     if (ambient_play_btn != NULL) {
-        enabled(ambient_play_btn, selected >= 0 && !player->command_pending &&
-                                  player->state != PLAYER_STARTING && !player->usb_msc.active);
+        enabled(ambient_play_btn, !player->command_pending && player->state != PLAYER_STARTING &&
+                                  !player->usb_msc.active &&
+                                  (net_active ? (active && (!net_stream || player->state != PLAYER_PAUSED))
+                                              : (selected >= 0)));
     }
     if (ambient_prev_btn != NULL) {
-        enabled(ambient_prev_btn, can_step_prev());
+        enabled(ambient_prev_btn, !net_active && can_step_prev());
     }
     if (ambient_next_btn != NULL) {
-        enabled(ambient_next_btn, can_step_next());
+        enabled(ambient_next_btn, !net_active && can_step_next());
     }
-    enabled(seek_slider, (preloaded_resume && !active && resume_duration_ms != 0U) ||
-                         (active && !pending_switch && player->seekable && player->duration_ms != 0U));
+    enabled(seek_slider, !net_active &&
+                         ((preloaded_resume && !active && resume_duration_ms != 0U) ||
+                          (active && !pending_switch && player->seekable && player->duration_ms != 0U)));
     {
-        int8_t is_pause = (player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING) ? 1 : 0;
-        if (drawn_play_is_pause != is_pause) {
+        int8_t play_icon = (player->state == PLAYER_PLAYING || player->state == PLAYER_DRAINING) ?
+                           (net_stream ? 2 : 1) : 0;
+        if (drawn_play_is_pause != play_icon) {
             lv_obj_t *play_cap = lv_obj_get_child(play_button, 0);
-            drawn_play_is_pause = is_pause;
-            set_button_text(play_button, is_pause ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+            const char *sym = play_icon == 2 ? LV_SYMBOL_STOP :
+                              play_icon == 1 ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY;
+            drawn_play_is_pause = play_icon;
+            set_button_text(play_button, sym);
             if (ambient_play_btn != NULL) {
-                set_button_text(ambient_play_btn, is_pause ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+                set_button_text(ambient_play_btn, sym);
             }
             if (play_cap != NULL) {
                 /* Visually center asymmetric play triangle 2px right of bounding box center. */
-                lv_obj_set_style_translate_x(play_cap, is_pause ? 0 : 2, 0);
+                lv_obj_set_style_translate_x(play_cap, play_icon == 0 ? 2 : 0, 0);
             }
         }
     }
 
-    if (preloaded_resume && !active) {
+    if (!net_active && preloaded_resume && !active) {
         if (lv_obj_has_state(seek_slider, LV_STATE_PRESSED) && resume_duration_ms != 0U) {
             int32_t permille = lv_slider_get_value(seek_slider);
             uint32_t preview_ms;
@@ -6979,7 +7150,7 @@ static void refresh_live_status(const PlayerDiagnostics *player, const PlayerLib
                                 (boot_active || gesture_tracker.dragging_edge_vol) ? LV_ANIM_OFF : LV_ANIM_ON);
         }
     }
-    if (visuals != NULL && !preloaded_resume) {
+    if (!net_active && visuals != NULL && !preloaded_resume) {
         if (visuals->lyrics_result == LYRICS_OK) {
             int32_t line = lyrics_current_with_offset(&visuals->lyrics, player->consumed_frames,
                                                       player->sample_rate, lyric_offset_ms);
@@ -7355,7 +7526,11 @@ static void process_pending_ui_action(const PlayerLibrary *library)
             set_play_mode((PlayMode)value, false);
         } else if (kind == PLAYER_UI_ACTION_TOGGLE_FAV) {
             if (value == UINT32_MAX) {
-                toggle_favorite_by_hash(current_track_hash);
+                PlayerDiagnostics snap;
+                player_get_diagnostics(&snap);
+                if (!is_net_audio_active(&snap)) {
+                    toggle_favorite_by_hash(current_track_hash);
+                }
             } else if (value < library->count &&
                        player_library_path(value, scratch_path, sizeof scratch_path)) {
                 toggle_favorite_by_hash(playlist_path_hash(scratch_path));
@@ -7389,6 +7564,7 @@ static void update(uint32_t elapsed_ms)
     const TrackMetadata *metadata = NULL;
     bool should_decode_cover = false;
     bool alarm_suppressed;
+    bool net_active;
 
     player_get_diagnostics(&player);
     player_get_library(&library);
@@ -7398,6 +7574,10 @@ static void update(uint32_t elapsed_ms)
         if (clock_summary_dirty) {
             clock_summary = clock_summary_req;
             clock_summary_dirty = false;
+        }
+        if (net_audio_summary_dirty) {
+            net_audio_summary = net_audio_summary_req;
+            net_audio_summary_dirty = false;
         }
         ui_crit_exit(crit);
     }
@@ -7542,10 +7722,44 @@ static void update(uint32_t elapsed_ms)
         }
     }
 
+    net_active = is_net_audio_active(&player);
+    if (net_active && !net_audio_ui_active) {
+        net_audio_ui_active = true;
+        net_audio_ui_is_stream = (player.audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
+        clear_visuals(false);
+        refresh_header_fav_button();
+    } else if (!net_active && net_audio_ui_active) {
+        net_audio_ui_active = false;
+        net_audio_ui_is_stream = false;
+        if (!alarm_playback_active &&
+            (player.state == PLAYER_STOPPED || player.state == PLAYER_ERROR)) {
+            if (selected >= 0 && persist_state.last_track_hash != 0ULL) {
+                const char *separator = strrchr(current_path, '/');
+                const char *filename = separator != NULL ? separator + 1 : current_path;
+                preloaded_resume = true;
+                resume_position_ms = persist_state.last_position_ms;
+                resume_duration_ms = persist_state.last_duration_ms;
+                preserve_resumed_meta = (persist_state.last_title[0] != '\0' ||
+                                         persist_state.last_artist[0] != '\0');
+                set_track_title_text(persist_state.last_title[0] != '\0' ?
+                                     persist_state.last_title : filename);
+                set_track_artist_text(persist_state.last_artist[0] != '\0' ?
+                                      persist_state.last_artist : "");
+            } else {
+                set_track_title_text("Select a track");
+                set_track_artist_text("");
+            }
+            synced_generation = player.generation;
+        }
+        refresh_header_fav_button();
+    } else if (net_active) {
+        net_audio_ui_is_stream = (player.audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
+    }
+
     if (!pending_switch && !pending_ui_start &&
         player.generation != 0U && player.generation != synced_generation &&
         library.status != LIBRARY_SCANNING) {
-        if (player.track_path_hash != 0ULL &&
+        if (!net_active && player.track_path_hash != 0ULL &&
             (player.state == PLAYER_STARTING || player.state == PLAYER_PLAYING ||
              player.state == PLAYER_PAUSED)) {
             int32_t ext_index = player_find_track_by_hash(player.track_path_hash);
@@ -7557,8 +7771,9 @@ static void update(uint32_t elapsed_ms)
         synced_generation = player.generation;
     }
 
-    if (player.completed && player.state == PLAYER_STOPPED && !player.command_pending &&
-        !pending_switch && selected >= 0 && player.generation != advanced_generation) {
+    if (!net_active && player.completed && player.state == PLAYER_STOPPED &&
+        !player.command_pending && !pending_switch && selected >= 0 &&
+        player.generation != advanced_generation) {
         uint8_t restore_vol = 0U;
         advanced_generation = player.generation;
         if (alarm_clock_on_track_end(&alarm_clock).kind == ALARM_ACTION_REPLAY) {
@@ -7613,7 +7828,32 @@ static void update(uint32_t elapsed_ms)
         persist_dirty_flash = true;
     }
 
-    if (!preloaded_resume) {
+    if (net_active) {
+        char net_line[32];
+        const char *net_title = net_audio_title_text(&player);
+        const char *net_sub = net_audio_subtitle_text(&player, artist_album_scratch,
+                                                      sizeof artist_album_scratch);
+        set_track_title_text(net_title);
+        set_track_artist_text(net_sub);
+        if (player.audio_source == PLAYER_AUDIO_SOURCE_NET_PCM &&
+            net_audio_summary.fill_pct > 0U) {
+            (void)snprintf(net_line, sizeof net_line, "Buffer %u%%",
+                           (unsigned)net_audio_summary.fill_pct);
+        } else {
+            (void)snprintf(net_line, sizeof net_line, "Live stream");
+        }
+        set_text(lyric_preview, net_line);
+        set_text(lyric_prev, "");
+        set_text(lyric_curr, net_line);
+        set_text(lyric_next, "");
+        if (ambient_lyric_curr != NULL) {
+            set_text(ambient_lyric_curr, net_line);
+        }
+        if (ambient_lyric_next != NULL) {
+            set_text(ambient_lyric_next, "");
+        }
+        refresh_track_summary_snapshot(NULL);
+    } else if (!preloaded_resume) {
         bool holding_resumed_meta = false;
         const TrackMetadata *summary_meta = NULL;
         metadata = (!pending_switch && !player.command_pending) ? player_get_metadata() : NULL;
@@ -7830,7 +8070,8 @@ static void update(uint32_t elapsed_ms)
         step_ambient_controls(now_ms);
     }
 
-    if (!preloaded_resume && !pending_switch && !player.command_pending && selected >= 0) {
+    if (!net_active && !preloaded_resume && !pending_switch &&
+        !player.command_pending && selected >= 0) {
         title_drawn_generation = player.generation;
     }
     if (should_decode_cover) {
@@ -7930,6 +8171,11 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
     ota_drawn_valid = false;
     memset(&net_summary, 0, sizeof net_summary);
     net_summary_dirty = false;
+    memset(&net_audio_summary_req, 0, sizeof net_audio_summary_req);
+    net_audio_summary_dirty = false;
+    memset(&net_audio_summary, 0, sizeof net_audio_summary);
+    net_audio_ui_active = false;
+    net_audio_ui_is_stream = false;
     memset(&clock_summary_req, 0, sizeof clock_summary_req);
     clock_summary_dirty = false;
     memset(&clock_summary, 0, sizeof clock_summary);
@@ -10274,6 +10520,29 @@ void player_ui_set_net_summary(const PlayerUiNetSummary *summary)
     if (memcmp(&net_summary, &copy, sizeof copy) != 0) {
         net_summary = copy;
         net_summary_dirty = true;
+    }
+    ui_crit_exit(crit);
+}
+
+void player_ui_set_net_audio_summary(const PlayerUiNetAudioSummary *summary)
+{
+    UiCritState crit;
+    PlayerUiNetAudioSummary copy;
+    if (summary == NULL) {
+        memset(&copy, 0, sizeof copy);
+    } else {
+        copy = *summary;
+        if (copy.fill_pct > 100U) {
+            copy.fill_pct = 100U;
+        }
+        copy.title[sizeof copy.title - 1U] = '\0';
+        copy.subtitle[sizeof copy.subtitle - 1U] = '\0';
+        copy.badge[sizeof copy.badge - 1U] = '\0';
+    }
+    crit = ui_crit_enter();
+    if (memcmp(&net_audio_summary_req, &copy, sizeof copy) != 0) {
+        net_audio_summary_req = copy;
+        net_audio_summary_dirty = true;
     }
     ui_crit_exit(crit);
 }
