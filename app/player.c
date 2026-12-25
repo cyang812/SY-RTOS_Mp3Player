@@ -2553,9 +2553,6 @@ static void play_net_pcm(void)
                     (active_net_pcm_rate * 80U) / 1000U;
     drift_enabled = net_pcm_cfg_valid ? net_pcm_cfg_drift : true;
     net_pcm_cfg_valid = false;
-    net_pcm_ring_init(&net_pcm_ring, decoder_sdram.net_pcm.pcm_ring,
-                      NET_PCM_RING_FRAMES, target_frames, drift_enabled);
-    net_pcm_active = true;
     stream_rate = active_net_pcm_rate;
     diagnostics.audio_source = PLAYER_AUDIO_SOURCE_NET_PCM;
     diagnostics.sample_rate = active_net_pcm_rate;
@@ -2568,6 +2565,36 @@ static void play_net_pcm(void)
     diagnostics.min_ring_bytes = NET_PCM_RING_FRAMES *
                                  PLAYER_PCM_CHANNELS * (uint32_t)sizeof(int16_t);
     unlock_shared();
+
+    /* Initialize WM8994/SAI before latching net_pcm_active so a cold power-up
+     * does not accumulate a stale packet backlog in net_pcm_ring. */
+    if (!service_audio_controls()) {
+        finish_player();
+        return;
+    }
+    audio_attempted = true;
+    output = audio_out_init(stream_rate, audio_notification, &events);
+    if (output != AUDIO_OUT_OK) {
+        record_error(PLAYER_ERROR_AUDIO, output_source, (int32_t)output);
+        finish_player();
+        return;
+    }
+    {
+        bool stop;
+        lock_shared();
+        stop = stop_requested ||
+               (command_pending && is_stop_or_start_command(requested_command));
+        if (!stop) {
+            net_pcm_ring_init(&net_pcm_ring, decoder_sdram.net_pcm.pcm_ring,
+                              NET_PCM_RING_FRAMES, target_frames, drift_enabled);
+            net_pcm_active = true;
+        }
+        unlock_shared();
+        if (stop) {
+            finish_player();
+            return;
+        }
+    }
 
     wait_start = os_time_ms();
     for (;;) {
@@ -2616,11 +2643,7 @@ static void play_net_pcm(void)
         finish_player();
         return;
     }
-    audio_attempted = true;
-    output = audio_out_init(stream_rate, audio_notification, &events);
-    if (output == AUDIO_OUT_OK) {
-        output = audio_out_prime(prime[0], prime[1], PLAYER_PCM_FRAMES);
-    }
+    output = audio_out_prime(prime[0], prime[1], PLAYER_PCM_FRAMES);
     if (output == AUDIO_OUT_OK) {
         bool stop;
         lock_shared();

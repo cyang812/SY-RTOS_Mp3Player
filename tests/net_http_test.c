@@ -1674,7 +1674,13 @@ static void test_ws_audio_and_stream_routes(void)
     assert(app.ws_pcm[2] == 1 && app.ws_pcm[3] == -1);
     assert(c1.last_wnd == 0U);
 
-    /* Recover window and verify net_http_ws_audio_wake_window emits non-zero window ACK. */
+    /* Recover window and verify net_http_ws_audio_wake_window clamps to 3*NET_TCP_MSS. */
+    app.ws_rx_wnd = 8000U;
+    tx.count = 0U;
+    net_http_ws_audio_wake_window(&http, ++now);
+    drain_tx_for_client(&core, &tx, &c1, true, &now);
+    assert(c1.last_wnd == (uint16_t)(3U * NET_TCP_MSS));
+
     app.ws_rx_wnd = 1024U;
     tx.count = 0U;
     net_http_ws_audio_wake_window(&http, ++now);

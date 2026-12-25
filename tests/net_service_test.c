@@ -187,6 +187,8 @@ static uint8_t s_last_synr[NET_AUDIO_HDR_LEN];
 static uint16_t s_last_rx_wnd;
 static uint32_t s_wnd_update_count;
 static uint16_t s_last_wnd_update_val;
+static uint32_t s_empty_ack_count;
+static uint16_t s_last_empty_ack_wnd;
 static uint32_t s_last_tx_tcp_ack;
 
 static bool s_capture_radio;
@@ -499,6 +501,8 @@ bool eth_net_tx_frame(const uint8_t *frame, size_t len)
                 thlen >= NET_TCP_HDR_LEN && ip_tot >= ihl + thlen) {
                 size_t plen = (size_t)ip_tot - ihl - thlen;
                 if (plen == 0U && (flags & 0x10U) != 0U && (flags & 0x07U) == 0U) {
+                    s_empty_ack_count++;
+                    s_last_empty_ack_wnd = wnd;
                     if (s_last_rx_wnd == 0U && wnd > 0U && ack == s_last_tx_tcp_ack) {
                         s_wnd_update_count++;
                         s_last_wnd_update_val = wnd;
@@ -1495,6 +1499,8 @@ static void reset_env(bool init_ok)
     s_last_rx_wnd = 0U;
     s_wnd_update_count = 0U;
     s_last_wnd_update_val = 0U;
+    s_empty_ack_count = 0U;
+    s_last_empty_ack_wnd = 0U;
     s_last_tx_tcp_ack = 0U;
 
     s_capture_radio = false;
@@ -2698,7 +2704,6 @@ static void test_ws_cast_end_to_end(void)
     uint16_t ws_port;
     const char *r;
     NetServiceAudioStatus st;
-    uint32_t i;
 
     reset_env(true);
     s_auto_arp_reply = true;
@@ -2719,27 +2724,43 @@ static void test_ws_cast_end_to_end(void)
     assert(s_last_rx_wnd == 0U);
     assert(net_pcm_ring_used_frames(&s_pcm_ring) == 0U);
 
-    /* Latching net_pcm_active frees 65536 B >= 4096 B -> poll wakes TCP window! */
+    /* Latching net_pcm_active frees 65536 B >= 4096 B -> poll wakes TCP window to 3*MSS! */
     s_wnd_update_count = 0U;
+    s_empty_ack_count = 0U;
     latch_net_pcm(48000U);
     pump_ms(5U);
-    assert(s_wnd_update_count >= 1U && s_last_wnd_update_val > 0U);
+    assert(s_wnd_update_count >= 1U && s_last_wnd_update_val == (uint16_t)(3U * NET_TCP_MSS));
 
+    /* Lost wake ACK retry: no retry at +249 ms, retry emitted at +250 ms. */
+    s_empty_ack_count = 0U;
+    pump_ms(249U);
+    assert(s_empty_ack_count == 0U);
+    pump_ms(1U);
+    assert(s_empty_ack_count == 1U && s_last_empty_ack_wnd == (uint16_t)(3U * NET_TCP_MSS));
+
+    /* Receiving WS binary PCM clears s_ws_wake_pending (no retry after +300 ms). */
     send_ws_masked_frame(ws_port, NET_WS_OP_BINARY, pcm, sizeof pcm);
     assert(net_pcm_ring_used_frames(&s_pcm_ring) == 128U);
+    assert(s_last_rx_wnd == (uint16_t)(3U * NET_TCP_MSS));
+    s_empty_ack_count = 0U;
+    pump_ms(300U);
+    assert(s_empty_ack_count == 0U);
     assert(s_last_net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_WS);
     assert(strcmp(s_last_net_audio_summary.badge, "WS") == 0);
     assert(strcmp(s_last_net_audio_summary.title, "Web Song") == 0);
 
-    /* Fill ring until < 512 B free, verify window pauses at 0 then wakes after drain. */
+    /* Clark's SWS: fill ring until free bytes is in [512, 1459] (1024 B), verify pause at 0 then wake at 3*MSS. */
     {
         int16_t dummy[256 * 2];
         memset(dummy, 0, sizeof dummy);
-        for (i = 0U; i < (NET_PCM_RING_FRAMES - 128U) / 256U; ++i) {
-            (void)net_pcm_ring_write(&s_pcm_ring, dummy, 256U);
+        while (net_pcm_ring_free_frames(&s_pcm_ring) > 256U) {
+            uint32_t take = net_pcm_ring_free_frames(&s_pcm_ring) - 256U;
+            if (take > 256U) {
+                take = 256U;
+            }
+            (void)net_pcm_ring_write(&s_pcm_ring, dummy, take);
         }
-        (void)net_pcm_ring_write(&s_pcm_ring, dummy, 64U);
-        assert(net_pcm_ring_free_frames(&s_pcm_ring) * 4U < 512U);
+        assert(net_pcm_ring_free_frames(&s_pcm_ring) * 4U == 1024U);
     }
     send_ws_masked_frame(ws_port, NET_WS_OP_BINARY, pcm, sizeof pcm);
     assert(s_last_rx_wnd == 0U);
@@ -2752,7 +2773,7 @@ static void test_ws_cast_end_to_end(void)
     }
     s_wnd_update_count = 0U;
     pump_ms(5U);
-    assert(s_wnd_update_count >= 1U && s_last_wnd_update_val > 0U);
+    assert(s_wnd_update_count >= 1U && s_last_wnd_update_val == (uint16_t)(3U * NET_TCP_MSS));
 
     /* Check JSON ping keepalive leaves WS open. */
     send_ws_masked_frame(ws_port, NET_WS_OP_TEXT, (const uint8_t *)ping_msg, strlen(ping_msg));

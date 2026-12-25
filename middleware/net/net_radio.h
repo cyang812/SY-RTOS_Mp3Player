@@ -20,8 +20,10 @@
 #define NET_RADIO_CONNECT_TIMEOUT_MS 1000U
 #define NET_RADIO_STALL_TIMEOUT_MS   10000U
 #define NET_RADIO_MAX_REDIRECTS      2U
-#define NET_RADIO_BACKPRESSURE_MIN   512U
+#define NET_RADIO_BACKPRESSURE_MIN   NET_TCP_MSS
 #define NET_RADIO_BACKPRESSURE_OPEN  4096U
+#define NET_RADIO_RX_WINDOW_MAX      (3U * NET_TCP_MSS)
+#define NET_RADIO_WINDOW_WAKE_MS     250U
 
 typedef enum {
     NET_RADIO_IDLE = 0,
@@ -110,6 +112,7 @@ typedef struct {
     bool req_pending;
     bool stream_started;
     bool window_paused;
+    bool window_wake_pending;
     bool wav_fmt_seen;
 
     uint16_t http_status;
@@ -128,6 +131,7 @@ typedef struct {
     uint32_t last_activity_ms;
     uint32_t connect_start_ms;
     uint32_t last_connect_try_ms;
+    uint32_t window_wake_ms;
 
     uint8_t wav_buf[16];
     uint8_t wav_rem[4];

@@ -1123,12 +1123,12 @@ static void test_chunked_wav_and_unsupported(void)
         /* Once started, gated stream_free() == 0 pauses the window... */
         assert(last_tx_ack_wnd(&env, &srv, &wnd));
         assert(wnd == 0U);
-        /* ...until the player is ready and poll() reopens it. */
+        /* ...until the player is ready and poll() reopens it to 3*MSS. */
         env.sink.stream_free_val = 16384U;
         env.tx.count = 0U;
         net_radio_poll(&env.radio, 145U);
         assert(last_tx_ack_wnd(&env, &srv, &wnd));
-        assert(wnd == NET_TCP_MSS);
+        assert(wnd == NET_RADIO_RX_WINDOW_MAX);
         assert(env.sink.start_codec == NET_RADIO_CODEC_WAV);
         assert(env.sink.start_rate == 48000U);
         assert(env.sink.start_channels == 2U);
@@ -1362,7 +1362,7 @@ static void test_backpressure_retry_and_stall(void)
     const uint8_t payload[4] = { 0x11U, 0x22U, 0x33U, 0x44U };
     NetRadioInfo info;
 
-    /* 1. Backpressure: rx_window drops to 0, then window update at >= 4096 free. */
+    /* 1. Backpressure (Clark's SWS): free < 1 MSS pauses at 0, then opens at >= 4096 free. */
     setup_env(&env, NULL);
     assert(net_radio_start(&env.radio, "http://192.168.1.5:8000/bp.mp3",
                            100U, err, sizeof(err)));
@@ -1370,9 +1370,17 @@ static void test_backpressure_retry_and_stall(void)
     server_send(&env, &srv, ok_mp3, strlen(ok_mp3), 120U);
     assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
 
-    env.sink.stream_free_val = 0U;
+    /* Free = 1459 B (< NET_TCP_MSS) must advertise 0 (never < 1 MSS non-zero window). */
+    env.sink.stream_free_val = NET_TCP_MSS - 1U;
     env.tx.count = 0U;
     server_send(&env, &srv, payload, sizeof(payload), 130U);
+    assert(last_tx_ack_wnd(&env, &srv, &wnd));
+    assert(wnd == 0U);
+
+    /* Free = 512 B (< NET_TCP_MSS) also advertises 0. */
+    env.sink.stream_free_val = 512U;
+    env.tx.count = 0U;
+    server_send(&env, &srv, payload, sizeof(payload), 135U);
     assert(last_tx_ack_wnd(&env, &srv, &wnd));
     assert(wnd == 0U);
 
@@ -1382,12 +1390,53 @@ static void test_backpressure_retry_and_stall(void)
     net_radio_poll(&env.radio, 140U);
     assert(!last_tx_ack_wnd(&env, &srv, &wnd));
 
-    /* Free rises to 4096: window update emitted with NET_TCP_MSS. */
+    /* Free rises to 4096: window update emitted with 4096 (< 3*MSS). */
     env.sink.stream_free_val = 4096U;
     env.tx.count = 0U;
     net_radio_poll(&env.radio, 150U);
     assert(last_tx_ack_wnd(&env, &srv, &wnd));
-    assert(wnd == NET_TCP_MSS);
+    assert(wnd == NET_RADIO_BACKPRESSURE_OPEN);
+
+    /* Lost wake ACK retry: quiet at +249 ms, retries at +250 ms with 3*MSS clamp. */
+    env.sink.stream_free_val = 16384U;
+    env.tx.count = 0U;
+    net_radio_poll(&env.radio, 399U);
+    assert(!last_tx_ack_wnd(&env, &srv, &wnd));
+    net_radio_poll(&env.radio, 400U);
+    assert(last_tx_ack_wnd(&env, &srv, &wnd));
+    assert(wnd == NET_RADIO_RX_WINDOW_MAX);
+
+    /* Retry does NOT extend stall timeout from initial wake (t=150 -> stall at t=10150). */
+    {
+        uint8_t arp[60];
+        size_t alen = build_arp_reply(arp, k_srv_mac, k_srv_ip);
+        net_core_rx_frame(&env.core, arp, alen, 10100U);
+    }
+    env.tx.count = 0U;
+    net_radio_poll(&env.radio, 10149U);
+    assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
+    net_radio_poll(&env.radio, 10150U);
+    assert(net_radio_state(&env.radio) == NET_RADIO_ERROR);
+    assert(tx_has_rst(&env, &srv));
+
+    /* Any radio_on_rx() cancels pending wake retries. */
+    setup_env(&env, NULL);
+    assert(net_radio_start(&env.radio, "http://192.168.1.5:8000/bp2.mp3",
+                           100U, err, sizeof(err)));
+    assert(server_accept_handshake(&env, &srv, k_srv_ip, 8000U, 110U));
+    server_send(&env, &srv, ok_mp3, strlen(ok_mp3), 120U);
+    env.sink.stream_free_val = NET_TCP_MSS - 1U;
+    env.tx.count = 0U;
+    server_send(&env, &srv, payload, sizeof(payload), 130U);
+    assert(last_tx_ack_wnd(&env, &srv, &wnd) && wnd == 0U);
+    env.sink.stream_free_val = 16384U;
+    env.tx.count = 0U;
+    net_radio_poll(&env.radio, 150U);
+    assert(last_tx_ack_wnd(&env, &srv, &wnd) && wnd == NET_RADIO_RX_WINDOW_MAX);
+    server_send(&env, &srv, payload, sizeof(payload), 200U);
+    env.tx.count = 0U;
+    net_radio_poll(&env.radio, 500U);
+    assert(!last_tx_ack_wnd(&env, &srv, &wnd));
 
     /* 2. Stall timeout (10,000 ms) across uint32_t wraparound. */
     env.sink.eof_calls = 0U;
@@ -1475,7 +1524,7 @@ static void test_backpressure_retry_and_stall(void)
     net_tcp_tick(&env.tcp, 9630U);
     net_radio_poll(&env.radio, 9630U);
     assert(last_tx_ack_wnd(&env, &srv, &wnd));
-    assert(wnd == NET_TCP_MSS);
+    assert(wnd == NET_RADIO_BACKPRESSURE_OPEN);
     assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
 
     /* Past original 10 s idle mark (t=10130, 10500): no FIN, no RST, still streaming. */

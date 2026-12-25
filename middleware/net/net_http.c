@@ -1918,9 +1918,11 @@ static uint16_t http_rx_window(void *app_ctx, const NetTcpConn *c)
         if (hc != NULL && hc->state == NET_HTTP_CONN_WS_AUDIO) {
             if (http->ops.ws_audio_rx_window != NULL) {
                 uint16_t w = http->ops.ws_audio_rx_window(http->app_ctx);
-                return (w > NET_TCP_MSS) ? NET_TCP_MSS : w;
+                return (w > (uint16_t)(3U * NET_TCP_MSS))
+                       ? (uint16_t)(3U * NET_TCP_MSS)
+                       : w;
             }
-            return NET_TCP_MSS;
+            return (uint16_t)(3U * NET_TCP_MSS);
         }
     }
     if (http != NULL && http->ops.ota_busy_window_zero != NULL &&

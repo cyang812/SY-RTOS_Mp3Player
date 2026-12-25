@@ -469,6 +469,7 @@ static void fail_radio_closed(NetRadio *radio, const char *msg)
     radio->conn = NULL;
     radio->stream_started = false;
     radio->window_paused = false;
+    radio->window_wake_pending = false;
     radio->req_pending = false;
     radio->dns_pending = false;
     radio->connect_pending = false;
@@ -500,6 +501,7 @@ static void close_graceful_eof_closed(NetRadio *radio)
     radio->conn = NULL;
     radio->stream_started = false;
     radio->window_paused = false;
+    radio->window_wake_pending = false;
     radio->req_pending = false;
     radio->dns_pending = false;
     radio->connect_pending = false;
@@ -596,6 +598,7 @@ static void prepare_target(NetRadio *radio, uint32_t now_ms, bool send_now)
 
     radio->conn = NULL;
     radio->window_paused = false;
+    radio->window_wake_pending = false;
     radio->req_pending = false;
     radio->stream_started = false;
     radio->redirect_url_ready = false;
@@ -765,7 +768,7 @@ static uint16_t radio_rx_window(void *app_ctx, const NetTcpConn *conn)
     }
     if (radio->ops.stream_free == NULL) {
         radio->window_paused = false;
-        return NET_TCP_MSS;
+        return NET_RADIO_RX_WINDOW_MAX;
     }
 
     free_bytes = radio->ops.stream_free(radio->ops_ctx);
@@ -774,8 +777,8 @@ static uint16_t radio_rx_window(void *app_ctx, const NetTcpConn *conn)
         return 0U;
     }
     radio->window_paused = false;
-    if (free_bytes > NET_TCP_MSS) {
-        return NET_TCP_MSS;
+    if (free_bytes > NET_RADIO_RX_WINDOW_MAX) {
+        return NET_RADIO_RX_WINDOW_MAX;
     }
     return (uint16_t)free_bytes;
 }
@@ -810,6 +813,7 @@ static void radio_on_close(void *app_ctx, NetTcpConn *conn, bool aborted)
     if (radio->state == NET_RADIO_IDLE || radio->state == NET_RADIO_ERROR) {
         radio->stream_started = false;
         radio->window_paused = false;
+        radio->window_wake_pending = false;
         radio->req_pending = false;
         return;
     }
@@ -1553,6 +1557,7 @@ static void radio_on_rx(void *app_ctx, NetTcpConn *conn,
 
     now_ms = radio->tcp->last_now_ms;
     radio->last_activity_ms = now_ms;
+    radio->window_wake_pending = false;
 
     while (pos < len && radio->state == NET_RADIO_HTTP_HDR) {
         char ch = (char)data[pos++];
@@ -1693,6 +1698,7 @@ void net_radio_stop(NetRadio *radio, uint32_t now_ms)
     was_started = radio->stream_started;
     radio->stream_started = false;
     radio->window_paused = false;
+    radio->window_wake_pending = false;
     radio->req_pending = false;
     radio->dns_pending = false;
     radio->connect_pending = false;
@@ -1781,12 +1787,24 @@ void net_radio_poll(NetRadio *radio, uint32_t now_ms)
     }
 
     if (radio->state == NET_RADIO_STREAMING) {
-        if (radio->window_paused && radio->conn != NULL &&
-            radio->tcp != NULL && radio->ops.stream_free != NULL) {
-            if (radio->ops.stream_free(radio->ops_ctx) >=
-                NET_RADIO_BACKPRESSURE_OPEN) {
-                radio->window_paused = false;
-                radio->last_activity_ms = now_ms;
+        if (radio->conn != NULL && radio->tcp != NULL &&
+            radio->ops.stream_free != NULL) {
+            if (radio->window_paused) {
+                if (radio->ops.stream_free(radio->ops_ctx) >=
+                    NET_RADIO_BACKPRESSURE_OPEN) {
+                    radio->window_paused = false;
+                    radio->window_wake_pending = true;
+                    radio->window_wake_ms = now_ms;
+                    radio->last_activity_ms = now_ms;
+                    net_tcp_send_window_update(radio->tcp, radio->conn, now_ms);
+                }
+            } else if (radio->window_wake_pending &&
+                       (uint32_t)(now_ms - radio->window_wake_ms) >=
+                           NET_RADIO_WINDOW_WAKE_MS &&
+                       radio->ops.stream_free(radio->ops_ctx) >=
+                           NET_RADIO_BACKPRESSURE_OPEN) {
+                /* Retry a lost window-update ACK without extending stall timeout. */
+                radio->window_wake_ms = now_ms;
                 net_tcp_send_window_update(radio->tcp, radio->conn, now_ms);
             }
         }

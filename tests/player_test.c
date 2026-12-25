@@ -87,6 +87,7 @@ static uint32_t metadata_yield_calls;
 static bool metadata_aborted_early;
 static bool metadata_waiting;
 static bool metadata_saw_audio_running;
+static uint32_t audio_inits;
 static uint32_t starts;
 static uint32_t reprimes;
 static uint32_t seek_calls;
@@ -1353,6 +1354,7 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify callback, void *cont
         assert(rate == 44100U);
     }
     last_init_rate = rate;
+    audio_inits++;
     notify = callback;
     notify_context = context;
     memset(&dma_progress, 0, sizeof dma_progress);
@@ -2123,6 +2125,8 @@ static void execute(void)
             int16_t sq[1152 * 2];
             player_get_spectrum(&spec);
             if (multi_stage == 0U && player_net_pcm_ring() != NULL) {
+                /* audio_out_init() must complete BEFORE net_pcm_active latches. */
+                assert(audio_inits == 1U && last_init_rate == 48000U);
                 assert(track_open_calls == 0U);
                 assert(player_net_pcm_free_frames() == NET_PCM_RING_FRAMES);
                 assert(player_request(PLAYER_COMMAND_SEEK, NULL, 100U) == PLAYER_CONTROL_INVALID);
@@ -2180,6 +2184,7 @@ static void execute(void)
                 multi_stage = 6U;
             } else if (multi_stage == 6U && snapshot.generation == 2U &&
                        player_net_pcm_ring() != NULL) {
+                assert(audio_inits == 2U && last_init_rate == 44100U);
                 fill_stereo_square_pcm(sq, 1152U, 44100U, 1000U);
                 assert(player_net_pcm_write(sq, 1152U) == 1152U);
                 assert(player_net_pcm_write(sq, 1152U) == 1152U);
@@ -2194,6 +2199,7 @@ static void execute(void)
                 multi_stage = 8U;
             } else if (multi_stage == 8U && snapshot.generation == 3U &&
                        player_net_pcm_ring() != NULL) {
+                assert(audio_inits == 3U && last_init_rate == 48000U);
                 fill_stereo_square_pcm(sq, 1152U, 48000U, 1000U);
                 assert(player_net_pcm_write(sq, 1152U) == 1152U);
                 assert(player_net_pcm_write(sq, 1152U) == 1152U);
