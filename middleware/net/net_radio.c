@@ -566,9 +566,10 @@ static void try_connect(NetRadio *radio, uint32_t now_ms)
     }
 
     radio->last_connect_try_ms = now_ms;
+    /* Disable net_tcp's idle timeout so net_radio_poll() exclusively owns
+     * connect/header/stream stall timeouts (and window_update refreshes). */
     c = net_tcp_connect(radio->tcp, radio->target_ip, radio->port,
-                        NET_RADIO_STALL_TIMEOUT_MS, &k_radio_tcp_cbs,
-                        radio, now_ms);
+                        0U, &k_radio_tcp_cbs, radio, now_ms);
     if (c != NULL) {
         radio->conn = c;
         radio->last_activity_ms = now_ms;
@@ -851,6 +852,37 @@ static bool push_audio(NetRadio *radio, const uint8_t *data, size_t len)
     return true;
 }
 
+static bool push_wav_frames(NetRadio *radio, const uint8_t *data,
+                            size_t len, size_t frame_bytes)
+{
+    size_t max_push = len;
+    size_t pushed;
+
+    if (len == 0U) {
+        return true;
+    }
+    radio->bytes_rx += (uint32_t)len;
+    if (radio->ops.stream_push == NULL) {
+        return true;
+    }
+    if (radio->ops.stream_free != NULL) {
+        size_t avail_free = radio->ops.stream_free(radio->ops_ctx);
+        size_t aligned_free = (avail_free / frame_bytes) * frame_bytes;
+        if (aligned_free < max_push) {
+            max_push = aligned_free;
+        }
+    }
+    if (max_push == 0U) {
+        return true;
+    }
+    pushed = radio->ops.stream_push(radio->ops_ctx, data, max_push);
+    if (pushed < max_push && (pushed % frame_bytes) != 0U) {
+        fail_radio(radio, "wav stream misaligned");
+        return false;
+    }
+    return true;
+}
+
 static bool process_wav_bytes(NetRadio *radio, const uint8_t *data, size_t len)
 {
     size_t pos = 0U;
@@ -869,7 +901,11 @@ static bool process_wav_bytes(NetRadio *radio, const uint8_t *data, size_t len)
                 if (radio->wav_rem_len < frame_bytes) {
                     return true;
                 }
-                (void)push_audio(radio, radio->wav_rem, frame_bytes);
+                if (!push_wav_frames(radio, radio->wav_rem, frame_bytes,
+                                     frame_bytes)) {
+                    radio->wav_rem_len = 0U;
+                    return false;
+                }
                 radio->wav_rem_len = 0U;
                 continue;
             }
@@ -878,7 +914,10 @@ static bool process_wav_bytes(NetRadio *radio, const uint8_t *data, size_t len)
                 size_t aligned = (avail / frame_bytes) * frame_bytes;
                 size_t rem = avail - aligned;
                 if (aligned > 0U) {
-                    (void)push_audio(radio, data + pos, aligned);
+                    if (!push_wav_frames(radio, data + pos, aligned,
+                                         frame_bytes)) {
+                        return false;
+                    }
                     pos += aligned;
                 }
                 if (rem > 0U) {

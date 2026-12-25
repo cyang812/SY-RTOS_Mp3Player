@@ -47,6 +47,9 @@ typedef struct {
 typedef struct {
     bool allow_start;
     bool return_zero_push;
+    bool consume_free;
+    bool enforce_wav_align;
+    size_t push_cap;
     size_t stream_free_val;
     uint32_t start_calls;
     NetRadioCodec start_codec;
@@ -114,15 +117,30 @@ static size_t sink_stream_free(void *ctx)
 static size_t sink_stream_push(void *ctx, const uint8_t *data, size_t len)
 {
     MockSink *s = (MockSink *)ctx;
+    size_t accepted = len;
+
     s->push_calls++;
+    if (s->enforce_wav_align) {
+        size_t frame_bytes = (size_t)s->start_channels * 2U;
+        assert(frame_bytes > 0U);
+        assert((len % frame_bytes) == 0U);
+        assert(len <= s->stream_free_val);
+    }
     if (s->return_zero_push) {
         return 0U;
     }
-    if (s->audio_len + len <= MAX_AUDIO_CAP) {
-        memcpy(s->audio + s->audio_len, data, len);
-        s->audio_len += len;
+    if (s->push_cap > 0U && accepted > s->push_cap) {
+        accepted = s->push_cap;
     }
-    return len;
+    if (s->audio_len + accepted <= MAX_AUDIO_CAP) {
+        memcpy(s->audio + s->audio_len, data, accepted);
+        s->audio_len += accepted;
+    }
+    if (s->consume_free) {
+        assert(accepted <= s->stream_free_val);
+        s->stream_free_val -= accepted;
+    }
+    return accepted;
 }
 
 static void sink_stream_eof(void *ctx, bool error)
@@ -538,7 +556,8 @@ static bool last_tx_ack_wnd(const TestEnv *env, const FakeServer *srv,
     return found;
 }
 
-static bool tx_has_rst(const TestEnv *env, const FakeServer *srv)
+static bool tx_has_flag(const TestEnv *env, const FakeServer *srv,
+                        uint8_t mask)
 {
     size_t i;
 
@@ -549,11 +568,21 @@ static bool tx_has_rst(const TestEnv *env, const FakeServer *srv)
         if (frame_tcp_info(env->tx.frames[i], env->tx.lens[i], &dst_ip,
                            NULL, &dp, NULL, NULL, &flags, NULL, NULL, NULL) &&
             dst_ip == srv->ip && dp == srv->port &&
-            (flags & TCP_FLAG_RST) != 0U) {
+            (flags & mask) != 0U) {
             return true;
         }
     }
     return false;
+}
+
+static bool tx_has_rst(const TestEnv *env, const FakeServer *srv)
+{
+    return tx_has_flag(env, srv, TCP_FLAG_RST);
+}
+
+static bool tx_has_fin(const TestEnv *env, const FakeServer *srv)
+{
+    return tx_has_flag(env, srv, TCP_FLAG_FIN);
 }
 
 static void put_le16(uint8_t *p, uint16_t v)
@@ -1146,7 +1175,96 @@ static void test_chunked_wav_and_unsupported(void)
         assert(net_radio_state(&env.radio) == NET_RADIO_ERROR);
     }
 
-    /* 5. Reject unsupported audio/aacp and text/html. */
+    /* 5. Constrained WAV ring: non-frame-aligned stream_free() (6 -> 0 -> 6 -> 64)
+     * across odd-sized TCP chunks must only ever push whole 4-byte stereo frames
+     * with zero L/R channel swap or phase shift. */
+    {
+        const char *hdr =
+            "HTTP/1.0 200 OK\r\n"
+            "Content-Type: audio/wav\r\n\r\n";
+        uint8_t pcm[64];
+        uint8_t wav[128];
+        size_t wlen;
+        size_t k;
+        static const uint16_t expected_frames[] = { 0U, 3U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 14U };
+        size_t expected_count = sizeof(expected_frames) / sizeof(expected_frames[0]);
+
+        for (k = 0U; k < 16U; k++) {
+            put_le16(pcm + k * 4U + 0U, (uint16_t)(0x1000U + k)); /* L */
+            put_le16(pcm + k * 4U + 2U, (uint16_t)(0x5000U + k)); /* R */
+        }
+        wlen = build_wav_with_junk(wav, 1U, 2U, 48000U, 16U, false, pcm, 48U);
+        assert(wlen == 44U + 48U);
+
+        setup_env(&env, NULL);
+        env.sink.enforce_wav_align = true;
+        env.sink.consume_free = true;
+        assert(net_radio_start(&env.radio, "http://192.168.1.5:8000/align.wav",
+                               100U, err, sizeof(err)));
+        assert(server_accept_handshake(&env, &srv, k_srv_ip, 8000U, 110U));
+        server_send(&env, &srv, hdr, strlen(hdr), 120U);
+        server_send(&env, &srv, wav, 44U, 130U);
+        assert(env.sink.start_calls == 1U);
+        assert(env.sink.start_codec == NET_RADIO_CODEC_WAV);
+        assert(env.sink.start_channels == 2U);
+
+        /* Chunk 1: 9 B (F0, F1, F2[0]) with free=6 -> pushes F0 (4 B), drops F1, leaves free=2. */
+        env.sink.stream_free_val = 6U;
+        server_send(&env, &srv, pcm + 0U, 9U, 140U);
+        assert(env.sink.audio_len == 4U);
+        assert(env.sink.stream_free_val == 2U);
+
+        /* Chunk 2: 6 B (F2[1..3], F3[0..2]) with free=0 -> drops F2, holds F3[0..2]. */
+        env.sink.stream_free_val = 0U;
+        server_send(&env, &srv, pcm + 9U, 6U, 150U);
+        assert(env.sink.audio_len == 4U);
+
+        /* Chunk 3: 10 B (F3[3], F4, F5, F6[0]) with free=6 -> pushes F3 (4 B), drops F4 & F5, holds F6[0]. */
+        env.sink.stream_free_val = 6U;
+        server_send(&env, &srv, pcm + 15U, 10U, 160U);
+        assert(env.sink.audio_len == 8U);
+        assert(env.sink.stream_free_val == 2U);
+
+        /* Chunk 4: 23 B (F6[1..3], F7..F11) with free=64 -> pushes F6..F11 cleanly. */
+        env.sink.stream_free_val = 64U;
+        server_send(&env, &srv, pcm + 25U, 23U, 170U);
+        assert(env.sink.audio_len == 32U);
+        net_radio_get_info(&env.radio, &info);
+        assert(info.bytes_rx == 48U);
+
+        /* Short frame-aligned stream_push return (4 of 8 B) drops F13 cleanly and keeps F14 aligned. */
+        env.sink.stream_free_val = 64U;
+        env.sink.push_cap = 4U;
+        server_send(&env, &srv, pcm + 48U, 8U, 180U); /* F12, F13 */
+        env.sink.push_cap = 0U;
+        server_send(&env, &srv, pcm + 56U, 4U, 190U); /* F14 */
+        assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
+        assert(env.sink.audio_len == expected_count * 4U);
+
+        for (k = 0U; k < expected_count; k++) {
+            uint16_t got_l = (uint16_t)env.sink.audio[k * 4U + 0U] |
+                             ((uint16_t)env.sink.audio[k * 4U + 1U] << 8);
+            uint16_t got_r = (uint16_t)env.sink.audio[k * 4U + 2U] |
+                             ((uint16_t)env.sink.audio[k * 4U + 3U] << 8);
+            assert(got_l == (uint16_t)(0x1000U + expected_frames[k]));
+            assert(got_r == (uint16_t)(0x5000U + expected_frames[k]));
+        }
+
+        net_radio_get_info(&env.radio, &info);
+        assert(info.bytes_rx == 60U);
+
+        /* Non-frame-aligned short stream_push return (contract violation) fails cleanly. */
+        env.sink.stream_free_val = 64U;
+        env.sink.push_cap = 2U;
+        server_send(&env, &srv, pcm + 60U, 4U, 200U); /* F15 */
+        assert(net_radio_state(&env.radio) == NET_RADIO_ERROR);
+        assert(env.sink.eof_calls == 1U);
+        assert(env.sink.last_eof_error);
+        net_radio_get_info(&env.radio, &info);
+        assert(strcmp(info.last_error, "wav stream misaligned") == 0);
+    }
+
+    /* 6. Reject unsupported audio/aacp and text/html. */
     {
         const char *aac_hdr =
             "ICY 200 OK\r\nContent-Type: audio/aacp\r\n\r\n";
@@ -1332,6 +1450,76 @@ static void test_backpressure_retry_and_stall(void)
     assert(net_radio_state(&env.radio) == NET_RADIO_ERROR);
     net_radio_get_info(&env.radio, &info);
     assert(strcmp(info.last_error, "tcp pool busy") == 0);
+
+    /* 5. net_tcp_tick() must not race net_radio_poll()'s 10 s stall timeout:
+     * (a) window_update at t+9500 ms keeps the stream alive past t+10000 ms,
+     * (b) on a true silent stall with net_tcp_tick() run BEFORE net_radio_poll(),
+     *     net_radio_poll() emits RST + NET_RADIO_ERROR + stream_eof(true). */
+    setup_env(&env, NULL);
+    assert(net_radio_start(&env.radio, "http://192.168.1.5:8000/race.mp3",
+                           100U, err, sizeof(err)));
+    assert(server_accept_handshake(&env, &srv, k_srv_ip, 8000U, 110U));
+    server_send(&env, &srv, ok_mp3, strlen(ok_mp3), 120U);
+    assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
+
+    /* Pause window at t=130 ms. */
+    env.sink.stream_free_val = 0U;
+    env.tx.count = 0U;
+    server_send(&env, &srv, payload, sizeof(payload), 130U);
+    assert(last_tx_ack_wnd(&env, &srv, &wnd));
+    assert(wnd == 0U);
+
+    /* Reopen window at t=130+9500=9630 ms; net_tcp conn->last_activity_ms stays 130. */
+    env.sink.stream_free_val = 4096U;
+    env.tx.count = 0U;
+    net_tcp_tick(&env.tcp, 9630U);
+    net_radio_poll(&env.radio, 9630U);
+    assert(last_tx_ack_wnd(&env, &srv, &wnd));
+    assert(wnd == NET_TCP_MSS);
+    assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
+
+    /* Past original 10 s idle mark (t=10130, 10500): no FIN, no RST, still streaming. */
+    env.tx.count = 0U;
+    net_tcp_tick(&env.tcp, 10130U);
+    net_radio_poll(&env.radio, 10130U);
+    net_tcp_tick(&env.tcp, 10500U);
+    net_radio_poll(&env.radio, 10500U);
+    assert(!tx_has_fin(&env, &srv));
+    assert(!tx_has_rst(&env, &srv));
+    assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
+    assert(env.sink.eof_calls == 0U);
+
+    /* Server resumes at t=130+11000=11130 ms; payload flows normally. */
+    server_send(&env, &srv, payload, sizeof(payload), 11130U);
+    assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
+    assert(env.sink.audio_len == sizeof(payload) * 2U);
+
+    /* True silent stall after t=11130 ms: run net_tcp_tick() BEFORE net_radio_poll(). */
+    {
+        uint8_t arp[60];
+        size_t alen = build_arp_reply(arp, k_srv_mac, k_srv_ip);
+        net_core_rx_frame(&env.core, arp, alen, 21100U);
+    }
+    env.tx.count = 0U;
+    net_tcp_tick(&env.tcp, 21129U);
+    net_radio_poll(&env.radio, 21129U);
+    assert(net_radio_state(&env.radio) == NET_RADIO_STREAMING);
+    assert(env.sink.eof_calls == 0U);
+    assert(!tx_has_fin(&env, &srv));
+    assert(!tx_has_rst(&env, &srv));
+
+    env.tx.count = 0U;
+    net_tcp_tick(&env.tcp, 21130U);
+    assert(!tx_has_fin(&env, &srv));
+    assert(!tx_has_rst(&env, &srv));
+    net_radio_poll(&env.radio, 21130U);
+    assert(net_radio_state(&env.radio) == NET_RADIO_ERROR);
+    net_radio_get_info(&env.radio, &info);
+    assert(strcmp(info.last_error, "stream stall timeout") == 0);
+    assert(!tx_has_fin(&env, &srv));
+    assert(tx_has_rst(&env, &srv));
+    assert(env.sink.eof_calls == 1U);
+    assert(env.sink.last_eof_error);
 }
 
 int main(void)

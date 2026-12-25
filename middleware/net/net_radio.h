@@ -43,6 +43,11 @@ typedef struct {
                             uint32_t sample_rate, uint8_t channels,
                             const char *station);
     size_t (*stream_free)(void *ctx);
+    /* For NET_RADIO_CODEC_WAV, len is always a whole-frame (channels * 2)
+     * multiple clamped to stream_free() (when non-NULL). Implementations must
+     * write whole-frame multiples (all-or-nothing or frame-aligned); a short
+     * frame-aligned return drops the remaining whole frames cleanly, while a
+     * non-frame-aligned short return fails the stream ("wav stream misaligned"). */
     size_t (*stream_push)(void *ctx, const uint8_t *data, size_t len);
     void (*stream_eof)(void *ctx, bool error);
     void (*on_meta)(void *ctx, const char *title, const char *station);
