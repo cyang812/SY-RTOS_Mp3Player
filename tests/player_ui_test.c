@@ -315,6 +315,7 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
             player.consumed_frames = 0ULL;
         } else {
             player.command_pending = false;
+            player.audio_source = PLAYER_AUDIO_SOURCE_SD;
             player.state = PLAYER_PLAYING;
             player.generation++;
             player.codec = is_wav ? TRACK_CODEC_WAV : TRACK_CODEC_MP3;
@@ -6303,6 +6304,362 @@ static void task7_ambient_clock_and_alarm_check(const uint8_t *font, size_t font
     }
 }
 
+static uint32_t count_lv_objects_recursive(lv_obj_t *node)
+{
+    uint32_t count = 1U;
+    uint32_t i;
+    uint32_t n;
+    if (node == NULL) {
+        return 0U;
+    }
+    n = lv_obj_get_child_count(node);
+    for (i = 0U; i < n; ++i) {
+        count += count_lv_objects_recursive(lv_obj_get_child(node, (int32_t)i));
+    }
+    return count;
+}
+
+static lv_obj_t *find_seek_slider(lv_obj_t *root)
+{
+    uint32_t i;
+    uint32_t n;
+    if (root == NULL) {
+        return NULL;
+    }
+    if (lv_obj_check_type(root, &lv_slider_class) &&
+        lv_slider_get_max_value(root) == 1000) {
+        return root;
+    }
+    n = lv_obj_get_child_count(root);
+    for (i = 0U; i < n; ++i) {
+        lv_obj_t *found = find_seek_slider(lv_obj_get_child(root, (int32_t)i));
+        if (found != NULL) {
+            return found;
+        }
+    }
+    return NULL;
+}
+
+static void task8_net_audio_ui_check(const uint8_t *font, size_t font_bytes)
+{
+    static PersistState loaded;
+    PlayerUiNetAudioSummary net_sum;
+    PlayerUiClockSummary clk;
+    PlayerUiAlarmSnapshot snap;
+    AlarmConfig cfg;
+    lv_obj_t *slider;
+    lv_obj_t *fav_btn;
+    lv_obj_t *prev_lbl;
+    lv_obj_t *next_lbl;
+    lv_obj_t *amb_view;
+    lv_area_t area;
+    char saved_title[sizeof loaded.last_title];
+    uint32_t qspi_w0;
+    uint32_t qspi_e0;
+    uint32_t obj_count_before;
+    uint32_t i;
+
+    /* Reset cleanly and start SD track 1, then pause at 45000 ms to persist bookmark. */
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    memset(mock_qspi, 0xFF, sizeof mock_qspi);
+    memset(&player, 0, sizeof player);
+    player.state = PLAYER_STOPPED;
+    player.audio_source = PLAYER_AUDIO_SOURCE_SD;
+    player.volume = 38U;
+    player.muted = true;
+    player.output_route = AUDIO_ROUTE_HEADPHONE;
+    player.sample_rate = 44100U;
+    player.duration_ms = 180000U;
+    player.seekable = true;
+    player.generation = 1U;
+    library.status = LIBRARY_READY;
+    library.count = 3U;
+    library.generation++;
+    metadata_available = false;
+    strict_pause_state_check = false;
+    reject_next_play_result = PLAYER_CONTROL_OK;
+    reject_next_pause_result = PLAYER_CONTROL_OK;
+    reject_next_stop_result = PLAYER_CONTROL_OK;
+    reject_stop_count = 0U;
+    reject_next_volume_result = PLAYER_CONTROL_OK;
+    assert(player_ui_init(font, font_bytes));
+    advance(30);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_LIBRARY));
+    advance(2);
+    assert(player_ui_request_action(PLAYER_UI_ACTION_PLAY_ROW, 1U));
+    advance(2);
+    player.consumed_frames = 45ULL * 44100ULL;
+    click(LV_SYMBOL_PAUSE);
+    advance(2);
+
+    memset(&loaded, 0, sizeof loaded);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(loaded.last_track_hash == playlist_path_hash(paths[1]));
+    assert(loaded.last_position_ms == 45000U);
+    memcpy(saved_title, loaded.last_title, sizeof saved_title);
+    assert(saved_title[0] != '\0');
+
+    /* 1. Transition SD -> NET_PCM (UDP): Now Playing & Ambient show live metadata,
+     *    Seek/Fav/Prev/Next disabled, zero QSPI writes, SD bookmark stays 45000 ms. */
+    qspi_w0 = qspi_write_calls;
+    qspi_e0 = qspi_erase_calls;
+    memset(&net_sum, 0, sizeof net_sum);
+    net_sum.mode = (uint8_t)PLAYER_UI_NET_AUDIO_UDP;
+    net_sum.sample_rate = 48000U;
+    net_sum.fill_pct = 55U;
+    strcpy_s(net_sum.title, sizeof net_sum.title, "Spotify - Track");
+    strcpy_s(net_sum.subtitle, sizeof net_sum.subtitle, "LAN DAC \xC2\xB7 UDP 48kHz");
+    strcpy_s(net_sum.badge, sizeof net_sum.badge, "UDP");
+    player_ui_set_net_audio_summary(&net_sum);
+
+    player.audio_source = PLAYER_AUDIO_SOURCE_NET_PCM;
+    player.state = PLAYER_PLAYING;
+    player.sample_rate = 48000U;
+    player.source_sample_rate = 48000U;
+    player.duration_ms = 0U;
+    player.seekable = false;
+    player.consumed_frames = 0ULL;
+    player.track_path_hash = 0ULL;
+    player.generation++;
+    advance(4);
+
+    assert(label(lv_screen_active(), "Spotify - Track") != NULL);
+    assert(label(lv_screen_active(), "LAN DAC \xC2\xB7 UDP 48kHz") != NULL);
+    assert(label(lv_screen_active(), "UDP") != NULL);
+
+    /* Seek slider, Fav, Prev, Next must be disabled/no-op. */
+    slider = find_seek_slider(lv_screen_active());
+    assert(slider != NULL && lv_obj_has_state(slider, LV_STATE_DISABLED));
+    seek_calls = 0U;
+    lv_obj_get_coords(slider, &area);
+    input.x = (uint16_t)((area.x1 + area.x2) / 2);
+    input.y = (uint16_t)((area.y1 + area.y2) / 2);
+    input.pressed = true;
+    advance(2);
+    input.pressed = false;
+    advance(2);
+    assert(seek_calls == 0U);
+
+    fav_btn = find_header_button("Fav");
+    if (fav_btn == NULL) {
+        fav_btn = find_header_button("Fav *");
+    }
+    assert(fav_btn != NULL && lv_obj_has_state(fav_btn, LV_STATE_DISABLED));
+    assert(!player_ui_is_track_favorite(playlist_path_hash(paths[1])));
+    assert(player_ui_request_action(PLAYER_UI_ACTION_TOGGLE_FAV, UINT32_MAX));
+    advance(2);
+    assert(!player_ui_is_track_favorite(playlist_path_hash(paths[1])));
+
+    prev_lbl = find_label(lv_screen_active(), LV_SYMBOL_PREV, true);
+    next_lbl = find_label(lv_screen_active(), LV_SYMBOL_NEXT, true);
+    assert(prev_lbl != NULL && lv_obj_has_state(lv_obj_get_parent(prev_lbl), LV_STATE_DISABLED));
+    assert(next_lbl != NULL && lv_obj_has_state(lv_obj_get_parent(next_lbl), LV_STATE_DISABLED));
+
+    /* Ambient also shows live Network Audio metadata and "UDP" badge. */
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_AMBIENT));
+    advance(4);
+    amb_view = find_visible_ambient_view();
+    assert(amb_view != NULL);
+    assert(label(amb_view, "Spotify - Track") != NULL);
+    assert(label(amb_view, "LAN DAC \xC2\xB7 UDP 48kHz") != NULL);
+    assert(label(amb_view, "UDP") != NULL);
+
+    /* Return to Now Playing; run > 5 s checkpoint window with zero QSPI writes/erases. */
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_NOW));
+    advance(2);
+    player.consumed_frames = 12ULL * 48000ULL;
+    for (i = 0U; i < 140U; ++i) {
+        player_ui_step(50U);
+    }
+    assert(qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+
+    /* Pause/Resume on NET_PCM works without modifying SD bookmark. */
+    pause_calls = 0U;
+    click(LV_SYMBOL_PAUSE);
+    assert(pause_calls == 1U && player.state == PLAYER_PAUSED);
+    assert(qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+    click(LV_SYMBOL_PLAY);
+    assert(player.state == PLAYER_PLAYING);
+
+    /* Return to SD / STOPPED: bookmark stays intact at track 1 @ 45000 ms,
+     * and stale Network Audio lyric status lines are cleared. */
+    player.audio_source = PLAYER_AUDIO_SOURCE_SD;
+    player.state = PLAYER_STOPPED;
+    player.sample_rate = 44100U;
+    player.duration_ms = 180000U;
+    player.seekable = true;
+    player.generation++;
+    memset(&net_sum, 0, sizeof net_sum);
+    player_ui_set_net_audio_summary(&net_sum);
+    advance(4);
+    assert(qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+    assert(label(lv_screen_active(), "Buffer 55%") == NULL);
+    assert(label(lv_screen_active(), "Live stream") == NULL);
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_AMBIENT));
+    advance(3);
+    amb_view = find_visible_ambient_view();
+    assert(amb_view != NULL);
+    assert(label(amb_view, "Buffer 55%") == NULL);
+    assert(label(amb_view, "Live stream") == NULL);
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_NOW));
+    advance(2);
+
+    memset(&loaded, 0, sizeof loaded);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(loaded.last_track_hash == playlist_path_hash(paths[1]));
+    assert(loaded.last_position_ms == 45000U);
+    assert(strcmp(loaded.last_title, saved_title) == 0);
+
+    last_play_start_ms = UINT32_MAX;
+    click(LV_SYMBOL_PLAY);
+    assert(strcmp(selected_path, paths[1]) == 0 && last_play_start_ms == 45000U);
+    player.consumed_frames = 45ULL * 44100ULL;
+    click(LV_SYMBOL_PAUSE);
+    advance(2);
+
+    /* 2. NET_STREAM (RADIO): ICY title update allocates zero LVGL objects, zero QSPI writes,
+     *    and Play/Pause never sends PAUSE (sends STOP cleanly instead). */
+    qspi_w0 = qspi_write_calls;
+    qspi_e0 = qspi_erase_calls;
+    memset(&net_sum, 0, sizeof net_sum);
+    net_sum.mode = (uint8_t)PLAYER_UI_NET_AUDIO_RADIO;
+    net_sum.sample_rate = 44100U;
+    strcpy_s(net_sum.title, sizeof net_sum.title, "SomaFM - Groove");
+    strcpy_s(net_sum.subtitle, sizeof net_sum.subtitle, "Web Radio \xC2\xB7 SomaFM");
+    strcpy_s(net_sum.badge, sizeof net_sum.badge, "ICY");
+    player_ui_set_net_audio_summary(&net_sum);
+
+    player.audio_source = PLAYER_AUDIO_SOURCE_NET_STREAM;
+    player.state = PLAYER_PLAYING;
+    player.codec = TRACK_CODEC_MP3;
+    player.sample_rate = 44100U;
+    player.source_sample_rate = 44100U;
+    player.duration_ms = 0U;
+    player.seekable = false;
+    player.consumed_frames = 0ULL;
+    player.track_path_hash = 0ULL;
+    player.generation++;
+    advance(4);
+
+    assert(label(lv_screen_active(), "SomaFM - Groove") != NULL);
+    assert(label(lv_screen_active(), "ICY") != NULL);
+
+    obj_count_before = count_lv_objects_recursive(lv_screen_active());
+    strcpy_s(net_sum.title, sizeof net_sum.title, "Live ICY Track 2");
+    player_ui_set_net_audio_summary(&net_sum);
+    advance(4);
+    assert(label(lv_screen_active(), "Live ICY Track 2") != NULL);
+    assert(count_lv_objects_recursive(lv_screen_active()) == obj_count_before);
+    assert(qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_AMBIENT));
+    advance(4);
+    amb_view = find_visible_ambient_view();
+    assert(amb_view != NULL && label(amb_view, "Live ICY Track 2") != NULL);
+    assert(count_lv_objects_recursive(lv_screen_active()) == obj_count_before);
+    assert(qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+
+    assert(player_ui_request_action(PLAYER_UI_ACTION_SCREEN, (uint32_t)PLAYER_UI_SCREEN_NOW));
+    advance(2);
+    pause_calls = 0U;
+    stop_calls = 0U;
+    strict_pause_state_check = true;
+    {
+        lv_obj_t *act_lbl = find_label(lv_screen_active(), LV_SYMBOL_STOP, true);
+        assert(act_lbl != NULL);
+        click_button_obj(lv_obj_get_parent(act_lbl));
+    }
+    strict_pause_state_check = false;
+    assert(pause_calls == 0U && stop_calls == 1U && player.state == PLAYER_STOPPED);
+    assert(qspi_write_calls == qspi_w0 && qspi_erase_calls == qspi_e0);
+
+    /* 3. Music Alarm preemption while NET_PCM is active: starts alarm with fade-in,
+     *    shows alarm_banner, restores pre-alarm vol/mute and SD resume bookmark on Dismiss. */
+    player.audio_source = PLAYER_AUDIO_SOURCE_NET_PCM;
+    player.state = PLAYER_PLAYING;
+    player.sample_rate = 48000U;
+    player.volume = 38U;
+    player.muted = true;
+    player.duration_ms = 0U;
+    player.seekable = false;
+    player.generation++;
+    net_sum.mode = (uint8_t)PLAYER_UI_NET_AUDIO_UDP;
+    strcpy_s(net_sum.title, sizeof net_sum.title, "Spotify - Track");
+    strcpy_s(net_sum.badge, sizeof net_sum.badge, "UDP");
+    player_ui_set_net_audio_summary(&net_sum);
+    advance(3);
+
+    memset(&clk, 0, sizeof clk);
+    clk.valid = true;
+    clk.year = 2026U;
+    clk.month = 12U;
+    clk.day = 25U;
+    clk.hour = 8U;
+    clk.minute = 29U;
+    clk.weekday = 5U;
+    clk.utc_epoch = 1798187340U;
+    player_ui_set_clock_summary(&clk);
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.enabled = true;
+    cfg.hour = 8U;
+    cfg.minute = 30U;
+    cfg.repeat = (uint8_t)ALARM_REPEAT_DAILY;
+    cfg.source = (uint8_t)ALARM_SOURCE_TRACK_INDEX;
+    cfg.track_index = 2U;
+    cfg.volume = 70U;
+    assert(player_ui_set_alarm_config(&cfg));
+    advance(2);
+
+    /* Simulate async PLAYER_COMMAND_PLAY: audio_source stays NET_PCM with command_pending=true
+     * for one update() tick before player_audio_task switches to SD. UI must not bounce back
+     * into Network Audio mode during the handoff tick. */
+    simulate_pending_switch = true;
+    clk.minute = 30U;
+    clk.utc_epoch += 60U;
+    player_ui_set_clock_summary(&clk);
+    player_ui_step(50U);
+
+    assert(player.command_pending);
+    assert(player.audio_source == PLAYER_AUDIO_SOURCE_NET_PCM);
+    assert(label(lv_screen_active(), "Spotify - Track") == NULL);
+    assert(label(lv_screen_active(), "UDP") == NULL);
+    assert(label(lv_screen_active(), "ALARM 08:30") != NULL);
+
+    simulate_pending_switch = false;
+    player.command_pending = false;
+    player.audio_source = PLAYER_AUDIO_SOURCE_SD;
+    player.state = PLAYER_PLAYING;
+    player.generation++;
+    player_ui_step(50U);
+
+    assert(player.audio_source == PLAYER_AUDIO_SOURCE_SD);
+    assert(player.state == PLAYER_PLAYING && strcmp(selected_path, paths[2]) == 0);
+    assert(player.volume == ALARM_FADE_START_VOL && !player.muted);
+    assert(label(lv_screen_active(), "ALARM 08:30") != NULL);
+
+    click("Dismiss");
+    assert(player.state == PLAYER_STOPPED && player.volume == 38U && player.muted);
+    assert(label(lv_screen_active(), "ALARM 08:30") == NULL);
+    player_ui_get_alarm_snapshot(&snap);
+    assert(snap.state == (uint8_t)ALARM_STATE_IDLE);
+
+    memset(&loaded, 0, sizeof loaded);
+    memset(mock_bkpsram, 0x00, sizeof mock_bkpsram);
+    assert(persist_load(&loaded));
+    assert(loaded.last_track_hash == playlist_path_hash(paths[1]));
+    assert(loaded.last_position_ms == 45000U);
+    assert(strcmp(loaded.last_title, saved_title) == 0);
+
+    last_play_start_ms = UINT32_MAX;
+    click(LV_SYMBOL_PLAY);
+    assert(strcmp(selected_path, paths[1]) == 0 && last_play_start_ms == 45000U);
+    metadata_available = true;
+}
+
 int main(int argc, char **argv)
 {
     uint8_t *font = NULL;
@@ -6970,6 +7327,8 @@ int main(int argc, char **argv)
     task8_boot_vinyl_ota_lan_and_actions_check(font, font_bytes);
     lv_deinit();
     task7_ambient_clock_and_alarm_check(font, font_bytes);
+    lv_deinit();
+    task8_net_audio_ui_check(font, font_bytes);
     fatal_report_check();
     lv_deinit();
     free(font);

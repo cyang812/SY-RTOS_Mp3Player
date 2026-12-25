@@ -7,6 +7,7 @@
 #include "audio_out.h"
 #include "sd_diskio.h"
 #include "library.h"
+#include "net_pcm_ring.h"
 #include "playlist.h"
 #include "spectrum.h"
 #include "track_metadata.h"
@@ -23,6 +24,12 @@ typedef enum {
 } PlayerState;
 
 typedef enum {
+    PLAYER_AUDIO_SOURCE_SD = 0,
+    PLAYER_AUDIO_SOURCE_NET_PCM = 1,
+    PLAYER_AUDIO_SOURCE_NET_STREAM = 2
+} PlayerAudioSource;
+
+typedef enum {
     PLAYER_COMMAND_PLAY,
     PLAYER_COMMAND_PAUSE,
     PLAYER_COMMAND_RESUME,
@@ -34,8 +41,19 @@ typedef enum {
     PLAYER_COMMAND_BALANCE,
     PLAYER_COMMAND_ROUTE,
     PLAYER_COMMAND_MUTE,
-    PLAYER_COMMAND_USB_MSC
+    PLAYER_COMMAND_USB_MSC,
+    PLAYER_COMMAND_NET_PCM,
+    PLAYER_COMMAND_NET_STREAM
 } PlayerCommand;
+
+/* Pack PLAYER_COMMAND_NET_STREAM value: codec [31:24], channels [23:20], sample_rate [19:0]. */
+#define PLAYER_NET_STREAM_PARAM(codec, channels, rate) \
+    ((((uint32_t)(codec) & 0xFFU) << 24) | \
+     (((uint32_t)(channels) & 0x0FU) << 20) | \
+     ((uint32_t)(rate) & 0xFFFFFU))
+#define PLAYER_NET_STREAM_CODEC(param)    ((TrackCodec)(((uint32_t)(param) >> 24) & 0xFFU))
+#define PLAYER_NET_STREAM_CHANNELS(param) ((uint8_t)(((uint32_t)(param) >> 20) & 0x0FU))
+#define PLAYER_NET_STREAM_RATE(param)     ((uint32_t)((uint32_t)(param) & 0xFFFFFU))
 
 typedef enum {
     PLAYER_CONTROL_OK,
@@ -115,6 +133,7 @@ typedef struct {
     bool muted;
     UsbMscStatus usb_msc;
     uint64_t track_path_hash;
+    PlayerAudioSource audio_source;
 } PlayerDiagnostics;
 
 typedef struct {
@@ -154,5 +173,19 @@ void player_audio_task(void *argument);
 /* Task-only snapshot; inspect the retained state directly when the CPU is halted. */
 void player_get_diagnostics(PlayerDiagnostics *snapshot);
 void player_get_spectrum(SpectrumSnapshot *snapshot);
+
+/* Gated NET_PCM APIs (safe while SD decoders own decoder_sdram). */
+NetPcmRing *player_net_pcm_ring(void);
+bool player_net_pcm_configure(uint32_t target_frames, bool drift_enabled);
+uint32_t player_net_pcm_write(const int16_t *pcm, uint32_t frames);
+void player_net_pcm_write_silence(uint32_t frames);
+uint32_t player_net_pcm_free_frames(void);
+uint8_t player_net_pcm_fill_pct(void);
+void player_net_pcm_get_stats(NetPcmRingStats *out);
+
+/* Gated NET_STREAM APIs (safe while SD reader owns the encoded ring). */
+size_t player_net_stream_free(void);
+size_t player_net_stream_push(const uint8_t *data, size_t len);
+void player_net_stream_eof(bool error);
 
 #endif

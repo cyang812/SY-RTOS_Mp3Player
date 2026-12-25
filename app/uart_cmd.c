@@ -1366,6 +1366,87 @@ static void handle_alarm(const char *cursor)
     }
 }
 
+static const char *net_audio_mode_name(uint8_t mode)
+{
+    switch ((PlayerUiNetAudioMode)mode) {
+    case PLAYER_UI_NET_AUDIO_UDP:   return "UDP";
+    case PLAYER_UI_NET_AUDIO_WS:    return "WS";
+    case PLAYER_UI_NET_AUDIO_RADIO: return "RADIO";
+    case PLAYER_UI_NET_AUDIO_IDLE:
+    default:                        return "IDLE";
+    }
+}
+
+static void handle_netaudio(const char *cursor)
+{
+    char sub[32];
+
+    if (!has_more_tokens(cursor)) {
+        NetServiceAudioStatus st;
+        net_service_get_audio_status(&st);
+        send_reply("[cmd] ok netaudio mode=%s en=%u rate=%" PRIu32 " fill=%u"
+                   " pkts=%" PRIu32 " lost=%" PRIu32 " underrun=%" PRIu32 " title=%s\r\n",
+                   net_audio_mode_name(st.mode),
+                   st.enabled ? 1U : 0U,
+                   st.sample_rate,
+                   (unsigned)st.fill_pct,
+                   st.packets_rx,
+                   st.packets_lost,
+                   st.underruns,
+                   st.title[0] != '\0' ? st.title : "-");
+        return;
+    }
+    if (!next_token(&cursor, sub, sizeof sub) || has_more_tokens(cursor)) {
+        send_error("netaudio", "bad_args");
+        return;
+    }
+    if (equals_ci(sub, "on")) {
+        net_service_set_audio_enabled(true);
+        send_reply("[cmd] ok netaudio en=1\r\n");
+    } else if (equals_ci(sub, "off")) {
+        net_service_set_audio_enabled(false);
+        send_reply("[cmd] ok netaudio en=0\r\n");
+    } else if (equals_ci(sub, "stop")) {
+        net_service_stop_audio();
+        send_reply("[cmd] ok netaudio stopped\r\n");
+    } else {
+        send_error("netaudio", "bad_args");
+    }
+}
+
+static void handle_radio(const char *cursor)
+{
+    char sub[32];
+
+    if (!next_token(&cursor, sub, sizeof sub)) {
+        send_error("radio", "bad_args");
+        return;
+    }
+    if (equals_ci(sub, "play")) {
+        char url[UART_CMD_LINE_CAPACITY];
+        char err[64];
+        if (!next_token(&cursor, url, sizeof url) || has_more_tokens(cursor)) {
+            send_error("radio", "bad_args");
+            return;
+        }
+        err[0] = '\0';
+        if (!net_service_radio_play(url, err, sizeof err)) {
+            send_error("radio", err[0] != '\0' ? err : "invalid");
+            return;
+        }
+        send_reply("[cmd] ok radio url=%s\r\n", url);
+    } else if (equals_ci(sub, "stop")) {
+        if (has_more_tokens(cursor)) {
+            send_error("radio", "bad_args");
+            return;
+        }
+        net_service_stop_audio();
+        send_reply("[cmd] ok radio stopped\r\n");
+    } else {
+        send_error("radio", "bad_args");
+    }
+}
+
 void uart_cmd_reset(void)
 {
     rx_length = 0U;
@@ -1398,7 +1479,8 @@ void uart_cmd_process_line(const char *line)
             send_error("help", "bad_args");
         } else {
             send_reply("[cmd] ok help cmds=ping,status,tracks,playlists,play,pause,resume,"
-                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,net,time,alarm,formats,ui,version,help\r\n");
+                       "stop,seek,vol,mute,eq,route,rescan,screen,usb,net,time,alarm,"
+                       "netaudio,radio,formats,ui,version,help\r\n");
         }
     } else if (equals_ci(verb, "version")) {
         if (has_more_tokens(cursor)) {
@@ -1453,6 +1535,10 @@ void uart_cmd_process_line(const char *line)
         handle_time(cursor);
     } else if (equals_ci(verb, "alarm")) {
         handle_alarm(cursor);
+    } else if (equals_ci(verb, "netaudio")) {
+        handle_netaudio(cursor);
+    } else if (equals_ci(verb, "radio")) {
+        handle_radio(cursor);
     } else {
         send_error(verb, "unknown_cmd");
     }

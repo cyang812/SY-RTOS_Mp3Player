@@ -10,6 +10,7 @@
 #include "os.h"
 #include "board.h"
 #include "mp3_stream.h"
+#include "decoder_sdram.h"
 #include "player.h"
 #include "playlist.h"
 #include "player_config.h"
@@ -86,6 +87,7 @@ static uint32_t metadata_yield_calls;
 static bool metadata_aborted_early;
 static bool metadata_waiting;
 static bool metadata_saw_audio_running;
+static uint32_t audio_inits;
 static uint32_t starts;
 static uint32_t reprimes;
 static uint32_t seek_calls;
@@ -134,6 +136,19 @@ static uint32_t usb_complete_ok_calls;
 static uint32_t sd_media_info_calls;
 static uint32_t sd_read_calls;
 static uint32_t sd_write_calls;
+static uint32_t track_open_calls;
+static uint32_t net_starve_start_seq;
+static uint32_t net_starve_underruns;
+static uint32_t net_resume_seq;
+static uint32_t net_zero_blocks;
+static uint32_t net_nonzero_blocks;
+static bool net_phase_eof_sent;
+static uint8_t net_stream_payload[16384];
+static size_t net_stream_payload_len;
+static uint8_t net_big_payload[24576];
+static size_t net_big_payload_len;
+static uint32_t net_big_push_offset;
+static uint32_t net_mp3_resync_calls;
 static bool usb_added_track;
 
 static void write_le16(uint8_t *dst, int16_t sample)
@@ -797,8 +812,118 @@ void usb_msc_device_get_status(UsbMscStatus *status)
     *status = mock_usb_status;
 }
 
+static void fill_stereo_square_pcm(int16_t *dst, uint32_t frames,
+                                   uint32_t rate, uint32_t tone_hz)
+{
+    uint32_t i;
+    for (i = 0U; i < frames; ++i) {
+        uint32_t phase = (uint32_t)((((uint64_t)i * (uint64_t)tone_hz) << 16) /
+                                    (uint64_t)rate) & 0xFFFFU;
+        int16_t val = (phase < 0x8000U) ? (int16_t)20000 : (int16_t)-20000;
+        dst[(size_t)i * 2U] = val;
+        dst[(size_t)i * 2U + 1U] = val;
+    }
+}
+
+static void build_net_mp3_stream_payload(void)
+{
+    size_t pos = 0U;
+    size_t i;
+    /* 120 bytes of mid-frame junk (no false sync that would call mp3_reset). */
+    for (i = 0U; i < 120U; ++i) {
+        net_stream_payload[pos++] = (uint8_t)(0x55U + (i & 0x0FU));
+    }
+#ifdef PLAYER_USE_HELIX
+    {
+        uint8_t frame[512];
+        size_t fbytes = mp3_fixture(frame, sizeof frame, 44100U, 2U, 128U, true, 0U);
+        assert(fbytes == 417U);
+        while (pos + fbytes <= sizeof net_stream_payload) {
+            memcpy(net_stream_payload + pos, frame, fbytes);
+            pos += fbytes;
+        }
+    }
+#else
+    /* 120B garbage + valid 417-byte sync frames filling 16 KiB (matching real Helix). */
+    while (pos + 417U <= sizeof net_stream_payload) {
+        size_t start = pos;
+        net_stream_payload[pos++] = 0xFFU;
+        net_stream_payload[pos++] = 0xFBU;
+        net_stream_payload[pos++] = 0x90U;
+        net_stream_payload[pos++] = 0x64U;
+        memset(net_stream_payload + pos, 0x00U, 413U);
+        pos = start + 417U;
+    }
+#endif
+    net_stream_payload_len = pos;
+}
+
+static void build_net_mp3_big_junk_payload(size_t junk_bytes)
+{
+    size_t pos = 0U;
+    assert(junk_bytes <= sizeof net_big_payload);
+    memset(net_big_payload, 0x55U, junk_bytes);
+    pos = junk_bytes;
+#ifdef PLAYER_USE_HELIX
+    {
+        uint8_t frame[512];
+        size_t fbytes = mp3_fixture(frame, sizeof frame, 44100U, 2U, 128U, true, 0U);
+        assert(fbytes == 417U);
+        while (pos + fbytes <= sizeof net_big_payload) {
+            memcpy(net_big_payload + pos, frame, fbytes);
+            pos += fbytes;
+        }
+    }
+#else
+    while (pos + 417U <= sizeof net_big_payload) {
+        size_t start = pos;
+        net_big_payload[pos++] = 0xFFU;
+        net_big_payload[pos++] = 0xFBU;
+        net_big_payload[pos++] = 0x90U;
+        net_big_payload[pos++] = 0x64U;
+        memset(net_big_payload + pos, 0x00U, 413U);
+        pos = start + 417U;
+    }
+#endif
+    net_big_payload_len = pos;
+    net_big_push_offset = 0U;
+}
+
+static void build_net_wav_mono16k_payload(void)
+{
+    size_t frames = 4096U;
+    uint32_t i;
+    assert(frames * 2U <= sizeof net_big_payload);
+    for (i = 0U; i < frames; ++i) {
+        uint32_t phase = (uint32_t)((((uint64_t)i * 1000ULL) << 16) / 16000ULL) & 0xFFFFU;
+        int16_t val = (phase < 0x8000U) ? (int16_t)20000 : (int16_t)-20000;
+        write_le16(net_big_payload + (size_t)i * 2U, val);
+    }
+    net_big_payload_len = frames * 2U;
+    net_big_push_offset = 0U;
+}
+
+static void build_net_wav_stream_payload(void)
+{
+    size_t frames = sizeof net_stream_payload / 4U;
+    int16_t pcm_buf[256 * 2];
+    size_t done = 0U;
+    while (done < frames) {
+        uint32_t take = (frames - done > 256U) ? 256U : (uint32_t)(frames - done);
+        uint32_t i;
+        fill_stereo_square_pcm(pcm_buf, take, 44100U, 1000U);
+        for (i = 0U; i < take; ++i) {
+            write_le16(net_stream_payload + (done + i) * 4U, pcm_buf[i * 2U]);
+            write_le16(net_stream_payload + (done + i) * 4U + 2U, pcm_buf[i * 2U + 1U]);
+        }
+        done += take;
+    }
+    net_stream_payload_len = frames * 4U;
+}
+
 TrackReadResult track_open(const char *path)
 {
+    track_open_calls++;
     assert(current_task == 1 && !mutex_locked && path != NULL && path[0] != '\0');
     if (control_scenario < 22 && strcmp(path, "unsupported.wav") != 0) {
         assert(strcmp(path, "demo.mp3") == 0);
@@ -1138,7 +1263,9 @@ Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
                      size_t capacity, Mp3PcmInfo *info)
 {
     size_t frame_bytes = (control_scenario == 11 || control_scenario == 19 ||
-                          control_scenario == 28 || control_scenario == 29) ? 3072U : 4U;
+                          control_scenario == 28 || control_scenario == 29) ? 3072U :
+                          (control_scenario == 31 || control_scenario == 33 ||
+                           control_scenario == 34 || control_scenario == 35) ? 417U : 4U;
     size_t index;
     assert(current_task == 0 && !mutex_locked && capacity >= 2304);
     memset(info, 0, sizeof *info);
@@ -1151,6 +1278,17 @@ Mp3Result mp3_decode(uint8_t **input, size_t *left, int16_t *pcm,
     if (skip_dma_during_decode && audio_running && !injected) {
         injected = true;
         pump_dma();
+    }
+    if ((control_scenario == 31 || control_scenario == 33 ||
+         control_scenario == 34 || control_scenario == 35) && (*input)[0] != 0xFFU) {
+        net_mp3_resync_calls++;
+        return MP3_UNSUPPORTED;
+    }
+    if ((control_scenario == 31 || control_scenario == 33 ||
+         control_scenario == 34 || control_scenario == 35) &&
+        ((*input)[1] != 0xFBU || (*input)[2] != 0x90U || (*input)[3] != 0x64U)) {
+        net_mp3_resync_calls++;
+        return MP3_CORRUPT;
     }
     *input += frame_bytes;
     *left -= frame_bytes;
@@ -1190,7 +1328,8 @@ static int16_t block_label(const int16_t *pcm)
 {
     size_t index;
     if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
-        control_scenario == 26 || control_scenario == 27) {
+        control_scenario == 26 || control_scenario == 27 ||
+        control_scenario >= 30 && control_scenario <= 35) {
         for (index = 0; index < 2304; ++index) {
             if (pcm[index] != 0) {
                 return 1;
@@ -1208,12 +1347,14 @@ AudioOutResult audio_out_init(uint32_t rate, AudioOutNotify callback, void *cont
 {
     assert(!mutex_locked && callback != NULL);
     if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
-        control_scenario == 26 || control_scenario == 27) {
+        control_scenario == 26 || control_scenario == 27 ||
+        control_scenario >= 30 && control_scenario <= 35) {
         assert(rate == 32000U || rate == 44100U || rate == 48000U);
     } else {
         assert(rate == 44100U);
     }
     last_init_rate = rate;
+    audio_inits++;
     notify = callback;
     notify_context = context;
     memset(&dma_progress, 0, sizeof dma_progress);
@@ -1231,7 +1372,8 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
     assert(!mutex_locked && frames == 1152 && !audio_running);
 #ifdef PLAYER_USE_HELIX
     if (control_scenario == 22 || control_scenario == 23 || control_scenario == 25 ||
-        control_scenario == 26 || control_scenario == 27) {
+        control_scenario == 26 || control_scenario == 27 ||
+        control_scenario >= 30 && control_scenario <= 35) {
         halves[0] = block_label(first);
         halves[1] = block_label(second);
     } else {
@@ -1258,7 +1400,8 @@ AudioOutResult audio_out_prime(const int16_t *first, const int16_t *second, size
         } else if (strcmp(opened_path, "seek.ape") == 0) {
             assert(first[0] == 0 && first[1] == 0);
         }
-    } else if (control_scenario != 22 && control_scenario != 23) {
+    } else if (control_scenario != 22 && control_scenario != 23 &&
+               control_scenario < 30) {
         if (prestart_seek_this_play == 0U) {
             assert(halves[0] == 1);
             assert(halves[1] == (file_length >= 8 ? 2 : 0));
@@ -1302,7 +1445,7 @@ AudioOutResult audio_out_start(void)
     assert(!mutex_locked &&
            (halves[0] == 1 || prestart_seek_this_play > 0U ||
             ((control_scenario == 25 || control_scenario == 26) && halves[0] != 0) ||
-            control_scenario == 27) &&
+            control_scenario == 27 || control_scenario >= 30) &&
            !audio_running);
     if (fail_start) {
         return AUDIO_OUT_HW_ERROR;
@@ -1411,6 +1554,11 @@ AudioOutResult audio_out_refill(uint32_t sequence, const int16_t *pcm, size_t fr
     assert(audio_running && sequence == dma_progress.sequence && sequence - committed == 1);
     assert(half != dma_progress.active_half && dma_progress.error_flags == 0);
     halves[half] = block_label(pcm);
+    if (halves[half] == 0) {
+        net_zero_blocks++;
+    } else {
+        net_nonzero_blocks++;
+    }
     committed = sequence;
     refills++;
     return AUDIO_OUT_OK;
@@ -1971,6 +2119,338 @@ static void execute(void)
                 assert(seek_calls == 3U && prestart_seek_calls == 1U);
                 multi_stage = 5U;
             }
+        } else if (control_scenario == 30) {
+            SpectrumSnapshot spec;
+            NetPcmRingStats rstats;
+            int16_t sq[1152 * 2];
+            player_get_spectrum(&spec);
+            if (multi_stage == 0U && player_net_pcm_ring() != NULL) {
+                /* audio_out_init() must complete BEFORE net_pcm_active latches. */
+                assert(audio_inits == 1U && last_init_rate == 48000U);
+                assert(track_open_calls == 0U);
+                assert(player_net_pcm_free_frames() == NET_PCM_RING_FRAMES);
+                assert(player_request(PLAYER_COMMAND_SEEK, NULL, 100U) == PLAYER_CONTROL_INVALID);
+                fill_stereo_square_pcm(sq, 1152U, 48000U, 1000U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                assert(net_pcm_ring_is_ready(player_net_pcm_ring()));
+                assert(player_net_pcm_fill_pct() > 0U);
+                player_net_pcm_get_stats(&rstats);
+                assert(rstats.target_frames == 2304U && rstats.ready);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.state == PLAYER_PLAYING &&
+                       dma_progress.sequence == 1U) {
+                assert(track_open_calls == 0U && last_init_rate == 48000U);
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_NET_PCM);
+                assert(!snapshot.seekable && snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(spectrum_has_signal(&spec));
+                assert(player_request(PLAYER_COMMAND_SEEK, NULL, 100U) == PLAYER_CONTROL_INVALID);
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_INVALID);
+                assert(player_request(PLAYER_COMMAND_VOLUME, NULL, 55U) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_EQ, NULL, AUDIO_EQ_BASS) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_ROUTE, NULL, AUDIO_ROUTE_SPEAKER) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_MUTE, NULL, 1U) == PLAYER_CONTROL_OK);
+                multi_stage = 2U;
+            } else if (multi_stage == 2U && snapshot.muted && snapshot.volume == 55U &&
+                       snapshot.eq_preset == AUDIO_EQ_BASS &&
+                       snapshot.output_route == AUDIO_ROUTE_SPEAKER &&
+                       !snapshot.command_pending) {
+                assert(volume == 55U && current_eq == AUDIO_EQ_BASS &&
+                       current_route == AUDIO_ROUTE_SPEAKER && current_muted);
+                assert(player_request(PLAYER_COMMAND_MUTE, NULL, 0U) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 3U;
+            } else if (multi_stage == 3U && snapshot.state == PLAYER_PAUSED &&
+                       !snapshot.command_pending) {
+                assert(spectrum_all_zero(&spec));
+                assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 4U;
+            } else if (multi_stage == 4U && snapshot.state == PLAYER_PLAYING &&
+                       snapshot.underruns >= 3U) {
+                /* Starved ring fed PLC silence without aborting to PLAYER_ERROR. */
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(track_open_calls == 0U);
+                assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 5U;
+            } else if (multi_stage == 5U && snapshot.state == PLAYER_STOPPED &&
+                       !snapshot.command_pending) {
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_SD);
+                assert(player_net_pcm_ring() == NULL);
+                assert(player_net_pcm_free_frames() == 0U);
+                assert(player_net_pcm_configure(2304U, false));
+                assert(player_request(PLAYER_COMMAND_NET_PCM, "WS", 44100U) == PLAYER_CONTROL_OK);
+                multi_stage = 6U;
+            } else if (multi_stage == 6U && snapshot.generation == 2U &&
+                       player_net_pcm_ring() != NULL) {
+                assert(audio_inits == 2U && last_init_rate == 44100U);
+                fill_stereo_square_pcm(sq, 1152U, 44100U, 1000U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                multi_stage = 7U;
+            } else if (multi_stage == 7U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_PLAYING && dma_progress.sequence == 1U) {
+                assert(last_init_rate == 44100U);
+                /* Rate-change preemption from 44.1 kHz to 48 kHz NET_PCM without BUSY. */
+                assert(player_net_pcm_configure(2304U, true));
+                assert(player_request(PLAYER_COMMAND_NET_PCM, "UDP", 48000U) == PLAYER_CONTROL_OK);
+                multi_stage = 8U;
+            } else if (multi_stage == 8U && snapshot.generation == 3U &&
+                       player_net_pcm_ring() != NULL) {
+                assert(audio_inits == 3U && last_init_rate == 48000U);
+                fill_stereo_square_pcm(sq, 1152U, 48000U, 1000U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                assert(player_net_pcm_write(sq, 1152U) == 1152U);
+                multi_stage = 9U;
+            } else if (multi_stage == 9U && snapshot.generation == 3U &&
+                       snapshot.state == PLAYER_PLAYING && dma_progress.sequence == 1U) {
+                assert(last_init_rate == 48000U && track_open_calls == 0U);
+                /* Preempt NET_PCM directly with SD playback. */
+                assert(player_request(PLAYER_COMMAND_PLAY, "stereo48k.wav", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 10U;
+            } else if (multi_stage == 10U && snapshot.generation == 4U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(track_open_calls == 1U && snapshot.completed);
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_SD);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                multi_stage = 11U;
+            }
+        } else if (control_scenario == 31) {
+            if (multi_stage == 0U && player_net_stream_free() > 0U) {
+                /* 120B garbage + 10 frames (417B each) = 4290B >= 4096B prefill;
+                 * drains completely after ~8 DMA ticks so starvation is exercised well within 16 ticks. */
+                size_t push = 120U + 10U * 417U;
+                assert(push <= net_stream_payload_len);
+                assert(track_open_calls == 0U);
+                assert(player_net_stream_push(net_stream_payload, push) == push);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.state == PLAYER_PLAYING &&
+                       dma_progress.sequence >= 1U) {
+                assert(track_open_calls == 0U);
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+#ifdef PLAYER_USE_HELIX
+                assert(mp3_skipped_bytes() >= 120U);
+#else
+                assert(net_mp3_resync_calls >= 120U);
+#endif
+                assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) == PLAYER_CONTROL_INVALID);
+                assert(player_request(PLAYER_COMMAND_RESUME, NULL, 0U) == PLAYER_CONTROL_INVALID);
+                assert(player_request(PLAYER_COMMAND_SEEK, NULL, 500U) == PLAYER_CONTROL_INVALID);
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_INVALID);
+                net_starve_start_seq = dma_progress.sequence;
+                net_starve_underruns = snapshot.underruns;
+                net_zero_blocks = 0U;
+                multi_stage = 2U;
+            } else if (multi_stage == 2U &&
+                       dma_progress.sequence >= net_starve_start_seq + 16U) {
+                /* Starved > 400 ms (16 * 26 ms = 416 ms >> 17 ms DMA window). */
+                assert(snapshot.state == PLAYER_PLAYING);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(snapshot.underruns > net_starve_underruns);
+                assert(net_zero_blocks > 0U);
+                {
+                    size_t avail = net_stream_payload_len - 120U;
+                    size_t push = avail < 8192U ? avail : 8192U;
+                    assert(player_net_stream_push(net_stream_payload + 120U, push) == push);
+                    net_nonzero_blocks = 0U;
+                    net_resume_seq = dma_progress.sequence;
+                }
+                multi_stage = 3U;
+            } else if (multi_stage == 3U &&
+                       dma_progress.sequence >= net_resume_seq + 4U) {
+                assert(snapshot.state == PLAYER_PLAYING);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(net_nonzero_blocks > 0U);
+                player_net_stream_eof(false);
+                multi_stage = 4U;
+            } else if (multi_stage == 4U && snapshot.state == PLAYER_STOPPED &&
+                       !snapshot.command_pending) {
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_SD);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(player_net_stream_free() == 0U);
+                assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                                      PLAYER_NET_STREAM_PARAM(TRACK_CODEC_MP3, 0U, 0U)) == PLAYER_CONTROL_OK);
+                multi_stage = 5U;
+            } else if (multi_stage == 5U && snapshot.generation == 2U &&
+                       player_net_stream_free() > 0U) {
+                size_t push = net_stream_payload_len < 6144U ? net_stream_payload_len : 6144U;
+                assert(player_net_stream_push(net_stream_payload, push) == push);
+                multi_stage = 6U;
+            } else if (multi_stage == 6U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_PLAYING && dma_progress.sequence >= 1U) {
+                assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 7U;
+            } else if (multi_stage == 7U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                                      PLAYER_NET_STREAM_PARAM(TRACK_CODEC_MP3, 0U, 0U)) == PLAYER_CONTROL_OK);
+                multi_stage = 8U;
+            } else if (multi_stage == 8U && snapshot.generation == 3U &&
+                       player_net_stream_free() > 0U) {
+                size_t push = net_stream_payload_len < 6144U ? net_stream_payload_len : 6144U;
+                assert(player_net_stream_push(net_stream_payload, push) == push);
+                multi_stage = 9U;
+            } else if (multi_stage == 9U && snapshot.generation == 3U &&
+                       snapshot.state == PLAYER_PLAYING && dma_progress.sequence >= 1U) {
+                player_net_stream_eof(true);
+                multi_stage = 10U;
+            } else if (multi_stage == 10U && snapshot.generation == 3U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_SD);
+                assert(track_open_calls == 0U);
+                multi_stage = 11U;
+            }
+        } else if (control_scenario == 32) {
+            SpectrumSnapshot spec;
+            player_get_spectrum(&spec);
+            if (multi_stage == 0U && player_net_stream_free() > 0U) {
+                size_t free_bytes = player_net_stream_free();
+                assert(track_open_calls == 0U);
+                assert((free_bytes % 4U) == 0U);
+                /* Task 6 WAV alignment: odd 5-byte push stores only 4 bytes (1 stereo frame). */
+                assert(player_net_stream_push(net_stream_payload, 5U) == 4U);
+                assert(player_net_stream_push(net_stream_payload + 4U, 9216U) == 9216U);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.state == PLAYER_PLAYING &&
+                       dma_progress.sequence >= 1U) {
+                assert(track_open_calls == 0U && last_init_rate == 44100U);
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
+                assert(snapshot.codec == TRACK_CODEC_WAV);
+                assert(spectrum_has_signal(&spec));
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_INVALID);
+                net_starve_start_seq = dma_progress.sequence;
+                net_starve_underruns = snapshot.underruns;
+                net_zero_blocks = 0U;
+                multi_stage = 2U;
+            } else if (multi_stage == 2U &&
+                       dma_progress.sequence >= net_starve_start_seq + 8U) {
+                /* WAV ring drained -> non-fatal PCM_REBUFFER with silence. */
+                assert(snapshot.state == PLAYER_PLAYING);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(snapshot.underruns > net_starve_underruns);
+                assert(net_zero_blocks > 0U);
+                assert(player_net_stream_push(net_stream_payload, 9216U) == 9216U);
+                net_nonzero_blocks = 0U;
+                net_resume_seq = dma_progress.sequence;
+                multi_stage = 3U;
+            } else if (multi_stage == 3U &&
+                       dma_progress.sequence >= net_resume_seq + 3U) {
+                assert(snapshot.state == PLAYER_PLAYING);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(net_nonzero_blocks > 0U);
+                assert(!net_phase_eof_sent);
+                player_net_stream_eof(false);
+                net_phase_eof_sent = true;
+                multi_stage = 4U;
+            } else if (multi_stage == 4U && snapshot.state == PLAYER_STOPPED &&
+                       !snapshot.command_pending) {
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_SD);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(track_open_calls == 0U);
+                /* Phase B: mono 16000 Hz WAV upsampled 2x to 32000 Hz. */
+                build_net_wav_mono16k_payload();
+                assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                                      PLAYER_NET_STREAM_PARAM(TRACK_CODEC_WAV, 1U, 16000U)) == PLAYER_CONTROL_OK);
+                multi_stage = 5U;
+            } else if (multi_stage == 5U && snapshot.generation == 2U &&
+                       player_net_stream_free() > 0U) {
+                size_t free_bytes = player_net_stream_free();
+                assert((free_bytes % 2U) == 0U);
+                assert(player_net_stream_push(net_big_payload, 3U) == 2U);
+                assert(player_net_stream_push(net_big_payload + 2U, 6144U) == 6144U);
+                multi_stage = 6U;
+            } else if (multi_stage == 6U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_PLAYING && dma_progress.sequence >= 1U) {
+                assert(track_open_calls == 0U && last_init_rate == 32000U);
+                assert(snapshot.codec == TRACK_CODEC_WAV);
+                assert(snapshot.source_sample_rate == 16000U);
+                assert(snapshot.input_channels == 1U);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                player_net_stream_eof(false);
+                multi_stage = 7U;
+            } else if (multi_stage == 7U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_STOPPED && !snapshot.command_pending) {
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_SD);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(track_open_calls == 0U);
+                /* USB MSC succeeds only once stopped. */
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_OK);
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 8U;
+            } else if (multi_stage == 8U && !snapshot.usb_msc.active) {
+                multi_stage = 9U;
+            }
+        } else if (control_scenario == 33) {
+            /* > 16,384 B (20,480 B, well under 36 KiB) leading junk must fail with PLAYER_ERROR_DECODER. */
+            if (net_big_push_offset < net_big_payload_len && player_net_stream_free() > 0U &&
+                snapshot.state != PLAYER_ERROR) {
+                size_t avail = player_net_stream_free();
+                size_t rem = net_big_payload_len - net_big_push_offset;
+                size_t take = avail < rem ? avail : rem;
+                assert(player_net_stream_push(net_big_payload + net_big_push_offset, take) == take);
+                net_big_push_offset += (uint32_t)take;
+            }
+        } else if (control_scenario == 34) {
+            /* 6,000 B leading junk followed by valid MP3 frames must lock without dropping frame 0. */
+            if (net_big_push_offset < net_big_payload_len && player_net_stream_free() > 0U) {
+                size_t avail = player_net_stream_free();
+                size_t rem = net_big_payload_len - net_big_push_offset;
+                size_t take = avail < rem ? avail : rem;
+                assert(player_net_stream_push(net_big_payload + net_big_push_offset, take) == take);
+                net_big_push_offset += (uint32_t)take;
+                if (net_big_push_offset == net_big_payload_len) {
+                    player_net_stream_eof(false);
+                }
+            }
+            if (multi_stage == 0U && snapshot.state == PLAYER_PLAYING &&
+                dma_progress.sequence >= 1U) {
+                assert(track_open_calls == 0U);
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_NET_STREAM);
+#ifdef PLAYER_USE_HELIX
+                /* 4,096 B skipped before mp3_reset(), then 1,904 B skipped before frame 0 sync. */
+                assert(mp3_skipped_bytes() == 1904U);
+#else
+                assert(net_mp3_resync_calls == 6000U);
+#endif
+                multi_stage = 1U;
+            }
+        } else if (control_scenario == 35) {
+            /* eof(false) called while in PCM_REBUFFER with < 8,192 B remaining drains cleanly. */
+            if (multi_stage == 0U && player_net_stream_free() > 0U) {
+                size_t push = 120U + 10U * 417U;
+                assert(player_net_stream_push(net_stream_payload, push) == push);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.state == PLAYER_PLAYING &&
+                       dma_progress.sequence >= 1U) {
+                net_starve_start_seq = dma_progress.sequence;
+                net_starve_underruns = snapshot.underruns;
+                net_zero_blocks = 0U;
+                multi_stage = 2U;
+            } else if (multi_stage == 2U &&
+                       dma_progress.sequence >= net_starve_start_seq + 14U) {
+                /* Confirmed in PCM_REBUFFER; push 2 frames (< 8,192 B) and immediately call eof(false). */
+                size_t tail_bytes = 2U * 417U;
+                assert(snapshot.state == PLAYER_PLAYING);
+                assert(snapshot.underruns > net_starve_underruns);
+                assert(net_zero_blocks > 0U);
+                net_nonzero_blocks = 0U;
+                assert(player_net_stream_push(net_stream_payload + 120U, tail_bytes) == tail_bytes);
+                player_net_stream_eof(false);
+                multi_stage = 3U;
+            } else if (multi_stage == 3U && snapshot.state == PLAYER_STOPPED &&
+                       !snapshot.command_pending) {
+                assert(snapshot.first_error.code == PLAYER_ERROR_NONE);
+                assert(snapshot.audio_source == PLAYER_AUDIO_SOURCE_SD);
+                assert(net_nonzero_blocks > 0U);
+                multi_stage = 4U;
+            }
         }
         if (ready(&tasks[0])) {
             current_task = 0;
@@ -2073,6 +2553,25 @@ static void scenario(const char *name)
     } else if (strcmp(name, "metadata-abort-switch") == 0) {
         control_scenario = 29;
         file_length = 20U * 3072U;
+    } else if (strcmp(name, "net-pcm") == 0) {
+        control_scenario = 30;
+    } else if (strcmp(name, "net-stream-mp3") == 0) {
+        control_scenario = 31;
+        build_net_mp3_stream_payload();
+    } else if (strcmp(name, "net-stream-wav") == 0) {
+        control_scenario = 32;
+        build_net_wav_stream_payload();
+    } else if (strcmp(name, "net-stream-mp3-junk-limit") == 0) {
+        control_scenario = 33;
+        build_net_mp3_big_junk_payload(20480U);
+    } else if (strcmp(name, "net-stream-mp3-resync6k") == 0) {
+        control_scenario = 34;
+        build_net_mp3_big_junk_payload(6000U);
+    } else if (strcmp(name, "net-stream-mp3-eof-rebuffer") == 0) {
+        control_scenario = 35;
+        build_net_mp3_stream_payload();
+    } else if (strcmp(name, "stop-superseded") == 0) {
+        control_scenario = 36;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -2175,6 +2674,48 @@ static void scenario(const char *name)
         assert(player_init("seek.flac"));
     } else if (control_scenario == 27) {
         assert(player_init("seek.m4a"));
+    } else if (control_scenario == 30) {
+        int16_t dummy[4] = {0};
+        NetPcmRingStats stats;
+        assert(player_init(NULL));
+        assert(player_net_pcm_ring() == NULL);
+        assert(player_net_pcm_free_frames() == 0U);
+        assert(player_net_pcm_fill_pct() == 0U);
+        assert(player_net_pcm_write(dummy, 2U) == 0U);
+        player_net_pcm_get_stats(&stats);
+        assert(stats.target_frames == 0U && stats.used_frames == 0U);
+        assert(player_request(PLAYER_COMMAND_NET_PCM, "UDP", 16000U) == PLAYER_CONTROL_INVALID);
+        assert(player_net_pcm_configure(2304U, true));
+        assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_NET_PCM, "UDP", 48000U) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 31) {
+        assert(player_init(NULL));
+        assert(player_net_stream_free() == 0U);
+        assert(player_net_stream_push(net_stream_payload, 100U) == 0U);
+        assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                              PLAYER_NET_STREAM_PARAM(TRACK_CODEC_FLAC, 2U, 44100U)) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                              PLAYER_NET_STREAM_PARAM(TRACK_CODEC_MP3, 0U, 0U)) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 32) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                              PLAYER_NET_STREAM_PARAM(TRACK_CODEC_WAV, 0U, 44100U)) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                              PLAYER_NET_STREAM_PARAM(TRACK_CODEC_WAV, 3U, 44100U)) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                              PLAYER_NET_STREAM_PARAM(TRACK_CODEC_WAV, 2U, 16001U)) == PLAYER_CONTROL_INVALID);
+        assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                              PLAYER_NET_STREAM_PARAM(TRACK_CODEC_WAV, 2U, 44100U)) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 33 || control_scenario == 34 || control_scenario == 35) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                              PLAYER_NET_STREAM_PARAM(TRACK_CODEC_MP3, 0U, 0U)) == PLAYER_CONTROL_OK);
+    } else if (control_scenario == 36) {
+        assert(player_init(NULL));
+        assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_OK);
+        assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_BUSY);
     } else if (strcmp(name, "unsupported-wav") == 0) {
         assert(player_init("unsupported.wav"));
     } else {
@@ -2206,9 +2747,22 @@ static void scenario(const char *name)
     execute();
     player_get_diagnostics(&diagnostics);
     assert(!opened);
-    if (control_scenario != 0) {
+    if (control_scenario == 33) {
+        assert(diagnostics.state == PLAYER_ERROR && led);
+        assert(diagnostics.first_error.code == PLAYER_ERROR_DECODER);
+        assert(diagnostics.first_error.source == PLAYER_SOURCE_DECODER);
+#ifdef PLAYER_USE_HELIX
+        assert(diagnostics.first_error.detail == -10002);
+#endif
+        assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
+        assert(starts == 0U && track_open_calls == 0U);
+        assert(net_big_push_offset <= net_big_payload_len);
+    } else if (control_scenario != 0) {
         assert(diagnostics.state == PLAYER_STOPPED && !led);
-        assert(diagnostics.first_error.code == PLAYER_ERROR_NONE && diagnostics.underruns == 0);
+        assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+        if (control_scenario < 30 || control_scenario == 34) {
+            assert(diagnostics.underruns == 0);
+        }
         assert(!diagnostics.command_pending && !diagnostics.seeking);
         if (control_scenario == 9) {
             static const ScanStep expected_steps[] = {
@@ -2401,6 +2955,38 @@ static void scenario(const char *name)
             assert(terminal_command_sent && diagnostics.generation == 2U);
             assert(diagnostics.completed && diagnostics.first_error.code == PLAYER_ERROR_NONE);
             assert(player_get_metadata() != NULL && starts == 2U && stops == 2U);
+        } else if (control_scenario == 30) {
+            assert(multi_stage == 11U && diagnostics.generation == 4U);
+            assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(track_open_calls == 1U);
+        } else if (control_scenario == 31) {
+            assert(multi_stage == 11U && diagnostics.generation == 3U);
+            assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(track_open_calls == 0U);
+        } else if (control_scenario == 32) {
+            assert(multi_stage == 9U && diagnostics.generation == 2U);
+            assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(track_open_calls == 0U);
+        } else if (control_scenario == 34) {
+            assert(multi_stage == 1U && diagnostics.generation == 1U);
+            assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(track_open_calls == 0U);
+            assert(diagnostics.decoded_frames >= 2U);
+        } else if (control_scenario == 35) {
+            assert(multi_stage == 4U && diagnostics.generation == 1U);
+            assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(track_open_calls == 0U);
+        } else if (control_scenario == 36) {
+            static const uint32_t expected[] = {1, 2, 3};
+            assert(diagnostics.completed && diagnostics.generation == 1U);
+            assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
+            assert(starts == 1U && stops == 1U && played_count == 3U);
+            assert(memcmp(played, expected, sizeof expected) == 0);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -2508,7 +3094,9 @@ int main(int argc, char **argv)
 {
     static const char *cases[] = {
 #ifdef PLAYER_USE_HELIX
-        "buffered-resync", "helix-seek", "helix-start-offset", "wav-playback"
+        "buffered-resync", "helix-seek", "helix-start-offset", "wav-playback",
+        "net-stream-mp3", "net-stream-mp3-junk-limit", "net-stream-mp3-resync6k",
+        "net-stream-mp3-eof-rebuffer"
 #else
         "normal", "short-read", "single-frame", "empty", "missing", "read-error",
         "truncated", "missed-dma", "decoder-error", "stop-error", "notify-error",
@@ -2520,7 +3108,10 @@ int main(int argc, char **argv)
         "play-start-offset", "play-start-eof", "play-start-supersede",
         "playlist-rescan-clear", "unsupported-wav", "wav-playback", "audio-controls",
         "usb-card-reader", "multiformat-playback", "flac-seek", "m4a-ape-playback-seek",
-        "metadata-ring-pump", "metadata-abort-switch"
+        "metadata-ring-pump", "metadata-abort-switch",
+        "net-pcm", "net-stream-mp3", "net-stream-wav",
+        "net-stream-mp3-junk-limit", "net-stream-mp3-resync6k",
+        "net-stream-mp3-eof-rebuffer", "stop-superseded"
 #endif
     };
     size_t index;

@@ -106,8 +106,8 @@ if ($Suite -eq 'Boot') {
     )
 } elseif ($Suite -eq 'Player') {
     $tests = @(
-        @{ Name = 'player'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\decoders\audio_format.c','middleware\text_encoding.c') + $decoderCommon },
-        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\decoders\audio_format.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $decoderCommon + $core }
+        @{ Name = 'player'; Defines = '/DSY_HELIX_HOST_TEST=1'; Sources = @('tests\player_test.c','app\player.c','app\stream_buffer.c','middleware\net_pcm_ring.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\decoders\audio_format.c','middleware\text_encoding.c') + $decoderCommon },
+        @{ Name = 'player-real-decoder'; Defines = '/DSY_HELIX_HOST_TEST=1 /DPLAYER_USE_HELIX=1'; Sources = @('tests\player_test.c','tests\mp3_fixture.c','app\player.c','app\stream_buffer.c','middleware\net_pcm_ring.c','middleware\wav_stream.c','middleware\spectrum.c','middleware\playlist.c','middleware\decoders\audio_format.c','middleware\text_encoding.c','middleware\mp3_stream.c','middleware\helix\helix_memory.c') + $decoderCommon + $core }
     )
 } elseif ($Suite -eq 'Diagnostics') {
     $tests = @(
@@ -133,15 +133,20 @@ if ($Suite -eq 'Boot') {
     )
 } elseif ($Suite -eq 'Net') {
     $tests = @(
+        @{ Name = 'net-pcm-ring'; Sources = @('tests\net_pcm_ring_test.c', 'middleware\net_pcm_ring.c', 'middleware\decoders\decoder_sdram.c') },
+        @{ Name = 'net-audio'; Sources = @('tests\net_audio_test.c', 'middleware\net\net_audio.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-core'; Sources = @('tests\net_core_test.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-dhcp-mdns'; Sources = @('tests\net_dhcp_mdns_test.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_core.c') },
-        @{ Name = 'net-sntp'; Sources = @('tests\net_sntp_test.c', 'middleware\net\net_sntp.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-dns'; Sources = @('tests\net_dns_test.c', 'middleware\net\net_dns.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-sntp'; Sources = @('tests\net_sntp_test.c', 'middleware\net\net_sntp.c', 'middleware\net\net_dns.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-tcp'; Sources = @('tests\net_tcp_test.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-console'; Sources = @('tests\net_console_test.c', 'middleware\net\net_console.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
-        @{ Name = 'net-http'; Sources = @('tests\net_http_test.c', 'middleware\net\net_http.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
+        @{ Name = 'net-ws'; Sources = @('tests\net_ws_test.c', 'middleware\net\net_ws.c') },
+        @{ Name = 'net-http'; Sources = @('tests\net_http_test.c', 'middleware\net\net_http.c', 'middleware\net\net_ws.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') },
         @{ Name = 'net-ota'; Defines = ('/I"{0}\boot"' -f $root); Sources = @('tests\net_ota_test.c', 'middleware\net\net_ota.c', 'boot\sbsfu_receipt.c') },
         @{ Name = 'eth-net'; Defines = ('/DSTM32F746xx /DUSE_HAL_DRIVER /DTEST_CORE_CONTEXT=1 /DTEST_ETH_NET=1 /I"{0}\tests\fakes" /I"{0}\third_party\stm32cubef7\Drivers\STM32F7xx_HAL_Driver\Inc" /I"{0}\third_party\stm32cubef7\Drivers\CMSIS\Device\ST\STM32F7xx\Include"' -f $root); Sources = @('tests\eth_net_test.c', 'bsp\eth_net.c') },
-        @{ Name = 'net-service'; Defines = ('/DTEST_NET_SERVICE=1 /I"{0}\boot"' -f $root); Sources = @('tests\net_service_test.c', 'app\net_service.c', 'app\app_version.c', 'boot\sbsfu_receipt.c', 'middleware\audio_eq.c', 'middleware\alarm_clock.c', 'middleware\calendar_time.c', 'middleware\decoders\audio_format.c', 'middleware\net\net_core.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_sntp.c', 'middleware\net\net_tcp.c', 'middleware\net\net_console.c', 'middleware\net\net_http.c', 'middleware\net\net_ota.c') }
+        @{ Name = 'net-service'; Defines = ('/DTEST_NET_SERVICE=1 /I"{0}\boot"' -f $root); Sources = @('tests\net_service_test.c', 'app\net_service.c', 'app\app_version.c', 'boot\sbsfu_receipt.c', 'middleware\audio_eq.c', 'middleware\alarm_clock.c', 'middleware\calendar_time.c', 'middleware\decoders\audio_format.c', 'middleware\net_pcm_ring.c', 'middleware\net\net_core.c', 'middleware\net\net_dhcp.c', 'middleware\net\net_mdns.c', 'middleware\net\net_dns.c', 'middleware\net\net_sntp.c', 'middleware\net\net_tcp.c', 'middleware\net\net_console.c', 'middleware\net\net_http.c', 'middleware\net\net_ws.c', 'middleware\net\net_audio.c', 'middleware\net\net_radio.c', 'middleware\net\net_ota.c') },
+        @{ Name = 'net-radio'; Sources = @('tests\net_radio_test.c', 'middleware\net\net_radio.c', 'middleware\net\net_dns.c', 'middleware\net\net_tcp.c', 'middleware\net\net_core.c') }
     )
 } elseif ($Suite -eq 'Evidence') {
     $tests = @(

@@ -14,8 +14,8 @@ header{display:flex;align-items:center;justify-content:space-between;gap:8px;pad
 .dot{width:9px;height:9px;border-radius:50%;background:var(--err);box-shadow:0 0 8px var(--err)}
 .dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
 .pill{background:var(--card2);border:1px solid var(--line);border-radius:999px;padding:3px 9px;font-size:11px;color:var(--mut);white-space:nowrap}
-.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:12px}
-.tab{background:transparent;border:0;color:var(--mut);padding:8px 4px;border-radius:9px;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap}
+.tabs{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:12px}
+.tab{background:transparent;border:0;color:var(--mut);padding:8px 2px;border-radius:9px;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap}
 .tab.act{background:var(--card2);color:var(--acc);box-shadow:inset 0 0 0 1px var(--line)}
 .panel{display:none}.panel.act{display:block}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:10px}
@@ -80,10 +80,11 @@ h3{margin:0 0 8px;font-size:14px}
 <div class="row" style="gap:6px"><span class="pill" id="ippill">LAN</span><span class="pill" id="fwpill">fw --</span></div>
 </header>
 <nav class="tabs">
-<button class="tab act" data-tab="np">Now Playing</button>
+<button class="tab act" data-tab="np">Now</button>
 <button class="tab" data-tab="lib">Library</button>
+<button class="tab" data-tab="stm">Stream</button>
 <button class="tab" data-tab="con">Console</button>
-<button class="tab" data-tab="sys">System &amp; OTA</button>
+<button class="tab" data-tab="sys">System</button>
 </nav>
 
 <section class="panel act" id="tab-np">
@@ -146,7 +147,7 @@ h3{margin:0 0 8px;font-size:14px}
 <section class="panel" id="tab-lib">
 <div class="card">
 <div class="row" style="margin-bottom:8px">
-<input class="grow" type="search" id="lq" placeholder="Search title or artist...">
+<input class="grow" type="search" id="lq" placeholder="Search...">
 <button class="btn fav" id="lfav" style="min-height:34px;padding:5px 10px">&#9733; Favs</button>
 </div>
 <div class="seg" id="lfmts">
@@ -164,6 +165,67 @@ h3{margin:0 0 8px;font-size:14px}
 <span id="linfo">0 tracks</span>
 <button class="btn" id="lnext" style="min-height:32px;padding:5px 12px">Next</button>
 </div>
+</div>
+</section>
+
+<section class="panel" id="tab-stm">
+<div class="card">
+<div class="row" style="justify-content:space-between;margin-bottom:6px">
+<h3 style="margin:0">Network Audio</h3>
+<div class="row" style="gap:6px"><span class="badge" id="smode">IDLE</span><span class="pill" id="srate">--</span></div>
+</div>
+<div class="np-title" id="stitle" style="font-size:17px">Idle</div>
+<div class="np-sub" id="ssub" style="margin-bottom:6px">--</div>
+<div class="bar-wrap">
+<div class="bar-hd"><span id="smeta">pkts 0 | lost 0</span><span id="sfillt">0%</span></div>
+<div class="bar"><i id="sfillb"></i></div>
+</div>
+<div class="row" style="margin-top:8px">
+<label class="grow" style="display:flex;align-items:center;gap:6px;color:var(--tx)"><input type="checkbox" id="sudp" checked>UDP 4010 Auto-Accept</label>
+<button class="btn warn sm" id="sstop">Stop</button>
+</div>
+<div class="msg" id="smsg"></div>
+</div>
+
+<div class="card">
+<div class="row" style="justify-content:space-between;margin-bottom:6px">
+<h3 style="margin:0">Browser Cast (ws://)</h3>
+<span class="pill" id="castst">Idle</span>
+</div>
+<input type="file" id="cfile" accept="audio/*" style="width:100%;font-size:12px;color:var(--mut)">
+<div class="scrub"><input type="range" id="cseek" min="0" max="1000" value="0" disabled></div>
+<div class="times"><span id="cpos">0:00</span><span id="cdur">0:00</span></div>
+<div class="row" style="margin-top:8px">
+<button class="btn pri sm" id="cplay" disabled>Play</button>
+<button class="btn sm" id="cstop" disabled>Stop</button>
+<span class="item-a grow" id="cname" style="text-align:right">Pick audio file</span>
+</div>
+<div class="msg" id="castmsg"></div>
+</div>
+
+<div class="card">
+<div class="row" style="justify-content:space-between;margin-bottom:6px">
+<h3 style="margin:0">HTTP/ICY Radio</h3>
+<span class="pill" id="rst">IDLE</span>
+</div>
+<div class="row" style="margin-bottom:8px">
+<input class="grow" type="text" id="rurl" placeholder="http://host:port/stream">
+<button class="btn pri sm" id="rplay">Play</button>
+<button class="btn sm" id="rstop">Stop</button>
+</div>
+<div class="seg" id="rpre">
+<button class="btn" data-u="http://ice1.somafm.com/groovesalad-128-mp3">Groove Salad</button>
+<button class="btn" data-u="http://ice1.somafm.com/dronezone-128-mp3">Drone Zone</button>
+<button class="btn" data-u="http://ice1.somafm.com/lush-128-mp3">Lush</button>
+</div>
+<div class="item-a" id="rinfo" style="margin-top:8px">Plain http:// MP3/WAV only</div>
+<div class="msg" id="rmsg"></div>
+</div>
+
+<div class="card">
+<h3 style="margin-bottom:4px">PC DAC Sender</h3>
+<div class="item-a" id="stip" style="font-family:ui-monospace,Consolas,monospace;word-break:break-all">python tools/net/lan_dac_sender.py --host mp3player.local --loopback</div>
+<div class="item-a" style="margin-top:4px">Tone: add <code>--tone 440</code></div>
 </div>
 </section>
 
@@ -245,7 +307,7 @@ h3{margin:0 0 8px;font-size:14px}
 <h3 style="margin:0">Firmware OTA (.sfb)</h3>
 <span class="pill" id="otast">IDLE</span>
 </div>
-<div class="drop" id="drop">Drop signed .sfb bundle here or tap to choose</div>
+<div class="drop" id="drop">Drop .sfb or tap to choose</div>
 <input type="file" id="ofile" accept=".sfb" style="display:none">
 <div class="row" style="justify-content:space-between;margin-top:8px">
 <span class="pill" id="oname">No file selected</span>
@@ -264,7 +326,8 @@ h3{margin:0 0 8px;font-size:14px}
 (function(){
 "use strict";
 var $=function(id){return document.getElementById(id)};
-var st={tab:"np",pstate:"STOPPED",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0,cseq:0,cgen:0,cpaused:false,conT:0,conBusy:false,conRepoll:false,clines:[],cpart:false,chist:[],chidx:0,almDirty:false,almLoaded:false};
+var st={tab:"np",ip:"mp3player.local",pstate:"STOPPED",netAudio:"IDLE",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0,cseq:0,cgen:0,cpaused:false,conT:0,conBusy:false,conRepoll:false,clines:[],cpart:false,chist:[],chidx:0,almDirty:false,almLoaded:false};
+var cst={pcm:null,frames:0,pos:0,name:"",ws:null,playing:false,timer:0,ka:0,scrub:false,gen:0};
 var eqLbl=["60Hz","230Hz","910Hz","3.6kHz","14kHz"];
 
 function setMsg(id,txt,cls){
@@ -375,6 +438,7 @@ document.querySelectorAll(".tab").forEach(function(b){
     document.querySelectorAll(".tab").forEach(function(x){x.classList.toggle("act",x===b)});
     document.querySelectorAll(".panel").forEach(function(p){p.classList.toggle("act",p.id==="tab-"+st.tab)});
     if(st.tab==="lib")loadTracks();
+    if(st.tab==="stm")refreshStream();
     if(st.tab==="con")startConPoll();else stopConPoll();
     if(st.tab==="sys"){loadAlarm(!st.almLoaded);refreshSys()}
   };
@@ -383,18 +447,21 @@ document.querySelectorAll(".tab").forEach(function(b){
 function refreshStatus(){
   apiGet("/api/status",function(d){
     st.pstate=d.state||"STOPPED";
+    st.netAudio=d.netAudio||"IDLE";
     st.cur=d.index===undefined?-1:d.index;
     st.dur=d.durMs||0;
     st.screen=d.screen!==false;
     $("ldot").classList.toggle("on",d.link!==false);
+    st.ip=d.ip||"mp3player.local";
     $("ippill").textContent=d.ip||"LAN";
+    $("stip").textContent="python tools/net/lan_dac_sender.py --host "+st.ip+" --loopback";
     $("fwpill").textContent="fw "+(d.fw||"--")+(d.sec!==undefined?" s"+d.sec:"");
     $("title").textContent=d.title||"Stopped";
     $("artist").textContent=[d.artist,d.album].filter(Boolean).join(" - ")||"--";
-    $("stbadge").textContent=st.pstate;
+    $("stbadge").textContent=st.netAudio!=="IDLE"?st.netAudio:st.pstate;
     $("fmtbadge").textContent=d.format||"--";
     $("ratebadge").textContent=d.sampleRate?(Math.round(d.sampleRate/100)/10+"kHz"+(d.bitDepth?"/"+d.bitDepth+"b":"")+(d.bitrate?" "+d.bitrate+"k":"")):"--";
-    $("bplay").textContent=(st.pstate==="PLAYING"||st.pstate==="DRAINING")?"Pause":"Play";
+    $("bplay").textContent=(st.pstate==="PLAYING"||st.pstate==="DRAINING")?(st.netAudio==="RADIO"?"Stop":"Pause"):"Play";
     $("bfav").classList.toggle("act",!!d.fav);
     $("bfav").innerHTML=d.fav?"&#9733;":"&#9734;";
     var sk=$("seek");
@@ -515,7 +582,7 @@ $("bprev").onclick=function(){ctrl({cmd:"prev"})};
 $("bnext").onclick=function(){ctrl({cmd:"next"})};
 $("bstop").onclick=function(){ctrl({cmd:"stop"})};
 $("bplay").onclick=function(){
-  if(st.pstate==="PLAYING"||st.pstate==="DRAINING")ctrl({cmd:"pause"});
+  if(st.pstate==="PLAYING"||st.pstate==="DRAINING")ctrl({cmd:st.netAudio==="RADIO"?"stop":"pause"});
   else if(st.pstate==="PAUSED")ctrl({cmd:"resume"});
   else ctrl({cmd:"play",index:st.cur>=0?st.cur:0});
 };
@@ -569,7 +636,7 @@ function pickFile(f){
   st.ofile=f;
   $("oname").textContent=f.name+" ("+Math.round(f.size/1024)+" KB)";
   $("bota").disabled=false;
-  showMsg("Ready to upload "+f.name,"");
+  showMsg("Ready: "+f.name,"");
 }
 var drop=$("drop");
 drop.onclick=function(){$("ofile").click()};
@@ -583,7 +650,7 @@ function waitReboot(){
   var t=setInterval(function(){
     if(inFlight)return;
     tries++;
-    if(tries>40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err");return}
+    if(tries>40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout","err");return}
     inFlight=true;
     var ac=typeof AbortController!=="undefined"?new AbortController():null;
     var to=ac?setTimeout(function(){ac.abort()},2500):0;
@@ -595,19 +662,19 @@ function waitReboot(){
     }).then(function(d){
       if(d.state==="REBOOT_PENDING"||d.state==="STAGING"){
         $("olbl").textContent="Rebooting ("+tries+"s)...";
-        if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err")}
+        if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout","err")}
         return;
       }
       clearInterval(t);st.otaBusy=false;$("bota").disabled=false;
       $("otast").textContent=d.state||"IDLE";
       $("olbl").textContent="Online: fw "+(d.fw||"--");
       $("obar").style.width="100%";$("opct").textContent="100%";
-      showMsg("Reconnected! Active fw "+(d.fw||"--")+" (prev "+(st.oldFw||"--")+")","ok");
+      showMsg("Online fw "+(d.fw||"--")+" (was "+(st.oldFw||"--")+")","ok");
       refreshStatus();refreshSys();
     }).catch(function(){
       $("ldot").classList.remove("on");
       $("olbl").textContent="Rebooting ("+tries+"s)...";
-      if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err")}
+      if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout","err")}
     }).then(function(){
       if(to)clearTimeout(to);
       inFlight=false;
@@ -620,7 +687,7 @@ $("bota").onclick=function(){
   st.otaBusy=true;$("bota").disabled=true;
   st.oldFw=$("fwpill").textContent;
   $("obar").style.width="0%";$("opct").textContent="0%";$("olbl").textContent="Uploading...";
-  showMsg("Uploading firmware to QSPI download slot...","");
+  showMsg("Uploading to QSPI...","");
   var x=new XMLHttpRequest();
   x.open("POST","/api/ota",true);
   x.setRequestHeader("Content-Type","application/octet-stream");
@@ -636,25 +703,165 @@ $("bota").onclick=function(){
     if(x.status>=200&&x.status<300&&j.ok!==false){
       $("otast").textContent="REBOOTING";
       $("olbl").textContent="Staged! Waiting for reboot...";
-      showMsg("Upload OK ("+(j.bytes||st.ofile.size)+" B). Rebooting into SBSFU...","ok");
+      showMsg("OK ("+(j.bytes||st.ofile.size)+" B), rebooting...","ok");
       setTimeout(waitReboot,2500);
     }else{
       st.otaBusy=false;$("bota").disabled=false;
       $("olbl").textContent="Failed";
-      showMsg("OTA rejected ("+x.status+"): "+(j.err||x.responseText||"error"),"err");
+      showMsg("Rejected ("+x.status+"): "+(j.err||x.responseText||"err"),"err");
     }
   };
   x.onerror=function(){
     st.otaBusy=false;$("bota").disabled=false;$("olbl").textContent="Failed";
-    showMsg("Network error during upload.","err");
+    showMsg("Upload net err","err");
   };
   x.send(st.ofile);
+};
+
+function refreshStream(){
+  apiGet("/api/stream",function(d){
+    var m=d.mode||"IDLE",r=d.rate||0,f=Math.max(0,Math.min(100,d.fillPct||0));
+    $("smode").textContent=m;
+    $("srate").textContent=r?(Math.round(r/100)/10+"kHz"):"--";
+    $("stitle").textContent=d.title||d.radioStation||(m==="IDLE"?"Idle":m);
+    $("ssub").textContent=[d.artist,d.source,d.radioStation].filter(Boolean).join(" - ")||"--";
+    $("smeta").textContent="pkts "+(d.pkts||0)+" | lost "+(d.lost||0)+" | urun "+(d.underrun||0);
+    $("sfillt").textContent=f+"%";
+    $("sfillb").style.width=f+"%";
+    if(document.activeElement!==$("sudp")&&typeof d.enabled==="boolean")$("sudp").checked=d.enabled;
+    var rs=d.radioState||"IDLE",ri=[d.radioStation,m==="RADIO"?d.title:""].filter(Boolean).join(" - ");
+    $("rst").textContent=rs;
+    if(rs==="IDLE"&&!d.radioErr){setMsg("rmsg","");$("rinfo").textContent="Plain http:// MP3/WAV only"}
+    else{
+      if(d.radioErr)setMsg("rmsg",d.radioErr,"err");
+      else if(rs==="STREAMING")setMsg("rmsg",d.radioStation||d.title||"Streaming","ok");
+      if(ri)$("rinfo").textContent=ri;
+    }
+  });
+}
+function radioPlay(u){
+  u=(u||"").trim();
+  if(!u){setMsg("rmsg","Enter http:// URL","err");return}
+  if(u.toLowerCase().indexOf("https://")===0){setMsg("rmsg","Only plain http:// supported","err");return}
+  $("rurl").value=u;
+  setMsg("rmsg","Connecting...","");
+  postMsg("/api/stream",{action:"radio_play",url:u},"rmsg","Radio starting",refreshStream);
+}
+function castUi(){
+  var has=!!cst.pcm;
+  $("cplay").disabled=!has;
+  $("cplay").textContent=cst.playing?"Pause":"Play";
+  $("cstop").disabled=!has&&!cst.ws;
+  $("cseek").disabled=!has;
+  if(!cst.scrub){$("cseek").value=cst.frames?Math.round(cst.pos*1000/cst.frames):0;$("cpos").textContent=fmtTime(cst.pos/48)}
+  $("cdur").textContent=fmtTime(cst.frames/48);
+}
+function castStop(msg,cls){
+  clearInterval(cst.timer);cst.timer=0;
+  clearInterval(cst.ka);cst.ka=0;
+  cst.playing=false;
+  var w=cst.ws;cst.ws=null;
+  if(w&&w.readyState<2){try{if(w.readyState===1)w.send('{"cmd":"stop"}');w.close(1000)}catch(_){}}
+  cst.pos=0;$("castst").textContent="Idle";
+  if(msg)setMsg("castmsg",msg,cls||"");
+  castUi();
+}
+function castPump(){
+  var w=cst.ws,ch=352,n=0;
+  if(!cst.playing||!w||w.readyState!==1||!cst.pcm)return;
+  while(n<6&&w.bufferedAmount<16384&&cst.pos<cst.frames){
+    var take=Math.min(ch,cst.frames-cst.pos);
+    w.send(cst.pcm.slice(cst.pos*2,(cst.pos+take)*2).buffer);
+    cst.pos+=take;n++;
+  }
+  castUi();
+  if(cst.pos>=cst.frames&&w.bufferedAmount===0)castStop("Cast finished","ok");
+}
+function truncUtf8(s,max){
+  s=String(s||"");
+  var o="",b=0,i,c,c2,n;
+  for(i=0;i<s.length;i++){
+    c=s.charCodeAt(i);
+    if(c>=0xD800&&c<=0xDBFF&&i+1<s.length){
+      c2=s.charCodeAt(i+1);
+      if(c2>=0xDC00&&c2<=0xDFFF){n=4;if(b+n>max)break;o+=s[i]+s[i+1];b+=n;i++;continue}
+    }
+    n=c<0x80?1:c<0x800?2:3;
+    if(b+n>max)break;
+    o+=s[i];b+=n;
+  }
+  return o;
+}
+function castStart(){
+  if(!cst.pcm||(cst.ws&&cst.ws.readyState===0))return;
+  if(cst.ws&&cst.ws.readyState===1){
+    cst.playing=!cst.playing;
+    if(cst.playing){clearInterval(cst.ka);cst.ka=0;$("castst").textContent="Casting";if(!cst.timer)cst.timer=setInterval(castPump,8)}
+    else{$("castst").textContent="Paused";clearInterval(cst.timer);cst.timer=0;if(!cst.ka)cst.ka=setInterval(function(){if(cst.ws&&cst.ws.readyState===1)cst.ws.send('{"cmd":"ping"}')},20000)}
+    castUi();return;
+  }
+  var proto=location.protocol==="https:"?"wss://":"ws://";
+  var w=new WebSocket(proto+location.host+"/ws/audio");
+  w.binaryType="arraybuffer";cst.ws=w;$("castst").textContent="Connecting";
+  setMsg("castmsg","Connecting ws://...","");
+  w.onopen=function(){
+    if(cst.ws!==w)return;
+    var raw=cst.name.replace(/[\x00-\x1f]/g,""),tb=95,t=truncUtf8(raw,tb);
+    var msg=JSON.stringify({rate:48000,title:t,source:"Web Cast"});
+    var enc=new TextEncoder();
+    while(enc.encode(msg).length>256&&tb>0){tb=Math.max(0,tb-8);t=truncUtf8(raw,tb);msg=JSON.stringify({rate:48000,title:t,source:"Web Cast"})}
+    w.send(msg);
+    cst.playing=true;$("castst").textContent="Casting";setMsg("castmsg","Streaming 48kHz PCM","ok");
+    if(!cst.timer)cst.timer=setInterval(castPump,8);
+    castUi();
+  };
+  w.onerror=function(){if(cst.ws===w)castStop("WebSocket error","err")};
+  w.onclose=function(){if(cst.ws===w)castStop("Cast closed","")};
+  castUi();
+}
+$("sudp").onchange=function(){postMsg("/api/stream",{enabled:this.checked},"smsg",this.checked?"UDP auto-accept ON":"UDP auto-accept OFF",refreshStream)};
+$("sstop").onclick=function(){castStop("","");postMsg("/api/stream",{action:"stop"},"smsg","Stream stopped",refreshStream)};
+$("rplay").onclick=function(){radioPlay($("rurl").value)};
+$("rstop").onclick=function(){postMsg("/api/stream",{action:"stop"},"rmsg","Radio stopped",refreshStream)};
+document.querySelectorAll("#rpre .btn").forEach(function(b){b.onclick=function(){radioPlay(b.dataset.u)}});
+$("cplay").onclick=castStart;
+$("cstop").onclick=function(){castStop("Stopped","")};
+$("cseek").oninput=function(){cst.scrub=true;$("cpos").textContent=fmtTime((+this.value/1000)*cst.frames/48)};
+$("cseek").onchange=function(){cst.scrub=false;cst.pos=Math.round((+this.value/1000)*cst.frames);castUi()};
+$("cfile").onchange=function(){
+  var gen=++cst.gen;
+  var f=this.files&&this.files[0];if(!f)return;
+  castStop("","");cst.pcm=null;cst.frames=0;cst.pos=0;cst.name=f.name.replace(/\.[^.]+$/,"");
+  $("cname").textContent=f.name;$("castst").textContent="Decoding";setMsg("castmsg","Decoding audio...","");castUi();
+  f.arrayBuffer().then(function(ab){
+    if(gen!==cst.gen)return null;
+    var AC=window.AudioContext||window.webkitAudioContext;
+    var ac=new AC();
+    return ac.decodeAudioData(ab).then(function(buf){try{ac.close()}catch(_){}return buf},function(e){try{ac.close()}catch(_){}throw e});
+  }).then(function(buf){
+    if(!buf||gen!==cst.gen)return null;
+    var len=Math.max(1,Math.ceil(buf.duration*48000));
+    var off=new OfflineAudioContext(2,len,48000);
+    var src=off.createBufferSource();src.buffer=buf;src.connect(off.destination);src.start(0);
+    return off.startRendering();
+  }).then(function(rb){
+    if(!rb||gen!==cst.gen)return;
+    var n=rb.length,l=rb.getChannelData(0),r=rb.numberOfChannels>1?rb.getChannelData(1):l;
+    var out=new Int16Array(n*2),i,v;
+    for(i=0;i<n;i++){
+      v=l[i];out[i*2]=v>1?32767:v<-1?-32768:(v*32767)|0;
+      v=r[i];out[i*2+1]=v>1?32767:v<-1?-32768:(v*32767)|0;
+    }
+    cst.pcm=out;cst.frames=n;cst.pos=0;$("castst").textContent="Ready";
+    setMsg("castmsg","Ready ("+fmtTime(n/48)+" @ 48kHz)","ok");castUi();
+  }).catch(function(e){if(gen!==cst.gen)return;$("castst").textContent="Error";setMsg("castmsg","Decode err: "+(e&&e.message||e),"err");castUi()});
 };
 
 refreshStatus();
 st.pollT=setInterval(function(){
   if(st.otaBusy)return;
   refreshStatus();
+  if(st.tab==="stm")refreshStream();
   if(st.tab==="sys")refreshSys();
 },1500);
 })();

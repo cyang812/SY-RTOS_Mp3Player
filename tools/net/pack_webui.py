@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 
-MAX_GZIP_BYTES = 9728
+MAX_GZIP_BYTES = 12288
 
 
 def minify_css(css: str) -> str:

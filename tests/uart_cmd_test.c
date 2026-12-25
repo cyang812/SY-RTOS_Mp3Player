@@ -28,6 +28,14 @@ static PlayerDiagnostics fake_player;
 static PlayerLibrary fake_library;
 static ConsoleDiagnostics fake_console;
 static NetServiceDiagnostics fake_net;
+static NetServiceAudioStatus fake_audio_status;
+static uint32_t audio_enable_calls;
+static bool last_audio_enabled;
+static uint32_t audio_stop_calls;
+static uint32_t radio_play_calls;
+static char last_radio_url[256];
+static bool next_radio_play_ok;
+static const char *next_radio_play_err;
 static bool fake_backlight;
 static PlayerControlResult next_request_result;
 static PlayerControlResult next_scan_result;
@@ -137,6 +145,16 @@ static void reset_env(void)
     fake_net.console_clients = 1U;
     fake_net.sntp_state = "SYNCED";
     fake_net.ntp_server_ip = 0xCB6B0658U;
+    memset(&fake_audio_status, 0, sizeof fake_audio_status);
+    fake_audio_status.mode = (uint8_t)PLAYER_UI_NET_AUDIO_IDLE;
+    fake_audio_status.enabled = true;
+    audio_enable_calls = 0U;
+    last_audio_enabled = false;
+    audio_stop_calls = 0U;
+    radio_play_calls = 0U;
+    last_radio_url[0] = '\0';
+    next_radio_play_ok = true;
+    next_radio_play_err = "invalid url";
     fake_backlight = true;
     memset(&fake_rtc_diag, 0, sizeof fake_rtc_diag);
     fake_rtc_diag.ready = true;
@@ -258,6 +276,45 @@ void net_service_request_time_sync(void)
 void net_service_on_manual_time_set(void)
 {
     manual_time_calls++;
+}
+
+void net_service_get_audio_status(NetServiceAudioStatus *out)
+{
+    if (out != NULL) {
+        *out = fake_audio_status;
+    }
+}
+
+void net_service_set_audio_enabled(bool enabled)
+{
+    audio_enable_calls++;
+    last_audio_enabled = enabled;
+    fake_audio_status.enabled = enabled;
+}
+
+void net_service_stop_audio(void)
+{
+    audio_stop_calls++;
+}
+
+bool net_service_radio_play(const char *url, char *err_out, size_t err_cap)
+{
+    radio_play_calls++;
+    if (url != NULL) {
+        size_t len = strlen(url);
+        assert(len < sizeof last_radio_url);
+        memcpy(last_radio_url, url, len + 1U);
+    } else {
+        last_radio_url[0] = '\0';
+    }
+    if (!next_radio_play_ok) {
+        if (err_out != NULL && err_cap > 0U) {
+            (void)snprintf(err_out, err_cap, "%s",
+                           next_radio_play_err != NULL ? next_radio_play_err : "error");
+        }
+        return false;
+    }
+    return true;
 }
 
 bool rtc_clock_is_valid(void)
@@ -1019,6 +1076,87 @@ static void test_time_and_alarm_commands(void)
     assert(ui_action_calls == 0U && strcmp(tx_buf, "[cmd] err ui reason=bad_args\r\n") == 0);
 }
 
+static void test_netaudio_and_radio_commands(void)
+{
+    reset_env();
+    uart_cmd_process_line("help");
+    assert(strstr(tx_buf, ",netaudio,radio,") != NULL);
+
+    reset_env();
+    uart_cmd_process_line("netaudio");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok netaudio mode=IDLE en=1 rate=0 fill=0"
+                  " pkts=0 lost=0 underrun=0 title=-\r\n") == 0);
+
+    reset_env();
+    fake_audio_status.mode = (uint8_t)PLAYER_UI_NET_AUDIO_UDP;
+    fake_audio_status.enabled = true;
+    fake_audio_status.sample_rate = 48000U;
+    fake_audio_status.fill_pct = 55U;
+    fake_audio_status.packets_rx = 120U;
+    fake_audio_status.packets_lost = 2U;
+    fake_audio_status.underruns = 1U;
+    memcpy(fake_audio_status.title, "Test Song", sizeof("Test Song"));
+    uart_cmd_process_line("netaudio");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok netaudio mode=UDP en=1 rate=48000 fill=55"
+                  " pkts=120 lost=2 underrun=1 title=Test Song\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("netaudio off");
+    assert(audio_enable_calls == 1U && !last_audio_enabled);
+    assert(strcmp(tx_buf, "[cmd] ok netaudio en=0\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("netaudio on");
+    assert(audio_enable_calls == 1U && last_audio_enabled);
+    assert(strcmp(tx_buf, "[cmd] ok netaudio en=1\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("netaudio stop");
+    assert(audio_stop_calls == 1U);
+    assert(strcmp(tx_buf, "[cmd] ok netaudio stopped\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("netaudio bogus");
+    assert(strcmp(tx_buf, "[cmd] err netaudio reason=bad_args\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("netaudio on extra");
+    assert(audio_enable_calls == 0U &&
+           strcmp(tx_buf, "[cmd] err netaudio reason=bad_args\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("radio play http://192.168.1.5:8000/live.mp3");
+    assert(radio_play_calls == 1U);
+    assert(strcmp(last_radio_url, "http://192.168.1.5:8000/live.mp3") == 0);
+    assert(strcmp(tx_buf, "[cmd] ok radio url=http://192.168.1.5:8000/live.mp3\r\n") == 0);
+
+    reset_env();
+    next_radio_play_ok = false;
+    next_radio_play_err = "https unsupported";
+    uart_cmd_process_line("radio play https://bad");
+    assert(radio_play_calls == 1U);
+    assert(strcmp(last_radio_url, "https://bad") == 0);
+    assert(strcmp(tx_buf, "[cmd] err radio reason=https unsupported\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("radio stop");
+    assert(audio_stop_calls == 1U);
+    assert(strcmp(tx_buf, "[cmd] ok radio stopped\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("radio");
+    assert(strcmp(tx_buf, "[cmd] err radio reason=bad_args\r\n") == 0);
+    reset_env();
+    uart_cmd_process_line("radio play");
+    assert(strcmp(tx_buf, "[cmd] err radio reason=bad_args\r\n") == 0);
+    reset_env();
+    uart_cmd_process_line("radio stop extra");
+    assert(audio_stop_calls == 0U &&
+           strcmp(tx_buf, "[cmd] err radio reason=bad_args\r\n") == 0);
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -1031,6 +1169,7 @@ int main(void)
     test_format_and_ui_commands();
     test_net_command();
     test_time_and_alarm_commands();
+    test_netaudio_and_radio_commands();
     test_line_framing_and_overflow();
     puts("PASS: uart_cmd parser, board controls, and line framing");
     return 0;

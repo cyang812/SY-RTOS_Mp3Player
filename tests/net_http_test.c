@@ -9,6 +9,7 @@
 #include "net_http.h"
 #include "net_tcp.h"
 #include "net_webui_asset.h"
+#include "net_ws.h"
 
 #define TEST_MAX_TX_FRAMES 32U
 
@@ -111,6 +112,32 @@ typedef struct {
     size_t last_alarm_len;
     int alarm_post_status;
     char alarm_post_resp[256];
+
+    char stream_json[512];
+    uint32_t stream_get_calls;
+
+    uint32_t stream_post_calls;
+    char last_stream_body[1024];
+    size_t last_stream_len;
+    int stream_post_status;
+    char stream_post_resp[256];
+
+    uint32_t ws_accept_calls;
+    bool ws_accept_allow;
+    int ws_accept_status;
+    bool ws_active;
+    uint32_t ws_text_calls;
+    char ws_last_text[257];
+    uint32_t ws_pcm_calls;
+    int16_t ws_pcm[64];
+    uint32_t ws_pcm_frames;
+    uint16_t ws_rx_wnd;
+    uint32_t ws_close_calls;
+    char ws_events[128];
+    size_t ws_events_len;
+    NetHttp *ws_close_on_text_http;
+    bool ws_close_on_text;
+    uint32_t ws_close_on_text_now;
 } MockApp;
 
 static const uint8_t k_our_mac[6] = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
@@ -301,6 +328,86 @@ static int mock_handle_alarm(void *ctx, const char *body, size_t body_len,
     return app->alarm_post_status;
 }
 
+static void record_ws_event(MockApp *app, char ev)
+{
+    if (app->ws_events_len + 1U < sizeof(app->ws_events)) {
+        app->ws_events[app->ws_events_len++] = ev;
+        app->ws_events[app->ws_events_len] = '\0';
+    }
+}
+
+static size_t mock_build_stream(void *ctx, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->stream_get_calls++;
+    return copy_str(out, cap, app->stream_json);
+}
+
+static int mock_handle_stream(void *ctx, const char *body, size_t body_len,
+                              char *resp_json, size_t resp_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->stream_post_calls++;
+    assert(body_len < sizeof(app->last_stream_body));
+    memcpy(app->last_stream_body, body, body_len);
+    app->last_stream_body[body_len] = '\0';
+    app->last_stream_len = body_len;
+    (void)copy_str(resp_json, resp_cap, app->stream_post_resp);
+    return app->stream_post_status;
+}
+
+static bool mock_ws_accept(void *ctx, int *http_status_out)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->ws_accept_calls++;
+    record_ws_event(app, 'A');
+    if (!app->ws_accept_allow) {
+        if (http_status_out != NULL) {
+            *http_status_out = app->ws_accept_status;
+        }
+        return false;
+    }
+    app->ws_active = true;
+    return true;
+}
+
+static void mock_ws_text(void *ctx, const char *text, size_t len)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->ws_text_calls++;
+    assert(len < sizeof(app->ws_last_text));
+    memcpy(app->ws_last_text, text, len);
+    app->ws_last_text[len] = '\0';
+    if (app->ws_close_on_text && app->ws_close_on_text_http != NULL) {
+        app->ws_close_on_text = false;
+        net_http_close_ws_audio(app->ws_close_on_text_http, app->ws_close_on_text_now);
+    }
+}
+
+static void mock_ws_pcm(void *ctx, const int16_t *pcm, uint32_t frames)
+{
+    MockApp *app = (MockApp *)ctx;
+    size_t samples = (size_t)frames * 2U;
+    app->ws_pcm_calls++;
+    assert((size_t)app->ws_pcm_frames * 2U + samples <= sizeof(app->ws_pcm) / sizeof(app->ws_pcm[0]));
+    memcpy(app->ws_pcm + (size_t)app->ws_pcm_frames * 2U, pcm, samples * sizeof(int16_t));
+    app->ws_pcm_frames += frames;
+}
+
+static uint16_t mock_ws_rx_window(void *ctx)
+{
+    MockApp *app = (MockApp *)ctx;
+    return app->ws_rx_wnd;
+}
+
+static void mock_ws_close(void *ctx)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->ws_close_calls++;
+    app->ws_active = false;
+    record_ws_event(app, 'C');
+}
+
 static const NetHttpAppOps k_ops = {
     mock_build_status,
     mock_build_tracks,
@@ -317,7 +424,14 @@ static const NetHttpAppOps k_ops = {
     mock_build_time,
     mock_handle_time,
     mock_build_alarm,
-    mock_handle_alarm
+    mock_handle_alarm,
+    mock_build_stream,
+    mock_handle_stream,
+    mock_ws_accept,
+    mock_ws_text,
+    mock_ws_pcm,
+    mock_ws_rx_window,
+    mock_ws_close
 };
 
 static size_t build_tcp_frame(uint8_t *out, uint32_t src_ip, uint32_t dst_ip,
@@ -538,6 +652,13 @@ static void setup_env(NetCore *core, NetTcp *tcp, NetHttp *http,
                    "{\"enabled\":true,\"hour\":7,\"minute\":30,\"repeat\":\"daily\",\"state\":\"IDLE\"}");
     app->alarm_post_status = 200;
     (void)copy_str(app->alarm_post_resp, sizeof(app->alarm_post_resp), "{\"ok\":true}");
+    (void)copy_str(app->stream_json, sizeof(app->stream_json),
+                   "{\"mode\":\"IDLE\",\"enabled\":true,\"rate\":0}");
+    app->stream_post_status = 200;
+    (void)copy_str(app->stream_post_resp, sizeof(app->stream_post_resp), "{\"ok\":true}");
+    app->ws_accept_allow = true;
+    app->ws_accept_status = 409;
+    app->ws_rx_wnd = NET_TCP_MSS;
 
     net_core_init(core, k_our_mac, capture_tx_fn, tx);
     net_core_set_link(core, true);
@@ -589,7 +710,7 @@ static void test_webui_gzip_streaming(void)
 
     setup_env(&core, &tcp, &http, &tx, &app);
     assert(NET_WEBUI_HTML_GZ_LEN > 1400U);
-    assert(NET_WEBUI_HTML_GZ_LEN <= 9728U);
+    assert(NET_WEBUI_HTML_GZ_LEN <= 12288U);
 
     client_connect(&core, &tx, &cli, 40001U, 1000U, &now);
     client_send_str(&core, &tx, &cli,
@@ -1468,6 +1589,386 @@ static void test_console_time_alarm_routes(void)
     }
 }
 
+static size_t build_ws_masked_frame(uint8_t *out, uint8_t opcode,
+                                   const uint8_t mask[4],
+                                   const uint8_t *payload, size_t len)
+{
+    size_t i;
+    out[0] = (uint8_t)(0x80U | (opcode & 0x0FU));
+    assert(len < 126U);
+    out[1] = (uint8_t)(0x80U | len);
+    memcpy(out + 2U, mask, 4U);
+    for (i = 0U; i < len; i++) {
+        out[6U + i] = (uint8_t)(payload[i] ^ mask[i & 3U]);
+    }
+    return 6U + len;
+}
+
+static void test_ws_audio_and_stream_routes(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient c1;
+    static FakeClient c2;
+    static const uint8_t mask[4] = { 0x37U, 0xFAU, 0x21U, 0x3DU };
+    uint32_t now = 900U;
+    size_t hdr_len = 0U;
+    size_t body_len = 0U;
+    const uint8_t *body;
+    uint8_t ws_frame[128];
+    uint8_t pcm_bytes[8];
+    size_t n;
+    size_t i;
+    bool found_ws_timeout = false;
+
+    setup_env(&core, &tcp, &http, &tx, &app);
+
+    /* 1. Upgrade GET /ws/audio with RFC 6455 test key. */
+    client_connect(&core, &tx, &c1, 40700U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\n"
+                    "Host: mp3player.local\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: keep-alive, Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && body_len == 0U);
+    assert(header_contains(&c1, hdr_len, "HTTP/1.1 101 Switching Protocols\r\n"));
+    assert(header_contains(&c1, hdr_len, "Upgrade: websocket\r\n"));
+    assert(header_contains(&c1, hdr_len, "Connection: Upgrade\r\n"));
+    assert(header_contains(&c1, hdr_len,
+                           "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+    assert(http.ws_conn != NULL);
+    assert(http.ws_conn->state == NET_HTTP_CONN_WS_AUDIO);
+    assert(app.ws_accept_calls == 1U && app.ws_active);
+    for (i = 0U; i < NET_TCP_MAX_CONNS; i++) {
+        if (tcp.conns[i].remote_port == 40700U &&
+            tcp.conns[i].idle_timeout_ms == 60000U) {
+            found_ws_timeout = true;
+        }
+    }
+    assert(found_ws_timeout);
+    c1.rx_len = 0U;
+
+    /* 2. Dispatch masked text JSON frame. */
+    n = build_ws_masked_frame(ws_frame, 0x1U, mask,
+                              (const uint8_t *)"{\"rate\":48000}", 14U);
+    client_send(&core, &tx, &c1, ws_frame, n, true, &now);
+    assert(app.ws_text_calls == 1U);
+    assert(strcmp(app.ws_last_text, "{\"rate\":48000}") == 0);
+
+    /* 3. Dispatch masked binary PCM frame (2 stereo frames) and check rx_window backpressure. */
+    pcm_bytes[0] = 0x34U; pcm_bytes[1] = 0x12U; /* +0x1234 */
+    pcm_bytes[2] = 0xCCU; pcm_bytes[3] = 0xEDU; /* -0x1234 */
+    pcm_bytes[4] = 0x01U; pcm_bytes[5] = 0x00U; /* +1 */
+    pcm_bytes[6] = 0xFFU; pcm_bytes[7] = 0xFFU; /* -1 */
+    app.ws_rx_wnd = 0U;
+    n = build_ws_masked_frame(ws_frame, 0x2U, mask, pcm_bytes, sizeof(pcm_bytes));
+    client_send(&core, &tx, &c1, ws_frame, n, true, &now);
+    assert(app.ws_pcm_calls == 1U && app.ws_pcm_frames == 2U);
+    assert(app.ws_pcm[0] == 0x1234 && app.ws_pcm[1] == -0x1234);
+    assert(app.ws_pcm[2] == 1 && app.ws_pcm[3] == -1);
+    assert(c1.last_wnd == 0U);
+
+    /* Recover window and verify net_http_ws_audio_wake_window clamps to 3*NET_TCP_MSS. */
+    app.ws_rx_wnd = 8000U;
+    tx.count = 0U;
+    net_http_ws_audio_wake_window(&http, ++now);
+    drain_tx_for_client(&core, &tx, &c1, true, &now);
+    assert(c1.last_wnd == (uint16_t)(3U * NET_TCP_MSS));
+
+    app.ws_rx_wnd = 1024U;
+    tx.count = 0U;
+    net_http_ws_audio_wake_window(&http, ++now);
+    drain_tx_for_client(&core, &tx, &c1, true, &now);
+    assert(c1.last_wnd == 1024U);
+
+    /* 4. PING -> unmasked PONG reply. */
+    c1.rx_len = 0U;
+    n = build_ws_masked_frame(ws_frame, 0x9U, mask, (const uint8_t *)"yo", 2U);
+    client_send(&core, &tx, &c1, ws_frame, n, true, &now);
+    assert(c1.rx_len == 4U);
+    assert(c1.rx_buf[0] == 0x8AU && c1.rx_buf[1] == 2U &&
+           c1.rx_buf[2] == 'y' && c1.rx_buf[3] == 'o');
+
+    /* 5. 2nd browser tab upgrading /ws/audio evicts older ws_conn BEFORE ws_audio_accept! */
+    c1.rx_len = 0U;
+    client_connect(&core, &tx, &c2, 40701U, 2000U, &now);
+    tx.count = 0U;
+    inject_tcp(&core, c2.port, c2.cli_seq, c2.srv_seq, TCP_FL_PSH | TCP_FL_ACK,
+               (const uint8_t *)"GET /ws/audio HTTP/1.1\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+               112U, now);
+    c2.cli_seq += 112U;
+    for (i = 0U; i < tx.count; i++) {
+        ParsedTcp p = parse_tx_tcp(&tx, i);
+        if (p.dst_port == c1.port) {
+            if (p.payload_len > 0U && p.seq == c1.srv_seq) {
+                memcpy(c1.rx_buf + c1.rx_len, p.payload, p.payload_len);
+                c1.rx_len += p.payload_len;
+                c1.srv_seq += (uint32_t)p.payload_len;
+            }
+            if ((p.flags & TCP_FL_FIN) != 0U) {
+                c1.got_fin = true;
+            }
+        } else if (p.dst_port == c2.port) {
+            if (p.payload_len > 0U && p.seq == c2.srv_seq) {
+                memcpy(c2.rx_buf + c2.rx_len, p.payload, p.payload_len);
+                c2.rx_len += p.payload_len;
+                c2.srv_seq += (uint32_t)p.payload_len;
+            }
+        }
+    }
+    tx.count = 0U;
+    assert(c1.rx_len == 4U && c1.rx_buf[0] == 0x88U && c1.rx_buf[1] == 2U);
+    assert(!c1.got_fin);
+    /* ACKing c1's CLOSE frame lets net_tcp flush pending FIN. */
+    inject_tcp(&core, c1.port, c1.cli_seq, c1.srv_seq, TCP_FL_ACK, NULL, 0U, ++now);
+    drain_tx_for_client(&core, &tx, &c1, true, &now);
+    assert(c1.got_fin);
+    body = find_http_body(&c2, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c2, hdr_len, "HTTP/1.1 101 Switching Protocols\r\n"));
+    assert(app.ws_accept_calls == 2U && app.ws_close_calls == 1U && app.ws_active);
+    assert(strcmp(app.ws_events, "ACA") == 0);
+    assert(http.ws_conn != NULL && http.ws_conn->tcp_conn->remote_port == 40701U);
+
+    /* Explicit net_http_close_ws_audio detaches cleanly without double-close on TCP teardown. */
+    net_http_close_ws_audio(&http, ++now);
+    assert(http.ws_conn == NULL);
+    assert(app.ws_close_calls == 2U && !app.ws_active);
+    drain_tx_for_client(&core, &tx, &c2, true, &now);
+    assert(app.ws_close_calls == 2U);
+
+    /* Client-initiated WS CLOSE replies with unmasked CLOSE (1000) and invokes close once. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40705U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    c1.rx_len = 0U;
+    c1.got_fin = false;
+    {
+        uint8_t close_body[2] = { 0x03U, 0xE8U };
+        n = build_ws_masked_frame(ws_frame, 0x8U, mask, close_body, 2U);
+    }
+    client_send(&core, &tx, &c1, ws_frame, n, true, &now);
+    assert(http.ws_conn == NULL && app.ws_close_calls == 1U && c1.got_fin);
+    assert(c1.rx_len == 4U && c1.rx_buf[0] == 0x88U && c1.rx_buf[1] == 2U &&
+           c1.rx_buf[2] == 0x03U && c1.rx_buf[3] == 0xE8U);
+
+    /* Unmasked client WS frame (protocol error) replies with CLOSE 1002 and closes cleanly. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40706U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    c1.rx_len = 0U;
+    c1.got_fin = false;
+    {
+        uint8_t bad_frame[4] = { 0x81U, 0x02U, 'h', 'i' };
+        client_send(&core, &tx, &c1, bad_frame, sizeof(bad_frame), true, &now);
+    }
+    assert(http.ws_conn == NULL && app.ws_close_calls == 1U && c1.got_fin);
+    assert(c1.rx_len == 4U && c1.rx_buf[0] == 0x88U && c1.rx_buf[1] == 2U &&
+           c1.rx_buf[2] == 0x03U && c1.rx_buf[3] == 0xEAU);
+
+    /* Pipelined WS text frame arriving in the same TCP segment as GET /ws/audio. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40707U, 1000U, &now);
+    {
+        static const char req[] =
+            "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+            "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        uint8_t combined[256];
+        size_t rlen = strlen(req);
+        size_t flen;
+        memcpy(combined, req, rlen);
+        flen = build_ws_masked_frame(combined + rlen, 0x1U, mask,
+                                     (const uint8_t *)"{\"rate\":44100}", 14U);
+        client_send(&core, &tx, &c1, combined, rlen + flen, true, &now);
+    }
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 101 Switching Protocols\r\n"));
+    assert(app.ws_text_calls == 1U && strcmp(app.ws_last_text, "{\"rate\":44100}") == 0);
+
+    /* Reentrant net_http_close_ws_audio() from ws_audio_text suppresses trailing frames + CLOSE. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40708U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    c1.rx_len = 0U;
+    c1.got_fin = false;
+    app.ws_close_on_text = true;
+    app.ws_close_on_text_http = &http;
+    app.ws_close_on_text_now = now;
+    {
+        uint8_t batch[128];
+        uint8_t close_body[2] = { 0x03U, 0xE8U };
+        size_t pos = 0U;
+        pos += build_ws_masked_frame(batch + pos, 0x1U, mask,
+                                     (const uint8_t *)"{\"cmd\":\"stop\"}", 14U);
+        pos += build_ws_masked_frame(batch + pos, 0x2U, mask, pcm_bytes, 4U);
+        pos += build_ws_masked_frame(batch + pos, 0x1U, mask,
+                                     (const uint8_t *)"{\"late\":1}", 10U);
+        pos += build_ws_masked_frame(batch + pos, 0x9U, mask,
+                                     (const uint8_t *)"hi", 2U);
+        pos += build_ws_masked_frame(batch + pos, 0x8U, mask, close_body, 2U);
+        client_send(&core, &tx, &c1, batch, pos, true, &now);
+    }
+    assert(http.ws_conn == NULL && c1.got_fin);
+    assert(app.ws_text_calls == 1U && app.ws_pcm_calls == 0U && app.ws_close_calls == 1U);
+    assert(c1.rx_len == 4U && c1.rx_buf[0] == 0x88U && c1.rx_buf[1] == 2U &&
+           c1.rx_buf[2] == 0x03U && c1.rx_buf[3] == 0xE8U);
+
+    /* Reentrant net_http_close_ws_audio() from ws_audio_text ignores trailing unmasked protocol error. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40709U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    c1.rx_len = 0U;
+    c1.got_fin = false;
+    app.ws_close_on_text = true;
+    app.ws_close_on_text_http = &http;
+    app.ws_close_on_text_now = now;
+    {
+        uint8_t batch[64];
+        size_t pos = 0U;
+        pos += build_ws_masked_frame(batch + pos, 0x1U, mask,
+                                     (const uint8_t *)"{\"cmd\":\"stop\"}", 14U);
+        batch[pos++] = 0x81U; /* unmasked client text frame -> protocol error */
+        batch[pos++] = 0x02U;
+        batch[pos++] = 'o';
+        batch[pos++] = 'k';
+        client_send(&core, &tx, &c1, batch, pos, true, &now);
+    }
+    assert(http.ws_conn == NULL && c1.got_fin);
+    assert(app.ws_text_calls == 1U && app.ws_close_calls == 1U);
+    assert(c1.rx_len == 4U && c1.rx_buf[0] == 0x88U && c1.rx_buf[1] == 2U &&
+           c1.rx_buf[2] == 0x03U && c1.rx_buf[3] == 0xE8U);
+
+    /* 5c. Abrupt peer TCP FIN without WS CLOSE -> net_http_poll() closes CLOSE_WAIT immediately. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40705U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    false, &now);
+    assert(http.ws_conn != NULL && http.ws_conn->tcp_conn != NULL);
+    drain_tx_for_client(&core, &tx, &c1, true, &now);
+    c1.rx_len = 0U;
+    c1.got_fin = false;
+    inject_tcp(&core, c1.port, c1.cli_seq, c1.srv_seq,
+               (uint8_t)(TCP_FL_FIN | TCP_FL_ACK), NULL, 0U, now);
+    c1.cli_seq += 1U;
+    drain_tx_for_client(&core, &tx, &c1, false, &now);
+    assert(http.ws_conn != NULL && http.ws_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT);
+    assert(app.ws_close_calls == 0U);
+    net_http_poll(&http, now);
+    drain_tx_for_client(&core, &tx, &c1, true, &now);
+    assert(http.ws_conn == NULL && app.ws_close_calls == 1U && c1.got_fin);
+
+    /* 6. Missing WS headers -> 400; non-GET -> 405; OTA active -> 409; accept=false -> 409. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40702U, 3000U, &now);
+    client_send_str(&core, &tx, &c1, "GET /ws/audio HTTP/1.1\r\nHost: x\r\n\r\n", true, &now);
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 400 Bad Request\r\n"));
+
+    client_connect(&core, &tx, &c1, 40703U, 4000U, &now);
+    client_send_str(&core, &tx, &c1, "POST /ws/audio HTTP/1.1\r\nContent-Length: 0\r\n\r\n", true, &now);
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    app.ws_accept_allow = false;
+    app.ws_accept_status = 409;
+    client_connect(&core, &tx, &c1, 40704U, 5000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(http.ws_conn == NULL);
+
+    /* Active OTA blocks /ws/audio with 409 before calling ws_audio_accept. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40710U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "POST /api/ota HTTP/1.1\r\nContent-Length: 100\r\n\r\n", true, &now);
+    assert(http.ota_conn != NULL);
+    client_connect(&core, &tx, &c2, 40711U, 2000U, &now);
+    client_send_str(&core, &tx, &c2,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&c2, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c2, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(app.ws_accept_calls == 0U && http.ws_conn == NULL);
+
+    /* 7. GET/POST /api/stream, wrong verb -> 405, NULL callbacks -> 501. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40720U, 1000U, &now);
+    client_send_str(&core, &tx, &c1, "GET /api/stream HTTP/1.1\r\nHost: x\r\n\r\n", true, &now);
+    assert(app.stream_get_calls == 1U);
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.stream_json) &&
+           memcmp(body, app.stream_json, body_len) == 0);
+
+    client_connect(&core, &tx, &c1, 40721U, 2000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "POST /api/stream HTTP/1.1\r\nContent-Length: 17\r\n\r\n{\"action\":\"stop\"}",
+                    true, &now);
+    assert(app.stream_post_calls == 1U);
+    assert(strcmp(app.last_stream_body, "{\"action\":\"stop\"}") == 0);
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 200 OK\r\n"));
+
+    client_connect(&core, &tx, &c1, 40722U, 3000U, &now);
+    client_send_str(&core, &tx, &c1, "DELETE /api/stream HTTP/1.1\r\nHost: x\r\n\r\n", true, &now);
+    body = find_http_body(&c1, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    {
+        NetHttpAppOps null_ops;
+        memset(&null_ops, 0, sizeof(null_ops));
+        setup_env(&core, &tcp, &http, &tx, &app);
+        net_http_init(&http, &tcp, &null_ops, NULL);
+
+        client_connect(&core, &tx, &c1, 40730U, 1000U, &now);
+        client_send_str(&core, &tx, &c1, "GET /api/stream HTTP/1.1\r\n\r\n", true, &now);
+        body = find_http_body(&c1, &hdr_len, &body_len);
+        assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 501 Not Implemented\r\n"));
+
+        client_connect(&core, &tx, &c1, 40731U, 2000U, &now);
+        client_send_str(&core, &tx, &c1,
+                        "POST /api/stream HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+                        true, &now);
+        body = find_http_body(&c1, &hdr_len, &body_len);
+        assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 501 Not Implemented\r\n"));
+
+        client_connect(&core, &tx, &c1, 40732U, 3000U, &now);
+        client_send_str(&core, &tx, &c1,
+                        "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                        true, &now);
+        body = find_http_body(&c1, &hdr_len, &body_len);
+        assert(body != NULL && header_contains(&c1, hdr_len, "HTTP/1.1 501 Not Implemented\r\n"));
+    }
+}
+
 int main(void)
 {
     test_webui_gzip_streaming();
@@ -1477,6 +1978,7 @@ int main(void)
     test_parallel_json_no_clobber_both_complete();
     test_round1_regressions();
     test_console_time_alarm_routes();
+    test_ws_audio_and_stream_routes();
     test_json_escape_utf8_and_bounds();
     puts("PASS: net-http");
     return 0;
