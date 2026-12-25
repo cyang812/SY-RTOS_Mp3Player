@@ -149,6 +149,8 @@ bool net_http_json_get_int(const char *json, const char *key, int32_t *out);
  * ops.ws_audio_close()) before ops.ws_audio_accept() is called for the new one.
  */
 void net_http_close_ws_audio(NetHttp *http, uint32_t now_ms);
+/* Polls active HTTP/WebSocket connections (e.g., closes peer FIN in CLOSE_WAIT). */
+void net_http_poll(NetHttp *http, uint32_t now_ms);
 /* Emits a TCP window update if /ws/audio is open and rx_window() > 0. */
 void net_http_ws_audio_wake_window(NetHttp *http, uint32_t now_ms);
 const NetHttpStats *net_http_stats(const NetHttp *http);

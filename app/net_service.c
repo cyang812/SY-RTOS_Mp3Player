@@ -3422,6 +3422,7 @@ void net_service_poll(uint32_t now_ms)
     net_sntp_on_network(&s_sntp, bound, s_cached_link_up, s_last_now_ms);
     net_sntp_tick(&s_sntp, s_last_now_ms);
     net_tcp_tick(&s_tcp, s_last_now_ms);
+    net_http_poll(&s_http, s_last_now_ms);
     net_console_poll(&s_console, s_last_now_ms);
     net_audio_tick(&s_audio, s_last_now_ms);
     net_radio_poll(&s_radio, s_last_now_ms);

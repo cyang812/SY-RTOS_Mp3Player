@@ -1858,6 +1858,27 @@ static void test_ws_audio_and_stream_routes(void)
     assert(c1.rx_len == 4U && c1.rx_buf[0] == 0x88U && c1.rx_buf[1] == 2U &&
            c1.rx_buf[2] == 0x03U && c1.rx_buf[3] == 0xE8U);
 
+    /* 5c. Abrupt peer TCP FIN without WS CLOSE -> net_http_poll() closes CLOSE_WAIT immediately. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &c1, 40705U, 1000U, &now);
+    client_send_str(&core, &tx, &c1,
+                    "GET /ws/audio HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    false, &now);
+    assert(http.ws_conn != NULL && http.ws_conn->tcp_conn != NULL);
+    drain_tx_for_client(&core, &tx, &c1, true, &now);
+    c1.rx_len = 0U;
+    c1.got_fin = false;
+    inject_tcp(&core, c1.port, c1.cli_seq, c1.srv_seq,
+               (uint8_t)(TCP_FL_FIN | TCP_FL_ACK), NULL, 0U, now);
+    c1.cli_seq += 1U;
+    drain_tx_for_client(&core, &tx, &c1, false, &now);
+    assert(http.ws_conn != NULL && http.ws_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT);
+    assert(app.ws_close_calls == 0U);
+    net_http_poll(&http, now);
+    drain_tx_for_client(&core, &tx, &c1, true, &now);
+    assert(http.ws_conn == NULL && app.ws_close_calls == 1U && c1.got_fin);
+
     /* 6. Missing WS headers -> 400; non-GET -> 405; OTA active -> 409; accept=false -> 409. */
     setup_env(&core, &tcp, &http, &tx, &app);
     client_connect(&core, &tx, &c1, 40702U, 3000U, &now);

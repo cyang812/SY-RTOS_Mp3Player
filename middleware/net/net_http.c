@@ -2014,6 +2014,18 @@ void net_http_close_ws_audio(NetHttp *http, uint32_t now_ms)
     close_ws_audio_conn(http, http->ws_conn, 1000U, now_ms);
 }
 
+void net_http_poll(NetHttp *http, uint32_t now_ms)
+{
+    if (http == NULL || http->ws_conn == NULL) {
+        return;
+    }
+    if (http->ws_conn->state == NET_HTTP_CONN_WS_AUDIO &&
+        http->ws_conn->tcp_conn != NULL &&
+        http->ws_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT) {
+        close_ws_audio_conn(http, http->ws_conn, 1000U, now_ms);
+    }
+}
+
 void net_http_ws_audio_wake_window(NetHttp *http, uint32_t now_ms)
 {
     NetHttpConn *hc;
