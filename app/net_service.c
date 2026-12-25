@@ -1247,6 +1247,12 @@ static void build_ui_net_audio_summary(PlayerUiNetAudioSummary *out)
             format_rate_subtitle(out->subtitle, sizeof out->subtitle,
                                  "Web Cast \xC2\xB7", s_ws_sample_rate);
         }
+    } else if (s_radio_start_pending) {
+        out->sample_rate = 0U;
+        out->fill_pct = 0U;
+        copy_str(out->badge, sizeof out->badge, "ICY");
+        copy_str(out->title, sizeof out->title, "Web Radio");
+        copy_str(out->subtitle, sizeof out->subtitle, "HTTP Radio");
     } else {
         uint32_t radio_sr = radio_current_sample_rate();
         if (radio_sr == 0U && s_audio_owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen) {
@@ -2984,6 +2990,10 @@ static size_t http_build_stream_json(void *ctx, char *out, size_t cap)
     const char *title = "";
     const char *artist = "";
     const char *source = "";
+    NetRadioState radio_state = NET_RADIO_IDLE;
+    const char *radio_url = "";
+    const char *radio_station = "";
+    const char *radio_err = "";
     size_t pos = 0U;
 
     (void)ctx;
@@ -2992,6 +3002,20 @@ static size_t http_build_stream_json(void *ctx, char *out, size_t cap)
     }
     mode = active_audio_mode();
     if (s_initialized) {
+        if (s_radio_start_pending) {
+            radio_state = NET_RADIO_CONNECTING;
+            radio_url = s_radio_pending_url;
+        } else if (s_radio_stop_requested) {
+            radio_state = NET_RADIO_IDLE;
+            radio_url = s_radio.url;
+            radio_station = s_radio.station;
+            radio_err = s_radio.last_error;
+        } else {
+            radio_state = s_radio.state;
+            radio_url = s_radio.url;
+            radio_station = s_radio.station;
+            radio_err = s_radio.last_error;
+        }
         if (s_audio_owner == NET_AUDIO_OWNER_UDP || s_audio_owner == NET_AUDIO_OWNER_WS) {
             NetPcmRingStats rstats;
             player_net_pcm_get_stats(&rstats);
@@ -3016,20 +3040,27 @@ static size_t http_build_stream_json(void *ctx, char *out, size_t cap)
             artist = s_ws_artist;
             source = s_ws_source;
         } else if (mode == PLAYER_UI_NET_AUDIO_RADIO) {
-            uint32_t radio_sr = radio_current_sample_rate();
-            if (radio_sr == 0U) {
-                if (s_audio_owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen) {
-                    PlayerDiagnostics diag;
-                    player_get_diagnostics(&diag);
-                    radio_sr = diag.sample_rate;
-                } else {
-                    radio_sr = s_radio_sample_rate;
+            if (s_radio_start_pending) {
+                sample_rate = 0U;
+                title = "";
+                artist = "";
+                source = "HTTP Radio";
+            } else {
+                uint32_t radio_sr = radio_current_sample_rate();
+                if (radio_sr == 0U) {
+                    if (s_audio_owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen) {
+                        PlayerDiagnostics diag;
+                        player_get_diagnostics(&diag);
+                        radio_sr = diag.sample_rate;
+                    } else {
+                        radio_sr = s_radio_sample_rate;
+                    }
                 }
+                sample_rate = radio_sr;
+                title = s_radio.title;
+                artist = s_radio.station;
+                source = "HTTP Radio";
             }
-            sample_rate = radio_sr;
-            title = s_radio.title;
-            artist = s_radio.station;
-            source = "HTTP Radio";
         }
     }
 
@@ -3054,12 +3085,12 @@ static size_t http_build_stream_json(void *ctx, char *out, size_t cap)
         !json_append_escaped_field(out, cap, &pos, source, 96U) ||
         !json_append_fmt(out, cap, &pos,
                          ",\"radioState\":\"%s\",\"radioUrl\":",
-                         net_radio_state_name(s_initialized ? s_radio.state : NET_RADIO_IDLE)) ||
-        !json_append_escaped_field(out, cap, &pos, s_initialized ? s_radio.url : "", 512U) ||
+                         net_radio_state_name(radio_state)) ||
+        !json_append_escaped_field(out, cap, &pos, radio_url, 512U) ||
         !json_append_str(out, cap, &pos, ",\"radioStation\":") ||
-        !json_append_escaped_field(out, cap, &pos, s_initialized ? s_radio.station : "", 288U) ||
+        !json_append_escaped_field(out, cap, &pos, radio_station, 288U) ||
         !json_append_str(out, cap, &pos, ",\"radioErr\":") ||
-        !json_append_escaped_field(out, cap, &pos, s_initialized ? s_radio.last_error : "", 144U) ||
+        !json_append_escaped_field(out, cap, &pos, radio_err, 144U) ||
         !json_append_str(out, cap, &pos, "}")) {
         return 0U;
     }
@@ -3429,10 +3460,22 @@ void net_service_get_audio_status(NetServiceAudioStatus *out)
     out->enabled = s_audio_enabled;
     out->packets_rx = s_audio.packets_rx;
     out->packets_lost = s_audio.packets_lost;
-    out->radio_state = (uint8_t)s_radio.state;
-    copy_str(out->radio_url, sizeof out->radio_url, s_radio.url);
-    copy_str(out->radio_station, sizeof out->radio_station, s_radio.station);
-    copy_str(out->radio_err, sizeof out->radio_err, s_radio.last_error);
+    if (s_radio_start_pending) {
+        out->radio_state = (uint8_t)NET_RADIO_CONNECTING;
+        copy_str(out->radio_url, sizeof out->radio_url, s_radio_pending_url);
+        out->radio_station[0] = '\0';
+        out->radio_err[0] = '\0';
+    } else if (s_radio_stop_requested) {
+        out->radio_state = (uint8_t)NET_RADIO_IDLE;
+        copy_str(out->radio_url, sizeof out->radio_url, s_radio.url);
+        copy_str(out->radio_station, sizeof out->radio_station, s_radio.station);
+        copy_str(out->radio_err, sizeof out->radio_err, s_radio.last_error);
+    } else {
+        out->radio_state = (uint8_t)s_radio.state;
+        copy_str(out->radio_url, sizeof out->radio_url, s_radio.url);
+        copy_str(out->radio_station, sizeof out->radio_station, s_radio.station);
+        copy_str(out->radio_err, sizeof out->radio_err, s_radio.last_error);
+    }
 
     if (s_audio_owner == NET_AUDIO_OWNER_UDP || s_audio_owner == NET_AUDIO_OWNER_WS) {
         NetPcmRingStats rstats;
@@ -3463,20 +3506,27 @@ void net_service_get_audio_status(NetServiceAudioStatus *out)
         copy_str(out->artist, sizeof out->artist, s_ws_artist);
         copy_str(out->source, sizeof out->source, s_ws_source);
     } else if (mode == PLAYER_UI_NET_AUDIO_RADIO) {
-        uint32_t radio_sr = radio_current_sample_rate();
-        if (radio_sr == 0U) {
-            if (s_audio_owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen) {
-                PlayerDiagnostics diag;
-                player_get_diagnostics(&diag);
-                radio_sr = diag.sample_rate;
-            } else {
-                radio_sr = s_radio_sample_rate;
+        if (s_radio_start_pending) {
+            out->sample_rate = 0U;
+            out->title[0] = '\0';
+            out->artist[0] = '\0';
+            copy_str(out->source, sizeof out->source, "HTTP Radio");
+        } else {
+            uint32_t radio_sr = radio_current_sample_rate();
+            if (radio_sr == 0U) {
+                if (s_audio_owner == NET_AUDIO_OWNER_RADIO && s_owner_player_seen) {
+                    PlayerDiagnostics diag;
+                    player_get_diagnostics(&diag);
+                    radio_sr = diag.sample_rate;
+                } else {
+                    radio_sr = s_radio_sample_rate;
+                }
             }
+            out->sample_rate = radio_sr;
+            copy_str(out->title, sizeof out->title, s_radio.title);
+            copy_str(out->artist, sizeof out->artist, s_radio.station);
+            copy_str(out->source, sizeof out->source, "HTTP Radio");
         }
-        out->sample_rate = radio_sr;
-        copy_str(out->title, sizeof out->title, s_radio.title);
-        copy_str(out->artist, sizeof out->artist, s_radio.station);
-        copy_str(out->source, sizeof out->source, "HTTP Radio");
     }
 }
 

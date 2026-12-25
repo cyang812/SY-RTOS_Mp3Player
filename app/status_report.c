@@ -169,7 +169,7 @@ static void emit_or_fallback(char *buffer, size_t capacity, int length, const ch
         return;
     }
     total = (size_t)length;
-    if (net_service_active_fast_poll() && total > STATUS_FAST_POLL_CHUNK_BYTES) {
+    if (net_service_active_fast_poll()) {
         size_t offset = 0U;
         while (offset < total) {
             size_t chunk = total - offset;
@@ -181,9 +181,7 @@ static void emit_or_fallback(char *buffer, size_t capacity, int length, const ch
                 return;
             }
             offset += chunk;
-            if (offset < total) {
-                net_service_poll(os_time_ms());
-            }
+            net_service_poll(os_time_ms());
         }
         return;
     }

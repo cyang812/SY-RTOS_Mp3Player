@@ -147,7 +147,7 @@ h3{margin:0 0 8px;font-size:14px}
 <section class="panel" id="tab-lib">
 <div class="card">
 <div class="row" style="margin-bottom:8px">
-<input class="grow" type="search" id="lq" placeholder="Search title or artist...">
+<input class="grow" type="search" id="lq" placeholder="Search...">
 <button class="btn fav" id="lfav" style="min-height:34px;padding:5px 10px">&#9733; Favs</button>
 </div>
 <div class="seg" id="lfmts">
@@ -218,14 +218,14 @@ h3{margin:0 0 8px;font-size:14px}
 <button class="btn" data-u="http://ice1.somafm.com/dronezone-128-mp3">Drone Zone</button>
 <button class="btn" data-u="http://ice1.somafm.com/lush-128-mp3">Lush</button>
 </div>
-<div class="item-a" id="rinfo" style="margin-top:8px">Plain http:// MP3/WAV only (HTTPS unsupported)</div>
+<div class="item-a" id="rinfo" style="margin-top:8px">Plain http:// MP3/WAV only</div>
 <div class="msg" id="rmsg"></div>
 </div>
 
 <div class="card">
 <h3 style="margin-bottom:4px">PC DAC Sender</h3>
 <div class="item-a" id="stip" style="font-family:ui-monospace,Consolas,monospace;word-break:break-all">python tools/net/lan_dac_sender.py --host mp3player.local --loopback</div>
-<div class="item-a" style="margin-top:4px">Test tone: add <code>--tone 440</code> (zero extra deps)</div>
+<div class="item-a" style="margin-top:4px">Tone: add <code>--tone 440</code></div>
 </div>
 </section>
 
@@ -307,7 +307,7 @@ h3{margin:0 0 8px;font-size:14px}
 <h3 style="margin:0">Firmware OTA (.sfb)</h3>
 <span class="pill" id="otast">IDLE</span>
 </div>
-<div class="drop" id="drop">Drop signed .sfb bundle here or tap to choose</div>
+<div class="drop" id="drop">Drop .sfb or tap to choose</div>
 <input type="file" id="ofile" accept=".sfb" style="display:none">
 <div class="row" style="justify-content:space-between;margin-top:8px">
 <span class="pill" id="oname">No file selected</span>
@@ -326,7 +326,7 @@ h3{margin:0 0 8px;font-size:14px}
 (function(){
 "use strict";
 var $=function(id){return document.getElementById(id)};
-var st={tab:"np",ip:"mp3player.local",pstate:"STOPPED",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0,cseq:0,cgen:0,cpaused:false,conT:0,conBusy:false,conRepoll:false,clines:[],cpart:false,chist:[],chidx:0,almDirty:false,almLoaded:false};
+var st={tab:"np",ip:"mp3player.local",pstate:"STOPPED",netAudio:"IDLE",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0,cseq:0,cgen:0,cpaused:false,conT:0,conBusy:false,conRepoll:false,clines:[],cpart:false,chist:[],chidx:0,almDirty:false,almLoaded:false};
 var cst={pcm:null,frames:0,pos:0,name:"",ws:null,playing:false,timer:0,ka:0,scrub:false,gen:0};
 var eqLbl=["60Hz","230Hz","910Hz","3.6kHz","14kHz"];
 
@@ -447,6 +447,7 @@ document.querySelectorAll(".tab").forEach(function(b){
 function refreshStatus(){
   apiGet("/api/status",function(d){
     st.pstate=d.state||"STOPPED";
+    st.netAudio=d.netAudio||"IDLE";
     st.cur=d.index===undefined?-1:d.index;
     st.dur=d.durMs||0;
     st.screen=d.screen!==false;
@@ -457,10 +458,10 @@ function refreshStatus(){
     $("fwpill").textContent="fw "+(d.fw||"--")+(d.sec!==undefined?" s"+d.sec:"");
     $("title").textContent=d.title||"Stopped";
     $("artist").textContent=[d.artist,d.album].filter(Boolean).join(" - ")||"--";
-    $("stbadge").textContent=(d.netAudio&&d.netAudio!=="IDLE")?d.netAudio:st.pstate;
+    $("stbadge").textContent=st.netAudio!=="IDLE"?st.netAudio:st.pstate;
     $("fmtbadge").textContent=d.format||"--";
     $("ratebadge").textContent=d.sampleRate?(Math.round(d.sampleRate/100)/10+"kHz"+(d.bitDepth?"/"+d.bitDepth+"b":"")+(d.bitrate?" "+d.bitrate+"k":"")):"--";
-    $("bplay").textContent=(st.pstate==="PLAYING"||st.pstate==="DRAINING")?"Pause":"Play";
+    $("bplay").textContent=(st.pstate==="PLAYING"||st.pstate==="DRAINING")?(st.netAudio==="RADIO"?"Stop":"Pause"):"Play";
     $("bfav").classList.toggle("act",!!d.fav);
     $("bfav").innerHTML=d.fav?"&#9733;":"&#9734;";
     var sk=$("seek");
@@ -581,7 +582,7 @@ $("bprev").onclick=function(){ctrl({cmd:"prev"})};
 $("bnext").onclick=function(){ctrl({cmd:"next"})};
 $("bstop").onclick=function(){ctrl({cmd:"stop"})};
 $("bplay").onclick=function(){
-  if(st.pstate==="PLAYING"||st.pstate==="DRAINING")ctrl({cmd:"pause"});
+  if(st.pstate==="PLAYING"||st.pstate==="DRAINING")ctrl({cmd:st.netAudio==="RADIO"?"stop":"pause"});
   else if(st.pstate==="PAUSED")ctrl({cmd:"resume"});
   else ctrl({cmd:"play",index:st.cur>=0?st.cur:0});
 };
@@ -635,7 +636,7 @@ function pickFile(f){
   st.ofile=f;
   $("oname").textContent=f.name+" ("+Math.round(f.size/1024)+" KB)";
   $("bota").disabled=false;
-  showMsg("Ready to upload "+f.name,"");
+  showMsg("Ready: "+f.name,"");
 }
 var drop=$("drop");
 drop.onclick=function(){$("ofile").click()};
@@ -649,7 +650,7 @@ function waitReboot(){
   var t=setInterval(function(){
     if(inFlight)return;
     tries++;
-    if(tries>40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err");return}
+    if(tries>40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout","err");return}
     inFlight=true;
     var ac=typeof AbortController!=="undefined"?new AbortController():null;
     var to=ac?setTimeout(function(){ac.abort()},2500):0;
@@ -661,19 +662,19 @@ function waitReboot(){
     }).then(function(d){
       if(d.state==="REBOOT_PENDING"||d.state==="STAGING"){
         $("olbl").textContent="Rebooting ("+tries+"s)...";
-        if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err")}
+        if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout","err")}
         return;
       }
       clearInterval(t);st.otaBusy=false;$("bota").disabled=false;
       $("otast").textContent=d.state||"IDLE";
       $("olbl").textContent="Online: fw "+(d.fw||"--");
       $("obar").style.width="100%";$("opct").textContent="100%";
-      showMsg("Reconnected! Active fw "+(d.fw||"--")+" (prev "+(st.oldFw||"--")+")","ok");
+      showMsg("Online fw "+(d.fw||"--")+" (was "+(st.oldFw||"--")+")","ok");
       refreshStatus();refreshSys();
     }).catch(function(){
       $("ldot").classList.remove("on");
       $("olbl").textContent="Rebooting ("+tries+"s)...";
-      if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout; check board.","err")}
+      if(tries>=40){clearInterval(t);st.otaBusy=false;$("bota").disabled=false;showMsg("Reconnect timeout","err")}
     }).then(function(){
       if(to)clearTimeout(to);
       inFlight=false;
@@ -686,7 +687,7 @@ $("bota").onclick=function(){
   st.otaBusy=true;$("bota").disabled=true;
   st.oldFw=$("fwpill").textContent;
   $("obar").style.width="0%";$("opct").textContent="0%";$("olbl").textContent="Uploading...";
-  showMsg("Uploading firmware to QSPI download slot...","");
+  showMsg("Uploading to QSPI...","");
   var x=new XMLHttpRequest();
   x.open("POST","/api/ota",true);
   x.setRequestHeader("Content-Type","application/octet-stream");
@@ -702,17 +703,17 @@ $("bota").onclick=function(){
     if(x.status>=200&&x.status<300&&j.ok!==false){
       $("otast").textContent="REBOOTING";
       $("olbl").textContent="Staged! Waiting for reboot...";
-      showMsg("Upload OK ("+(j.bytes||st.ofile.size)+" B). Rebooting into SBSFU...","ok");
+      showMsg("OK ("+(j.bytes||st.ofile.size)+" B), rebooting...","ok");
       setTimeout(waitReboot,2500);
     }else{
       st.otaBusy=false;$("bota").disabled=false;
       $("olbl").textContent="Failed";
-      showMsg("OTA rejected ("+x.status+"): "+(j.err||x.responseText||"error"),"err");
+      showMsg("Rejected ("+x.status+"): "+(j.err||x.responseText||"err"),"err");
     }
   };
   x.onerror=function(){
     st.otaBusy=false;$("bota").disabled=false;$("olbl").textContent="Failed";
-    showMsg("Network error during upload.","err");
+    showMsg("Upload net err","err");
   };
   x.send(st.ofile);
 };
@@ -728,9 +729,14 @@ function refreshStream(){
     $("sfillt").textContent=f+"%";
     $("sfillb").style.width=f+"%";
     if(document.activeElement!==$("sudp")&&typeof d.enabled==="boolean")$("sudp").checked=d.enabled;
-    $("rst").textContent=d.radioState||"IDLE";
-    if(d.radioErr){setMsg("rmsg",d.radioErr,"err")}else if(d.radioState==="STREAMING"){setMsg("rmsg",d.radioStation||d.title||"Streaming","ok")}
-    if(d.radioStation||d.title)$("rinfo").textContent=[d.radioStation,d.title].filter(Boolean).join(" - ");
+    var rs=d.radioState||"IDLE",ri=[d.radioStation,m==="RADIO"?d.title:""].filter(Boolean).join(" - ");
+    $("rst").textContent=rs;
+    if(rs==="IDLE"&&!d.radioErr){setMsg("rmsg","");$("rinfo").textContent="Plain http:// MP3/WAV only"}
+    else{
+      if(d.radioErr)setMsg("rmsg",d.radioErr,"err");
+      else if(rs==="STREAMING")setMsg("rmsg",d.radioStation||d.title||"Streaming","ok");
+      if(ri)$("rinfo").textContent=ri;
+    }
   });
 }
 function radioPlay(u){
@@ -787,7 +793,7 @@ function truncUtf8(s,max){
   return o;
 }
 function castStart(){
-  if(!cst.pcm)return;
+  if(!cst.pcm||(cst.ws&&cst.ws.readyState===0))return;
   if(cst.ws&&cst.ws.readyState===1){
     cst.playing=!cst.playing;
     if(cst.playing){clearInterval(cst.ka);cst.ka=0;$("castst").textContent="Casting";if(!cst.timer)cst.timer=setInterval(castPump,8)}

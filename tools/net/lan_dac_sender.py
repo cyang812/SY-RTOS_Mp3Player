@@ -104,7 +104,7 @@ def resolve_host(host: str, port: int) -> tuple[str, int]:
     return str(addr[0]), int(addr[1])
 
 
-def send_ping(sock: socket.socket, target: tuple[str, int], rate: int, seq: int) -> bool:
+def send_ping(sock: socket.socket, target: tuple[str, int], rate: int, seq: int) -> str:
     pkt = build_packet(PKT_PING, seq, rate)
     prev_timeout = sock.gettimeout()
     sock.settimeout(1.0)
@@ -125,9 +125,9 @@ def send_ping(sock: socket.socket, target: tuple[str, int], rate: int, seq: int)
                     f"SYNR from {peer[0]}:{peer[1]} state={state_name} "
                     f"fill={fill_pct}% active_rate={active_rate} seq={seq_echo}"
                 )
-                return state != 2
+                return "rejected" if state == 2 else "ok"
         print(f"WARN: no SYNR reply from {target[0]}:{target[1]}", file=sys.stderr)
-        return False
+        return "timeout"
     finally:
         sock.settimeout(prev_timeout)
 
@@ -450,9 +450,15 @@ def main(argv: list[str] | None = None) -> int:
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        ok = send_ping(sock, target, args.rate, seq=0)
+        ping_status = send_ping(sock, target, args.rate, seq=0)
         if args.ping_only:
-            return 0 if ok else 1
+            return 0 if ping_status == "ok" else 1
+        if ping_status == "rejected":
+            print(
+                f"ERROR: target {target[0]}:{target[1]} rejected UDP stream (SYNR state=REJECTED)",
+                file=sys.stderr,
+            )
+            return 1
 
         title = args.title
         artist = args.artist

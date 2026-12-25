@@ -30,8 +30,10 @@ static size_t partial_line_len;
 static uint32_t last_write_net_polls;
 static bool expect_net_poll_before_write;
 static size_t max_chunk_write_len;
+static size_t min_line_write_len;
 static unsigned int chunk_slice_calls;
 static unsigned int inter_chunk_net_polls;
+static bool post_final_slice_checked;
 static unsigned int target_phases = 3U;
 static unsigned int phase;
 static unsigned int delays;
@@ -126,15 +128,16 @@ bool console_write(const unsigned char *bytes, size_t count)
             partial_line[partial_line_len - 2U] == '\r' &&
             partial_line[partial_line_len - 1U] == '\n') {
             assert(phase_write_count < 4U);
+            if (partial_line_len < min_line_write_len) {
+                min_line_write_len = partial_line_len;
+            }
             memcpy(phase_writes[phase_write_count], partial_line, partial_line_len + 1U);
             phase_write_lengths[phase_write_count] = partial_line_len;
             phase_write_count++;
             partial_line_len = 0U;
             partial_line[0] = '\0';
-            expect_net_poll_before_write = false;
-        } else {
-            expect_net_poll_before_write = true;
         }
+        expect_net_poll_before_write = true;
         return true;
     }
     assert(count > 1U && bytes[count - 2U] == '\r' && bytes[count - 1U] == '\n');
@@ -429,6 +432,12 @@ bool console_wait_rx(uint32_t timeout_ms)
     static uint32_t fast_elapsed;
     if (fake_fast_poll) {
         assert(timeout_ms <= 5U);
+        if (fast_loop_polls == 0U) {
+            /* Final slice (single-slice [net] line) polled before the wait loop's own poll. */
+            assert(net_poll_calls == chunk_slice_calls + 1U);
+            inter_chunk_net_polls += (net_poll_calls - last_write_net_polls - 1U);
+            post_final_slice_checked = true;
+        }
         fast_loop_polls++;
         fake_now_ms += timeout_ms;
         fast_elapsed += timeout_ms;
@@ -571,8 +580,10 @@ static void fast_poll_check(void)
     partial_line_len = 0U;
     partial_line[0] = '\0';
     max_chunk_write_len = 0U;
+    min_line_write_len = SIZE_MAX;
     chunk_slice_calls = 0U;
     inter_chunk_net_polls = 0U;
+    post_final_slice_checked = false;
     fast_loop_polls = 0U;
     wake_mid_period = false;
     phase_write_count = 0U;
@@ -588,13 +599,16 @@ static void fast_poll_check(void)
     }
     fake_fast_poll = false;
     assert(delays == 1U && fast_loop_polls == 200U);
-    assert(net_poll_calls == 200U + inter_chunk_net_polls);
+    assert(post_final_slice_checked);
+    assert(min_line_write_len <= 96U);
+    assert(net_poll_calls == 200U + chunk_slice_calls);
+    assert(inter_chunk_net_polls == chunk_slice_calls);
     assert(last_net_poll_ms == 995U);
     assert(max_chunk_write_len == 96U);
-    assert(chunk_slice_calls > 4U && inter_chunk_net_polls > 0U);
+    assert(chunk_slice_calls > 4U);
     assert(strncmp(captured, expected_status, (size_t)expected_len) == 0);
     assert(strstr(captured, "[net] link=1 speed=100 ip=192.168.1.42") != NULL);
-    puts("PASS: 5ms fast poll and <=96B chunked telemetry with interleaved net_service_poll");
+    puts("PASS: 5ms fast poll and <=96B chunked telemetry with net_service_poll after every slice");
 }
 
 int main(void)

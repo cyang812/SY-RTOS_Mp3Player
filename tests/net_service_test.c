@@ -2880,6 +2880,73 @@ static void test_http_icy_radio_end_to_end(void)
     puts("PASS: HTTP/ICY radio end-to-end (connect/ICY/metaint/demux/UI/stop)");
 }
 
+static void test_radio_deferred_status_view(void)
+{
+    static const char icy_hdr[] =
+        "ICY 200 OK\r\n"
+        "icy-name: Stale FM\r\n"
+        "icy-metaint: 8\r\n"
+        "content-type: audio/mpeg\r\n\r\n";
+    uint8_t payload[8U + 1U + 16U + 4U];
+    static const uint8_t expect_audio[12] = {
+        0xFFU, 0xFBU, 0x90U, 0x00U, 0x11U, 0x22U, 0x33U, 0x44U,
+        0x55U, 0x66U, 0x77U, 0x88U
+    };
+    const char *new_url = "http://192.168.1.9:8000/fresh.mp3";
+    char err[NET_RADIO_ERR_MAX];
+    NetServiceAudioStatus st;
+
+    reset_env(true);
+    s_auto_arp_reply = true;
+    bring_up_dhcp();
+
+    memcpy(payload, expect_audio, 8U);
+    payload[8] = 1U;
+    memset(payload + 9U, 0, 16U);
+    memcpy(payload + 9U, "StreamTitle='X';", 16U);
+    memcpy(payload + 25U, expect_audio + 8U, 4U);
+
+    start_mock_radio_stream("http://192.168.1.9:8000/stale.mp3",
+                            icy_hdr, payload, sizeof payload);
+    assert(strcmp(s_last_net_audio_summary.title, "X") == 0);
+    assert(strstr(s_last_net_audio_summary.subtitle, "Stale FM") != NULL);
+
+    /* Request a new radio URL and inspect BEFORE net_service_poll() flushes. */
+    err[0] = '\0';
+    assert(net_service_radio_play(new_url, err, sizeof err));
+    assert(s_last_net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_RADIO);
+    assert(strcmp(s_last_net_audio_summary.badge, "ICY") == 0);
+    assert(strcmp(s_last_net_audio_summary.title, "Web Radio") == 0);
+    assert(strcmp(s_last_net_audio_summary.subtitle, "HTTP Radio") == 0);
+    assert(s_last_net_audio_summary.sample_rate == 0U);
+    assert(s_last_net_audio_summary.fill_pct == 0U);
+
+    net_service_get_audio_status(&st);
+    assert(st.mode == (uint8_t)PLAYER_UI_NET_AUDIO_RADIO);
+    assert(st.radio_state == (uint8_t)NET_RADIO_CONNECTING);
+    assert(strcmp(st.radio_url, new_url) == 0);
+    assert(st.radio_station[0] == '\0');
+    assert(st.radio_err[0] == '\0');
+    assert(st.title[0] == '\0');
+    assert(st.artist[0] == '\0');
+    assert(st.sample_rate == 0U);
+
+    /* Stop immediately and verify IDLE BEFORE net_service_poll() flushes. */
+    net_service_stop_audio();
+    assert(s_last_net_audio_summary.mode == (uint8_t)PLAYER_UI_NET_AUDIO_IDLE);
+    net_service_get_audio_status(&st);
+    assert(st.mode == (uint8_t)PLAYER_UI_NET_AUDIO_IDLE);
+    assert(st.radio_state == (uint8_t)NET_RADIO_IDLE);
+    assert(st.title[0] == '\0');
+    assert(st.artist[0] == '\0');
+    assert(st.sample_rate == 0U);
+
+    pump_ms(1U);
+    assert(s_radio_saw_fin || s_radio_saw_rst);
+    s_capture_radio = false;
+    puts("PASS: deferred radio start/stop hides stale state/URL/metadata/error");
+}
+
 static void test_arbitration_and_suppression(void)
 {
     static const char icy_hdr[] =
@@ -3187,6 +3254,7 @@ int main(void)
     test_udp_dac_end_to_end();
     test_ws_cast_end_to_end();
     test_http_icy_radio_end_to_end();
+    test_radio_deferred_status_view();
     test_arbitration_and_suppression();
     puts("PASS: net_service integration");
     return 0;
