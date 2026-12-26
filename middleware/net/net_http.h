@@ -50,6 +50,15 @@ typedef struct {
     void (*ws_audio_pcm)(void *ctx, const int16_t *pcm, uint32_t frames);
     uint16_t (*ws_audio_rx_window)(void *ctx);
     void (*ws_audio_close)(void *ctx);
+    size_t (*build_sd_json)(void *ctx, char *out, size_t cap);
+    int (*handle_sd_delete)(void *ctx, const char *body, size_t body_len,
+                            char *resp_json, size_t resp_cap);
+    int (*upload_begin)(void *ctx, const char *raw_query, size_t raw_query_len,
+                        uint32_t content_length, char *err_msg, size_t err_cap);
+    int (*upload_write)(void *ctx, const uint8_t *data, size_t len,
+                        char *err_msg, size_t err_cap);
+    int (*upload_finish)(void *ctx, char *resp_json, size_t resp_cap);
+    void (*upload_abort)(void *ctx);
 } NetHttpAppOps;
 
 typedef struct {
@@ -68,6 +77,7 @@ typedef enum {
     NET_HTTP_CONN_RECV_HDR,
     NET_HTTP_CONN_RECV_BODY,
     NET_HTTP_CONN_RECV_OTA,
+    NET_HTTP_CONN_RECV_UPLOAD,
     NET_HTTP_CONN_WS_AUDIO,
     NET_HTTP_CONN_WAIT_TX_BUF,
     NET_HTTP_CONN_SEND_RESP,
@@ -88,7 +98,9 @@ typedef enum {
     NET_HTTP_ROUTE_ALARM_GET,
     NET_HTTP_ROUTE_ALARM_POST,
     NET_HTTP_ROUTE_STREAM_GET,
-    NET_HTTP_ROUTE_STREAM_POST
+    NET_HTTP_ROUTE_STREAM_POST,
+    NET_HTTP_ROUTE_SD_GET,
+    NET_HTTP_ROUTE_SD_DELETE
 } NetHttpRoute;
 
 typedef struct {
@@ -99,11 +111,11 @@ typedef struct {
     bool has_content_length;
     bool expect_continue;
     bool continue_pending;
-    bool ota_finished;
+    bool ota_finished;      /* Also tracks NET_HTTP_CONN_RECV_UPLOAD (mutually exclusive). */
     bool uses_json_scratch;
 
     uint32_t content_length;
-    uint32_t ota_received;
+    uint32_t ota_received;  /* Also tracks NET_HTTP_CONN_RECV_UPLOAD (mutually exclusive). */
     size_t buf_len;
     size_t hdr_len;
     size_t hdr_off;
@@ -126,6 +138,7 @@ typedef struct {
     size_t webui_len;
     NetHttpConn *json_owner;
     NetHttpConn *ota_conn;
+    NetHttpConn *upload_conn;
     NetHttpConn *ws_conn;
     NetWsParser ws_parser;
     NetHttpConn conns[NET_HTTP_MAX_CONNS];
