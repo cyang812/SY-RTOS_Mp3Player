@@ -1,162 +1,157 @@
-# SY-RTOS MP3 player
+<div align="center">
 
-A STM32F746G-DISCO demonstration of the educational
-[SY-RTOS](https://github.com/cyang812/SY-RTOS) kernel, using native kernel APIs,
-IAR, fixed-point Helix, and no FPU.
+# SY-RTOS Hi-Fi MP3 Player
 
-**Status: Phase 1 complete and user-accepted on 2026-11-21.**
-The user confirmed audible SD-card MP3 playback at 44.1 kHz and UART status
-output on the board. All 13 host executables passed both optimization
-configurations, and the IAR build passed with zero errors/warnings.
-Long-run/profile coverage, runtime stack margins, and the one retained UART
-timeout remain explicitly unverified follow-up work, not completed tests.
-**Phase 2: provisional working checkpoint accepted on 2026-11-22.**
-Touch Library/Now Playing screens,
-recursive Unicode SD browsing, reusable playback controls, embedded artwork,
-sample-synchronized UTF-8 lyrics, and a QSPI-backed bilingual font.
-The user confirmed reset recovery and provisionally accepted the TRACE5
-player as working. Remaining refinements and extended timing/runtime-stack
-acceptance are follow-up work, not completed validation.
-On 2026-11-23 the user reported several hours of stable playback. The visual
-follow-up adds bounded larger JPEG covers; Chinese text requires the separate
-QSPI font programming step, not another font renderer.
-On 2026-11-24 the user confirmed correct Chinese text and embedded artwork
-on the board after programming the font asset and updating the firmware.
-See the [Phase 2 setup and validation guide](docs/phase-two-player.md).
-See the [design](docs/superpowers/specs/2026-11-20-sy-rtos-mp3-player-design.md)
-and [execution evidence](docs/superpowers/plans/2026-11-20-sd-mp3-playback.md),
-plus the [UART plan](docs/superpowers/plans/2026-11-21-uart-diagnostics.md).
+**基于 STM32F746G-Discovery 与 [SY-RTOS](https://github.com/cyang812/SY-RTOS) 的零堆、纯整型、可安全联网 OTA 的 Hi-Fi 音频播放器**
 
-```text
-SDMMC1 DMA -> FatFs reader -> compressed ring -> Helix -> SAI2 DMA -> WM8994
-              reader task, priority 1          audio task, priority 0
-diagnostic snapshots -> UART status task, priority 2 -> ST-LINK virtual COM
+[简体中文](README.md) · [English](README_EN.md)
+
+[![MCU](https://img.shields.io/badge/MCU-STM32F746NG%20%7C%20216MHz-03234B?style=flat-square)](#硬件与系统架构)
+[![FPU](https://img.shields.io/badge/FPU-None%20%28Integer%20Only%29-2E7D32?style=flat-square)](#核心特性)
+[![Heap](https://img.shields.io/badge/C%20Heap-0%20B-2E7D32?style=flat-square)](#内存与实时性预算v150-sec3)
+[![Firmware](https://img.shields.io/badge/Firmware-v1.5.0--sec3%20%28SBSFU%29-1565C0?style=flat-square)](#sbsfu-安全启动与-ota-升级)
+[![Host Tests](https://img.shields.io/badge/Host%20Tests-71%2F71%20Debug%20%26%20Release-43A047?style=flat-square)](#构建测试与烧录)
+
+<br/>
+
+<img src="docs/images/webui-tour.gif" alt="SY-RTOS MP3 Player Web UI Tour" width="760"/>
+
+*实时运行于 STM32F746G-Discovery（`v1.5.0-sec3`，`http://mp3player.local/`）的 5 标签页 Web 控制台演示（实机数据抓取）*
+
+</div>
+
+---
+
+## 核心特性
+
+这是一套完全在 **无 FPU（`--fpu=None`）、零 C 动态堆、纯 C11 整型/定点** 约束下跑满 STM32F746G-Discovery 外设的播放器固件，当前已合并至 `v1.5.0-sec3`：
+
+### 1. 多格式 Hi-Fi 音频解码（零堆、定点）
+所有解码器共享 `.sdram` 联合体（`98,816 B`），通过 **SDMMC1 DMA → FatFs → 32 KiB 缓冲环 → 解码器 → SAI2 DMA → WM8994** 稳定输出 `32 / 44.1 / 48 kHz` 16-bit 立体声：
+
+| 格式 | 支持范围 | 封面 / 元数据 / Seek |
+| :--- | :--- | :--- |
+| **MP3** | MPEG-1/2/2.5 Layer III（8–48 kHz，单/双声道，CBR/VBR，定点 Helix） | ID3v2/v1、APIC 封面、Xing/VBRI/CBR Seek |
+| **FLAC** | RFC 9639 纯整型子集（44.1/48 kHz，8/16/24-bit，CRC-8/16，块 ≤ 4,608） | `PICTURE` 封面、Vorbis Comment、帧同步 Seek |
+| **M4A (ALAC / AAC-LC)** | ALAC（无损，含 24-bit）与 Helix 定点 AAC-LC（立体声/单声道） | `moov`/`meta`/`covr` 封面、样本级 Seek |
+| **APE** | Monkey's Audio 无损（纯整型解码） | 标签、Seek |
+| **WAV / WAV Ext** | 8/16/24/32-bit PCM、EXTENSIBLE、G.711 A-law/μ-law、IMA ADPCM（`<32 kHz` 支持 2x/4x 上采样） | RIFF `ID3 ` 标签、精确 Seek |
+| **AIFF / AIFC** | 8/16/24/32-bit PCM（`NONE`/`sowt`）、A-law/μ-law | 内嵌 `ID3 ` / `id3 ` 封面与标签 |
+
+### 2. 触控 Hi-Fi 界面、Ambient 床头时钟与音乐闹钟
+- **4.3" LCD + DMA2D 硬件加速 + VSYNC 防撕裂**：双 RGB565 帧缓冲（180° 固定安装旋转）、LTDC Layer 1 HUD 音量浮层、LVGL 惯性滚动曲库（`All` / `Folders` / `Lists` / `Favs` 四视图 + 右侧 `# / A..Z` 快跳栏 + 格式筛选）。
+- **专辑封面与同步歌词**：支持 JPEG（≤ 2048×2048）/ PNG（≤ 672×672）内嵌封面（≤ 1.25 MiB）与 UTF-8 `.lrc` 同步歌词（外挂或内嵌 `USLT`），QSPI XIP 托管 `CJK24` 中英文字库。
+- **三个上层交互抽屉（Curtains）**：
+  - `Vis`：定点 12 段峰值频谱 `Bars`、`Mirror` 镜像、`Scope` 示波器、双指针 `VU` 表
+  - `Audio`：WM8994 硬件 5 段 EQ（预设 + 单调三次 Hermite 拖拽曲线）、平衡、睡眠定时、`HP` / `Spk` / `Both` 输出切换
+  - `Lyrics`：3 行高亮 `.lrc` 歌词，支持点击跳转与时间偏移微调
+- **Ambient 床头时钟 & 音乐闹钟**：点击封面或自动休眠进入全屏 Ambient 模式（播放态角落时钟 / 待机圆角 7 段数码管大时钟），内置由 **32.768 kHz LSE RTC + `BKP0R/BKP1R` 暖重启保持** 驱动的渐入音乐闹钟（支持 `Snooze` +5 分钟再响、`Dismiss` 与远端 `STOP` 自动解除）。
+- **混合持久化 & 实体按键**：`4 KiB` BKPSRAM 存 5 s 断点，`8 KiB` QSPI 双扇区日志存音量、EQ、收藏、闹钟与时区；蓝键（`PI11`）支持单击播放/暂停、双击切歌、长按 ≥ 600 ms 开关背光。
+- **USB 读卡器模式**：停播状态下可从 `CN13`（USB OTG FS）枚举为标准 USB 2.0 MSC U 盘，退出后自动重扫曲库。
+
+### 3. 100 Mbps 以太网、Web 控制台与远程 CLI（零堆自研协议栈）
+- **自研零堆 IPv4 协议栈**（`LAN8742A` RMII）：ARP / ICMP / UDP / DHCP（含 Opt 6/42 DNS 与 NTP）/ mDNS（`http://mp3player.local/`）/ TCP（5 槽位动态复用）/ HTTP / WebSocket。
+- **5 标签页嵌入式 Web UI**（gzip 后仅 `13,134 B`，单页内嵌于 Flash）：
+  - **Now**：远程播放控制、Seek、音量/静音、EQ、路由、屏幕开关、播放模式
+  - **Library**：实时分页检索/筛选/收藏 + **SD 卡剩余空间 + 拖拽多文件流式上传 + 单曲删除 + 自动重扫**
+  - **Stream**：UDP `4010` 开关、浏览器直连 WebSocket 投屏、HTTP/ICY 网络电台 URL 与预设
+  - **Console**：网页增量控制台（`GET/POST /api/console`），免插串口线调试
+  - **System**：SNTP/手动时间与时区、音乐闹钟配置、**100M LAN 拖拽 OTA 升级**、实时任务栈与错误统计
+- **双通道远程控制台**：除网页控制台外，提供原生 **TCP `2323`** 串口镜像控制台（支持 Telnet IAC 过滤、防僵尸连接抢占与 `CLOSE_WAIT` 立即释放）。
+
+### 4. 三源统一局域网音频接收器（Phase 3）
+| 音频源 | 协议 / 端口 | 特点 |
+| :--- | :--- | :--- |
+| **PC 无损网络 DAC** | UDP `4010`（`SYNA` v1） | `32/44.1/48 kHz` 16-bit LE 立体声，64 KiB 零新增 SDRAM 抖动环（PLC + ±1 帧漂移校正），配套 [lan_dac_sender.py](tools/net/lan_dac_sender.py)（支持 `--tone` / `--file` / Windows `--loopback`） |
+| **浏览器直连投屏** | `ws://mp3player.local/ws/audio` | RFC 6455，手机/电脑浏览器免装客户端解码重采样并受 TCP `rx_window` 背压保护直推 PCM |
+| **HTTP/ICY 网络电台** | 出站 HTTP/1.0 / `ICY 200` | 共享 5 槽位 TCP 池与 DNS，支持 `icy-metaint` 实时分离歌名、chunked、301/302 跳转、48 kHz WAV 拉流与非致命重缓冲（拒绝 `https://`） |
+
+**音源优先级仲裁**：`LAN OTA / USB MSC > 音乐闹钟 (RINGING) > SD 上传/删除 > 显式 SD / WS / 电台 (后发抢占) > 自动接收 UDP 4010`。
+
+### 5. 浏览器直传 SD 卡传歌与曲库管理（Phase 4）
+- 基于已开启读写的 FatFs（`_FS_READONLY 0`、`_FS_MINIMIZE 0`）与现有 `sd_diskio_write_blocks()` DMA 通道，**复用 `track_reader.c` 静态 `FATFS`/`FIL`（零新增文件缓冲区）**。
+- `POST /api/upload?path=...&rescan=1` 流式写入 `.part` 临时文件，`f_sync` + `f_close` + `f_rename` 原子落盘；断连（含 `CLOSE_WAIT` 对端异常 `FIN`）、大小不符或写满（`507`）立即清理 `.part` 并释放独占 SD 锁。
+- 绕过 `128 B` 查询上限直接切片解析原始 query，**原生支持长中文 UTF-8 文件名**；白名单后缀 `.mp3/.wav/.aif/.aiff/.flac/.m4a/.ape/.lrc/.jpg/.jpeg/.png`，严防 `..` 路径穿越。
+- `POST /api/sd/delete {"index":N}` 按曲库索引安全删除单曲并自动重扫；`GET /api/sd` 惰性缓存剩余/总容量（绝不打断播放）。
+
+### 6. SBSFU 安全启动与 100M LAN OTA
+- 基于 ST X-CUBE-SBSFU 2.9.0（`SECBOOT_ECCDSA_WITHOUT_ENCRYPT_SHA256`、`SFU_NO_SWAP`、`--fpu=None`），应用重定位至 `VTOR = 0x08040400`。
+- 外部 QSPI 暂存（`0x90800000`）+ 完整性回执（`0x909FD000`）+ 双扇区持久化防回滚版本下限（`0x909FE000`），与 CJK 字库（`0..8 MiB`）及播放器配置日志（`0x90FFE000`）物理隔离。
+- 实测 **100 Mbps LAN OTA 上传 `778,532 B` 仅需 `3.12 s`（`249.2 KB/s`）**，验签失败或低版本回滚包自动拒收并回到原固件。详见 [SBSFU 与 LAN OTA 指南](docs/sbsfu-uart-update.md)。
+
+---
+
+## Web UI 实机截图
+
+| Now Playing（远程播控） | Library（曲库检索 + SD 上传 / 删歌） |
+| :---: | :---: |
+| <img src="docs/images/webui-now.png" alt="Web UI Now Playing" width="420"/> | <img src="docs/images/webui-library.png" alt="Web UI Library & SD Upload" width="420"/> |
+| **Stream（UDP DAC / 投屏 / 电台）** | **Console（免串口网页终端）** |
+| <img src="docs/images/webui-stream.png" alt="Web UI Stream" width="420"/> | <img src="docs/images/webui-console.png" alt="Web UI Console" width="420"/> |
+
+| System & OTA（时钟 / 闹钟 / 100M LAN OTA / 任务栈） |
+| :---: |
+| <img src="docs/images/webui-system.png" alt="Web UI System & OTA" width="460"/> |
+
+---
+
+## 硬件与系统架构
+
+```mermaid
+flowchart LR
+    subgraph Storage["存储与输入"]
+        SD["microSD (SDMMC1 DMA)<br/>FAT32 读写 / USB MSC"]
+        QSPI["QSPI 16 MiB<br/>CJK24 字库 · OTA 暂存 · 配置日志"]
+        ETH["LAN8742A RMII 100M<br/>HTTP · WS · UDP 4010 · TCP 2323"]
+    end
+
+    subgraph RTOS["SY-RTOS (STM32F746NG @ 216 MHz, --fpu=None, 0 B Heap)"]
+        RDR["player_reader_task (Prio 1)<br/>FatFs / 曲库扫描 / 元数据"]
+        AUD["player_audio_task (Prio 0)<br/>MP3/FLAC/M4A/APE/WAV/AIFF<br/>NET_PCM / NET_STREAM"]
+        NET["status_report_task (Prio 2)<br/>网络协议栈 · OTA · SD 上传 · UART CLI"]
+        UI["player_ui_task (Prio 3)<br/>LVGL · DMA2D · Ambient · 闹钟"]
+    end
+
+    subgraph Output["音频与显示输出"]
+        DAC["SAI2 DMA → WM8994<br/>CN10 耳机 / CN11 喇叭"]
+        LCD["LTDC 双缓冲 + FT5336 触控<br/>480×272 RGB565 (180°)"]
+    end
+
+    SD <--> RDR
+    SD <-->|"独占锁 sd_rw"| NET
+    QSPI <--> UI
+    QSPI <-->|"OTA 暂存"| NET
+    ETH <--> NET
+    RDR -->|"32 KiB 缓冲环"| AUD
+    NET -->|"64 KiB .sdram 抖动环"| AUD
+    AUD --> DAC
+    UI --> LCD
+    NET <--> UI
 ```
 
-## Media and behavior
+---
 
-- One read-only FAT32 partition. Scan `.mp3`, `.wav`, `.aif`, `.aiff`, and
-  `.flac` files plus UTF-8 `.m3u`/`.m3u8` playlists recursively, including
-  Unicode long filenames. The bounded library holds 256 tracks, 16 directory
-  levels, paths shorter than 1,024 UTF-8 bytes, and up to 32 playlists (1,024
-  total playlist track entries, supporting UTF-8 BOM, `#EXTM3U`/`#EXTINF`
-  comments, and relative/`../`/root/drive paths); incomplete scans are visible.
-- Supported audio formats (pure C11 integer/fixed-point, zero dynamic heap, no
-  FPU):
-  - **MP3**: MPEG-1 (`32`/`44.1`/`48 kHz`), MPEG-2 (`16`/`22.05`/`24 kHz`), and
-    MPEG-2.5 (`8`/`11.025`/`12 kHz`) Layer III (mono/stereo, CBR/VBR) with
-    Xing/VBRI/CBR seek support.
-  - **WAV**: 16-bit PCM (`8–48 kHz`, mono/stereo, seekable with `2x`/`4x`
-    upsampling for sub-`32 kHz` rates) plus extended RIFF/WAVE (`44.1`/`48 kHz`
-    8/24/32-bit PCM, `WAVE_FORMAT_EXTENSIBLE`, G.711 A-law/μ-law, and
-    Microsoft IMA ADPCM).
-  - **AIFF / AIFC**: `44.1`/`48 kHz` mono/stereo 8/16/24/32-bit PCM (`NONE`
-    big-endian, `sowt` little-endian) and G.711 A-law/μ-law, with embedded
-    `ID3 `/`id3 ` metadata/artwork support.
-  - **FLAC**: RFC 9639 integer-only subset (`44.1`/`48 kHz`, mono/stereo,
-    8/16/24-bit, block size up to `4,608` samples, CRC-8/CRC-16 verified) with
-    embedded `PICTURE` cover art support.
-  Output is 16-bit stereo at `32`/`44.1`/`48 kHz`; mid-stream rate changes
-  remain rejected.
-- Leading ID3v2.3/v2.4 artwork is validated and skipped by seeking, not buffered;
-  `TIT2` (Title), `TPE1` (Artist), and `TALB` (Album) text frames (`ISO-8859-1`,
-  `UTF-16` BOM, `UTF-16BE`, `UTF-8`) populate `Now playing` (`Title` and
-  `Artist · Album`, falling back to filename and parent folder when absent).
-  A trailing ID3v1 tag is accepted and excluded from CBR byte-seek bounds.
-- `Music library` provides four top tabs — `All` (flat sorted tracks), `Folders`
-  (zero-I/O hierarchical directory tree with `Up` navigation), `Lists` (`.m3u` /
-  `.m3u8` playlists), and `Favs` (up to 208 favorited tracks keyed by 64-bit
-  FNV-1a case-folded path hash) — backed by a 12-slot recycled inertial scroller
-  (`LV_OBJ_FLAG_SCROLL_MOMENTUM`), a right-edge `# / A..Z` quick-jump rail, a
-  format filter (`All`/`FLAC`/`MP3`/`WAV`/`AIFF`), one-tap `Fav`/`Fav*`
-  buttons (plus 600 ms long-press row favorite), and a `Fav`/`Fav *` header
-  toggle on `Now playing`. Starting a track from any tab snapshots that context
-  (`All`, folder, playlist, or favorites) as the active playback queue for
-  `Prev`, `Next`, `Seq` sequential, `All` repeat-all, `One` repeat-one, and
-  `Shuf` non-repeating Fisher-Yates shuffle.
-- Non-volatile hybrid persistence (`4 KiB` word-aligned `BKPSRAM` at `0x40024000`
-  for `5 s` live playback checkpoints across MCU resets plus wear-leveled JEDEC
-  QSPI subsectors at `0x00FFE000` and `0x00FFF000` committed on Favorite toggle,
-  track change, `PlayMode` change, `Pause`, and `Stop`) restores volume, playback
-  mode, favorites, and active queue on boot. When the saved track is present on
-  the card, boot pre-loads it onto `Now playing` (`Stopped` at the saved
-  `MM:SS / MM:SS` timestamp, seeking before unmuting WM8994 when `Play` is
-  tapped; `Stop` resets the saved position to `00:00`, while fresh boot or a
-  changed card opens `Music library`). Touch controls on `Now playing` provide
-  volume `0-100`, a one-tap `Mute`/`Muted` toggle, an interactive touch seek bar
-  (`MM:SS` elapsed / `MM:SS` total from `Xing`/`Info`/`VBRI`/CBR or RIFF headers
-  with drag preview and in-place release seek), radial cover progress arc,
-  LVGL-rotated fallback vinyl, album-tinted ambient backdrop with cover
-  cross-fade, gesture navigation (upper-deck horizontal swipe Next/Prev,
-  vertical swipe curtain cycling/collapse, and right-edge vertical volume drag
-  with LTDC Layer 1 HUD strip and toast pills), and three mutually exclusive
-  upper-deck curtains:
-  - `Vis`: tap to cycle 4 fixed-point modes — 12-band peak-hold `Bars`,
-    `Mirror` spectrum, 64-point `Scope` oscilloscope, and dual ballistic
-    `VU` needle meters.
-  - `Audio`: WM8994 5-band hardware EQ (`Flat`/`Bass`/`Vocal`/`Rock`/`Custom`)
-    with toggleable band-step buttons and draggable monotone cubic Hermite `Curve` editor,
-    radial volume/balance arcs, sleep timer, and `HP`/`Spk`/`Both` routing.
-  - `Lyrics`: 3-line highlighted `.lrc` view with tap-to-seek and sync nudge.
-  Tapping the `96×96` cover on `Now playing` — or enabling `"Sleep: Amb"` for
-  30 s idle auto-entry while playing — opens full-screen **Ambient Desk Mode**
-  (`480×272`, hiding the header) with a stretched ambient backdrop, `200×200`
-  cover (or lazily allocated `180×180` spinning vinyl in `LV_MEM`, freed before
-  any artwork decode) + `208×208` progress ring, oversized title/artist, codec
-  pill, synced current/next lyrics, a full-width `3 px` bottom progress bar,
-  swipe Next/Prev/Up-to-exit, and a `3000 ms` auto-hiding `Prev / Play-Pause /
-  Next / Exit` overlay on tap. EQ preset/custom bands, balance, output route,
-  and LCD auto-sleep mode (`60s` default, `30s`, `Off`, or `Amb`) persist in
-  `PersistRecord` alongside volume and favorites.
-- The onboard blue User push-button (`PI11`) provides eyes-free playback and
-  screen control: a short press toggles `Play`/`Pause`/`Resume` (including pocket
-  control while the screen backlight is off), a double press advances to `Next`,
-  and a long press (`>= 600 ms`) toggles the `PK3` LCD backlight on/off. Auto-sleep
-  uses a `300 ms` LTDC Layer 0 alpha dim-out (`255 -> 48`) before turning off the
-  backlight (`180 ms` fade-in on wake); touching mid-dim cancels sleep, and
-  waking from sleep swallows that touch through finger release so waking never
-  triggers an unintended UI click or slider jump.
-- Two additional `Music library` header actions open `Stats` and `USB`:
-  `Stats` displays live `4 Hz` codec/sample-rate, `refill` latency (`µs`),
-  `ring` low-water bytes, underruns, `SD`/`QSPI`/`I2C`/`UART`/fault counters,
-  live graphics telemetry (`GFX: avg/max ms | DMA2D | VSYNC`), and all six stack
-  high-water marks (`audio`, `reader`, `status`, `ui`, `idle`, `msp`) on screen
-  alongside `"Sleep: 60s/30s/Off/Amb"` and instant `"Off"` controls.
-  `USB` (available while stopped or in error state) exposes the microSD card on
-  `CN13` (`USB_OTG_FS` `PA11`/`PA12`, `vbus_sensing_enable = DISABLE` so `PA9`
-  `USART1_TX` ST-LINK VCP stays live) as a standard USB 2.0 Mass Storage Device
-  (`BOT` + Transparent SCSI) serviced by `player_reader_task`, while keeping
-  FatFs strictly read-only (`_FS_READONLY = 1`); tapping `Exit USB` stops `OTG_FS`
-  and automatically rescans the library and playlists.
-  Rescanning is allowed while stopped or in
-  an error state: pressing **Rescan** unmounts FatFs and resets the SDMMC/DMA
-  driver (`sd_diskio_reset()`), recovering cleanly from an absent card, microSD
-  hot-swap while stopped, or prior SD read faults into `LIBRARY_READY`.
-  Valid short tracks are padded; EOF drains
-  queued PCM plus one silent half to flush the SAI FIFO, then stops or advances
-  according to the active playback mode.
-- Output defaults to the green CN10 headphone jack (`HP`, switchable live to
-  `Spk` CN11 or `Both`); initial codec volume is 40.
-  A solid error LED indicates failure; completion leaves it off.
-- JPEG/PNG embedded artwork and synchronized UTF-8 `.lrc` lyrics (from a matching
-  sidecar `.lrc` file or embedded ID3v2 `USLT` / RIFF `ID3 ` fallback) are optional.
-  JPEG sources up to 2048x2048 and PNG sources up to 672x672 retain thumbnails
-  no larger than 512x512; image format is detected from payload magic bytes
-  across common `image/jpeg`, `image/jpg`, and `image/png` APIC tags.
-  Encoded pictures are capped at 1,280 KiB (`1.25 MiB`).
-  Unsupported, missing, oversized, or damaged visuals do not stop valid audio.
-  Removing the card during active playback still fails fast to `ERROR` until
-  a stopped **Rescan**.
+## 内存与实时性预算（`v1.5.0-sec3`）
 
-## Dependencies
+取自 `iar/Secure/List/SY-RTOS-MP3Player.map` 与实机 `GET /api/stats`：
 
-The Git links pin SY-RTOS (`main`) at
-`18c438b00810628ab39be9a121c411a6d5e16328` and STM32CubeF7 v1.17.4 at
-`e5939c26775f313f376b68c80c2a212a795a2993`. From this checkout:
+| 区域 / 任务 | 总容量 | 已用 | 剩余 | 备注 |
+| :--- | ---: | ---: | ---: | :--- |
+| Active Flash (`A0 + P1`) | `785,408 B` | `777,505 B` | **`7,903 B`** | `.sfb = 778,532 B`（payload `777,508 B`） |
+| Internal RAM (`P3`: DTCM + SRAM1) | `307,200 B` | `304,970 B` | **`2,230 B`** | SRAM1 连续可用 `2,224 B` |
+| Uncached `.dma` (`P2`, SRAM2) | `16,384 B` | `13,632 B` | **`2,752 B`** | 以太网/SD/音频 DMA 缓冲 |
+| External `.sdram` (`P5`) | `3,407,872 B` | `3,300,124 B` | **`107,748 B`** | 守住 `>= 102,400 B` 门禁 |
+| `status_report_task` 栈 | `16,384 B` | 静态 **`7,232 B`** | 实机峰值 `3,448 B` | 无 `*?*`、无 `Ls017` 递归 |
+| `player_audio_task` 栈 | `16,384 B` | 静态 **`1,744 B`** | 实机峰值 `1,448 B` | 解码与 DMA 回调 |
+| `player_reader_task` / `ui_task` / `msp` | `16K / 16K / 4K` | — | 实机峰值 `1,208 / 6,968 / 680 B` | `ETH_IRQHandler` 静态 `132 B` |
 
+---
+
+## 构建、测试与烧录
+
+### 1. 拉取子模块
 ```powershell
-git submodule update --init -- third_party\sy-rtos third_party\stm32cubef7
-git submodule update --init -- third_party\lvgl
+git submodule update --init -- third_party\sy-rtos third_party\stm32cubef7 third_party\lvgl
 git -C third_party\stm32cubef7 submodule update --init -- `
   Drivers\STM32F7xx_HAL_Driver Drivers\CMSIS\Device\ST\STM32F7xx `
   Drivers\BSP\STM32746G-Discovery Drivers\BSP\Components\Common `
@@ -164,269 +159,52 @@ git -C third_party\stm32cubef7 submodule update --init -- `
   Drivers\BSP\Components\rk043fn48h
 ```
 
-Do not recursively fetch unrelated Cube components or use `--remote` to float
-the pins. If Git HTTPS fails, add `-c http.proxy=http://localhost:10808`
-immediately after `git` in each command; no global proxy setting is needed.
-
-Helix is a documented [fixed-storage/IAR port](third_party/helix/UPSTREAM.txt)
-of `f4430799e70a4fff44513e71bd4459411802b819`. The separate
-[WM8994 component port](third_party/wm8994-port/UPSTREAM.txt) corrects the
-pinned header's 8-bit register-read declaration. SDK submodules stay untouched.
-
-## Build and host checks
-
-Open [the IAR workspace](iar/SY-RTOS-MP3Player.eww), select Debug, and build.
-The installed toolchain reports IAR Arm 9.32.1; adjust the executable path if
-your installation differs:
-
+### 2. 宿主机测试（MSVC C11 `/W4 /WX`，71 个可执行文件）
 ```powershell
-& 'C:\Program Files\IAR Systems\Embedded Workbench 9.1\common\bin\IarBuild.exe' `
-  '.\iar\SY-RTOS-MP3Player.ewp' -build Debug -log all
-& .\tests\run-host.ps1 -Suite All -Configuration Debug
-& .\tests\run-host.ps1 -Suite All -Configuration Release
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\run-host.ps1 -Suite All -Configuration Debug
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\run-host.ps1 -Suite All -Configuration Release
 ```
 
-Host checks require Windows MSVC x64 and x86 C tools, located with `vswhere`.
-The runner uses C11, `/W4 /WX`, `/Od` or `/O2`, and a separate legacy x86
-Helix reference. Suites are `Storage`, `Decoder`, `Dma`, `Player`, `Diagnostics`,
-or `All`, plus the `Ui` suite and optional `-Case NAME` selector.
-Application/test code retains `/W4 /WX`; unmodified LVGL is built separately
-with its MSVC `/W3` profile. All sources are interpreted as UTF-8.
-The x64 display-startup model additionally disables C4312 for intentional
-32-bit MCU memory-address casts; the target remains warnings-as-errors.
-The player scenarios include a real-Helix window/resync regression. SD
-command-error checks exercise the actual disk bridge with pinned HAL/device
-types, replacing only CPU/MMIO and external HAL/OS operations.
-Original short MP3 fixtures are generated under `tests\.build\Debug`, including
-`fixture-44100-2-0-1.mp3` and `fixture-48000-1-1-1.mp3`; they contain synthetic
-test signals, not music or ten-minute acceptance media.
-
-Builds do not flash, reset, or connect a debugger to the board.
-For end-of-track freezes or black-screen resets, see the
-[boot/UI UART diagnostics](docs/phase-two-player.md#diagnosing-a-freeze-or-black-screen-after-reset).
-The QSPI font survives MCU Reset; firmware independently initializes SDRAM
-and protects unused external-memory windows before allowing CPU access.
-
-### Standalone flashing safety
-
-The [standalone flash script](.vscode/flash.ps1), used by the existing
-`Build + Flash + Reset` VS Code task, now refuses by default before building
-or accessing ST-LINK. A standalone image can overwrite a future SE/SBSFU
-boot chain; this guard does not guess whether the board is provisioned.
-An intentional standalone conversion requires `-AllowStandaloneConversion`
-and PowerShell's high-impact confirmation. Preview it without building,
-connecting, programming, or resetting:
-
+### 3. IAR EWARM 9.1 编译（Warnings-as-Errors）
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .vscode\flash.ps1 `
-  -AllowStandaloneConversion -WhatIf
-```
+# Standalone Debug（仅开发调试，会覆盖 SBSFU Bootloader）
+& "C:\Program Files\IAR Systems\Embedded Workbench 9.1\common\bin\iarbuild.exe" `
+  "iar\SY-RTOS-MP3Player.ewp" -make Debug
 
-Only remove `-WhatIf` after separately authorizing that board operation.
-Build-only commands above are unchanged. Test the guard without a board:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\standalone_flash_test.ps1
-```
-
-## Signed UART updates (host & IAR complete; hardware provisioning awaits authorization)
-
-The [SBSFU design](docs/superpowers/specs/2026-12-17-sbsfu-signed-uart-update-design.md),
-[implementation record](docs/superpowers/plans/2026-12-17-sbsfu-signed-uart-update.md),
-and [usage guide](docs/sbsfu-uart-update.md) implement ST X-CUBE-SBSFU 2.9.0
-(`SECBOOT_ECCDSA_WITHOUT_ENCRYPT_SHA256`, `SFU_CLEAR_IMAGE`, `SFU_NO_SWAP`,
-`--fpu=None`) with UART/Ymodem reception, external QSPI staging, a persistent
-anti-downgrade floor journal, and a relocated `Secure` player configuration
-(`VTOR = 0x08040400`).
-
-Import the authorized official X-CUBE-SBSFU 2.9.0 ZIP locally, generate a
-git-ignored development key, and build/sign a verified bundle:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\import-package.ps1 `
-  -ArchivePath "$env:USERPROFILE\Downloads\Compressed\x-cube-sbsfu-v2-9-0.zip"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\generate-dev-key.ps1
+# 签名 Secure OTA 固件包（推荐，不改动 Bootloader）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\sbsfu\build-secure.ps1 `
-  -KeyPath .local\sbsfu-keys\dev_ecdsa_p256.pem -Version 1 -InitialFloor 1
+  -KeyPath .local\sbsfu-keys\dev_ecdsa_p256.pem `
+  -AppVersion 1.5.0 -SecurityCounter 3 -InitialFloor 1 `
+  -OutputDir iar\Secure\Signed\v1_5_0
 ```
 
-Run the boot, package, guard, and end-to-end signing/negative-image checks
-without touching the board:
-
+### 4. 100M LAN OTA 升级与常用命令
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\run-host.ps1 -Suite Boot
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\sbsfu_package_test.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\standalone_flash_test.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\sbsfu_tooling_test.ps1
+# 一键局域网 OTA 升级（也可以在浏览器 System 页拖拽 .sfb 上传）
+curl.exe --noproxy "*" --fail --data-binary "@iar\Secure\Signed\v1_5_0\SY-RTOS-MP3Player_v1.5.0-sec3.sfb" `
+  http://mp3player.local/api/ota
+
+# 局域网无损音频推流（支持 --tone / --file / Windows --loopback）
+python tools\net\lan_dac_sender.py --host mp3player.local --loopback
+
+# 局域网流式上传歌曲到 SD 卡（自动触发重扫）
+curl.exe --noproxy "*" --data-binary "@song.mp3" `
+  "http://mp3player.local/api/upload?path=/upload/song.mp3&rescan=1"
 ```
 
-Initial SWD provisioning (`tools\sbsfu\provision-secure.ps1`) fails closed by
-default, requires `-ConfirmProvision`, performs read-only `RDP=L0`/`IWDG_SW`
-preflight, and has not been run on hardware yet. Do not commit private keys or
-use ST's sample `ECCKEY1.txt` as a trust anchor.
+---
 
-## Download and first board test
+## 常用文档索引
 
-These instructions are for standalone `Debug` only. Do not use IAR's direct
-application download on an SBSFU-provisioned target. Secure provisioning and
-UART update artifacts are not implemented yet; see the
-[SBSFU preparation plan](docs/superpowers/plans/2026-12-17-sbsfu-signed-uart-update.md).
+- [SBSFU 安全启动、签名打包、LAN OTA 与全阶段实机验收记录](docs/sbsfu-uart-update.md)
+- [UI、DMA2D 与封面性能不变量](docs/ui-display-invariants.md)
+- [Phase 2 设置与故障排查指南](docs/phase-two-player.md)
+- 设计文档与实现计划：
+  - [Phase 1：100M 以太网 / Web Remote / LAN OTA](docs/superpowers/specs/2026-12-21-ethernet-lan-ota-design.md)
+  - [Phase 2：远程控制台 / LSE RTC / Ambient / 音乐闹钟](docs/superpowers/specs/2026-12-22-lan-console-rtc-alarm-design.md)
+  - [Phase 3：三源统一局域网音频接收器](docs/superpowers/specs/2026-12-23-lan-audio-receiver-design.md)
+  - [Phase 4：浏览器直传 SD 卡传歌与曲库管理](docs/superpowers/specs/2026-12-26-browser-sd-uploader-design.md)
 
-1. Prepare a FAT32 card with supported MP3s in the root or subfolders.
-   See the Phase 2 guide for optional artwork/lyrics and QSPI font provisioning.
-   Use your own or appropriately licensed media. The generated fixtures above
-   are very short synthetic signals, not listening/long-run acceptance media.
-2. Connect headphones or a powered audio input to the green CN10 output.
-   Insert the prepared card before starting the application.
-3. Connect a data-capable USB cable to the board's **ST-LINK connector CN14**,
-   not the application USB connectors. In Windows Device Manager, find the
-   ST-LINK Virtual COM Port and note its COM number.
-4. Open [the IAR workspace](iar/SY-RTOS-MP3Player.eww) and build Debug.
-   Reload the workspace if it was already open while project files changed.
-   The [debug configuration](iar/SY-RTOS-MP3Player.ewd) selects ST-LINK, SWD,
-   the STM32F746 flash loader, and download verification; mass erase is off.
-5. Open that COM port in a serial terminal: **115200 baud, 8 data bits,
-   no parity, 1 stop bit, no flow control**. Keep the terminal open before Go
-   to capture the boot banner.
-6. In IAR, choose **Download and Debug**, then **Go** after it stops at `main`.
-   IAR programs the built [ELF image](iar/Debug/Exe/SY-RTOS-MP3Player.out)
-   directly; do not drag the `.out` file onto the ST-LINK USB drive.
-   Remove playback breakpoints: halting/stepping while DMA runs can deliberately
-   cause a missed deadline and is not a normal-playback test.
-7. Wait for the library scan, then tap a track. A "CJK font missing" banner
-   means the external font asset must be programmed; English UI remains visible.
+## 许可说明
 
-Illustrative console output; the counters depend on the actual file:
-
-```text
-[boot] SY-RTOS MP3 player uart=115200 8N1 no-FPU fw=UI-VISUALS-TRACE7
-[mp3] state=PLAYING fs=48000 ch=2 br=128000/160000 decoded=... played=... dma=... underrun=0 sd_err=0 dec_err=0 ring_min=... refill_us=... copy_us=... clk=216000000 refill_cycles=... copy_cycles=...
-[fault] first=NONE/NONE:0 last=NONE/NONE:0 sd=0/0x0/0/0 audio=0x0/0x0 i2c=0/0x0 uart=NONE/0/0/0x0 uart_tx=0/0/0/0x0 uart_max_ms=...
-[ui] gen=1 pending=0 completed=0 frames=... fault=0 font=0 image=0 assert=-:0 fatal_uart_err=0 lib_status=1 lib_tracks=... lib_err=0 display=3/0 touch_err=0 touch_id=0x51 qspi=0 bus=0/0/0/0x0/0 bus_isr=0x0 bus_abort=0 bus_reset=0/0
-[stack] audio=512/16384 reader=2048/16384 status=1536/16384 ui=6144/16384 idle=256/16384 msp=768/4096
-```
-
-- During a sufficiently long track, `decoded`, `played`, and `dma` should
-  increase. `decoded` counts MPEG frames; `played` counts output sample frames.
-  Check normal pitch/tempo and stereo output, with mono audible on both channels.
-- Normal playback requires `underrun=0`, `sd_err=0`, `dec_err=0`, and no retained
-  first/last fault. At EOF, expect `state=STOPPED` and the error LED off.
-- Failures show `state=ERROR`, a solid LED, and typed first/last faults, for
-  example `STORAGE/OPEN:4` for a missing file. Prepare failure cases before
-  startup; do not hot-remove the card for your first test.
-- `refill_us` is full release-to-ready latency, not just decoder time:
-  target at most 18 ms at 48 kHz or about 19.59 ms at 44.1 kHz.
-  Printed microseconds round down; use the retained raw cycle count for exact
-  timing acceptance.
-- Raw fields are `sd=stage/hal_error/os_error/abort_status`,
-  `audio=error_flags/hal_error`, `i2c=status/error`, and
-  `uart=last_fault/failure_count/hal_status/hal_error`.
-  The `[fault]` line is printed every reporting period, even when all fields
-  indicate success. `first=NONE/NONE:0` and `last=NONE/NONE:0` mean no playback
-  fault is recorded. UART failures are separate retained console history.
-
-If the terminal is blank, first check CN14, the correct COM port, terminal
-settings, and that IAR is running rather than stopped at `main`. Modified
-boards may need their default VCP routing restored. An early startup failure
-can light the LED before UART becomes available; inspect the retained board
-startup error in the debugger, without invoking functions.
-
-## Diagnostics and acceptance
-
-`player_get_diagnostics()` is task-only. When the CPU is halted, inspect the
-module-static state instead of invoking RTOS APIs from a stopped ISR.
-Snapshots retain first/last typed errors, raw source detail, progress/counters,
-ring low-water mark, `max_refill_cycles`, and `max_copy_cycles`.
-Metadata, storage, decode, hardware, and deadline failures remain distinct.
-
-USART1 uses PA9/PB7 and reports approximately once per second from priority 2.
-Audio/reader tasks and IRQs never print. Pre-scheduler boot banners use bounded
-polling; after `os_init()`, `console_enable_task_tx()` switches `USART1` to
-full-duplex interrupt TX/RX (`USART1_IRQn` priority 7) serialized by an OS mutex
-and event flags so UART output yields CPU time to the LVGL UI task while
-incoming RX bytes are captured in a 256-byte ISR ring buffer. Between periodic
-1 s status snapshots, `status_report_task` wakes immediately on RX activity to
-execute line-based control commands (`ping`, `help`, `status`, `tracks`,
-`playlists`, `play`, `pause`, `resume`, `stop`, `seek`, `vol`, `mute`, `eq`,
-`route`, `rescan`, `screen`, `usb`), replying with `[cmd] ok ...` / `[cmd] err ...`
-lines without adding an extra RTOS task. Use `tools\uart_test.py` (`monitor`,
-`send`, or `smoke`) on the PC to drive the board over UART RX while monitoring
-UART TX telemetry simultaneously. Fatal UI
-assertions invoke `console_enter_emergency()` to disable `USART1_IRQn` and
-`RXNEIE`, abort
-any in-flight transfer without deadlocking on the mutex, and transmit
-`[ui-fatal]` via polling. UART errors remain sticky (`NONE`, `INIT`, `NOT_READY`,
-`ARGUMENT`, `CONTEXT`, `TRANSMIT`, `OS`) and do not stop healthy playback.
-Unexpected DLib termination latches board fault code 7 instead of executing
-a debugger-dependent semihost trap.
-
-I-Cache and Cortex-M7 D-Cache are enabled; FPU remains disabled (`FPU = None`)
-and the C heap remains zero. A 7-region ARMv7-M MPU policy enforces DMA and
-display coherency before D-Cache activation:
-- Regions `0..2`: `0x60000000` (`512 MB`), `0x80000000` (`512 MB`), and
-  `0xC0000000` (`256 MB`) No Access + XN guards against speculative external reads.
-- Region `3`: `0x2004C000` (`16 KB` SRAM2 `.dma`) Full Access, Non-Cacheable
-  (`TEX=1, C=0, B=0, S=1`, XN) for `audio_out` PCM halves and `sd_diskio` bounce.
-- Region `4`: `0xC0000000` (`8 MB` SDRAM) Full Access, Write-Back Write-Allocate
-  (`TEX=1, C=1, B=1, S=0`, XN) for the fixed `4,352 KiB` LVGL pool (`0xC0080000..0xC04BFFFF`) and
-  `.sdram` metadata/library/draw storage (`0xC04C0000..0xC07FFFFF`), including
-  the 32-byte-aligned LTDC Layer 1 HUD overlay buffer (`480×36` RGB565,
-  `33.75 KiB`, flushed via `display_dcache_clean_range()` before
-  `display_hud_show()`).
-- Region `5`: `0xC0000000` (`512 KB`) Full Access, Non-Cacheable
-  (`TEX=1, C=0, B=0, S=1`, XN), enabled before Region 4 to override
-  `0xC0000000..0xC007FFFF` for the LTDC double RGB565 framebuffers (`FB0`/`FB1`,
-  `510 KiB` + `2 KiB` spare, with VSync shadow-register swap, optional
-  `DISPLAY_RENDER_MODE_DIRECT=1`, and DMA2D hardware fill/blit draw-unit
-  acceleration).
-- Region `6`: `0x90000000` (`16 MB` QSPI) Read-Only, Write-Through Cacheable
-  (`TEX=0, C=1, B=0, S=0`, XN) for the memory-mapped CJK font asset
-  (`0x00000000..0x007BD773`), with the top `8 KiB` (`0x00FFE000..0x00FFFFFF`)
-  reserved for the wear-leveled JEDEC persistence journal (`MPU_REGION_NUMBER6`
-  is temporarily disabled outside `lv_timer_handler()` during indirect journal I/O).
-
-Four application stacks (`audio`, `reader`, `status`, `ui`) plus `idle` total
-80 KiB (16 KiB each), painted with `0xA5A5A5A5` at task creation and inspected
-through `SY-RTOS` `os_stack_count()` / `os_stack_usage()`. `MSP` (`CSTACK`,
-4 KiB) is painted at `board_init()` entry up to `(MSP & ~3) - 64` and reported
-alongside task high-water marks in `[stack]` once per second.
-IAR stack analysis is enabled using [explicit roots/callback sets](iar/stack_usage.suc).
-Update those controls when changing peripheral modes or callbacks. Static C
-chains are not measured PSP/interrupt headroom or an exception-nesting proof.
-IAR 9.32 cannot fully analyze LVGL's dynamic callbacks and recursive rendering.
-Known object/class recursion is bounded in the control file; analyzer limitations
-remain visible remarks, not a complete GUI stack proof. The LVGL-only compiler
-compatibility categories are also visible remarks. Application, kernel, and
-driver warnings remain errors.
-Host fakes do not emulate Cortex-M exceptions, peripheral timing, or acoustics.
-
-Follow-up validation retained after user acceptance (not yet completed):
-
-The [follow-up board guide](docs/phase-one-validation.md) supplies original
-negative/EOF fixtures, exact UART-log/profile/PCM/stack checks and safe
-user-operated debugger steps. `tools\phase1_check.py` remains untouched for
-historical three-task Phase 1 artifacts; validate current firmware captures,
-5x16 KiB + 4 KiB `.map` layouts, and raw stack dumps with `tools\phase2_check.py`:
-
-```powershell
-python .\tools\phase2_check.py run <capture.log> --rate 44100 --seconds 600
-python .\tools\phase2_check.py stack-layout .\iar\Debug\List\SY-RTOS-MP3Player.map --msp <boot_msp>
-python .\tools\phase2_check.py stack <raw_stack.bin> --allocation 16384 --preserved 64
-```
-
-- At least ten continuous minutes each of 48 kHz stereo CBR and 44.1 kHz mono
-  VBR, plus short complementary rate/channel checks using lawful test media.
-- Correct pitch/tempo, mono on both outputs, zero unexpected errors/underruns,
-  and full release-to-ready latency at or below 75% of a half period
-  (18 ms at 48 kHz; approximately 19.59 ms at 44.1 kHz).
-- Real task/interrupt stack-margin evidence, clean EOF, and separately labeled
-  absent-card/file, malformed/truncated/unsupported-media, and I/O/DMA failures.
-
-No physical acceptance run has been performed by the assistant.
-
-## Licensing
-
-Retain all dependency notices. Helix's core uses the included RPSL/RCSL terms,
-not an outer wrapper's Apache license. Review combined-work/source/deployment
-obligations before distributing or deploying firmware. No overall application
-or kernel license is selected here.
+请保留各第三方组件的原始声明。Helix MP3 核心遵循其随附的 RPSL/RCSL 协议；在分发或部署编译产物前请自行核对各子模块（SY-RTOS、STM32CubeF7、LVGL、FatFs、Helix MP3/AAC）的许可义务。
