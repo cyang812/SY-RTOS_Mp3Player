@@ -61,9 +61,14 @@
           <state>$PROJ_DIR$\..\bsp</state>
           <state>$PROJ_DIR$\..\config</state>
           <state>$PROJ_DIR$\..\middleware</state>
+          <state>$PROJ_DIR$\..\middleware\audio</state>
           <state>$PROJ_DIR$\..\middleware\decoders</state>
+          <state>$PROJ_DIR$\..\middleware\storage</state>
+          <state>$PROJ_DIR$\..\middleware\time</state>
+          <state>$PROJ_DIR$\..\middleware\ui</state>
           <state>$PROJ_DIR$\..\middleware\net</state>
           <state>$PROJ_DIR$\..\boot</state>
+          <state>$PROJ_DIR$\..\boot\shared</state>
           <state>$PROJ_DIR$\..\third_party\helix\pub</state>
           <state>$PROJ_DIR$\..\third_party\helix\real</state>
           <state>$PROJ_DIR$\..\third_party\helix-aac</state>
@@ -178,9 +183,14 @@
           <state>$PROJ_DIR$\..\bsp</state>
           <state>$PROJ_DIR$\..\config</state>
           <state>$PROJ_DIR$\..\middleware</state>
+          <state>$PROJ_DIR$\..\middleware\audio</state>
           <state>$PROJ_DIR$\..\middleware\decoders</state>
+          <state>$PROJ_DIR$\..\middleware\storage</state>
+          <state>$PROJ_DIR$\..\middleware\time</state>
+          <state>$PROJ_DIR$\..\middleware\ui</state>
           <state>$PROJ_DIR$\..\middleware\net</state>
           <state>$PROJ_DIR$\..\boot</state>
+          <state>$PROJ_DIR$\..\boot\shared</state>
           <state>$PROJ_DIR$\..\third_party\helix\pub</state>
           <state>$PROJ_DIR$\..\third_party\helix\real</state>
           <state>$PROJ_DIR$\..\third_party\helix-aac</state>
@@ -244,12 +254,12 @@
     <file><name>$PROJ_DIR$\..\app\status_report.c</name></file>
     <file><name>$PROJ_DIR$\..\app\uart_cmd.c</name></file>
     <file><name>$PROJ_DIR$\..\app\net_service.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\id3_skip.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\track_reader.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\mp3_stream.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\wav_stream.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\spectrum.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\usb_msc_bot.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\id3_skip.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\storage\track_reader.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\mp3_stream.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\decoders\wav_stream.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\audio\spectrum.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\storage\usb_msc_bot.c</name></file>
   </group>
   <group>
     <name>Board</name>
@@ -449,7 +459,7 @@
     <file><name>$PROJ_DIR$\..\middleware\net\net_audio.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\net\net_ws.c</name></file>
     <file><name>$PROJ_DIR$\..\middleware\net\net_radio.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\net_pcm_ring.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\audio\net_pcm_ring.c</name></file>
   </group>
   <group>
     <name>Codec</name>
@@ -618,19 +628,19 @@
         </settings>
       </configuration>
     </file>
-    <file><name>$PROJ_DIR$\..\middleware\text_encoding.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\filesystem_path.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\library.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\playlist.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\persist_store.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\audio_eq.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\sleep_timer.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\alarm_clock.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\calendar_time.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\lyrics.c</name></file>
-    <file><name>$PROJ_DIR$\..\middleware\track_metadata.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\ui\text_encoding.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\storage\filesystem_path.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\storage\library.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\storage\playlist.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\storage\persist_store.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\audio\audio_eq.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\time\sleep_timer.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\time\alarm_clock.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\time\calendar_time.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\ui\lyrics.c</name></file>
+    <file><name>$PROJ_DIR$\..\middleware\storage\track_metadata.c</name></file>
     <file>
-      <name>$PROJ_DIR$\..\middleware\boot_splash.c</name>
+      <name>$PROJ_DIR$\..\middleware\ui\boot_splash.c</name>
       <configuration>
         <name>Debug</name>
         <settings>
@@ -657,7 +667,7 @@
       </configuration>
     </file>
     <file>
-      <name>$PROJ_DIR$\..\middleware\font_pack.c</name>
+      <name>$PROJ_DIR$\..\middleware\ui\font_pack.c</name>
       <configuration>
         <name>Debug</name>
         <settings>

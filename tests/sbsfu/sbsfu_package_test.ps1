@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $importer = Join-Path $root 'tools\sbsfu\import-package.ps1'
 if (!(Test-Path -LiteralPath $importer -PathType Leaf)) {
     throw 'SBSFU package importer is not implemented.'

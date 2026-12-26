@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('sy-player-flash-guard-' + [guid]::NewGuid().ToString('N'))
 $fixtureDirectory = Join-Path $fixture '.vscode'
 $fixtureScript = Join-Path $fixtureDirectory 'flash.ps1'

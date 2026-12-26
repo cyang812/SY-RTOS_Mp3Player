@@ -3,7 +3,7 @@ import queue
 import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
 import phase1_check as check
 import phase2_check
 import uart_test

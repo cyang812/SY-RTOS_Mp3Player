@@ -47,7 +47,7 @@
         <option><name>CCOptLevelSlave</name><state>3</state></option>
         <option><name>CCOptStrategy</name><state>1</state></option>
         <option><name>CCDiagWarnAreErr</name><state>1</state></option>
-        <option><name>PreInclude</name><state>$PROJ_DIR$\..\..\boot\sbsfu_profile.h</state></option>
+        <option><name>PreInclude</name><state>$PROJ_DIR$\..\..\boot\shared\sbsfu_profile.h</state></option>
         <option><name>IExtraOptionsCheck</name><state>1</state></option>
         <option><name>IExtraOptions</name><state>--require_prototypes</state></option>
         <option>
@@ -59,6 +59,7 @@
         <option>
           <name>CCIncludePath2</name>
           <state>$PROJ_DIR$\..\..\boot</state>
+          <state>$PROJ_DIR$\..\..\boot\shared</state>
           <state>$PROJ_DIR$\..\..\boot\config</state>
           <state>$PROJ_DIR$\..\..\boot\linker</state>
           <state>$PROJ_DIR$\..\..\boot\se_core</state>

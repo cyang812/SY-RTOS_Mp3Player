@@ -141,7 +141,7 @@ $appBin = Join-Path $root 'iar\Secure\Exe\SY-RTOS-MP3Player.bin'
 if ($LASTEXITCODE -ne 0) { throw 'Memory map invariant verification failed.' }
 
 # 3. Sign native .sfb and 1 KiB header via official ST prepareimage.py (ECDSA-P256 + SHA-256 clear)
-# SBSFU word-aligned flash write/compare (boot/sbsfu_qspi.c & sfu_low_level_flash_int.c) requires FwSize % 4 == 0.
+# SBSFU word-aligned flash write/compare (boot/shared/sbsfu_qspi.c & sfu_low_level_flash_int.c) requires FwSize % 4 == 0.
 $tag     = if ($explicitAppVersion) { "v$resolvedAppVersion-sec$Version" } else { "v$Version" }
 $signTmp = Join-Path $OutputDir "SY-RTOS-MP3Player_$tag.sha256"
 $sfbOut  = Join-Path $OutputDir "SY-RTOS-MP3Player_$tag.sfb"
