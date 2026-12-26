@@ -19,19 +19,96 @@ static FRESULT open_result;
 static FRESULT read_result;
 static FRESULT seek_result;
 static FRESULT close_result;
+static FRESULT getfree_result;
+static FRESULT mkdir_result;
+static FRESULT write_result;
+static FRESULT sync_result;
+static FRESULT unlink_result;
+static FRESULT rename_result;
+static FRESULT rename_first_result;
 static bool expect_chinese_path;
+static uint32_t getfree_calls;
+static uint32_t mkdir_calls;
+static uint32_t open_write_calls;
+static uint32_t write_calls;
+static uint32_t sync_calls;
+static uint32_t close_calls;
+static uint32_t unlink_calls;
+static uint32_t rename_calls;
+static DWORD mock_free_clusters;
+static FATFS mock_fs_info;
+static UINT max_write;
+static uint8_t written_data[256];
+static size_t written_len;
+static TCHAR last_mkdir_path[128];
+static TCHAR last_open_path[128];
+static TCHAR last_unlink_path[128];
+static TCHAR last_rename_old[128];
+static TCHAR last_rename_new[128];
+static BYTE last_open_mode;
+static char sd_op_log[64];
+static size_t sd_op_log_len;
+
+static void log_sd_op(char op)
+{
+    if (sd_op_log_len + 1U < sizeof sd_op_log) {
+        sd_op_log[sd_op_log_len++] = op;
+        sd_op_log[sd_op_log_len] = '\0';
+    }
+}
+
+static void copy_tchar_str(TCHAR *dst, size_t cap, const TCHAR *src)
+{
+    size_t i = 0U;
+    assert(src != NULL);
+    while (i + 1U < cap && src[i] != 0) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
 
 static void fixture(const uint8_t *data, size_t size)
 {
     contents = data;
     length = size;
     max_read = UINT_MAX;
+    max_write = UINT_MAX;
     bytes_read = 0;
+    written_len = 0;
+    memset(written_data, 0, sizeof written_data);
+    memset(last_mkdir_path, 0, sizeof last_mkdir_path);
+    memset(last_open_path, 0, sizeof last_open_path);
+    memset(last_unlink_path, 0, sizeof last_unlink_path);
+    memset(last_rename_old, 0, sizeof last_rename_old);
+    memset(last_rename_new, 0, sizeof last_rename_new);
+    last_open_mode = 0;
+    sd_op_log_len = 0;
+    sd_op_log[0] = '\0';
     mount_result = FR_OK;
     open_result = FR_OK;
     read_result = FR_OK;
     seek_result = FR_OK;
     close_result = FR_OK;
+    getfree_result = FR_OK;
+    mkdir_result = FR_OK;
+    write_result = FR_OK;
+    sync_result = FR_OK;
+    unlink_result = FR_OK;
+    rename_result = FR_OK;
+    rename_first_result = FR_OK;
+    mock_free_clusters = 0U;
+    memset(&mock_fs_info, 0, sizeof mock_fs_info);
+    mock_fs_info.csize = 64U;
+    mock_fs_info.n_fatent = 1002U;
+    getfree_calls = 0;
+    mkdir_calls = 0;
+    open_write_calls = 0;
+    write_calls = 0;
+    sync_calls = 0;
+    close_calls = 0;
+    unlink_calls = 0;
+    rename_calls = 0;
     expect_chinese_path = false;
     assert(track_unmount() == TRACK_OK);
     mount_calls = 0;
@@ -57,15 +134,24 @@ FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE option)
 
 FRESULT f_open(FIL *file, const TCHAR *path, BYTE mode)
 {
-    assert(path != NULL && mode == FA_READ);
-    if (expect_chinese_path) {
+    assert(path != NULL);
+    assert(mode == FA_READ || mode == (FA_CREATE_ALWAYS | FA_WRITE));
+    last_open_mode = mode;
+    copy_tchar_str(last_open_path, sizeof last_open_path / sizeof last_open_path[0], path);
+    if (mode == (FA_CREATE_ALWAYS | FA_WRITE)) {
+        open_write_calls++;
+        log_sd_op('O');
+    } else if (expect_chinese_path) {
         assert((uint32_t)path[0] == 0x97F3U && (uint32_t)path[1] == 0x4E50U);
         assert(path[2] == '.' && path[3] == 'm');
     }
+    if (open_result != FR_OK) {
+        return open_result;
+    }
     memset(file, 0, sizeof *file);
     file->obj.fs = mounted;
-    file->obj.objsize = (FSIZE_t)length;
-    return open_result;
+    file->obj.objsize = (mode == FA_READ) ? (FSIZE_t)length : 0U;
+    return FR_OK;
 }
 
 FRESULT f_read(FIL *file, void *data, UINT requested, UINT *actual)
@@ -100,8 +186,82 @@ FRESULT f_lseek(FIL *file, FSIZE_t offset)
 
 FRESULT f_close(FIL *file)
 {
+    close_calls++;
+    log_sd_op('C');
     file->obj.fs = NULL;
     return close_result;
+}
+
+FRESULT f_getfree(const TCHAR *path, DWORD *nclst, FATFS **fatfs)
+{
+    assert(path != NULL && path[0] == '0' && path[1] == ':' && path[2] == 0);
+    assert(nclst != NULL && fatfs != NULL);
+    getfree_calls++;
+    if (getfree_result != FR_OK) {
+        return getfree_result;
+    }
+    *nclst = mock_free_clusters;
+    *fatfs = &mock_fs_info;
+    return FR_OK;
+}
+
+FRESULT f_mkdir(const TCHAR *path)
+{
+    mkdir_calls++;
+    copy_tchar_str(last_mkdir_path, sizeof last_mkdir_path / sizeof last_mkdir_path[0], path);
+    log_sd_op('M');
+    return mkdir_result;
+}
+
+FRESULT f_write(FIL *file, const void *data, UINT requested, UINT *actual)
+{
+    UINT take = requested;
+    (void)file;
+    assert(data != NULL && actual != NULL);
+    write_calls++;
+    log_sd_op('W');
+    *actual = 0U;
+    if (write_result != FR_OK) {
+        return write_result;
+    }
+    if (take > max_write) {
+        take = max_write;
+    }
+    if (written_len + (size_t)take <= sizeof written_data) {
+        memcpy(written_data + written_len, data, take);
+    }
+    written_len += (size_t)take;
+    file->fptr += (FSIZE_t)take;
+    *actual = take;
+    return FR_OK;
+}
+
+FRESULT f_sync(FIL *file)
+{
+    (void)file;
+    sync_calls++;
+    log_sd_op('S');
+    return sync_result;
+}
+
+FRESULT f_unlink(const TCHAR *path)
+{
+    unlink_calls++;
+    copy_tchar_str(last_unlink_path, sizeof last_unlink_path / sizeof last_unlink_path[0], path);
+    log_sd_op('U');
+    return unlink_result;
+}
+
+FRESULT f_rename(const TCHAR *old_path, const TCHAR *new_path)
+{
+    rename_calls++;
+    copy_tchar_str(last_rename_old, sizeof last_rename_old / sizeof last_rename_old[0], old_path);
+    copy_tchar_str(last_rename_new, sizeof last_rename_new / sizeof last_rename_new[0], new_path);
+    log_sd_op('R');
+    if (rename_calls == 1U && rename_first_result != FR_OK) {
+        return rename_first_result;
+    }
+    return rename_result;
 }
 
 static void large_artwork_is_skipped_not_buffered(void)
@@ -1440,6 +1600,133 @@ static void mp3_read_stops_before_trailing_tags_and_blobs(void)
     assert(track_close() == TRACK_OK);
 }
 
+static void assert_tchar_eq(const TCHAR *actual, const uint16_t *expected)
+{
+    size_t i = 0U;
+    for (;;) {
+        assert((uint16_t)actual[i] == expected[i]);
+        if (expected[i] == 0U) {
+            break;
+        }
+        i++;
+    }
+}
+
+static void sd_write_helpers_utf16_and_error_paths(void)
+{
+    static const uint16_t utf16_dir[] = {'0', ':', '/', 0x6B4CU, 0x66F2U, 0};
+    static const uint16_t utf16_part[] = {
+        '0', ':', '/', 0x6B4CU, 0x66F2U, '/', 0x97F3U, 0x4E50U, '.', 'm', 'p', '3', '.', 'p', 'a', 'r', 't', 0
+    };
+    static const uint16_t utf16_final[] = {
+        '0', ':', '/', 0x6B4CU, 0x66F2U, '/', 0x97F3U, 0x4E50U, '.', 'm', 'p', '3', 0
+    };
+    const uint8_t payload[] = {1U, 2U, 3U, 4U, 5U, 6U};
+    uint64_t free_bytes = 99ULL;
+    uint64_t total_bytes = 99ULL;
+    size_t written = 99U;
+
+    /* get_space: NULL guard, success math, and error path. */
+    fixture(payload, sizeof payload);
+    mock_free_clusters = 250U;
+    mock_fs_info.csize = 64U;
+    mock_fs_info.n_fatent = 1002U;
+    assert(!track_sd_get_space(NULL, &total_bytes));
+    assert(!track_sd_get_space(&free_bytes, NULL));
+    assert(track_sd_get_space(&free_bytes, &total_bytes));
+    assert(free_bytes == 250ULL * 64ULL * 512ULL);
+    assert(total_bytes == 1000ULL * 64ULL * 512ULL);
+    assert(getfree_calls == 1U && mount_calls == 1U);
+
+    getfree_result = FR_DISK_ERR;
+    assert(!track_sd_get_space(&free_bytes, &total_bytes));
+    assert(free_bytes == 0ULL && total_bytes == 0ULL);
+    assert(track_last_error() == (uint32_t)FR_DISK_ERR);
+    getfree_result = FR_OK;
+    mock_fs_info.n_fatent = 2U;
+    assert(!track_sd_get_space(&free_bytes, &total_bytes));
+
+    /* mkdir: UTF-16 encoding and FR_EXIST -> TRACK_OK. */
+    fixture(payload, sizeof payload);
+    mkdir_result = FR_EXIST;
+    assert(track_sd_mkdir("0:/\xE6\xAD\x8C\xE6\x9B\xB2") == TRACK_OK);
+    assert_tchar_eq(last_mkdir_path, utf16_dir);
+    mkdir_result = FR_DENIED;
+    assert(track_sd_mkdir("0:/\xE6\xAD\x8C\xE6\x9B\xB2") == TRACK_IO_ERROR);
+    assert(track_last_error() == (uint32_t)FR_DENIED);
+
+    /* open_write failure must keep opened=false so subsequent open_write can succeed. */
+    fixture(payload, sizeof payload);
+    open_result = FR_DENIED;
+    assert(track_sd_open_write("0:/\xE6\xAD\x8C\xE6\x9B\xB2/\xE9\x9F\xB3\xE4\xB9\x90.mp3.part") == TRACK_IO_ERROR);
+    assert_tchar_eq(last_open_path, utf16_part);
+    assert(last_open_mode == (FA_CREATE_ALWAYS | FA_WRITE));
+    assert(track_sd_write(payload, sizeof payload, &written) == TRACK_IO_ERROR && written == 0U);
+    assert(track_sd_close_write(true) == TRACK_OK && close_calls == 0U);
+    assert(strcmp(sd_op_log, "O") == 0);
+
+    sd_op_log_len = 0U;
+    sd_op_log[0] = '\0';
+    open_result = FR_OK;
+    assert(track_sd_open_write("0:/\xE6\xAD\x8C\xE6\x9B\xB2/\xE9\x9F\xB3\xE4\xB9\x90.mp3.part") == TRACK_OK);
+    assert(track_sd_open_write("0:/other.mp3.part") == TRACK_IO_ERROR);
+    assert(track_last_error() == (uint32_t)FR_LOCKED);
+    assert(track_sd_write(payload, sizeof payload, &written) == TRACK_OK);
+    assert(written == sizeof payload && written_len == sizeof payload);
+    assert(memcmp(written_data, payload, sizeof payload) == 0);
+    assert(track_sd_close_write(true) == TRACK_OK);
+    assert(strcmp(sd_op_log, "OWSC") == 0);
+    /* close_write is idempotent. */
+    assert(track_sd_close_write(true) == TRACK_OK && close_calls == 1U);
+
+    /* close_write must still call f_close and clear opened when f_sync fails. */
+    fixture(payload, sizeof payload);
+    assert(track_sd_open_write("0:/syncfail.part") == TRACK_OK);
+    sync_result = FR_DISK_ERR;
+    close_result = FR_INVALID_OBJECT;
+    assert(track_sd_close_write(true) == TRACK_IO_ERROR);
+    assert(track_last_error() == (uint32_t)FR_DISK_ERR);
+    assert(sync_calls == 1U && close_calls == 1U);
+    sync_result = FR_OK;
+    close_result = FR_OK;
+    assert(track_sd_open_write("0:/after_syncfail.part") == TRACK_OK);
+    assert(track_sd_close_write(false) == TRACK_OK);
+    assert(sync_calls == 1U && close_calls == 2U);
+
+    /* short write indicates disk full / IO error. */
+    fixture(payload, sizeof payload);
+    max_write = 3U;
+    assert(track_sd_open_write("0:/short.part") == TRACK_OK);
+    assert(track_sd_write(payload, sizeof payload, &written) == TRACK_NO_SPACE);
+    assert(written == 3U && track_last_error() == (uint32_t)FR_DENIED);
+    assert(track_sd_close_write(false) == TRACK_OK);
+
+    /* unlink: UTF-16 encoding and FR_NO_FILE -> TRACK_NOT_FOUND. */
+    fixture(payload, sizeof payload);
+    unlink_result = FR_NO_FILE;
+    assert(track_sd_unlink("0:/\xE6\xAD\x8C\xE6\x9B\xB2/\xE9\x9F\xB3\xE4\xB9\x90.mp3") == TRACK_NOT_FOUND);
+    assert_tchar_eq(last_unlink_path, utf16_final);
+
+    /* rename: two distinct UTF-16 buffers, overwrite via FR_EXIST -> unlink + rename. */
+    fixture(payload, sizeof payload);
+    assert(track_sd_rename("0:/\xE6\xAD\x8C\xE6\x9B\xB2/\xE9\x9F\xB3\xE4\xB9\x90.mp3.part",
+                           "0:/\xE6\xAD\x8C\xE6\x9B\xB2/\xE9\x9F\xB3\xE4\xB9\x90.mp3") == TRACK_OK);
+    assert_tchar_eq(last_rename_old, utf16_part);
+    assert_tchar_eq(last_rename_new, utf16_final);
+    assert(rename_calls == 1U && unlink_calls == 0U);
+
+    fixture(payload, sizeof payload);
+    rename_first_result = FR_EXIST;
+    rename_result = FR_OK;
+    unlink_result = FR_OK;
+    assert(track_sd_rename("0:/\xE6\xAD\x8C\xE6\x9B\xB2/\xE9\x9F\xB3\xE4\xB9\x90.mp3.part",
+                           "0:/\xE6\xAD\x8C\xE6\x9B\xB2/\xE9\x9F\xB3\xE4\xB9\x90.mp3") == TRACK_OK);
+    assert(strcmp(sd_op_log, "RUR") == 0);
+    assert_tchar_eq(last_unlink_path, utf16_final);
+    assert_tchar_eq(last_rename_old, utf16_part);
+    assert_tchar_eq(last_rename_new, utf16_final);
+}
+
 int main(void)
 {
     large_artwork_is_skipped_not_buffered();
@@ -1463,6 +1750,7 @@ int main(void)
         assert(track_open("\xE9\x9F\xB3\xE4\xB9\x90.mp3") == TRACK_OK);
         assert(track_close() == TRACK_OK);
     }
+    sd_write_helpers_utf16_and_error_paths();
     puts("PASS: track reader seek, fragmented reads, EOF, and errors");
     return 0;
 }

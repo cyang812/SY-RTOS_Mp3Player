@@ -138,6 +138,38 @@ typedef struct {
     NetHttp *ws_close_on_text_http;
     bool ws_close_on_text;
     uint32_t ws_close_on_text_now;
+
+    char sd_json[512];
+    uint32_t sd_get_calls;
+
+    uint32_t sd_delete_calls;
+    char last_sd_delete_body[1024];
+    size_t last_sd_delete_len;
+    int sd_delete_status;
+    char sd_delete_resp[256];
+
+    uint32_t upload_begin_calls;
+    uint32_t upload_begin_len;
+    char upload_last_query[1024];
+    size_t upload_last_query_len;
+    int upload_begin_status;
+    char upload_begin_err[96];
+
+    uint32_t upload_write_calls;
+    uint8_t upload_buf[8192];
+    size_t upload_pos;
+    int upload_write_status;
+    char upload_write_err[96];
+    int upload_write_fail_at_call;
+
+    uint32_t upload_finish_calls;
+    int upload_finish_status;
+    char upload_finish_resp[256];
+
+    uint32_t upload_abort_calls;
+    NetHttp *upload_abort_check_http;
+    NetHttpConn *upload_abort_check_conn;
+    bool upload_abort_saw_detached;
 } MockApp;
 
 static const uint8_t k_our_mac[6] = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
@@ -408,6 +440,80 @@ static void mock_ws_close(void *ctx)
     record_ws_event(app, 'C');
 }
 
+static size_t mock_build_sd(void *ctx, char *out, size_t cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->sd_get_calls++;
+    return copy_str(out, cap, app->sd_json);
+}
+
+static int mock_handle_sd_delete(void *ctx, const char *body, size_t body_len,
+                                 char *resp_json, size_t resp_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->sd_delete_calls++;
+    assert(body_len < sizeof(app->last_sd_delete_body));
+    memcpy(app->last_sd_delete_body, body, body_len);
+    app->last_sd_delete_body[body_len] = '\0';
+    app->last_sd_delete_len = body_len;
+    (void)copy_str(resp_json, resp_cap, app->sd_delete_resp);
+    return app->sd_delete_status;
+}
+
+static int mock_upload_begin(void *ctx, const char *raw_query, size_t raw_query_len,
+                             uint32_t content_length, char *err_msg, size_t err_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->upload_begin_calls++;
+    app->upload_begin_len = content_length;
+    assert(raw_query_len < sizeof(app->upload_last_query));
+    if (raw_query_len > 0U) {
+        memcpy(app->upload_last_query, raw_query, raw_query_len);
+    }
+    app->upload_last_query[raw_query_len] = '\0';
+    app->upload_last_query_len = raw_query_len;
+    (void)copy_str(err_msg, err_cap, app->upload_begin_err);
+    return app->upload_begin_status;
+}
+
+static int mock_upload_write(void *ctx, const uint8_t *data, size_t len,
+                             char *err_msg, size_t err_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->upload_write_calls++;
+    if (app->upload_write_fail_at_call > 0 &&
+        (int)app->upload_write_calls == app->upload_write_fail_at_call) {
+        (void)copy_str(err_msg, err_cap, app->upload_write_err);
+        return app->upload_write_status;
+    }
+    assert(app->upload_pos + len <= sizeof(app->upload_buf));
+    memcpy(app->upload_buf + app->upload_pos, data, len);
+    app->upload_pos += len;
+    return 200;
+}
+
+static int mock_upload_finish(void *ctx, char *resp_json, size_t resp_cap)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->upload_finish_calls++;
+    (void)copy_str(resp_json, resp_cap, app->upload_finish_resp);
+    return app->upload_finish_status;
+}
+
+static void mock_upload_abort(void *ctx)
+{
+    MockApp *app = (MockApp *)ctx;
+    app->upload_abort_calls++;
+    if (app->upload_abort_check_http != NULL) {
+        bool detached = (app->upload_abort_check_http->upload_conn == NULL);
+        if (app->upload_abort_check_conn != NULL) {
+            detached = detached &&
+                       (app->upload_abort_check_conn->state == NET_HTTP_CONN_IDLE);
+        }
+        app->upload_abort_saw_detached = detached;
+    }
+}
+
 static const NetHttpAppOps k_ops = {
     mock_build_status,
     mock_build_tracks,
@@ -431,7 +537,13 @@ static const NetHttpAppOps k_ops = {
     mock_ws_text,
     mock_ws_pcm,
     mock_ws_rx_window,
-    mock_ws_close
+    mock_ws_close,
+    mock_build_sd,
+    mock_handle_sd_delete,
+    mock_upload_begin,
+    mock_upload_write,
+    mock_upload_finish,
+    mock_upload_abort
 };
 
 static size_t build_tcp_frame(uint8_t *out, uint32_t src_ip, uint32_t dst_ip,
@@ -659,6 +771,16 @@ static void setup_env(NetCore *core, NetTcp *tcp, NetHttp *http,
     app->ws_accept_allow = true;
     app->ws_accept_status = 409;
     app->ws_rx_wnd = NET_TCP_MSS;
+    (void)copy_str(app->sd_json, sizeof(app->sd_json),
+                   "{\"mounted\":true,\"freeMb\":14200,\"totalMb\":15100,\"state\":\"IDLE\"}");
+    app->sd_delete_status = 200;
+    (void)copy_str(app->sd_delete_resp, sizeof(app->sd_delete_resp),
+                   "{\"ok\":true,\"deleted\":true,\"index\":12}");
+    app->upload_begin_status = 200;
+    app->upload_write_status = 200;
+    app->upload_finish_status = 200;
+    (void)copy_str(app->upload_finish_resp, sizeof(app->upload_finish_resp),
+                   "{\"ok\":true,\"path\":\"/upload/song.mp3\",\"bytes\":4096}");
 
     net_core_init(core, k_our_mac, capture_tx_fn, tx);
     net_core_set_link(core, true);
@@ -710,7 +832,7 @@ static void test_webui_gzip_streaming(void)
 
     setup_env(&core, &tcp, &http, &tx, &app);
     assert(NET_WEBUI_HTML_GZ_LEN > 1400U);
-    assert(NET_WEBUI_HTML_GZ_LEN <= 12288U);
+    assert(NET_WEBUI_HTML_GZ_LEN <= 14336U);
 
     client_connect(&core, &tx, &cli, 40001U, 1000U, &now);
     client_send_str(&core, &tx, &cli,
@@ -1969,6 +2091,324 @@ static void test_ws_audio_and_stream_routes(void)
     }
 }
 
+static void test_sd_upload_and_sd_routes(void)
+{
+    static NetCore core;
+    static NetTcp tcp;
+    static NetHttp http;
+    static CaptureTx tx;
+    static MockApp app;
+    static FakeClient cli;
+    static FakeClient cli2;
+    static uint8_t payload[4096];
+    static char long_query[320];
+    static char req_buf[1200];
+    uint32_t now = 500U;
+    size_t i;
+    size_t qpos = 0U;
+    size_t hdr_len = 0U;
+    size_t body_len = 0U;
+    const uint8_t *body;
+    size_t off;
+    const size_t chunks[4] = { 1000U, 1000U, 1096U, 1000U };
+    bool found_timeout = false;
+
+    assert(NET_HTTP_MAX_CONNS == 4U);
+    assert(NET_HTTP_QUERY_MAX == 128U);
+
+    for (i = 0U; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)((i * 53U + 7U) & 0xFFU);
+    }
+
+    /* Build > 200 B URL-encoded CJK query string. */
+    qpos = copy_str(long_query, sizeof(long_query), "path=%2Fupload%2F");
+    for (i = 0U; i < 8U; i++) {
+        qpos += copy_str(long_query + qpos, sizeof(long_query) - qpos,
+                         "%E5%91%A8%E6%9D%B0%E4%BC%A6");
+    }
+    qpos += copy_str(long_query + qpos, sizeof(long_query) - qpos, ".mp3&rescan=1");
+    assert(qpos > 200U);
+
+    /* 1. Long CJK query + Expect: 100-continue + multi-chunk body + finish. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    (void)snprintf(req_buf, sizeof(req_buf),
+                   "POST /api/upload?%s HTTP/1.1\r\n"
+                   "Host: mp3player.local\r\n"
+                   "Expect: 100-continue\r\n"
+                   "Content-Length: 4096\r\n\r\n",
+                   long_query);
+    assert(strlen(req_buf) < NET_HTTP_MAX_HDR_LEN);
+
+    client_connect(&core, &tx, &cli, 40800U, 1000U, &now);
+    client_send_str(&core, &tx, &cli, req_buf, true, &now);
+    assert(app.upload_begin_calls == 1U);
+    assert(app.upload_begin_len == 4096U);
+    assert(app.upload_last_query_len == qpos);
+    assert(strcmp(app.upload_last_query, long_query) == 0);
+    assert(http.upload_conn != NULL);
+    assert(http.upload_conn->state == NET_HTTP_CONN_RECV_UPLOAD);
+    assert(cli.rx_len == strlen("HTTP/1.1 100 Continue\r\n\r\n"));
+    assert(memcmp(cli.rx_buf, "HTTP/1.1 100 Continue\r\n\r\n", cli.rx_len) == 0);
+
+    for (i = 0U; i < NET_TCP_MAX_CONNS; i++) {
+        if (tcp.conns[i].remote_port == 40800U &&
+            tcp.conns[i].idle_timeout_ms == NET_TCP_OTA_TIMEOUT_MS) {
+            found_timeout = true;
+        }
+    }
+    assert(found_timeout);
+
+    cli.rx_len = 0U;
+    cli.rx_segments = 0U;
+
+    /* Mutual exclusion while upload_conn != NULL. */
+    client_connect(&core, &tx, &cli2, 40801U, 2000U, &now);
+    client_send_str(&core, &tx, &cli2,
+                    "POST /api/upload?path=%2Fupload%2Fb.mp3 HTTP/1.1\r\n"
+                    "Content-Length: 100\r\n\r\n", true, &now);
+    body = find_http_body(&cli2, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli2, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(app.upload_begin_calls == 1U && app.upload_abort_calls == 0U);
+
+    client_connect(&core, &tx, &cli2, 40802U, 2100U, &now);
+    client_send_str(&core, &tx, &cli2,
+                    "POST /api/ota HTTP/1.1\r\nContent-Length: 100\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli2, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli2, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(app.ota_begin_calls == 0U && app.upload_abort_calls == 0U);
+
+    client_connect(&core, &tx, &cli2, 40803U, 2200U, &now);
+    client_send_str(&core, &tx, &cli2,
+                    "GET /ws/audio HTTP/1.1\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    true, &now);
+    body = find_http_body(&cli2, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli2, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(app.ws_accept_calls == 0U && http.ws_conn == NULL && app.upload_abort_calls == 0U);
+
+    off = 0U;
+    for (i = 0U; i < 4U; i++) {
+        client_send(&core, &tx, &cli, payload + off, chunks[i], true, &now);
+        off += chunks[i];
+    }
+    assert(app.upload_pos == 4096U);
+    assert(memcmp(app.upload_buf, payload, 4096U) == 0);
+    assert(app.upload_finish_calls == 1U);
+    assert(app.upload_abort_calls == 0U);
+    assert(http.upload_conn == NULL);
+    assert(http.stats.ota_uploads == 0U && http.stats.ota_aborts == 0U);
+
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.upload_finish_resp));
+    assert(memcmp(body, app.upload_finish_resp, body_len) == 0);
+    assert(cli.got_fin);
+
+    /* 2. Header + full body in the same TCP segment (with long query). */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    {
+        uint8_t combined[1200];
+        size_t hlen = (size_t)snprintf((char *)combined, sizeof(combined),
+                                       "POST /api/upload?%s HTTP/1.1\r\n"
+                                       "Content-Length: 120\r\n\r\n",
+                                       long_query);
+        memcpy(combined + hlen, payload, 120U);
+        client_connect(&core, &tx, &cli, 40810U, 1000U, &now);
+        client_send(&core, &tx, &cli, combined, hlen + 120U, true, &now);
+        assert(app.upload_begin_calls == 1U && app.upload_begin_len == 120U);
+        assert(app.upload_last_query_len == qpos);
+        assert(strcmp(app.upload_last_query, long_query) == 0);
+        assert(app.upload_pos == 120U);
+        assert(memcmp(app.upload_buf, payload, 120U) == 0);
+        assert(app.upload_finish_calls == 1U);
+        assert(app.upload_abort_calls == 0U);
+        assert(http.upload_conn == NULL);
+        body = find_http_body(&cli, &hdr_len, &body_len);
+        assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    }
+
+    /* 3. Disconnect mid-upload calls upload_abort() once after detaching. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &cli, 40820U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/upload?path=%2Fupload%2Fa.mp3 HTTP/1.1\r\n"
+                    "Content-Length: 2048\r\n\r\n", true, &now);
+    app.upload_abort_check_http = &http;
+    app.upload_abort_check_conn = http.upload_conn;
+    client_send(&core, &tx, &cli, payload, 512U, true, &now);
+    assert(app.upload_abort_calls == 0U && http.upload_conn != NULL);
+    tx.count = 0U;
+    inject_tcp(&core, cli.port, cli.cli_seq, cli.srv_seq, TCP_FL_RST, NULL, 0U, now);
+    assert(app.upload_abort_calls == 1U);
+    assert(app.upload_abort_saw_detached);
+    assert(app.upload_finish_calls == 0U);
+    assert(http.upload_conn == NULL);
+
+    /* 3b. Abrupt peer TCP FIN mid-upload -> net_http_poll() aborts CLOSE_WAIT immediately. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &cli, 40824U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/upload?path=%2Fupload%2Fabort_fin.mp3 HTTP/1.1\r\n"
+                    "Content-Length: 2048\r\n\r\n", true, &now);
+    client_send(&core, &tx, &cli, payload, 512U, true, &now);
+    assert(app.upload_abort_calls == 0U && http.upload_conn != NULL);
+    cli.got_fin = false;
+    inject_tcp(&core, cli.port, cli.cli_seq, cli.srv_seq,
+               (uint8_t)(TCP_FL_FIN | TCP_FL_ACK), NULL, 0U, now);
+    cli.cli_seq += 1U;
+    drain_tx_for_client(&core, &tx, &cli, false, &now);
+    assert(http.upload_conn != NULL && http.upload_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT);
+    net_http_poll(&http, now);
+    drain_tx_for_client(&core, &tx, &cli, true, &now);
+    assert(http.upload_conn == NULL && app.upload_abort_calls == 1U && cli.got_fin);
+
+    /* 4. upload_write error (507) aborts exactly once (subsequent RST does not double-abort). */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    app.upload_write_fail_at_call = 1;
+    app.upload_write_status = 507;
+    (void)copy_str(app.upload_write_err, sizeof(app.upload_write_err), "insufficient space");
+    client_connect(&core, &tx, &cli, 40825U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/upload?path=%2Fupload%2Fa.mp3 HTTP/1.1\r\n"
+                    "Content-Length: 100\r\n\r\n", true, &now);
+    client_send(&core, &tx, &cli, payload, 50U, true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 507 Insufficient Storage\r\n"));
+    assert(strstr((const char *)body, "insufficient space") != NULL);
+    assert(app.upload_abort_calls == 1U && http.upload_conn == NULL);
+    inject_tcp(&core, cli.port, cli.cli_seq, cli.srv_seq, TCP_FL_RST, NULL, 0U, now);
+    assert(app.upload_abort_calls == 1U);
+
+    /* 5. upload_begin error does not latch upload_conn and restores idle timeout. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    app.upload_begin_status = 400;
+    (void)copy_str(app.upload_begin_err, sizeof(app.upload_begin_err), "bad path");
+    client_connect(&core, &tx, &cli, 40826U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/upload?path=.. HTTP/1.1\r\n"
+                    "Content-Length: 100\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 400 Bad Request\r\n"));
+    assert(http.upload_conn == NULL && app.upload_abort_calls == 0U);
+    for (i = 0U; i < NET_TCP_MAX_CONNS; i++) {
+        if (tcp.conns[i].remote_port == 40826U) {
+            assert(tcp.conns[i].idle_timeout_ms == NET_TCP_IDLE_TIMEOUT_MS);
+        }
+    }
+
+    /* 6. Active OTA blocks POST /api/upload with 409. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &cli, 40830U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/ota HTTP/1.1\r\nContent-Length: 100\r\n\r\n", true, &now);
+    assert(http.ota_conn != NULL);
+    client_connect(&core, &tx, &cli2, 40831U, 2000U, &now);
+    client_send_str(&core, &tx, &cli2,
+                    "POST /api/upload?path=%2Fupload%2Fa.mp3 HTTP/1.1\r\n"
+                    "Content-Length: 100\r\n\r\n", true, &now);
+    body = find_http_body(&cli2, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli2, hdr_len, "HTTP/1.1 409 Conflict\r\n"));
+    assert(app.upload_begin_calls == 0U && app.ota_abort_calls == 0U);
+
+    /* 7. Validation: 405, 411, 400 empty file, and non-upload long query still 400. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    (void)snprintf(req_buf, sizeof(req_buf), "GET /api/upload?%s HTTP/1.1\r\n\r\n", long_query);
+    client_connect(&core, &tx, &cli, 40840U, 1000U, &now);
+    client_send_str(&core, &tx, &cli, req_buf, true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    client_connect(&core, &tx, &cli, 40841U, 2000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/upload?path=%2Fupload%2Fa.mp3 HTTP/1.1\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 411 Length Required\r\n"));
+
+    client_connect(&core, &tx, &cli, 40842U, 3000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/upload?path=%2Fupload%2Fa.mp3 HTTP/1.1\r\n"
+                    "Content-Length: 0\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 400 Bad Request\r\n"));
+    assert(app.upload_begin_calls == 0U && http.upload_conn == NULL);
+
+    (void)snprintf(req_buf, sizeof(req_buf), "GET /api/tracks?%s HTTP/1.1\r\n\r\n", long_query);
+    client_connect(&core, &tx, &cli, 40843U, 4000U, &now);
+    client_send_str(&core, &tx, &cli, req_buf, true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 400 Bad Request\r\n"));
+
+    /* 8. GET /api/sd, POST /api/sd/delete, wrong verbs -> 405, NULL callbacks -> 501. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &cli, 40850U, 1000U, &now);
+    client_send_str(&core, &tx, &cli, "GET /api/sd HTTP/1.1\r\nHost: x\r\n\r\n", true, &now);
+    assert(app.sd_get_calls == 1U);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.sd_json) &&
+           memcmp(body, app.sd_json, body_len) == 0);
+
+    client_connect(&core, &tx, &cli, 40851U, 2000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/sd HTTP/1.1\r\nContent-Length: 0\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    client_connect(&core, &tx, &cli, 40852U, 3000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/sd/delete HTTP/1.1\r\nContent-Length: 12\r\n\r\n{\"index\":12}",
+                    true, &now);
+    assert(app.sd_delete_calls == 1U);
+    assert(strcmp(app.last_sd_delete_body, "{\"index\":12}") == 0);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 200 OK\r\n"));
+    assert(body_len == strlen(app.sd_delete_resp) &&
+           memcmp(body, app.sd_delete_resp, body_len) == 0);
+
+    client_connect(&core, &tx, &cli, 40853U, 4000U, &now);
+    client_send_str(&core, &tx, &cli, "GET /api/sd/delete HTTP/1.1\r\nHost: x\r\n\r\n", true, &now);
+    body = find_http_body(&cli, &hdr_len, &body_len);
+    assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    {
+        NetHttpAppOps null_ops;
+        memset(&null_ops, 0, sizeof(null_ops));
+        setup_env(&core, &tcp, &http, &tx, &app);
+        net_http_init(&http, &tcp, &null_ops, NULL);
+
+        client_connect(&core, &tx, &cli, 40860U, 1000U, &now);
+        client_send_str(&core, &tx, &cli, "GET /api/sd HTTP/1.1\r\n\r\n", true, &now);
+        body = find_http_body(&cli, &hdr_len, &body_len);
+        assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 501 Not Implemented\r\n"));
+
+        client_connect(&core, &tx, &cli, 40861U, 2000U, &now);
+        client_send_str(&core, &tx, &cli,
+                        "POST /api/sd/delete HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+                        true, &now);
+        body = find_http_body(&cli, &hdr_len, &body_len);
+        assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 501 Not Implemented\r\n"));
+
+        client_connect(&core, &tx, &cli, 40862U, 3000U, &now);
+        client_send_str(&core, &tx, &cli,
+                        "POST /api/upload?path=%2Fupload%2Fa.mp3 HTTP/1.1\r\n"
+                        "Content-Length: 10\r\n\r\n", true, &now);
+        body = find_http_body(&cli, &hdr_len, &body_len);
+        assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 501 Not Implemented\r\n"));
+
+        /* Partial upload ops (missing write/finish) also returns 501. */
+        null_ops.upload_begin = mock_upload_begin;
+        net_http_init(&http, &tcp, &null_ops, &app);
+        client_connect(&core, &tx, &cli, 40863U, 4000U, &now);
+        client_send_str(&core, &tx, &cli,
+                        "POST /api/upload?path=%2Fupload%2Fa.mp3 HTTP/1.1\r\n"
+                        "Content-Length: 10\r\n\r\n", true, &now);
+        body = find_http_body(&cli, &hdr_len, &body_len);
+        assert(body != NULL && header_contains(&cli, hdr_len, "HTTP/1.1 501 Not Implemented\r\n"));
+        assert(app.upload_begin_calls == 0U && http.upload_conn == NULL);
+    }
+}
+
 int main(void)
 {
     test_webui_gzip_streaming();
@@ -1979,6 +2419,7 @@ int main(void)
     test_round1_regressions();
     test_console_time_alarm_routes();
     test_ws_audio_and_stream_routes();
+    test_sd_upload_and_sd_routes();
     test_json_escape_utf8_and_bounds();
     puts("PASS: net-http");
     return 0;

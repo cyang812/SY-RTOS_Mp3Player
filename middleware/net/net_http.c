@@ -109,6 +109,7 @@ static const char *status_reason(int status)
     case 431: return "Request Header Fields Too Large";
     case 501: return "Not Implemented";
     case 503: return "Service Unavailable";
+    case 507: return "Insufficient Storage";
     default:  return "Internal Server Error";
     }
 }
@@ -633,11 +634,32 @@ static void abort_active_ota(NetHttp *http, NetHttpConn *hc)
         http->ota_conn = NULL;
         if (!hc->ota_finished) {
             hc->continue_pending = false;
-    hc->ota_finished = true;
+            hc->ota_finished = true;
             http->stats.ota_aborts++;
             if (http->ops.ota_abort != NULL) {
                 http->ops.ota_abort(http->app_ctx);
             }
+        }
+    }
+}
+
+static void abort_active_sd_upload(NetHttp *http, NetHttpConn *hc)
+{
+    bool need_abort = false;
+
+    if (http->upload_conn == hc) {
+        http->upload_conn = NULL;
+        need_abort = true;
+    }
+    if (hc->state == NET_HTTP_CONN_RECV_UPLOAD) {
+        hc->state = NET_HTTP_CONN_IDLE;
+        need_abort = true;
+    }
+    if (need_abort && !hc->ota_finished) {
+        hc->continue_pending = false;
+        hc->ota_finished = true;
+        if (http->ops.upload_abort != NULL) {
+            http->ops.upload_abort(http->app_ctx);
         }
     }
 }
@@ -972,6 +994,23 @@ static void execute_json_route(NetHttp *http, NetHttpConn *hc, NetHttpRoute rout
             return;
         }
         break;
+    case NET_HTTP_ROUTE_SD_GET:
+        if (http->ops.build_sd_json == NULL) {
+            http->json_owner = NULL;
+            send_json_error(http, hc, 501, "not implemented");
+            wake_json_waiters(http);
+            return;
+        }
+        len = http->ops.build_sd_json(http->app_ctx, http->json_scratch,
+                                      sizeof(http->json_scratch));
+        break;
+    case NET_HTTP_ROUTE_SD_DELETE:
+        if (!run_post_json_route(http, hc, http->ops.handle_sd_delete,
+                                 501, "not implemented",
+                                 "request rejected", &status, &len)) {
+            return;
+        }
+        break;
     default:
         http->json_owner = NULL;
         send_json_error(http, hc, 500, "internal error");
@@ -1006,8 +1045,9 @@ static void wake_json_waiters(NetHttp *http)
     }
 }
 
-static void finish_ota_upload(NetHttp *http, NetHttpConn *hc)
+static void finish_stream_upload(NetHttp *http, NetHttpConn *hc, bool is_sd_upload)
 {
+    int (*finish_fn)(void *, char *, size_t);
     int status;
     size_t len;
     char *resp_buf;
@@ -1016,13 +1056,22 @@ static void finish_ota_upload(NetHttp *http, NetHttpConn *hc)
 
     hc->continue_pending = false;
     hc->ota_finished = true;
-    if (http->ota_conn == hc) {
-        http->ota_conn = NULL;
+    if (is_sd_upload) {
+        if (http->upload_conn == hc) {
+            http->upload_conn = NULL;
+        }
+        finish_fn = http->ops.upload_finish;
+    } else {
+        if (http->ota_conn == hc) {
+            http->ota_conn = NULL;
+        }
+        http->stats.ota_uploads++;
+        finish_fn = http->ops.ota_finish;
     }
-    http->stats.ota_uploads++;
 
-    if (http->ops.ota_finish == NULL) {
-        send_json_error(http, hc, 500, "ota unavailable");
+    if (finish_fn == NULL) {
+        send_json_error(http, hc, is_sd_upload ? 501 : 500,
+                        is_sd_upload ? "not implemented" : "ota unavailable");
         return;
     }
 
@@ -1037,7 +1086,7 @@ static void finish_ota_upload(NetHttp *http, NetHttpConn *hc)
     }
 
     resp_buf[0] = '\0';
-    status = normalize_status(http->ops.ota_finish(http->app_ctx, resp_buf, resp_cap));
+    status = normalize_status(finish_fn(http->app_ctx, resp_buf, resp_cap));
     resp_buf[resp_cap - 1U] = '\0';
     len = strlen(resp_buf);
     if (len == 0U || len >= resp_cap) {
@@ -1045,7 +1094,9 @@ static void finish_ota_upload(NetHttp *http, NetHttpConn *hc)
             http->json_owner = NULL;
         }
         send_json_error(http, hc, (status >= 400) ? status : 500,
-                        (status >= 400) ? "ota finish failed" : "empty response");
+                        (status >= 400)
+                        ? (is_sd_upload ? "upload finish failed" : "ota finish failed")
+                        : "empty response");
         if (use_shared) {
             wake_json_waiters(http);
         }
@@ -1056,15 +1107,19 @@ static void finish_ota_upload(NetHttp *http, NetHttpConn *hc)
                    (const uint8_t *)resp_buf, len, use_shared);
 }
 
-static void feed_ota_bytes(NetHttp *http, NetHttpConn *hc,
-                           const uint8_t *data, size_t len)
+static void feed_stream_bytes(NetHttp *http, NetHttpConn *hc, bool is_sd_upload,
+                              const uint8_t *data, size_t len)
 {
+    NetHttpConnState expected = is_sd_upload
+                                ? NET_HTTP_CONN_RECV_UPLOAD
+                                : NET_HTTP_CONN_RECV_OTA;
+    int (*write_fn)(void *, const uint8_t *, size_t, char *, size_t);
     uint32_t remaining;
     size_t take;
     char err_msg[96];
     int status;
 
-    if (hc->state != NET_HTTP_CONN_RECV_OTA || len == 0U) {
+    if (hc->state != expected || len == 0U) {
         return;
     }
     remaining = hc->content_length - hc->ota_received;
@@ -1073,25 +1128,35 @@ static void feed_ota_bytes(NetHttp *http, NetHttpConn *hc,
         return;
     }
 
-    if (http->ops.ota_write == NULL) {
-        abort_active_ota(http, hc);
-        send_json_error(http, hc, 500, "ota unavailable");
+    write_fn = is_sd_upload ? http->ops.upload_write : http->ops.ota_write;
+    if (write_fn == NULL) {
+        if (is_sd_upload) {
+            abort_active_sd_upload(http, hc);
+            send_json_error(http, hc, 501, "not implemented");
+        } else {
+            abort_active_ota(http, hc);
+            send_json_error(http, hc, 500, "ota unavailable");
+        }
         return;
     }
 
     err_msg[0] = '\0';
-    status = normalize_status(http->ops.ota_write(http->app_ctx, data, take,
-                                                  err_msg, sizeof(err_msg)));
+    status = normalize_status(write_fn(http->app_ctx, data, take,
+                                       err_msg, sizeof(err_msg)));
     if (status < 200 || status >= 300) {
         hc->continue_pending = false;
-        abort_active_ota(http, hc);
+        if (is_sd_upload) {
+            abort_active_sd_upload(http, hc);
+        } else {
+            abort_active_ota(http, hc);
+        }
         send_json_error(http, hc, (status >= 400) ? status : 500, err_msg);
         return;
     }
 
     hc->ota_received += (uint32_t)take;
     if (hc->ota_received >= hc->content_length) {
-        finish_ota_upload(http, hc);
+        finish_stream_upload(http, hc, is_sd_upload);
     }
 }
 
@@ -1230,13 +1295,19 @@ static bool parse_headers(NetHttpConn *hc, size_t hdr_end, int *err_status,
     if (qmark != NULL) {
         size_t qlen = (size_t)((target + target_len) - (qmark + 1U));
         path_len = (size_t)(qmark - target);
-        if (qlen >= sizeof(hc->query)) {
-            *err_status = 400;
-            *err_msg = "query too long";
-            return false;
+        if (path_len == (sizeof("/api/upload") - 1U) &&
+            memcmp(target, "/api/upload", sizeof("/api/upload") - 1U) == 0) {
+            /* Keep raw query in hc->buf so long UTF-8 paths need no extra conn buffer. */
+            hc->query[0] = '\0';
+        } else {
+            if (qlen >= sizeof(hc->query)) {
+                *err_status = 400;
+                *err_msg = "query too long";
+                return false;
+            }
+            memcpy(hc->query, qmark + 1U, qlen);
+            hc->query[qlen] = '\0';
         }
-        memcpy(hc->query, qmark + 1U, qlen);
-        hc->query[qlen] = '\0';
     } else {
         path_len = target_len;
     }
@@ -1536,6 +1607,10 @@ static void handle_ws_upgrade(NetHttp *http, NetHttpConn *hc, size_t hdr_end,
         send_json_error(http, hc, 409, "ota busy");
         return;
     }
+    if (http->upload_conn != NULL) {
+        send_json_error(http, hc, 409, "sd upload active");
+        return;
+    }
     if (http->ops.ws_audio_accept == NULL) {
         send_json_error(http, hc, 501, "not implemented");
         return;
@@ -1580,6 +1655,37 @@ static void handle_ws_upgrade(NetHttp *http, NetHttpConn *hc, size_t hdr_end,
         tail2_len > 0U) {
         feed_ws_bytes(http, hc, tail2, tail2_len);
     }
+}
+
+static void extract_raw_query(const NetHttpConn *hc, size_t hdr_end,
+                              const char **query_out, size_t *len_out)
+{
+    const char *cur = (const char *)hc->buf;
+    const char *end = cur + hdr_end;
+    const char *line_end = find_crlf(cur, end);
+    const char *sp1;
+    const char *sp2;
+    const char *qmark;
+
+    *query_out = "";
+    *len_out = 0U;
+    if (line_end == NULL) {
+        return;
+    }
+    sp1 = (const char *)memchr(cur, ' ', (size_t)(line_end - cur));
+    if (sp1 == NULL) {
+        return;
+    }
+    sp2 = (const char *)memchr(sp1 + 1U, ' ', (size_t)(line_end - (sp1 + 1U)));
+    if (sp2 == NULL) {
+        return;
+    }
+    qmark = (const char *)memchr(sp1 + 1U, '?', (size_t)(sp2 - (sp1 + 1U)));
+    if (qmark == NULL) {
+        return;
+    }
+    *query_out = qmark + 1U;
+    *len_out = (size_t)(sp2 - (qmark + 1U));
 }
 
 static void dispatch_request(NetHttp *http, NetHttpConn *hc, size_t hdr_end,
@@ -1708,6 +1814,25 @@ static void dispatch_request(NetHttp *http, NetHttpConn *hc, size_t hdr_end,
         return;
     }
 
+    if (strcmp(hc->path, "/api/sd") == 0) {
+        if (!is_get) {
+            send_json_error(http, hc, 405, "method not allowed");
+            return;
+        }
+        execute_json_route(http, hc, NET_HTTP_ROUTE_SD_GET);
+        return;
+    }
+
+    if (strcmp(hc->path, "/api/sd/delete") == 0) {
+        if (!is_post) {
+            send_json_error(http, hc, 405, "method not allowed");
+            return;
+        }
+        begin_json_post(http, hc, NET_HTTP_ROUTE_SD_DELETE,
+                        tail1, tail1_len, tail2, tail2_len);
+        return;
+    }
+
     if (strcmp(hc->path, "/ws/audio") == 0) {
         if (!is_get) {
             send_json_error(http, hc, 405, "method not allowed");
@@ -1717,76 +1842,121 @@ static void dispatch_request(NetHttp *http, NetHttpConn *hc, size_t hdr_end,
         return;
     }
 
-    if (strcmp(hc->path, "/api/ota") == 0) {
-        char err_msg[96];
-        int status;
+    {
+        bool is_ota = (strcmp(hc->path, "/api/ota") == 0);
+        bool is_upload = (!is_ota && strcmp(hc->path, "/api/upload") == 0);
+        if (is_ota || is_upload) {
+            NetHttpConnState recv_state = is_upload
+                                          ? NET_HTTP_CONN_RECV_UPLOAD
+                                          : NET_HTTP_CONN_RECV_OTA;
+            char err_msg[96];
+            int status;
 
-        if (!is_post) {
-            send_json_error(http, hc, 405, "method not allowed");
-            return;
-        }
-        if (!hc->has_content_length) {
-            send_json_error(http, hc, 411, "missing content-length");
-            return;
-        }
-        if (hc->content_length == 0U) {
-            send_json_error(http, hc, 400, "empty firmware");
-            return;
-        }
-        if (http->ota_conn != NULL) {
-            send_json_error(http, hc, 409, "ota busy");
-            return;
-        }
-        if (http->ops.ota_begin == NULL) {
-            send_json_error(http, hc, 500, "ota unavailable");
-            return;
-        }
-
-        if (hc->tcp_conn != NULL) {
-            hc->tcp_conn->idle_timeout_ms = NET_TCP_OTA_TIMEOUT_MS;
-        }
-        err_msg[0] = '\0';
-        status = normalize_status(http->ops.ota_begin(http->app_ctx,
-                                                      hc->content_length,
-                                                      err_msg, sizeof(err_msg)));
-        if (status < 200 || status >= 300) {
-            if (hc->tcp_conn != NULL) {
-                hc->tcp_conn->idle_timeout_ms = NET_TCP_IDLE_TIMEOUT_MS;
+            if (!is_post) {
+                send_json_error(http, hc, 405, "method not allowed");
+                return;
             }
-            send_json_error(http, hc, (status >= 400) ? status : 500, err_msg);
-            return;
-        }
-
-        http->ota_conn = hc;
-        hc->ota_received = 0U;
-        hc->ota_finished = false;
-        hc->state = NET_HTTP_CONN_RECV_OTA;
-
-        if (hc->expect_continue && tail1_len == 0U && tail2_len == 0U &&
-            hc->tcp_conn != NULL && http->tcp != NULL) {
-            size_t clen = sizeof(k_continue_hdr) - 1U;
-            if (net_tcp_can_send(hc->tcp_conn) &&
-                net_tcp_send(http->tcp, hc->tcp_conn,
-                             (const uint8_t *)k_continue_hdr, clen,
-                             http->tcp->last_now_ms)) {
-                http->stats.bytes_tx += (uint32_t)clen;
+            if (!hc->has_content_length) {
+                send_json_error(http, hc, 411, "missing content-length");
+                return;
+            }
+            if (is_upload) {
+                if (http->ops.upload_begin == NULL ||
+                    http->ops.upload_write == NULL ||
+                    http->ops.upload_finish == NULL) {
+                    send_json_error(http, hc, 501, "not implemented");
+                    return;
+                }
+                if (http->ota_conn != NULL || http->upload_conn != NULL) {
+                    send_json_error(http, hc, 409, "busy");
+                    return;
+                }
+                if (hc->content_length == 0U) {
+                    send_json_error(http, hc, 400, "empty file");
+                    return;
+                }
             } else {
-                hc->continue_pending = true;
+                if (hc->content_length == 0U) {
+                    send_json_error(http, hc, 400, "empty firmware");
+                    return;
+                }
+                if (http->ota_conn != NULL) {
+                    send_json_error(http, hc, 409, "ota busy");
+                    return;
+                }
+                if (http->upload_conn != NULL) {
+                    send_json_error(http, hc, 409, "sd upload active");
+                    return;
+                }
+                if (http->ops.ota_begin == NULL) {
+                    send_json_error(http, hc, 500, "ota unavailable");
+                    return;
+                }
             }
-        }
 
-        if (tail1_len > 0U) {
-            uint8_t local_tail[NET_HTTP_MAX_HDR_LEN];
-            size_t tlen = (tail1_len > sizeof(local_tail))
-                          ? sizeof(local_tail)
-                          : tail1_len;
-            memcpy(local_tail, tail1, tlen);
-            feed_ota_bytes(http, hc, local_tail, tlen);
+            if (hc->tcp_conn != NULL) {
+                hc->tcp_conn->idle_timeout_ms = NET_TCP_OTA_TIMEOUT_MS;
+            }
+            err_msg[0] = '\0';
+            if (is_upload) {
+                const char *raw_query = "";
+                size_t raw_query_len = 0U;
+                extract_raw_query(hc, hdr_end, &raw_query, &raw_query_len);
+                status = normalize_status(http->ops.upload_begin(http->app_ctx,
+                                                                 raw_query,
+                                                                 raw_query_len,
+                                                                 hc->content_length,
+                                                                 err_msg,
+                                                                 sizeof(err_msg)));
+            } else {
+                status = normalize_status(http->ops.ota_begin(http->app_ctx,
+                                                              hc->content_length,
+                                                              err_msg,
+                                                              sizeof(err_msg)));
+            }
+            if (status < 200 || status >= 300) {
+                if (hc->tcp_conn != NULL) {
+                    hc->tcp_conn->idle_timeout_ms = NET_TCP_IDLE_TIMEOUT_MS;
+                }
+                send_json_error(http, hc, (status >= 400) ? status : 500, err_msg);
+                return;
+            }
+
+            if (is_upload) {
+                http->upload_conn = hc;
+            } else {
+                http->ota_conn = hc;
+            }
+            hc->ota_received = 0U;
+            hc->ota_finished = false;
+            hc->state = recv_state;
+
+            if (hc->expect_continue && tail1_len == 0U && tail2_len == 0U &&
+                hc->tcp_conn != NULL && http->tcp != NULL) {
+                size_t clen = sizeof(k_continue_hdr) - 1U;
+                if (net_tcp_can_send(hc->tcp_conn) &&
+                    net_tcp_send(http->tcp, hc->tcp_conn,
+                                 (const uint8_t *)k_continue_hdr, clen,
+                                 http->tcp->last_now_ms)) {
+                    http->stats.bytes_tx += (uint32_t)clen;
+                } else {
+                    hc->continue_pending = true;
+                }
+            }
+
+            if (tail1_len > 0U) {
+                uint8_t local_tail[NET_HTTP_MAX_HDR_LEN];
+                size_t tlen = (tail1_len > sizeof(local_tail))
+                              ? sizeof(local_tail)
+                              : tail1_len;
+                memcpy(local_tail, tail1, tlen);
+                feed_stream_bytes(http, hc, is_upload, local_tail, tlen);
+            }
+            if (hc->state == recv_state && tail2_len > 0U) {
+                feed_stream_bytes(http, hc, is_upload, tail2, tail2_len);
+            }
+            return;
         }
-        if (hc->state == NET_HTTP_CONN_RECV_OTA && tail2_len > 0U) {
-            feed_ota_bytes(http, hc, tail2, tail2_len);
-        }
-        return;
     }
 
     send_json_error(http, hc, 404, "not found");
@@ -1889,7 +2059,12 @@ static void http_on_rx(void *app_ctx, NetTcpConn *c,
     }
 
     if (hc->state == NET_HTTP_CONN_RECV_OTA) {
-        feed_ota_bytes(http, hc, data, len);
+        feed_stream_bytes(http, hc, false, data, len);
+        return;
+    }
+
+    if (hc->state == NET_HTTP_CONN_RECV_UPLOAD) {
+        feed_stream_bytes(http, hc, true, data, len);
         return;
     }
 }
@@ -1949,6 +2124,7 @@ static void http_on_close(void *app_ctx, NetTcpConn *c, bool aborted)
     }
 
     abort_active_ota(http, hc);
+    abort_active_sd_upload(http, hc);
 
     had_ws = (http->ws_conn == hc);
     if (had_ws) {
@@ -2016,13 +2192,26 @@ void net_http_close_ws_audio(NetHttp *http, uint32_t now_ms)
 
 void net_http_poll(NetHttp *http, uint32_t now_ms)
 {
-    if (http == NULL || http->ws_conn == NULL) {
+    if (http == NULL) {
         return;
     }
-    if (http->ws_conn->state == NET_HTTP_CONN_WS_AUDIO &&
+    if (http->ws_conn != NULL &&
+        http->ws_conn->state == NET_HTTP_CONN_WS_AUDIO &&
         http->ws_conn->tcp_conn != NULL &&
         http->ws_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT) {
         close_ws_audio_conn(http, http->ws_conn, 1000U, now_ms);
+    }
+    if (http->upload_conn != NULL &&
+        http->upload_conn->state == NET_HTTP_CONN_RECV_UPLOAD &&
+        http->upload_conn->tcp_conn != NULL &&
+        http->upload_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT) {
+        NetHttpConn *uhc = http->upload_conn;
+        NetTcpConn *utc = uhc->tcp_conn;
+        abort_active_sd_upload(http, uhc);
+        uhc->state = NET_HTTP_CONN_CLOSING;
+        if (http->tcp != NULL) {
+            net_tcp_close(http->tcp, utc, now_ms);
+        }
     }
 }
 

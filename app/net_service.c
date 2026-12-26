@@ -30,6 +30,7 @@
 #include "net_radio.h"
 #include "net_sntp.h"
 #include "net_tcp.h"
+#include "net_upload.h"
 #include "net_webui_asset.h"
 #include "net_ws.h"
 #include "os.h"
@@ -38,6 +39,7 @@
 #include "player_ui.h"
 #include "playlist.h"
 #include "rtc_clock.h"
+#include "track_reader.h"
 #include "uart_cmd.h"
 
 #define NET_SERVICE_HTTP_PORT        80U
@@ -74,6 +76,7 @@ static NetTcp s_tcp;
 static NetConsole s_console;
 static NetAudio s_audio;
 static NetRadio s_radio;
+static NetUpload s_upload;
 
 /* Large post-display_init() task-only objects live in .sdram (~19.7 KiB). */
 #ifdef __ICCARM__
@@ -137,6 +140,14 @@ static uint32_t s_last_underruns;
 static int32_t s_last_drift_samples;
 static bool s_net_audio_summary_pushed;
 static PlayerUiNetAudioSummary s_last_net_audio_summary;
+
+static bool s_sd_space_valid;
+static uint64_t s_sd_free_bytes;
+static uint64_t s_sd_total_bytes;
+static bool s_upload_lock_held;
+static bool s_upload_rescan;
+static bool s_upload_file_open;
+static bool s_last_usb_msc_active;
 
 #ifdef TEST_NET_SERVICE
 static NetServiceTestHooks s_test_hooks;
@@ -1108,6 +1119,13 @@ static bool http_ota_is_active(void)
            s_ota.state == NET_OTA_REBOOT_PENDING;
 }
 
+static bool sd_upload_busy(void)
+{
+    return s_upload_lock_held ||
+           net_upload_state(&s_upload) == NET_UPLOAD_RECEIVING ||
+           player_sd_rw_active();
+}
+
 static bool is_valid_pcm_rate(uint32_t rate)
 {
     return rate == 32000U || rate == 44100U || rate == 48000U;
@@ -1116,6 +1134,7 @@ static bool is_valid_pcm_rate(uint32_t rate)
 static bool is_hard_suppressed(const PlayerDiagnostics *diag, const PlayerUiAlarmSnapshot *alm)
 {
     return http_ota_is_active() ||
+           sd_upload_busy() ||
            (diag != NULL && diag->usb_msc.active) ||
            (alm != NULL && alm->state == (uint8_t)ALARM_STATE_RINGING);
 }
@@ -1377,6 +1396,12 @@ static void enforce_arbitration(void)
     }
     player_get_diagnostics(&diag);
     player_ui_get_alarm_snapshot(&alm);
+    if (diag.usb_msc.active || s_last_usb_msc_active) {
+        if (diag.usb_msc.active) {
+            s_sd_space_valid = false;
+        }
+        s_last_usb_msc_active = diag.usb_msc.active;
+    }
     hard = is_hard_suppressed(&diag, &alm);
     if (hard) {
         bool allow_stop = http_ota_is_active() &&
@@ -2378,6 +2403,13 @@ static int http_handle_control(void *ctx, const char *body, size_t body_len,
     if (body == NULL || !net_http_json_get_str(body, "cmd", cmd, sizeof cmd)) {
         return json_reply_err(400, "missing cmd", resp_json, resp_cap);
     }
+    if (sd_upload_busy() &&
+        (strcmp(cmd, "play") == 0 || strcmp(cmd, "pause") == 0 ||
+         strcmp(cmd, "resume") == 0 || strcmp(cmd, "stop") == 0 ||
+         strcmp(cmd, "prev") == 0 || strcmp(cmd, "next") == 0 ||
+         strcmp(cmd, "seek") == 0 || strcmp(cmd, "rescan") == 0)) {
+        return json_reply_err(409, "sd upload active", resp_json, resp_cap);
+    }
 
     if (strcmp(cmd, "play") == 0) {
         int32_t start_ms = 0;
@@ -3167,6 +3199,9 @@ static int http_handle_stream(void *ctx, const char *body, size_t body_len,
             if (alm.state == (uint8_t)ALARM_STATE_RINGING) {
                 return json_reply_err(409, "alarm ringing", resp_json, resp_cap);
             }
+            if (sd_upload_busy()) {
+                return json_reply_err(409, "sd upload active", resp_json, resp_cap);
+            }
             if (!has_url || url_str[0] == '\0') {
                 return json_reply_err(400, "missing url", resp_json, resp_cap);
             }
@@ -3193,6 +3228,10 @@ static int http_ota_begin(void *ctx, uint32_t content_length,
     int status;
 
     (void)ctx;
+    if (sd_upload_busy()) {
+        copy_str(err_msg, err_cap, "sd upload active");
+        return 409;
+    }
     status = net_ota_begin(&s_ota, content_length, err_msg, err_cap);
     if (status >= 200 && status < 300) {
         stop_all_net_audio(true);
@@ -3239,6 +3278,406 @@ static bool http_ota_busy_window_zero(void *ctx)
     return net_ota_is_busy_qspi(&s_ota);
 }
 
+/* ---- SD card upload, delete & cached space ---- */
+static bool refresh_sd_space_locked(void)
+{
+    uint64_t free_b = 0U;
+    uint64_t total_b = 0U;
+
+    if (!track_sd_get_space(&free_b, &total_b)) {
+        s_sd_space_valid = false;
+        return false;
+    }
+    s_sd_free_bytes = free_b;
+    s_sd_total_bytes = total_b;
+    s_sd_space_valid = true;
+    return true;
+}
+
+static bool sd_space_get_cached_or_lazy(void)
+{
+    PlayerUiAlarmSnapshot alm;
+
+    if (s_sd_space_valid) {
+        return true;
+    }
+    if (!s_initialized || s_upload_lock_held || http_ota_is_active()) {
+        return false;
+    }
+    player_ui_get_alarm_snapshot(&alm);
+    if (alm.state == (uint8_t)ALARM_STATE_RINGING ||
+        active_audio_mode() != PLAYER_UI_NET_AUDIO_IDLE) {
+        return false;
+    }
+    if (!player_sd_rw_try_begin()) {
+        return false;
+    }
+    (void)refresh_sd_space_locked();
+    player_sd_rw_end();
+    return s_sd_space_valid;
+}
+
+static bool upload_io_get_space(void *ctx, uint64_t *free_bytes, uint64_t *total_bytes)
+{
+    (void)ctx;
+    if (!s_sd_space_valid && !refresh_sd_space_locked()) {
+        return false;
+    }
+    if (free_bytes != NULL) {
+        *free_bytes = s_sd_free_bytes;
+    }
+    if (total_bytes != NULL) {
+        *total_bytes = s_sd_total_bytes;
+    }
+    return true;
+}
+
+static int upload_io_begin(void *ctx, const char *fat_path, const char *part_path,
+                           uint32_t expected_size, char *err_msg, size_t err_cap)
+{
+    size_t flen;
+    size_t i;
+    TrackReadResult tr;
+
+    (void)ctx;
+    (void)expected_size;
+    if (fat_path == NULL || part_path == NULL) {
+        copy_str(err_msg, err_cap, "invalid path");
+        return 400;
+    }
+    flen = strlen(fat_path);
+    if (flen >= sizeof s_path_scratch) {
+        copy_str(err_msg, err_cap, "path too long");
+        return 400;
+    }
+    if (flen > 3U && fat_path[0] == '0' && fat_path[1] == ':' && fat_path[2] == '/') {
+        for (i = 3U; i < flen; ++i) {
+            if (fat_path[i] == '/') {
+                memcpy(s_path_scratch, fat_path, i);
+                s_path_scratch[i] = '\0';
+                tr = track_sd_mkdir(s_path_scratch);
+                if (tr != TRACK_OK) {
+                    copy_str(err_msg, err_cap,
+                             (tr == TRACK_NO_MEDIA) ? "sd unavailable" : "mkdir failed");
+                    return 500;
+                }
+            }
+        }
+    }
+
+    tr = track_sd_open_write(part_path);
+    if (tr != TRACK_OK) {
+        copy_str(err_msg, err_cap,
+                 (tr == TRACK_NO_MEDIA) ? "sd unavailable" : "sd open failed");
+        return 500;
+    }
+    s_upload_file_open = true;
+    return 200;
+}
+
+static int upload_io_write(void *ctx, const uint8_t *data, size_t len,
+                           char *err_msg, size_t err_cap)
+{
+    size_t off = 0U;
+
+    (void)ctx;
+    while (off < len) {
+        size_t written = 0U;
+        TrackReadResult tr = track_sd_write(data + off, len - off, &written);
+        if (tr == TRACK_NO_SPACE) {
+            copy_str(err_msg, err_cap, "disk full");
+            return 507;
+        }
+        if (tr != TRACK_OK) {
+            copy_str(err_msg, err_cap,
+                     (tr == TRACK_NO_MEDIA) ? "sd unavailable" : "sd write failed");
+            return 500;
+        }
+        if (written == 0U) {
+            copy_str(err_msg, err_cap, "disk full");
+            return 507;
+        }
+        if (written > len - off) {
+            copy_str(err_msg, err_cap, "sd write failed");
+            return 500;
+        }
+        off += written;
+    }
+    return 200;
+}
+
+static int upload_io_commit(void *ctx, const char *part_path, const char *fat_path,
+                            char *err_msg, size_t err_cap)
+{
+    TrackReadResult tr;
+
+    (void)ctx;
+    tr = track_sd_close_write(true);
+    s_upload_file_open = false;
+    if (tr != TRACK_OK) {
+        (void)track_sd_unlink(part_path);
+        copy_str(err_msg, err_cap, "sd sync failed");
+        return 500;
+    }
+    tr = track_sd_rename(part_path, fat_path);
+    if (tr != TRACK_OK) {
+        (void)track_sd_unlink(part_path);
+        copy_str(err_msg, err_cap, "sd rename failed");
+        return 500;
+    }
+    return 200;
+}
+
+static void upload_io_abort(void *ctx, const char *part_path)
+{
+    (void)ctx;
+    if (s_upload_file_open) {
+        (void)track_sd_close_write(false);
+        s_upload_file_open = false;
+    }
+    if (part_path != NULL && part_path[0] != '\0') {
+        (void)track_sd_unlink(part_path);
+    }
+}
+
+static const NetUploadIo k_upload_io = {
+    upload_io_begin,
+    upload_io_write,
+    upload_io_commit,
+    upload_io_abort,
+    upload_io_get_space
+};
+
+static void release_upload_lock(void)
+{
+    if (s_upload_lock_held) {
+        s_upload_lock_held = false;
+        player_sd_rw_end();
+    }
+}
+
+static size_t http_build_sd_json(void *ctx, char *out, size_t cap)
+{
+    bool mounted;
+    uint32_t free_mb = 0U;
+    uint32_t total_mb = 0U;
+    const char *disp;
+    size_t pos = 0U;
+
+    (void)ctx;
+    if (out == NULL || cap == 0U) {
+        return 0U;
+    }
+    mounted = sd_space_get_cached_or_lazy();
+    if (mounted) {
+        free_mb = (uint32_t)(s_sd_free_bytes / (1024ULL * 1024ULL));
+        total_mb = (uint32_t)(s_sd_total_bytes / (1024ULL * 1024ULL));
+    }
+    disp = s_upload.fat_path;
+    if (disp[0] == '0' && disp[1] == ':' && disp[2] == '/') {
+        disp += 2U;
+    }
+    out[0] = '\0';
+    if (!json_append_fmt(out, cap, &pos,
+                         "{\"mounted\":%s,\"freeMb\":%" PRIu32 ",\"totalMb\":%" PRIu32
+                         ",\"state\":\"%s\",\"received\":%" PRIu32 ",\"total\":%" PRIu32
+                         ",\"path\":",
+                         mounted ? "true" : "false",
+                         free_mb, total_mb,
+                         net_upload_state_name(s_upload.state),
+                         s_upload.received, s_upload.total) ||
+        !json_append_escaped_field(out, cap, &pos, disp, NET_UPLOAD_PATH_MAX * 2U) ||
+        !json_append_str(out, cap, &pos, ",\"err\":") ||
+        !json_append_escaped_field(out, cap, &pos, s_upload.err, NET_UPLOAD_ERR_MAX * 2U) ||
+        !json_append_str(out, cap, &pos, "}")) {
+        return 0U;
+    }
+    return pos;
+}
+
+static int http_handle_sd_delete(void *ctx, const char *body, size_t body_len,
+                                 char *resp_json, size_t resp_cap)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+    int32_t idx = -1;
+    bool has_idx = false;
+    TrackReadResult tr;
+    size_t pos = 0U;
+
+    (void)ctx;
+    (void)body_len;
+    if (resp_json == NULL || resp_cap == 0U) {
+        return 500;
+    }
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    if (http_ota_is_active()) {
+        return json_reply_err(409, "ota busy", resp_json, resp_cap);
+    }
+    if (diag.usb_msc.active) {
+        return json_reply_err(409, "usb msc active", resp_json, resp_cap);
+    }
+    if (alm.state == (uint8_t)ALARM_STATE_RINGING) {
+        return json_reply_err(409, "alarm ringing", resp_json, resp_cap);
+    }
+    if (s_upload_lock_held || net_upload_state(&s_upload) == NET_UPLOAD_RECEIVING) {
+        return json_reply_err(409, "busy", resp_json, resp_cap);
+    }
+    if (body == NULL || !json_parse_i32_field(body, "index", &has_idx, &idx) ||
+        !has_idx || idx < 0) {
+        return json_reply_err(400, "bad index", resp_json, resp_cap);
+    }
+    if (!player_library_path((uint32_t)idx, s_path_scratch, sizeof s_path_scratch)) {
+        return json_reply_err(404, "track not found", resp_json, resp_cap);
+    }
+
+    stop_all_net_audio(false);
+    if (!player_sd_rw_begin(5000U)) {
+        return json_reply_err(409, "sd busy", resp_json, resp_cap);
+    }
+    tr = track_sd_unlink(s_path_scratch);
+    if (tr == TRACK_OK) {
+        s_sd_space_valid = false;
+    }
+    player_sd_rw_end();
+
+    if (tr == TRACK_NOT_FOUND) {
+        return json_reply_err(404, "track not found", resp_json, resp_cap);
+    }
+    if (tr != TRACK_OK) {
+        return json_reply_err(500, "delete failed", resp_json, resp_cap);
+    }
+    (void)player_scan_library();
+
+    resp_json[0] = '\0';
+    if (json_append_fmt(resp_json, resp_cap, &pos,
+                        "{\"ok\":true,\"deleted\":true,\"index\":%" PRId32 "}", idx)) {
+        return 200;
+    }
+    return json_reply_ok(resp_json, resp_cap);
+}
+
+static int http_upload_begin(void *ctx, const char *raw_query, size_t raw_query_len,
+                             uint32_t content_length, char *err_msg, size_t err_cap)
+{
+    PlayerDiagnostics diag;
+    PlayerUiAlarmSnapshot alm;
+    bool rescan = false;
+    int status;
+
+    (void)ctx;
+    player_get_diagnostics(&diag);
+    player_ui_get_alarm_snapshot(&alm);
+    if (http_ota_is_active()) {
+        copy_str(err_msg, err_cap, "ota busy");
+        return 409;
+    }
+    if (diag.usb_msc.active) {
+        copy_str(err_msg, err_cap, "usb msc active");
+        return 409;
+    }
+    if (alm.state == (uint8_t)ALARM_STATE_RINGING) {
+        copy_str(err_msg, err_cap, "alarm ringing");
+        return 409;
+    }
+    if (s_upload_lock_held || net_upload_state(&s_upload) == NET_UPLOAD_RECEIVING) {
+        copy_str(err_msg, err_cap, "busy");
+        return 409;
+    }
+
+    /* Validate query, path, extension, and size BEFORE stopping active playback. */
+    if (!net_upload_validate_path(raw_query, raw_query_len,
+                                  NULL, 0U, NULL, 0U, NULL, 0U,
+                                  &rescan, err_msg, err_cap)) {
+        return 400;
+    }
+    if (content_length == 0U) {
+        copy_str(err_msg, err_cap, "empty file");
+        return 400;
+    }
+    if (content_length > NET_UPLOAD_MAX_BYTES) {
+        copy_str(err_msg, err_cap, "file too large");
+        return 413;
+    }
+    if (s_sd_space_valid &&
+        s_sd_free_bytes < (uint64_t)content_length + (uint64_t)NET_UPLOAD_SPACE_MARGIN) {
+        copy_str(err_msg, err_cap, "insufficient space");
+        return 507;
+    }
+
+    stop_all_net_audio(false);
+    if (!player_sd_rw_begin(5000U)) {
+        copy_str(err_msg, err_cap, "sd busy");
+        return 409;
+    }
+    s_upload_lock_held = true;
+    status = net_upload_begin(&s_upload, raw_query, raw_query_len,
+                              content_length, err_msg, err_cap);
+    if (status != 200) {
+        s_upload_rescan = false;
+        release_upload_lock();
+        return status;
+    }
+    s_upload_rescan = rescan;
+    return 200;
+}
+
+static int http_upload_write(void *ctx, const uint8_t *data, size_t len,
+                             char *err_msg, size_t err_cap)
+{
+    (void)ctx;
+    return net_upload_write(&s_upload, data, len, err_msg, err_cap);
+}
+
+static int http_upload_finish(void *ctx, char *resp_json, size_t resp_cap)
+{
+    char err[NET_UPLOAD_ERR_MAX];
+    uint32_t bytes;
+    bool do_rescan = s_upload_rescan;
+    const char *disp;
+    size_t pos = 0U;
+    int status;
+
+    (void)ctx;
+    s_upload_rescan = false;
+    bytes = s_upload.total;
+    err[0] = '\0';
+    status = net_upload_finish(&s_upload, err, sizeof err);
+    release_upload_lock();
+    if (status != 200) {
+        return json_reply_err(status, err[0] != '\0' ? err : "upload failed",
+                              resp_json, resp_cap);
+    }
+    s_sd_space_valid = false;
+    if (do_rescan) {
+        (void)player_scan_library();
+    }
+    disp = s_upload.fat_path;
+    if (disp[0] == '0' && disp[1] == ':' && disp[2] == '/') {
+        disp += 2U;
+    }
+    if (resp_json != NULL && resp_cap > 0U) {
+        resp_json[0] = '\0';
+        if (json_append_str(resp_json, resp_cap, &pos, "{\"ok\":true,\"path\":") &&
+            json_append_escaped_field(resp_json, resp_cap, &pos, disp,
+                                      NET_UPLOAD_PATH_MAX * 2U) &&
+            json_append_fmt(resp_json, resp_cap, &pos,
+                            ",\"bytes\":%" PRIu32 "}", bytes)) {
+            return 200;
+        }
+    }
+    return json_reply_ok(resp_json, resp_cap);
+}
+
+static void http_upload_abort(void *ctx)
+{
+    (void)ctx;
+    s_upload_rescan = false;
+    net_upload_abort(&s_upload);
+    release_upload_lock();
+}
+
 static const NetHttpAppOps k_http_ops = {
     http_build_status_json,
     http_build_tracks_json,
@@ -3262,7 +3701,13 @@ static const NetHttpAppOps k_http_ops = {
     ws_audio_text,
     ws_audio_pcm,
     ws_audio_rx_window,
-    ws_audio_close
+    ws_audio_close,
+    http_build_sd_json,
+    http_handle_sd_delete,
+    http_upload_begin,
+    http_upload_write,
+    http_upload_finish,
+    http_upload_abort
 };
 
 /* ---- Public service API ---- */
@@ -3311,6 +3756,13 @@ bool net_service_init(void)
     s_last_drift_samples = 0;
     s_net_audio_summary_pushed = false;
     memset(&s_last_net_audio_summary, 0, sizeof s_last_net_audio_summary);
+    s_sd_space_valid = false;
+    s_sd_free_bytes = 0U;
+    s_sd_total_bytes = 0U;
+    s_upload_lock_held = false;
+    s_upload_rescan = false;
+    s_upload_file_open = false;
+    s_last_usb_msc_active = false;
     memset(s_rx_frame_buf, 0, sizeof s_rx_frame_buf);
     memset(s_path_scratch, 0, sizeof s_path_scratch);
 
@@ -3344,6 +3796,7 @@ bool net_service_init(void)
     net_audio_init(&s_audio, &s_core, &k_audio_ops, NULL);
     net_radio_init(&s_radio, &s_core, &s_tcp, dhcp_seed ^ 0x3C6EF372U, &k_radio_ops, NULL);
     net_ota_init(&s_ota, &k_ota_io, NULL);
+    net_upload_init(&s_upload, &k_upload_io, NULL);
     s_initialized = true;
     return s_eth_ready;
 }
@@ -3556,6 +4009,26 @@ void net_service_get_audio_status(NetServiceAudioStatus *out)
     }
 }
 
+void net_service_get_sd_status(NetServiceSdStatus *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof *out);
+    if (!s_initialized) {
+        out->state = "IDLE";
+        return;
+    }
+    out->mounted = sd_space_get_cached_or_lazy();
+    if (out->mounted) {
+        out->free_mb = (uint32_t)(s_sd_free_bytes / (1024ULL * 1024ULL));
+        out->total_mb = (uint32_t)(s_sd_total_bytes / (1024ULL * 1024ULL));
+    }
+    out->state = net_upload_state_name(s_upload.state);
+    out->received = s_upload.received;
+    out->total = s_upload.total;
+}
+
 void net_service_set_audio_enabled(bool enabled)
 {
     if (!s_initialized) {
@@ -3590,6 +4063,10 @@ bool net_service_radio_play(const char *url, char *err_out, size_t err_cap)
     player_ui_get_alarm_snapshot(&alm);
     if (http_ota_is_active()) {
         copy_str(err_out, err_cap, "ota active");
+        return false;
+    }
+    if (sd_upload_busy()) {
+        copy_str(err_out, err_cap, "sd upload active");
         return false;
     }
     if (diag.usb_msc.active) {

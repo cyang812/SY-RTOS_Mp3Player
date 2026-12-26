@@ -29,6 +29,7 @@ static PlayerLibrary fake_library;
 static ConsoleDiagnostics fake_console;
 static NetServiceDiagnostics fake_net;
 static NetServiceAudioStatus fake_audio_status;
+static NetServiceSdStatus fake_sd_status;
 static uint32_t audio_enable_calls;
 static bool last_audio_enabled;
 static uint32_t audio_stop_calls;
@@ -148,6 +149,13 @@ static void reset_env(void)
     memset(&fake_audio_status, 0, sizeof fake_audio_status);
     fake_audio_status.mode = (uint8_t)PLAYER_UI_NET_AUDIO_IDLE;
     fake_audio_status.enabled = true;
+    memset(&fake_sd_status, 0, sizeof fake_sd_status);
+    fake_sd_status.mounted = true;
+    fake_sd_status.free_mb = 1234U;
+    fake_sd_status.total_mb = 15100U;
+    fake_sd_status.state = "IDLE";
+    fake_sd_status.received = 0U;
+    fake_sd_status.total = 0U;
     audio_enable_calls = 0U;
     last_audio_enabled = false;
     audio_stop_calls = 0U;
@@ -282,6 +290,13 @@ void net_service_get_audio_status(NetServiceAudioStatus *out)
 {
     if (out != NULL) {
         *out = fake_audio_status;
+    }
+}
+
+void net_service_get_sd_status(NetServiceSdStatus *out)
+{
+    if (out != NULL) {
+        *out = fake_sd_status;
     }
 }
 
@@ -1157,6 +1172,33 @@ static void test_netaudio_and_radio_commands(void)
            strcmp(tx_buf, "[cmd] err radio reason=bad_args\r\n") == 0);
 }
 
+static void test_sd_command(void)
+{
+    reset_env();
+    uart_cmd_process_line("help");
+    assert(strstr(tx_buf, ",sd,") != NULL);
+
+    reset_env();
+    uart_cmd_process_line("sd");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok sd mounted=1 free=1234MB total=15100MB state=IDLE rx=0 total=0\r\n") == 0);
+
+    reset_env();
+    fake_sd_status.mounted = false;
+    fake_sd_status.free_mb = 0U;
+    fake_sd_status.total_mb = 0U;
+    fake_sd_status.state = "RECEIVING";
+    fake_sd_status.received = 100U;
+    fake_sd_status.total = 500U;
+    uart_cmd_process_line("sd");
+    assert(strcmp(tx_buf,
+                  "[cmd] ok sd mounted=0 free=0MB total=0MB state=RECEIVING rx=100 total=500\r\n") == 0);
+
+    reset_env();
+    uart_cmd_process_line("sd extra");
+    assert(strcmp(tx_buf, "[cmd] err sd reason=bad_args\r\n") == 0);
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -1170,6 +1212,7 @@ int main(void)
     test_net_command();
     test_time_and_alarm_commands();
     test_netaudio_and_radio_commands();
+    test_sd_command();
     test_line_framing_and_overflow();
     puts("PASS: uart_cmd parser, board controls, and line framing");
     return 0;

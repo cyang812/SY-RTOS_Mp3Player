@@ -316,12 +316,11 @@ DRESULT disk_read(BYTE drive, BYTE *buffer, DWORD sector, UINT count)
 
 DRESULT disk_write(BYTE drive, const BYTE *buffer, DWORD sector, UINT count)
 {
-    (void)drive;
-    (void)buffer;
-    (void)sector;
-    (void)count;
-    diagnostics.stage = 15U;
-    return RES_WRPRT;
+    if (drive != 0U || buffer == NULL || count == 0U) {
+        diagnostics.stage = 15U;
+        return RES_PARERR;
+    }
+    return sd_diskio_write_blocks((uint32_t)sector, (uint32_t)count, buffer) ? RES_OK : RES_ERROR;
 }
 
 DRESULT disk_ioctl(BYTE drive, BYTE command, void *buffer)

@@ -11,7 +11,8 @@ typedef enum {
     TRACK_NO_MEDIA,
     TRACK_NOT_FOUND,
     TRACK_BAD_TAG,
-    TRACK_IO_ERROR
+    TRACK_IO_ERROR,
+    TRACK_NO_SPACE
 } TrackReadResult;
 
 typedef enum {
@@ -50,5 +51,14 @@ void track_get_stream_info(TrackStreamInfo *info);
 TrackReadResult track_seek_ms(uint32_t target_ms, uint32_t *landed_ms);
 TrackReadResult track_close(void);
 uint32_t track_last_error(void);
+
+/* Exclusive SD RW owner only (hold player_sd_rw_begin()). */
+bool track_sd_get_space(uint64_t *free_bytes, uint64_t *total_bytes);
+TrackReadResult track_sd_mkdir(const char *path);
+TrackReadResult track_sd_open_write(const char *path);
+TrackReadResult track_sd_write(const uint8_t *data, size_t len, size_t *written);
+TrackReadResult track_sd_close_write(bool sync);
+TrackReadResult track_sd_unlink(const char *path);
+TrackReadResult track_sd_rename(const char *old_path, const char *new_path);
 
 #endif

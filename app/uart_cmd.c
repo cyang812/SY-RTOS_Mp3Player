@@ -1447,6 +1447,25 @@ static void handle_radio(const char *cursor)
     }
 }
 
+static void handle_sd(const char *cursor)
+{
+    NetServiceSdStatus st;
+
+    if (has_more_tokens(cursor)) {
+        send_error("sd", "bad_args");
+        return;
+    }
+    net_service_get_sd_status(&st);
+    send_reply("[cmd] ok sd mounted=%u free=%" PRIu32 "MB total=%" PRIu32
+               "MB state=%s rx=%" PRIu32 " total=%" PRIu32 "\r\n",
+               st.mounted ? 1U : 0U,
+               st.free_mb,
+               st.total_mb,
+               st.state != NULL ? st.state : "IDLE",
+               st.received,
+               st.total);
+}
+
 void uart_cmd_reset(void)
 {
     rx_length = 0U;
@@ -1480,7 +1499,7 @@ void uart_cmd_process_line(const char *line)
         } else {
             send_reply("[cmd] ok help cmds=ping,status,tracks,playlists,play,pause,resume,"
                        "stop,seek,vol,mute,eq,route,rescan,screen,usb,net,time,alarm,"
-                       "netaudio,radio,formats,ui,version,help\r\n");
+                       "netaudio,radio,sd,formats,ui,version,help\r\n");
         }
     } else if (equals_ci(verb, "version")) {
         if (has_more_tokens(cursor)) {
@@ -1539,6 +1558,8 @@ void uart_cmd_process_line(const char *line)
         handle_netaudio(cursor);
     } else if (equals_ci(verb, "radio")) {
         handle_radio(cursor);
+    } else if (equals_ci(verb, "sd")) {
+        handle_sd(cursor);
     } else {
         send_error(verb, "unknown_cmd");
     }

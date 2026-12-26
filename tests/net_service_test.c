@@ -104,6 +104,38 @@ static uint32_t s_last_player_val;
 static PlayerControlResult s_next_player_res;
 static uint32_t s_scan_calls;
 
+/* ---- Fake SD RW & track_sd_* state ---- */
+static bool s_sd_rw_active;
+static bool s_sd_rw_allow;
+static uint32_t s_sd_rw_begin_calls;
+static uint32_t s_sd_rw_try_begin_calls;
+static uint32_t s_sd_rw_end_calls;
+static bool s_sd_space_ok;
+static uint64_t s_sd_free_bytes;
+static uint64_t s_sd_total_bytes;
+static uint32_t s_sd_get_space_calls;
+static uint32_t s_sd_mkdir_calls;
+static char s_sd_last_mkdir[256];
+static TrackReadResult s_sd_mkdir_res;
+static uint32_t s_sd_open_calls;
+static char s_sd_last_open[256];
+static TrackReadResult s_sd_open_res;
+static uint32_t s_sd_write_calls;
+static uint8_t s_sd_written_buf[4096];
+static size_t s_sd_written_len;
+static TrackReadResult s_sd_write_res;
+static bool s_sd_write_short_zero;
+static uint32_t s_sd_close_calls;
+static bool s_sd_last_close_sync;
+static TrackReadResult s_sd_close_res;
+static uint32_t s_sd_unlink_calls;
+static char s_sd_last_unlink[256];
+static TrackReadResult s_sd_unlink_res;
+static uint32_t s_sd_rename_calls;
+static char s_sd_last_rename_old[256];
+static char s_sd_last_rename_new[256];
+static TrackReadResult s_sd_rename_res;
+
 static uint32_t s_ui_action_calls;
 static PlayerUiActionKind s_last_ui_action;
 static uint32_t s_last_ui_val;
@@ -751,6 +783,152 @@ PlayerControlResult player_scan_library(void)
 {
     s_scan_calls++;
     return s_next_player_res;
+}
+
+bool player_sd_rw_begin(uint32_t timeout_ms)
+{
+    (void)timeout_ms;
+    s_sd_rw_begin_calls++;
+    if (!s_sd_rw_allow || s_sd_rw_active || s_player.usb_msc.active) {
+        return false;
+    }
+    s_sd_rw_active = true;
+    s_player.state = PLAYER_STOPPED;
+    s_player.command_pending = false;
+    s_pcm_active = false;
+    s_stream_active = false;
+    return true;
+}
+
+bool player_sd_rw_try_begin(void)
+{
+    s_sd_rw_try_begin_calls++;
+    if (!s_sd_rw_allow || s_sd_rw_active || s_player.usb_msc.active ||
+        s_player.command_pending ||
+        (s_player.state != PLAYER_STOPPED && s_player.state != PLAYER_ERROR) ||
+        s_lib.status == LIBRARY_SCANNING ||
+        s_pcm_active || s_stream_active) {
+        return false;
+    }
+    s_sd_rw_active = true;
+    return true;
+}
+
+void player_sd_rw_end(void)
+{
+    s_sd_rw_end_calls++;
+    s_sd_rw_active = false;
+}
+
+bool player_sd_rw_active(void)
+{
+    return s_sd_rw_active;
+}
+
+bool track_sd_get_space(uint64_t *free_bytes, uint64_t *total_bytes)
+{
+    s_sd_get_space_calls++;
+    if (!s_sd_space_ok || free_bytes == NULL || total_bytes == NULL) {
+        return false;
+    }
+    *free_bytes = s_sd_free_bytes;
+    *total_bytes = s_sd_total_bytes;
+    return true;
+}
+
+TrackReadResult track_sd_mkdir(const char *path)
+{
+    size_t len;
+    s_sd_mkdir_calls++;
+    len = (path != NULL) ? strlen(path) : 0U;
+    assert(len < sizeof s_sd_last_mkdir);
+    if (len > 0U) {
+        memcpy(s_sd_last_mkdir, path, len + 1U);
+    } else {
+        s_sd_last_mkdir[0] = '\0';
+    }
+    return s_sd_mkdir_res;
+}
+
+TrackReadResult track_sd_open_write(const char *path)
+{
+    size_t len;
+    s_sd_open_calls++;
+    len = (path != NULL) ? strlen(path) : 0U;
+    assert(len < sizeof s_sd_last_open);
+    if (len > 0U) {
+        memcpy(s_sd_last_open, path, len + 1U);
+    } else {
+        s_sd_last_open[0] = '\0';
+    }
+    return s_sd_open_res;
+}
+
+TrackReadResult track_sd_write(const uint8_t *data, size_t len, size_t *written)
+{
+    s_sd_write_calls++;
+    if (s_sd_write_res != TRACK_OK) {
+        if (written != NULL) {
+            *written = 0U;
+        }
+        return s_sd_write_res;
+    }
+    if (s_sd_write_short_zero) {
+        if (written != NULL) {
+            *written = (len > 3U) ? 3U : len;
+        }
+        return TRACK_NO_SPACE;
+    }
+    assert(s_sd_written_len + len <= sizeof s_sd_written_buf);
+    if (len > 0U && data != NULL) {
+        memcpy(s_sd_written_buf + s_sd_written_len, data, len);
+        s_sd_written_len += len;
+    }
+    if (written != NULL) {
+        *written = len;
+    }
+    return TRACK_OK;
+}
+
+TrackReadResult track_sd_close_write(bool sync)
+{
+    s_sd_close_calls++;
+    s_sd_last_close_sync = sync;
+    return s_sd_close_res;
+}
+
+TrackReadResult track_sd_unlink(const char *path)
+{
+    size_t len;
+    s_sd_unlink_calls++;
+    len = (path != NULL) ? strlen(path) : 0U;
+    assert(len < sizeof s_sd_last_unlink);
+    if (len > 0U) {
+        memcpy(s_sd_last_unlink, path, len + 1U);
+    } else {
+        s_sd_last_unlink[0] = '\0';
+    }
+    return s_sd_unlink_res;
+}
+
+TrackReadResult track_sd_rename(const char *old_path, const char *new_path)
+{
+    size_t olen = (old_path != NULL) ? strlen(old_path) : 0U;
+    size_t nlen = (new_path != NULL) ? strlen(new_path) : 0U;
+    s_sd_rename_calls++;
+    assert(olen < sizeof s_sd_last_rename_old);
+    assert(nlen < sizeof s_sd_last_rename_new);
+    if (olen > 0U) {
+        memcpy(s_sd_last_rename_old, old_path, olen + 1U);
+    } else {
+        s_sd_last_rename_old[0] = '\0';
+    }
+    if (nlen > 0U) {
+        memcpy(s_sd_last_rename_new, new_path, nlen + 1U);
+    } else {
+        s_sd_last_rename_new[0] = '\0';
+    }
+    return s_sd_rename_res;
 }
 
 bool player_ui_request_action(PlayerUiActionKind kind, uint32_t value)
@@ -1409,6 +1587,37 @@ static void reset_env(bool init_ok)
     s_last_player_val = 0U;
     s_next_player_res = PLAYER_CONTROL_OK;
     s_scan_calls = 0U;
+
+    s_sd_rw_active = false;
+    s_sd_rw_allow = true;
+    s_sd_rw_begin_calls = 0U;
+    s_sd_rw_try_begin_calls = 0U;
+    s_sd_rw_end_calls = 0U;
+    s_sd_space_ok = true;
+    s_sd_free_bytes = UINT64_C(14200) * 1024ULL * 1024ULL;
+    s_sd_total_bytes = UINT64_C(15100) * 1024ULL * 1024ULL;
+    s_sd_get_space_calls = 0U;
+    s_sd_mkdir_calls = 0U;
+    s_sd_last_mkdir[0] = '\0';
+    s_sd_mkdir_res = TRACK_OK;
+    s_sd_open_calls = 0U;
+    s_sd_last_open[0] = '\0';
+    s_sd_open_res = TRACK_OK;
+    s_sd_write_calls = 0U;
+    memset(s_sd_written_buf, 0, sizeof s_sd_written_buf);
+    s_sd_written_len = 0U;
+    s_sd_write_res = TRACK_OK;
+    s_sd_write_short_zero = false;
+    s_sd_close_calls = 0U;
+    s_sd_last_close_sync = false;
+    s_sd_close_res = TRACK_OK;
+    s_sd_unlink_calls = 0U;
+    s_sd_last_unlink[0] = '\0';
+    s_sd_unlink_res = TRACK_OK;
+    s_sd_rename_calls = 0U;
+    s_sd_last_rename_old[0] = '\0';
+    s_sd_last_rename_new[0] = '\0';
+    s_sd_rename_res = TRACK_OK;
 
     s_ui_action_calls = 0U;
     s_last_ui_action = PLAYER_UI_ACTION_NONE;
@@ -3254,6 +3463,255 @@ static void test_arbitration_and_suppression(void)
     puts("PASS: source arbitration, suppression (WS/Radio/SD/Alarm/USB/OTA), and link drop");
 }
 
+static void test_sd_upload_delete_and_guards(void)
+{
+    static const uint8_t payload[] = "ID3-fake-mp3-audio-bytes-0123456789";
+    const size_t payload_len = sizeof(payload) - 1U;
+    static char req[1024];
+    static char resp[TX_STREAM_MAX + 1U];
+    const char *r;
+    uint16_t port;
+    char err[64];
+    NetServiceSdStatus sd_st;
+
+    /* 1. GET /api/sd while PLAYING does NOT stop playback or call track_sd_get_space(). */
+    reset_env(true);
+    s_auto_arp_reply = true;
+    bring_up_dhcp();
+    r = http_get("/api/sd");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+    assert(strstr(r, "\"mounted\":false") != NULL);
+    assert(strstr(r, "\"state\":\"IDLE\"") != NULL);
+    assert(s_sd_rw_begin_calls == 0U);
+    assert(s_sd_rw_try_begin_calls == 1U);
+    assert(s_sd_get_space_calls == 0U);
+    assert(s_player.state == PLAYER_PLAYING);
+
+    /* 2. GET /api/sd while STOPPED refreshes once and caches across repeated polls. */
+    s_player.state = PLAYER_STOPPED;
+    r = http_get("/api/sd");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+    assert(strstr(r, "\"mounted\":true") != NULL);
+    assert(strstr(r, "\"freeMb\":14200") != NULL);
+    assert(strstr(r, "\"totalMb\":15100") != NULL);
+    assert(s_sd_get_space_calls == 1U);
+    assert(s_sd_rw_begin_calls == 0U && s_sd_rw_try_begin_calls == 2U && s_sd_rw_end_calls == 1U);
+
+    r = http_get("/api/sd");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+    assert(strstr(r, "\"freeMb\":14200") != NULL);
+    assert(s_sd_get_space_calls == 1U);
+    net_service_get_sd_status(&sd_st);
+    assert(sd_st.mounted && sd_st.free_mb == 14200U && sd_st.total_mb == 15100U);
+    assert(strcmp(sd_st.state, "IDLE") == 0);
+
+    /* 3. Invalid 400/413 uploads do NOT stop active playback or acquire SD RW lock! */
+    s_player.state = PLAYER_PLAYING;
+    s_sd_rw_begin_calls = 0U;
+    s_stop_cmd_calls = 0U;
+    port = open_conn();
+    (void)snprintf(req, sizeof req,
+                   "POST /api/upload?path=/../evil.mp3 HTTP/1.1\r\nHost: mp3player.local\r\n"
+                   "Content-Length: %u\r\n\r\n", (unsigned)payload_len);
+    send_http_raw(port, req);
+    assert(s_tcp_rx_len < sizeof resp);
+    memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+    resp[s_tcp_rx_len] = '\0';
+    close_conn_drain(port);
+    assert(strstr(resp, "HTTP/1.1 400 ") == resp);
+    assert(s_player.state == PLAYER_PLAYING);
+    assert(s_sd_rw_begin_calls == 0U && s_stop_cmd_calls == 0U);
+
+    port = open_conn();
+    (void)snprintf(req, sizeof req,
+                   "POST /api/upload?path=/song.mp3 HTTP/1.1\r\nHost: mp3player.local\r\n"
+                   "Content-Length: 600000000\r\n\r\n");
+    send_http_raw(port, req);
+    assert(s_tcp_rx_len < sizeof resp);
+    memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+    resp[s_tcp_rx_len] = '\0';
+    close_conn_drain(port);
+    assert(strstr(resp, "HTTP/1.1 413 ") == resp);
+    assert(s_player.state == PLAYER_PLAYING);
+    assert(s_sd_rw_begin_calls == 0U);
+
+    /* 4. Streaming upload to /upload/new.mp3?rescan=1 with mid-upload conflict checks. */
+    s_sd_rw_begin_calls = 0U;
+    s_sd_rw_end_calls = 0U;
+    s_scan_calls = 0U;
+    port = open_conn();
+    (void)snprintf(req, sizeof req,
+                   "POST /api/upload?path=/upload/new.mp3&rescan=1 HTTP/1.1\r\n"
+                   "Host: mp3player.local\r\nContent-Length: %u\r\n\r\n",
+                   (unsigned)payload_len);
+    send_http_raw(port, req);
+    assert(s_sd_rw_active && s_sd_rw_begin_calls == 1U && s_sd_rw_end_calls == 0U);
+    assert(strcmp(s_sd_last_mkdir, "0:/upload") == 0);
+    assert(strcmp(s_sd_last_open, "0:/upload/new.mp3.part") == 0);
+
+    /* While upload is active: WS upgrade, Radio, and playback/rescan controls return 409. */
+    {
+        uint16_t saved_port = s_active_client_port;
+        size_t saved_len = s_tcp_rx_len;
+        uint32_t saved_cli = s_client_seq;
+        uint32_t saved_brd = s_board_seq;
+        bool saved_fin = s_saw_fin;
+        bool saved_rst = s_saw_rst;
+        uint8_t saved_rx[2048];
+        assert(saved_len <= sizeof saved_rx);
+        memcpy(saved_rx, s_tcp_rx_buf, saved_len);
+
+        err[0] = '\0';
+        assert(!net_service_radio_play("http://192.168.1.9:8000/live.mp3", err, sizeof err));
+        assert(strcmp(err, "sd upload active") == 0);
+
+        r = http_post_json("/api/stream", "{\"action\":\"radio_play\",\"url\":\"http://192.168.1.9:8000/live.mp3\"}");
+        assert(strstr(r, "HTTP/1.1 409 ") == r);
+        r = http_post_json("/api/control", "{\"cmd\":\"play\",\"index\":0}");
+        assert(strstr(r, "HTTP/1.1 409 ") == r);
+        r = http_post_json("/api/control", "{\"cmd\":\"rescan\"}");
+        assert(strstr(r, "HTTP/1.1 409 ") == r);
+        {
+            static const char ws_req[] =
+                "GET /ws/audio HTTP/1.1\r\nHost: mp3player.local\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n";
+            uint16_t wsp = open_conn();
+            send_http_raw(wsp, ws_req);
+            assert(s_tcp_rx_len < sizeof resp);
+            memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+            resp[s_tcp_rx_len] = '\0';
+            close_conn_drain(wsp);
+            assert(strstr(resp, "HTTP/1.1 409 ") == resp);
+        }
+
+        /* Restore upload client TCP capture state and send remaining bytes. */
+        s_active_client_port = saved_port;
+        s_capture_tcp = true;
+        s_tcp_rx_len = saved_len;
+        memcpy(s_tcp_rx_buf, saved_rx, saved_len);
+        s_client_seq = saved_cli;
+        s_board_seq = saved_brd;
+        s_saw_fin = saved_fin;
+        s_saw_rst = saved_rst;
+    }
+
+    inject_tcp(port, s_client_seq, s_board_seq, 0x18U, payload, 10U);
+    s_client_seq += 10U;
+    pump_ms(1U);
+    inject_tcp(port, s_client_seq, s_board_seq, 0x18U, payload + 10U, payload_len - 10U);
+    s_client_seq += (uint32_t)(payload_len - 10U);
+    pump_ms(1U);
+    ack_pending_tx(port);
+    assert(s_tcp_rx_len < sizeof resp);
+    memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+    resp[s_tcp_rx_len] = '\0';
+    close_conn_drain(port);
+
+    assert(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp);
+    assert(strstr(resp, "\"path\":\"/upload/new.mp3\"") != NULL);
+    assert(s_sd_written_len == payload_len && memcmp(s_sd_written_buf, payload, payload_len) == 0);
+    assert(s_sd_close_calls == 1U && s_sd_last_close_sync);
+    assert(strcmp(s_sd_last_rename_old, "0:/upload/new.mp3.part") == 0);
+    assert(strcmp(s_sd_last_rename_new, "0:/upload/new.mp3") == 0);
+    assert(!s_sd_rw_active && s_sd_rw_end_calls == 1U);
+    assert(s_scan_calls == 1U);
+
+    /* Space cache was invalidated on commit, so next GET /api/sd refreshes once. */
+    s_sd_free_bytes = UINT64_C(14199) * 1024ULL * 1024ULL;
+    r = http_get("/api/sd");
+    assert(strstr(r, "\"freeMb\":14199") != NULL);
+    assert(s_sd_get_space_calls == 2U);
+
+    /* 5. Disconnect mid-upload aborts, closes without sync, unlinks .part, and releases lock. */
+    s_sd_close_calls = 0U;
+    s_sd_unlink_calls = 0U;
+    s_sd_rw_end_calls = 0U;
+    port = open_conn();
+    (void)snprintf(req, sizeof req,
+                   "POST /api/upload?path=/cut.mp3 HTTP/1.1\r\nHost: mp3player.local\r\n"
+                   "Content-Length: %u\r\n\r\n", (unsigned)payload_len);
+    send_http_raw(port, req);
+    assert(s_sd_rw_active);
+    inject_tcp(port, s_client_seq, s_board_seq, 0x04U, NULL, 0U); /* RST */
+    pump_ms(1U);
+    s_capture_tcp = false;
+    assert(!s_sd_rw_active && s_sd_rw_end_calls == 1U);
+    assert(s_sd_close_calls == 1U && !s_sd_last_close_sync);
+    assert(s_sd_unlink_calls == 1U && strcmp(s_sd_last_unlink, "0:/cut.mp3.part") == 0);
+
+    /* 6. Disk-full short write (0 bytes) returns 507 and releases SD lock. */
+    s_sd_write_short_zero = true;
+    s_sd_close_calls = 0U;
+    s_sd_unlink_calls = 0U;
+    port = open_conn();
+    (void)snprintf(req, sizeof req,
+                   "POST /api/upload?path=/full.mp3 HTTP/1.1\r\nHost: mp3player.local\r\n"
+                   "Content-Length: %u\r\n\r\n", (unsigned)payload_len);
+    send_http_raw(port, req);
+    inject_tcp(port, s_client_seq, s_board_seq, 0x18U, payload, payload_len);
+    s_client_seq += (uint32_t)payload_len;
+    pump_ms(1U);
+    ack_pending_tx(port);
+    assert(s_tcp_rx_len < sizeof resp);
+    memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+    resp[s_tcp_rx_len] = '\0';
+    close_conn_drain(port);
+    assert(strstr(resp, "HTTP/1.1 507 ") == resp);
+    assert(!s_sd_rw_active);
+    s_sd_write_short_zero = false;
+
+    /* 7. Hard 409 guards: USB MSC and Alarm RINGING block upload and delete. */
+    s_player.usb_msc.active = true;
+    port = open_conn();
+    (void)snprintf(req, sizeof req,
+                   "POST /api/upload?path=/ok.mp3 HTTP/1.1\r\nHost: mp3player.local\r\n"
+                   "Content-Length: %u\r\n\r\n", (unsigned)payload_len);
+    send_http_raw(port, req);
+    memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+    resp[s_tcp_rx_len] = '\0';
+    close_conn_drain(port);
+    assert(strstr(resp, "HTTP/1.1 409 ") == resp);
+    r = http_post_json("/api/sd/delete", "{\"index\":1}");
+    assert(strstr(r, "HTTP/1.1 409 ") == r);
+    s_player.usb_msc.active = false;
+
+    s_alarm_snap.state = (uint8_t)ALARM_STATE_RINGING;
+    port = open_conn();
+    (void)snprintf(req, sizeof req,
+                   "POST /api/upload?path=/ok.mp3 HTTP/1.1\r\nHost: mp3player.local\r\n"
+                   "Content-Length: %u\r\n\r\n", (unsigned)payload_len);
+    send_http_raw(port, req);
+    memcpy(resp, s_tcp_rx_buf, s_tcp_rx_len);
+    resp[s_tcp_rx_len] = '\0';
+    close_conn_drain(port);
+    assert(strstr(resp, "HTTP/1.1 409 ") == resp);
+    r = http_post_json("/api/sd/delete", "{\"index\":1}");
+    assert(strstr(r, "HTTP/1.1 409 ") == r);
+    s_alarm_snap.state = (uint8_t)ALARM_STATE_IDLE;
+
+    /* 8. POST /api/sd/delete unlinks resolved library path, invalidates cache, rescans. */
+    s_sd_unlink_calls = 0U;
+    s_scan_calls = 0U;
+    s_sd_rw_begin_calls = 0U;
+    s_sd_rw_end_calls = 0U;
+    r = http_post_json("/api/sd/delete", "{\"index\":2}");
+    assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
+    assert(strstr(r, "\"deleted\":true") != NULL && strstr(r, "\"index\":2") != NULL);
+    assert(s_sd_unlink_calls == 1U && strcmp(s_sd_last_unlink, k_tracks[2]) == 0);
+    assert(s_sd_rw_begin_calls == 1U && s_sd_rw_end_calls == 1U);
+    assert(s_scan_calls == 1U);
+
+    r = http_post_json("/api/sd/delete", "{\"index\":99}");
+    assert(strstr(r, "HTTP/1.1 404 ") == r);
+
+    r = http_post_json("/api/sd/delete", "{\"index\":-1}");
+    assert(strstr(r, "HTTP/1.1 400 ") == r);
+
+    puts("PASS: SD upload, delete, free-space cache, and conflict guards");
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -3277,6 +3735,7 @@ int main(void)
     test_http_icy_radio_end_to_end();
     test_radio_deferred_status_view();
     test_arbitration_and_suppression();
+    test_sd_upload_delete_and_guards();
     puts("PASS: net_service integration");
     return 0;
 }

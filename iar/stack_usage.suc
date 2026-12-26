@@ -170,6 +170,7 @@ possible calls query_rx_window [net_tcp.o] :
     console_rx_window [net_console.o],
     radio_rx_window [net_radio.o];
 possible calls abort_active_ota [net_http.o] : http_ota_abort [net_service.o];
+possible calls abort_active_sd_upload [net_http.o] : http_upload_abort [net_service.o];
 possible calls execute_json_route [net_http.o] :
     http_build_status_json [net_service.o],
     http_build_tracks_json [net_service.o],
@@ -178,22 +179,27 @@ possible calls execute_json_route [net_http.o] :
     http_build_console_json [net_service.o],
     http_build_time_json [net_service.o],
     http_build_alarm_json [net_service.o],
-    http_build_stream_json [net_service.o];
+    http_build_stream_json [net_service.o],
+    http_build_sd_json [net_service.o];
 possible calls run_post_json_route [net_http.o] :
     http_handle_control [net_service.o],
     http_handle_console [net_service.o],
     http_handle_time [net_service.o],
     http_handle_alarm [net_service.o],
-    http_handle_stream [net_service.o];
+    http_handle_stream [net_service.o],
+    http_handle_sd_delete [net_service.o];
 possible calls pump_tx [net_console.o] : console_op_read [net_service.o];
 possible calls console_on_accept [net_console.o] : console_op_head_seq [net_service.o];
 possible calls console_on_rx [net_console.o] : console_op_exec_line [net_service.o];
 possible calls sntp_udp_rx [net_sntp.o] : on_sntp_sync [net_service.o];
-possible calls feed_ota_bytes [net_http.o] :
+possible calls feed_stream_bytes [net_http.o] :
     http_ota_write [net_service.o],
-    http_ota_finish [net_service.o];
+    http_ota_finish [net_service.o],
+    http_upload_write [net_service.o],
+    http_upload_finish [net_service.o];
 possible calls http_on_rx [net_http.o] :
     http_ota_begin [net_service.o],
+    http_upload_begin [net_service.o],
     ws_audio_accept [net_service.o];
 possible calls http_rx_window [net_http.o] :
     http_ota_busy_window_zero [net_service.o],
@@ -246,3 +252,14 @@ possible calls qspi_erase_checked [net_ota.o] : ota_io_erase_4k [net_service.o];
 possible calls qspi_read_checked [net_ota.o] : ota_io_read [net_service.o];
 possible calls qspi_write_checked [net_ota.o] : ota_io_write [net_service.o];
 possible calls release_quiesce_if_held [net_ota.o] : ota_io_release_quiesce [net_service.o];
+possible calls net_upload_begin :
+    upload_io_get_space [net_service.o],
+    upload_io_begin [net_service.o];
+possible calls net_upload_write :
+    upload_io_write [net_service.o];
+possible calls net_upload_finish :
+    upload_io_commit [net_service.o];
+possible calls net_upload_abort :
+    upload_io_abort [net_service.o];
+possible calls fail_upload [net_upload.o] :
+    upload_io_abort [net_service.o];

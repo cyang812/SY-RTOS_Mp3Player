@@ -418,8 +418,13 @@ static void block_write_readback_scenario(void)
         write_buf[i] = (uint8_t)(((i / 512U) * 37U + (i & 0xFFU)) ^ 0x5AU);
     }
 
-    /* FatFs disk_write MUST remain unconditionally write-protected (RES_WRPRT). */
-    assert(disk_write(0, write_buf, 20U, 1U) == RES_WRPRT);
+    /* FatFs disk_write rejects invalid drive, NULL buffer, and zero count with RES_PARERR. */
+    assert(disk_write(1U, write_buf, 20U, 1U) == RES_PARERR);
+    sd_diskio_get_diagnostics(&diagnostics);
+    assert(diagnostics.stage == 15U && write_dma_calls == 0U);
+    diagnostics.stage = 0U;
+    assert(disk_write(0U, NULL, 20U, 1U) == RES_PARERR);
+    assert(disk_write(0U, write_buf, 20U, 0U) == RES_PARERR);
     sd_diskio_get_diagnostics(&diagnostics);
     assert(diagnostics.stage == 15U && write_dma_calls == 0U);
 
@@ -436,9 +441,19 @@ static void block_write_readback_scenario(void)
     sd_diskio_tx_dma_irq();
     assert(tx_dma_irq_calls == 1U);
 
-    /* FatFs disk_write STILL returns RES_WRPRT when initialized. */
-    assert(disk_write(0, write_buf, 20U, 1U) == RES_WRPRT);
+    /* FatFs disk_write forwards valid writes to sd_diskio_write_blocks and maps errors to RES_ERROR. */
+    assert(disk_write(1U, write_buf, 12U, 2U) == RES_PARERR);
+    assert(disk_write(0U, NULL, 12U, 2U) == RES_PARERR);
+    assert(disk_write(0U, write_buf, 12U, 0U) == RES_PARERR);
     assert(write_dma_calls == 0U);
+    assert(disk_write(0U, write_buf, 12U, 2U) == RES_OK);
+    assert(write_dma_calls == 1U && write_log_lba[0] == 12U && write_log_blocks[0] == 2U);
+    memset(read_buf, 0, sizeof read_buf);
+    assert(disk_read(0U, read_buf, 12U, 2U) == RES_OK);
+    assert(memcmp(read_buf, write_buf, 2U * 512U) == 0);
+    assert(disk_write(0U, write_buf, 128U, 1U) == RES_ERROR);
+    assert(write_dma_calls == 1U);
+    write_dma_calls = 0U;
 
     /* Reject NULL, zero-count, out-of-range, and uint32_t-overflow LBAs without touching DMA. */
     assert(!sd_diskio_write_blocks(20U, 0U, write_buf));
@@ -490,8 +505,9 @@ static void block_write_readback_scenario(void)
     sector_bytes = 512U;
     assert(!sd_diskio_media_info(&blocks, &sector_bytes));
     assert(blocks == 0U && sector_bytes == 0U);
+    assert(disk_write(0U, write_buf, 42U, 1U) == RES_ERROR);
 
-    /* Reset + card absent returns false and zeroes media info. */
+    /* Reset + card absent returns false, zeroes media info, and disk_write returns RES_ERROR. */
     programming_polls_remaining = 0U;
     programming_polls_per_write = 0U;
     card_detect_pin = GPIO_PIN_SET;
@@ -500,6 +516,7 @@ static void block_write_readback_scenario(void)
     sector_bytes = 512U;
     assert(!sd_diskio_media_info(&blocks, &sector_bytes));
     assert(blocks == 0U && sector_bytes == 0U);
+    assert(disk_write(0U, write_buf, 42U, 1U) == RES_ERROR);
 
     /* Semaphore timeout on write aborts transmit_dma and disables all 3 SD IRQs. */
     card_detect_pin = GPIO_PIN_RESET;
