@@ -55,6 +55,7 @@ select,input[type=search],input[type=text],input[type=time],input[type=number]{b
 .item-m{min-width:0;flex:1}
 .item-t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .item-a{font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .del{min-height:28px;padding:2px 8px;font-size:14px;line-height:1}
 .pager{display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:12px;color:var(--mut)}
 .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
 @media(min-width:560px){.grid{grid-template-columns:repeat(4,1fr)}}
@@ -165,6 +166,32 @@ h3{margin:0 0 8px;font-size:14px}
 <span id="linfo">0 tracks</span>
 <button class="btn" id="lnext" style="min-height:32px;padding:5px 12px">Next</button>
 </div>
+</div>
+
+<div class="card">
+<div class="row" style="justify-content:space-between;margin-bottom:6px">
+<h3 style="margin:0">SD Card Upload</h3>
+<span class="pill" id="sdfree">SD --</span>
+</div>
+<div class="row" style="margin-bottom:8px">
+<label for="udir">Folder</label>
+<select id="udir">
+<option value="/upload">/upload</option>
+<option value="/">/</option>
+</select>
+<span class="item-a grow" style="text-align:right">.mp3 .flac .wav .m4a .ape .aiff .lrc .jpg .png</span>
+</div>
+<div class="drop" id="udrop">Drop audio files or tap to choose</div>
+<input type="file" id="ufile" multiple accept=".mp3,.wav,.aif,.aiff,.flac,.m4a,.ape,.lrc,.jpg,.jpeg,.png" style="display:none">
+<div class="row" style="justify-content:space-between;margin-top:8px">
+<span class="pill" id="uname">No files</span>
+<button class="btn pri sm" id="bupl" disabled>Upload</button>
+</div>
+<div class="bar-wrap" style="margin-top:10px">
+<div class="bar-hd"><span id="ulbl">Ready</span><span id="upct">0%</span></div>
+<div class="bar"><i id="ubar"></i></div>
+</div>
+<div class="msg" id="umsg"></div>
 </div>
 </section>
 
@@ -326,7 +353,7 @@ h3{margin:0 0 8px;font-size:14px}
 (function(){
 "use strict";
 var $=function(id){return document.getElementById(id)};
-var st={tab:"np",ip:"mp3player.local",pstate:"STOPPED",netAudio:"IDLE",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,oldFw:"",pollT:0,qT:0,cseq:0,cgen:0,cpaused:false,conT:0,conBusy:false,conRepoll:false,clines:[],cpart:false,chist:[],chidx:0,almDirty:false,almLoaded:false};
+var st={tab:"np",ip:"mp3player.local",pstate:"STOPPED",netAudio:"IDLE",cur:-1,dur:0,scrub:false,volDrag:false,eqDrag:-1,screen:true,lfmt:"all",lfav:0,loff:0,llim:16,ltot:0,ofile:null,otaBusy:false,ufiles:[],ubusy:false,oldFw:"",pollT:0,qT:0,cseq:0,cgen:0,cpaused:false,conT:0,conBusy:false,conRepoll:false,clines:[],cpart:false,chist:[],chidx:0,almDirty:false,almLoaded:false};
 var cst={pcm:null,frames:0,pos:0,name:"",ws:null,playing:false,timer:0,ka:0,scrub:false,gen:0};
 var eqLbl=["60Hz","230Hz","910Hz","3.6kHz","14kHz"];
 
@@ -437,7 +464,7 @@ document.querySelectorAll(".tab").forEach(function(b){
     st.tab=b.dataset.tab;
     document.querySelectorAll(".tab").forEach(function(x){x.classList.toggle("act",x===b)});
     document.querySelectorAll(".panel").forEach(function(p){p.classList.toggle("act",p.id==="tab-"+st.tab)});
-    if(st.tab==="lib")loadTracks();
+    if(st.tab==="lib"){loadTracks();loadSd()}
     if(st.tab==="stm")refreshStream();
     if(st.tab==="con")startConPoll();else stopConPoll();
     if(st.tab==="sys"){loadAlarm(!st.almLoaded);refreshSys()}
@@ -492,6 +519,12 @@ function refreshStatus(){
   });
 }
 
+function loadSd(){
+  apiGet("/api/sd",function(d){
+    $("sdfree").textContent=d.mounted?(d.freeMb+" / "+d.totalMb+" MB free"):"SD busy";
+  },function(){$("sdfree").textContent="SD --"});
+}
+
 function loadTracks(){
   var q=$("lq").value.trim();
   var u="/api/tracks?fmt="+encodeURIComponent(st.lfmt)+"&fav="+st.lfav+"&q="+encodeURIComponent(q)+"&off="+st.loff+"&lim="+st.llim;
@@ -507,6 +540,20 @@ function loadTracks(){
       m.appendChild(el("div","item-a",t.artist||"Unknown"));
       row.appendChild(m);
       row.appendChild(el("span","badge",(t.fmt||"").toUpperCase()));
+      var del=el("button","btn sm warn del","\u00d7");
+      del.title="Delete";
+      del.onclick=function(e){
+        e.stopPropagation();
+        if(!confirm("Delete this track?"))return;
+        setMsg("umsg","Deleting...","");
+        apiPost("/api/sd/delete",{index:t.i},function(s,j){
+          if(s>=200&&s<300&&j.ok!==false){
+            setMsg("umsg","Deleted","ok");
+            loadSd();setTimeout(loadTracks,500);
+          }else setMsg("umsg","Delete err ("+s+"): "+(j.err||"err"),"err");
+        },function(){setMsg("umsg","Delete net err","err")});
+      };
+      row.appendChild(del);
       row.onclick=function(){ctrl({cmd:"play",index:t.i})};
       box.appendChild(row);
     });
@@ -606,6 +653,67 @@ $("lfav").onclick=function(){st.lfav=st.lfav?0:1;st.loff=0;this.classList.toggle
 $("lq").oninput=function(){clearTimeout(st.qT);st.loff=0;st.qT=setTimeout(loadTracks,200)};
 $("lprev").onclick=function(){st.loff=Math.max(0,st.loff-st.llim);loadTracks()};
 $("lnext").onclick=function(){if(st.loff+st.llim<st.ltot){st.loff+=st.llim;loadTracks()}};
+
+function pickUploads(fl){
+  var a=[],i;
+  for(i=0;i<fl.length;i++)a.push(fl[i]);
+  if(!a.length)return;
+  st.ufiles=a;
+  $("uname").textContent=a.length===1?a[0].name:a.length+" files";
+  $("bupl").disabled=st.ubusy;
+  setMsg("umsg","Ready: "+a.length+" file"+(a.length>1?"s":""),"");
+}
+var udrop=$("udrop");
+udrop.onclick=function(){$("ufile").click()};
+$("ufile").onchange=function(){if(this.files.length)pickUploads(this.files)};
+udrop.ondragover=function(e){e.preventDefault();udrop.classList.add("over")};
+udrop.ondragleave=function(){udrop.classList.remove("over")};
+udrop.ondrop=function(e){e.preventDefault();udrop.classList.remove("over");if(e.dataTransfer.files.length)pickUploads(e.dataTransfer.files)};
+function uploadNext(i){
+  if(i>=st.ufiles.length){
+    st.ubusy=false;st.ufiles=[];$("ufile").value="";
+    $("uname").textContent="No files";$("bupl").disabled=true;
+    $("ubar").style.width="100%";$("upct").textContent="100%";$("ulbl").textContent="Done";
+    setMsg("umsg","Upload complete, rescanning...","ok");
+    loadSd();setTimeout(loadTracks,800);
+    return;
+  }
+  var f=st.ufiles[i],dir=$("udir").value,path=(dir==="/"?"/":dir+"/")+f.name;
+  var last=i===st.ufiles.length-1;
+  var x=new XMLHttpRequest();
+  x.open("POST","/api/upload?path="+encodeURIComponent(path)+(last?"&rescan=1":""),true);
+  x.setRequestHeader("Content-Type","application/octet-stream");
+  x.upload.onprogress=function(e){
+    if(e.lengthComputable){
+      var p=Math.round(e.loaded*100/e.total);
+      $("ubar").style.width=p+"%";$("upct").textContent=p+"%";
+      $("ulbl").textContent=(i+1)+"/"+st.ufiles.length+" "+f.name;
+    }
+  };
+  x.onload=function(){
+    var j={};try{j=JSON.parse(x.responseText||"{}")}catch(_){}
+    if(x.status>=200&&x.status<300&&j.ok!==false)uploadNext(i+1);
+    else{
+      st.ubusy=false;$("bupl").disabled=false;$("ulbl").textContent="Failed";
+      setMsg("umsg","Failed ("+x.status+"): "+(j.err||"err"),"err");
+      loadSd();loadTracks();
+    }
+  };
+  x.onerror=function(){
+    st.ubusy=false;$("bupl").disabled=false;$("ulbl").textContent="Failed";
+    setMsg("umsg","Upload net err","err");
+    loadSd();
+  };
+  $("ulbl").textContent=(i+1)+"/"+st.ufiles.length+" "+f.name;
+  $("ubar").style.width="0%";$("upct").textContent="0%";
+  x.send(f);
+}
+$("bupl").onclick=function(){
+  if(!st.ufiles.length||st.ubusy)return;
+  st.ubusy=true;$("bupl").disabled=true;
+  setMsg("umsg","Uploading...","");
+  uploadNext(0);
+};
 
 $("cpause").onclick=function(){
   st.cpaused=!st.cpaused;this.textContent=st.cpaused?"Resume":"Pause";
@@ -859,7 +967,7 @@ $("cfile").onchange=function(){
 
 refreshStatus();
 st.pollT=setInterval(function(){
-  if(st.otaBusy)return;
+  if(st.otaBusy||st.ubusy)return;
   refreshStatus();
   if(st.tab==="stm")refreshStream();
   if(st.tab==="sys")refreshSys();

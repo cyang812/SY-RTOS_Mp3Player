@@ -42,6 +42,15 @@ typedef struct {
     char radio_err[48];
 } NetServiceAudioStatus;
 
+typedef struct {
+    bool mounted;
+    uint32_t free_mb;
+    uint32_t total_mb;
+    const char *state;
+    uint32_t received;
+    uint32_t total;
+} NetServiceSdStatus;
+
 bool net_service_init(void);
 bool net_service_enable_task_sync(void);
 void net_service_poll(uint32_t now_ms);
@@ -49,6 +58,7 @@ bool net_service_active_fast_poll(void);
 void net_service_get_diagnostics(NetServiceDiagnostics *out);
 int net_service_format_status(char *buf, size_t cap);
 void net_service_get_audio_status(NetServiceAudioStatus *out);
+void net_service_get_sd_status(NetServiceSdStatus *out);
 void net_service_set_audio_enabled(bool enabled);
 void net_service_stop_audio(void);
 bool net_service_radio_play(const char *url, char *err_out, size_t err_cap);

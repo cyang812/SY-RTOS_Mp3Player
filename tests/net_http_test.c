@@ -832,7 +832,7 @@ static void test_webui_gzip_streaming(void)
 
     setup_env(&core, &tcp, &http, &tx, &app);
     assert(NET_WEBUI_HTML_GZ_LEN > 1400U);
-    assert(NET_WEBUI_HTML_GZ_LEN <= 12288U);
+    assert(NET_WEBUI_HTML_GZ_LEN <= 14336U);
 
     client_connect(&core, &tx, &cli, 40001U, 1000U, &now);
     client_send_str(&core, &tx, &cli,
