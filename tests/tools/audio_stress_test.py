@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 
 from audio_stress.image_probe import probe_image
 from audio_stress.lyrics_probe import merge_lyrics, probe_lyrics_bytes, probe_sidecar_lrc

@@ -77,7 +77,7 @@ All decoders share a `98,816 B` `.sdram` union and drive **SDMMC1 DMA → FatFs 
 ### 6. SBSFU Secure Boot & 100M LAN OTA
 - ST X-CUBE-SBSFU 2.9.0 (`SECBOOT_ECCDSA_WITHOUT_ENCRYPT_SHA256`, `SFU_NO_SWAP`, `--fpu=None`), active app relocated to `VTOR = 0x08040400`.
 - External QSPI staging (`0x90800000`) + completion receipt (`0x909FD000`) + dual-sector anti-rollback version floor (`0x909FE000`), strictly isolated from CJK fonts (`0..8 MiB`) and settings (`0x90FFE000`).
-- **Measured 100 Mbps LAN OTA: `778,532 B` in `3.12 s` (`249.2 KB/s`)**; tampered or downgraded bundles are automatically rejected without erasing the active slot. See [docs/sbsfu-uart-update.md](docs/sbsfu-uart-update.md).
+- **Measured 100 Mbps LAN OTA: `778,532 B` in `3.12 s` (`249.2 KB/s`)**; tampered or downgraded bundles are automatically rejected without erasing the active slot. See [docs/guides/sbsfu-uart-update.md](docs/guides/sbsfu-uart-update.md).
 
 ---
 
@@ -223,9 +223,10 @@ curl.exe --noproxy "*" --data-binary "@song.mp3" `
 
 ## Documentation Index
 
-- [SBSFU Secure Boot, Signing, LAN OTA & Live Hardware Verification](docs/sbsfu-uart-update.md)
-- [UI, DMA2D & Artwork Performance Invariants](docs/ui-display-invariants.md)
-- [Phase 2 Setup & Troubleshooting Guide](docs/phase-two-player.md)
+- [SBSFU Secure Boot, Signing, LAN OTA & Live Hardware Verification](docs/guides/sbsfu-uart-update.md)
+- [UI, DMA2D & Artwork Performance Invariants](docs/guides/ui-display-invariants.md)
+- [Phase 2 Setup & Troubleshooting Guide](docs/guides/phase-two-player.md)
+- [Documentation Index (`guides/` · `debugging/` · `superpowers/`)](docs/README.md) · [Future Proposals](docs/future-proposals.md)
 - Design Specs & Plans:
   - [Phase 1: 100M Ethernet / Web Remote / LAN OTA](docs/superpowers/specs/2026-12-21-ethernet-lan-ota-design.md)
   - [Phase 2: Remote Console / LSE RTC / Ambient / Music Alarm](docs/superpowers/specs/2026-12-22-lan-console-rtc-alarm-design.md)

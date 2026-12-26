@@ -99,8 +99,8 @@ successful complete library.
 The pinned source is Noto Sans CJK SC Regular, revision
 `f8d157532fbfaeda587e826d4cd5b21a49186f7c`. The offline renderer is
 `lv_font_conv@1.5.3`; no FreeType/vector font engine runs on the MCU.
-See [font provenance](../third_party/fonts/UPSTREAM.txt) and
-[font configuration](../config/fonts.json).
+See [font provenance](../../third_party/fonts/UPSTREAM.txt) and
+[font configuration](../../config/fonts.json).
 
 The generated SY player CJK 24 asset contains 28,072 glyphs at nominal
 24 px / 4 bpp. Its actual line height is 46 and baseline is 14; the screens
@@ -154,7 +154,7 @@ and update/version metadata; the settings journal remains at
 `0x00FFE000..0x00FFFFFF`. These bounds do not change the 16 MiB MPU mapping
 or expose update storage through the display's journal-only write API.
 Redistribute its JSON copyright report and the
-[SIL Open Font License](../third_party/fonts/LICENSE) alongside the binary.
+[SIL Open Font License](../../third_party/fonts/LICENSE) alongside the binary.
 The source font is cached under the ignored `.build` directory.
 
 ### User-operated QSPI programming
@@ -342,7 +342,7 @@ loader having prepared the memory controllers.
 Parallel checkouts can contain different binaries with the same filename.
 IAR downloads the active project's image, not necessarily the image from the
 current VS Code worktree. Open this worktree's
-[IAR workspace](../iar/SY-RTOS-MP3Player.eww), check the full download path, and
+[IAR workspace](../../iar/SY-RTOS-MP3Player.eww), check the full download path, and
 confirm **`fw=UI-VISUALS-TRACE7` in the first UART boot line**.
 Use the newly built `SY-RTOS-MP3Player.out` from this checkout.
 Previously saved TRACE6 images are older checkpoints, not the larger-cover

@@ -8,7 +8,7 @@ only prepares software and checks returned evidence.
 
 ## 1. UART reproduction first
 
-Build Debug in [IAR](../iar/SY-RTOS-MP3Player.eww), reload project files if the
+Build Debug in [IAR](../../iar/SY-RTOS-MP3Player.eww), reload project files if the
 workspace was open during changes, then download/run it yourself. Keep the
 CN14 ST-LINK VCP terminal at 115200 8-N-1 open before Go. Save a complete plain
 UTF-8 capture beginning with the boot banner; do not halt during this run.
@@ -149,7 +149,7 @@ This is a separate debugger run, not a listening/timing run.
 1. Copy generated `fixture-44100-2-0-1.mp3` to root `demo.mp3`.
 2. Set a breakpoint at `audio_out_start`, before its DMA start. Run until that
    breakpoint; both PCM halves have already been primed.
-3. Resolve file-static `samples` in [audio_out.c](../bsp/audio_out.c) or the
+3. Resolve file-static `samples` in [audio_out.c](../../bsp/audio_out.c) or the
    current linker map. Verify its full allocation is 9,216 bytes.
 4. Use IAR **Debug > Memory > Save**, Intel-extended format, preserving actual
    addresses (no zero-start relocation). Save the entire allocation as HEX.

@@ -47,7 +47,7 @@
         <option><name>CCOptLevelSlave</name><state>3</state></option>
         <option><name>CCOptStrategy</name><state>1</state></option>
         <option><name>CCDiagWarnAreErr</name><state>1</state></option>
-        <option><name>PreInclude</name><state>$PROJ_DIR$\..\..\boot\sbsfu_profile.h</state></option>
+        <option><name>PreInclude</name><state>$PROJ_DIR$\..\..\boot\shared\sbsfu_profile.h</state></option>
         <option><name>IExtraOptionsCheck</name><state>1</state></option>
         <option><name>IExtraOptions</name><state>--require_prototypes</state></option>
         <option>
@@ -58,9 +58,11 @@
         <option>
           <name>CCIncludePath2</name>
           <state>$PROJ_DIR$\..\..\boot</state>
+          <state>$PROJ_DIR$\..\..\boot\shared</state>
           <state>$PROJ_DIR$\..\..\boot\config</state>
           <state>$PROJ_DIR$\..\..\boot\linker</state>
           <state>$PROJ_DIR$\..\..\boot\sbsfu</state>
+          <state>$PROJ_DIR$\generated</state>
           <state>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SBSFU\SBSFU\App</state>
           <state>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SBSFU\SBSFU\Target</state>
           <state>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SECoreBin\Inc</state>
@@ -127,19 +129,19 @@
     <file><name>$PROJ_DIR$\..\..\boot\sbsfu\main.c</name></file>
     <file><name>$PROJ_DIR$\..\..\boot\sbsfu\stm32f7xx_it.c</name></file>
     <file><name>$PROJ_DIR$\..\..\boot\sbsfu\stm32f7xx_hal_msp.c</name></file>
-    <file><name>$PROJ_DIR$\..\..\boot\sbsfu_version.c</name></file>
-    <file><name>$PROJ_DIR$\..\..\boot\sbsfu_receipt.c</name></file>
-    <file><name>$PROJ_DIR$\..\..\boot\sbsfu_update.c</name></file>
-    <file><name>$PROJ_DIR$\..\..\boot\sbsfu_qspi.c</name></file>
+    <file><name>$PROJ_DIR$\..\..\boot\shared\sbsfu_version.c</name></file>
+    <file><name>$PROJ_DIR$\..\..\boot\shared\sbsfu_receipt.c</name></file>
+    <file><name>$PROJ_DIR$\..\..\boot\shared\sbsfu_update.c</name></file>
+    <file><name>$PROJ_DIR$\..\..\boot\shared\sbsfu_qspi.c</name></file>
   </group>
   <group>
     <name>SBSFU App</name>
     <file><name>$PROJ_DIR$\..\..\boot\sbsfu\sfu_boot.c</name></file>
     <file><name>$PROJ_DIR$\..\..\boot\sbsfu\sfu_com_loader.c</name></file>
     <file><name>$PROJ_DIR$\..\..\boot\sbsfu\sfu_mpu_isolation.c</name></file>
-    <file><name>$PROJ_DIR$\..\..\boot\sfu_fwimg_common.c</name></file>
-    <file><name>$PROJ_DIR$\..\..\boot\sfu_fwimg_no_swap.c</name></file>
-    <file><name>$PROJ_DIR$\..\..\boot\sfu_loader.c</name></file>
+    <file><name>$PROJ_DIR$\..\..\boot\shared\sfu_fwimg_common.c</name></file>
+    <file><name>$PROJ_DIR$\..\..\boot\shared\sfu_fwimg_no_swap.c</name></file>
+    <file><name>$PROJ_DIR$\..\..\boot\shared\sfu_loader.c</name></file>
     <file><name>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SBSFU\SBSFU\App\sfu_com_trace.c</name></file>
     <file><name>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SBSFU\SBSFU\App\sfu_error.c</name></file>
     <file><name>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SBSFU\SBSFU\App\sfu_new_image.c</name></file>

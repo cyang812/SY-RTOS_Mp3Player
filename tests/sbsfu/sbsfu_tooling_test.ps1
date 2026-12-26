@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $py = Join-Path $root 'tests\.build\sbsfu-python\Scripts\python.exe'
 $prep = Join-Path $root 'third_party\sbsfu\upstream\Middlewares\ST\STM32_Secure_Engine\Utilities\KeysAndImages\prepareimage.py'
 $builder = Join-Path $root 'tools\sbsfu\build-secure.ps1'

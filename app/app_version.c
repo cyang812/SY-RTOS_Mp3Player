@@ -34,6 +34,16 @@ uint16_t app_version_security_counter(void)
     return app_version_record.security_counter;
 }
 
+const char *app_build_timestamp(void)
+{
+    return __DATE__ " " __TIME__;
+}
+
+const char *app_build_host(void)
+{
+    return APP_BUILD_HOST;
+}
+
 static bool parse_u16_part(const char **cursor, char terminator, uint16_t *out)
 {
     const char *p = *cursor;

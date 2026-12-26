@@ -1,6 +1,6 @@
 # SY-RTOS MP3 Player — Agent Guide
 
-Hardware target: STM32F746G-Discovery running SY-RTOS (`--fpu=None`, integer-only, zero C heap in decoders). Read [spec.md](./spec.md) when changing architecture, memory maps, MPU regions, DMA ownership, or RTOS invariants.
+Hardware target: STM32F746G-Discovery running SY-RTOS (`--fpu=None`, integer-only, zero C heap in decoders). See [docs/README.md](./docs/README.md) for active guides, memory/MPU maps ([docs/guides/sbsfu-uart-update.md](./docs/guides/sbsfu-uart-update.md)), UI/DMA2D invariants, and design specs.
 
 ## Build & Flash to Board
 
@@ -68,5 +68,5 @@ If SerialBot holds `COM5` and a direct tool needs it, release the port with `ser
 - **Host stack size:** `TrackMetadata` exceeds 1 MiB (Windows default thread stack); declare `TrackMetadata` variables `static` in host tests to avoid `0xC00000FD` stack overflow under `/Od`.
 - **Decoder memory & real SD media:** FLAC, M4A (AAC-LC/ALAC), and APE share the 98,816 B `.sdram` union in [middleware/decoders/decoder_sdram.h](./middleware/decoders/decoder_sdram.h). Real SD files frequently contain appended non-audio blobs past MP3/FLAC audio ends; keep container/sample-count EOF bounds enforced in [middleware/track_reader.c](./middleware/track_reader.c) and [middleware/decoders/flac_stream.c](./middleware/decoders/flac_stream.c).
 - **Fixed 180° orientation:** Display flush, LTDC `CPSR` tear-guard scanlines, pre-LVGL boot splash, and FT5336 touch coordinates are rotated 180° in [bsp/display.c](./bsp/display.c) and [bsp/display_touch.c](./bsp/display_touch.c).
-- **UI, DMA2D & artwork performance invariants:** Read [docs/ui-display-invariants.md](./docs/ui-display-invariants.md) before changing LVGL screens/transitions, DMA2D/LTDC layers, VSYNC pacing, artwork decoding/yields, or `LV_MEM`/`.sdram` UI caches.
+- **UI, DMA2D & artwork performance invariants:** Read [docs/guides/ui-display-invariants.md](./docs/guides/ui-display-invariants.md) before changing LVGL screens/transitions, DMA2D/LTDC layers, VSYNC pacing, artwork decoding/yields, or `LV_MEM`/`.sdram` UI caches.
 - **Live SWD debugging & on-board verification:** Prefer `mcu-debug-mcp` (`stm32f746ng-disco`, ELF `iar\Debug\Exe\SY-RTOS-MP3Player.out`) + `serialbot` MCP using the repository skill [.github/skills/debugging-stm32-hardware/SKILL.md](./.github/skills/debugging-stm32-hardware/SKILL.md) when flashing, verifying ELF/RAM symbols, diagnosing live faults, or running unattended reboot-persistence checks. For direct raw reads (e.g., BKPSRAM `0x40024000` or when `mcu-debug` is offline), fall back to `STM32_Programmer_CLI.exe -c port=SWD mode=HotPlug -r32 <addr> <bytes>` after detaching. Remember SRAM1/SDRAM are D-Cached on Cortex-M7, whereas `.dma` (`0x2004C000..0x2004FFFF`) is non-cacheable.
