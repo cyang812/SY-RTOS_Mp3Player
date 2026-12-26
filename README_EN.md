@@ -83,7 +83,7 @@ All decoders share a `98,816 B` `.sdram` union and drive **SDMMC1 DMA → FatFs 
 
 ## Live On-Board LVGL Screenshots (480×272 RGB565)
 
-Captured directly from the STM32F746G-Discovery LTDC framebuffer over ST-LINK SWD, showcasing the full local touch UI:
+Captured directly from the STM32F746G-Discovery LTDC framebuffer over ST-LINK SWD while playing **水星记 (Guo Ding, FLAC 44.1 kHz)**, showcasing the full local touch UI:
 
 <div align="center">
 
@@ -91,15 +91,17 @@ Captured directly from the STM32F746G-Discovery LTDC framebuffer over ST-LINK SW
 
 </div>
 
-| Now Playing | Lyrics Curtain | Visualizer Curtain |
+| Ambient · Full-Screen Song Display | Now Playing | Lyrics Curtain (3-Line Synced) |
 | :---: | :---: | :---: |
-| <img src="docs/images/lvgl-now.png" alt="LVGL Now Playing" width="290"/> | <img src="docs/images/lvgl-lyrics.png" alt="LVGL Lyrics Curtain" width="290"/> | <img src="docs/images/lvgl-vis.png" alt="LVGL Visualizer Curtain" width="290"/> |
-| **Audio & 5-Band EQ** | **Ambient Bedside Clock** | **Library · All Tracks** |
-| <img src="docs/images/lvgl-audio.png" alt="LVGL Audio EQ Curtain" width="290"/> | <img src="docs/images/lvgl-ambient.png" alt="LVGL Ambient Clock" width="290"/> | <img src="docs/images/lvgl-library.png" alt="LVGL Library All" width="290"/> |
-| **Library · Formats** | **Library · Folders** | **System Stats & Stacks** |
-| <img src="docs/images/lvgl-formats.png" alt="LVGL Library Formats" width="290"/> | <img src="docs/images/lvgl-folders.png" alt="LVGL Library Folders" width="290"/> | <img src="docs/images/lvgl-stats.png" alt="LVGL System Stats" width="290"/> |
+| <img src="docs/images/lvgl-ambient-playing.png" alt="LVGL Full-Screen Song Display (Ambient Playing)" width="290"/> | <img src="docs/images/lvgl-now.png" alt="LVGL Now Playing" width="290"/> | <img src="docs/images/lvgl-lyrics.png" alt="LVGL Lyrics Curtain" width="290"/> |
+| **Visualizer (Live Spectrum + VU)** | **Audio & 5-Band EQ** | **Ambient · Standby Clock / Alarm** |
+| <img src="docs/images/lvgl-vis.png" alt="LVGL Visualizer Curtain" width="290"/> | <img src="docs/images/lvgl-audio.png" alt="LVGL Audio EQ Curtain" width="290"/> | <img src="docs/images/lvgl-ambient.png" alt="LVGL Ambient Clock" width="290"/> |
+| **Library · All Tracks** | **Library · Formats** | **Library · Folders** |
+| <img src="docs/images/lvgl-library.png" alt="LVGL Library All" width="290"/> | <img src="docs/images/lvgl-formats.png" alt="LVGL Library Formats" width="290"/> | <img src="docs/images/lvgl-folders.png" alt="LVGL Library Folders" width="290"/> |
 
-> Note: The track active during capture has no sidecar `.lrc` file (`lvgl-lyrics.png`) and was paused/muted across GDB halt (`lvgl-vis.png`). With a `.lrc`-backed track playing normally, both curtains display live 3-line highlighted lyrics and animated spectrum/VU bars.
+| System Stats & Task Stacks |
+| :---: |
+| <img src="docs/images/lvgl-stats.png" alt="LVGL System Stats" width="360"/> |
 
 ---
 

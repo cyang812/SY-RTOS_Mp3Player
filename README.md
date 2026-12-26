@@ -83,7 +83,7 @@
 
 ## 板载 LVGL 实机截图（480×272 RGB565）
 
-以下截图直接通过 ST-LINK SWD 从运行中的 STM32F746G-Discovery LTDC 帧缓冲抓拍，展示播放器本地触控界面的完整功能：
+以下截图直接通过 ST-LINK SWD 从运行中的 STM32F746G-Discovery LTDC 帧缓冲抓拍，以 **《水星记》— 郭顶（FLAC 44.1 kHz）** 实时演示播放器本地触控界面的完整功能：
 
 <div align="center">
 
@@ -91,15 +91,17 @@
 
 </div>
 
-| Now Playing（播控主界面） | Lyrics（同步歌词抽屉） | Visualizer（频谱 / 示波器抽屉） |
+| Ambient · 全屏歌曲显示（封面 / 歌词 / 时钟） | Now Playing（播控主界面） | Lyrics（3 行同步歌词抽屉） |
 | :---: | :---: | :---: |
-| <img src="docs/images/lvgl-now.png" alt="LVGL Now Playing" width="290"/> | <img src="docs/images/lvgl-lyrics.png" alt="LVGL Lyrics Curtain" width="290"/> | <img src="docs/images/lvgl-vis.png" alt="LVGL Visualizer Curtain" width="290"/> |
-| **Audio & EQ（5 段均衡 / 输出路由）** | **Ambient（床头时钟 / 闹钟待机）** | **Library · All（中文曲库浏览）** |
-| <img src="docs/images/lvgl-audio.png" alt="LVGL Audio EQ Curtain" width="290"/> | <img src="docs/images/lvgl-ambient.png" alt="LVGL Ambient Clock" width="290"/> | <img src="docs/images/lvgl-library.png" alt="LVGL Library All" width="290"/> |
-| **Library · Formats（按格式分类）** | **Library · Folders（文件夹浏览）** | **System Stats（诊断与栈水位）** |
-| <img src="docs/images/lvgl-formats.png" alt="LVGL Library Formats" width="290"/> | <img src="docs/images/lvgl-folders.png" alt="LVGL Library Folders" width="290"/> | <img src="docs/images/lvgl-stats.png" alt="LVGL System Stats" width="290"/> |
+| <img src="docs/images/lvgl-ambient-playing.png" alt="LVGL Full-Screen Song Display (Ambient Playing)" width="290"/> | <img src="docs/images/lvgl-now.png" alt="LVGL Now Playing" width="290"/> | <img src="docs/images/lvgl-lyrics.png" alt="LVGL Lyrics Curtain" width="290"/> |
+| **Visualizer（实时频谱 + VU 表）** | **Audio & EQ（5 段均衡 / 输出路由）** | **Ambient · 待机床头时钟 / 闹钟** |
+| <img src="docs/images/lvgl-vis.png" alt="LVGL Visualizer Curtain" width="290"/> | <img src="docs/images/lvgl-audio.png" alt="LVGL Audio EQ Curtain" width="290"/> | <img src="docs/images/lvgl-ambient.png" alt="LVGL Ambient Clock" width="290"/> |
+| **Library · All（中文曲库浏览）** | **Library · Formats（按格式分类）** | **Library · Folders（文件夹浏览）** |
+| <img src="docs/images/lvgl-library.png" alt="LVGL Library All" width="290"/> | <img src="docs/images/lvgl-formats.png" alt="LVGL Library Formats" width="290"/> | <img src="docs/images/lvgl-folders.png" alt="LVGL Library Folders" width="290"/> |
 
-> 注：以上 `lvgl-lyrics.png` 演示的示例曲目未携带 `.lrc` 歌词文件，`lvgl-vis.png` 为静音抓帧状态；插入含 `.lrc` 歌词的曲目并正常播放时会实时渲染 3 行高亮歌词与跳动频谱/VU 表。
+| System Stats（诊断、错误计数与任务栈水位） |
+| :---: |
+| <img src="docs/images/lvgl-stats.png" alt="LVGL System Stats" width="360"/> |
 
 ---
 
