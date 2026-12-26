@@ -150,6 +150,7 @@ static size_t net_big_payload_len;
 static uint32_t net_big_push_offset;
 static uint32_t net_mp3_resync_calls;
 static bool usb_added_track;
+static bool sd_rw_pumping;
 
 static void write_le16(uint8_t *dst, int16_t sample)
 {
@@ -598,10 +599,41 @@ uint32_t os_time_ms(void)
     return ticks;
 }
 
+static bool ready(const ScriptTask *task);
+
+static void sd_rw_pump_step(void)
+{
+    unsigned int index;
+    ticks += 1U;
+    if (ready(&tasks[0])) {
+        current_task = 0;
+        SwitchToFiber(tasks[0].fiber);
+    } else if (ready(&tasks[1])) {
+        current_task = 1;
+        SwitchToFiber(tasks[1].fiber);
+    } else if (audio_running) {
+        current_task = -1;
+        pump_dma();
+    } else {
+        for (index = 0; index < 2; ++index) {
+            if (tasks[index].timeout != OS_WAIT_FOREVER) {
+                tasks[index].expired = true;
+            }
+        }
+    }
+    current_task = -1;
+}
+
 void os_delay_ms(uint32_t delay)
 {
     OsEventFlags timer;
     uint32_t matched;
+    if (current_task == -1 && sd_rw_pumping && delay == 1U) {
+        assert(!mutex_locked && !in_isr);
+        delay_1ms_calls++;
+        sd_rw_pump_step();
+        return;
+    }
     assert(current_task >= 0 && current_task < 2 && !mutex_locked && !in_isr);
     if (delay == 1U) {
         delay_1ms_calls++;
@@ -2451,6 +2483,86 @@ static void execute(void)
                 assert(net_nonzero_blocks > 0U);
                 multi_stage = 4U;
             }
+        } else if (control_scenario == 37) {
+            PlayerLibrary library;
+            player_get_library(&library);
+            if (multi_stage == 0U && snapshot.state == PLAYER_STOPPED &&
+                !snapshot.command_pending) {
+                assert(!player_sd_rw_active());
+                assert(player_sd_rw_begin(0U));
+                assert(player_sd_rw_active());
+                assert(!player_sd_rw_begin(0U));
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_BUSY);
+                assert(player_request(PLAYER_COMMAND_NET_PCM, "UDP", 48000U) == PLAYER_CONTROL_BUSY);
+                assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                                      PLAYER_NET_STREAM_PARAM(TRACK_CODEC_MP3, 0U, 0U)) == PLAYER_CONTROL_BUSY);
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_BUSY);
+                assert(player_scan_library() == PLAYER_CONTROL_BUSY);
+                player_sd_rw_end();
+                assert(!player_sd_rw_active());
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 1U;
+            } else if (multi_stage == 1U && snapshot.state == PLAYER_PLAYING &&
+                       dma_progress.sequence >= 1U) {
+                assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) == PLAYER_CONTROL_OK);
+                sd_rw_pumping = true;
+                assert(player_sd_rw_begin(500U));
+                sd_rw_pumping = false;
+                player_get_diagnostics(&snapshot);
+                assert(player_sd_rw_active());
+                assert(snapshot.state == PLAYER_STOPPED && !snapshot.command_pending);
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_BUSY);
+                assert(player_request(PLAYER_COMMAND_NET_PCM, "UDP", 48000U) == PLAYER_CONTROL_BUSY);
+                assert(player_request(PLAYER_COMMAND_NET_STREAM, "ICY",
+                                      PLAYER_NET_STREAM_PARAM(TRACK_CODEC_MP3, 0U, 0U)) == PLAYER_CONTROL_BUSY);
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_BUSY);
+                assert(player_scan_library() == PLAYER_CONTROL_BUSY);
+                player_sd_rw_end();
+                assert(!player_sd_rw_active());
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 2U;
+            } else if (multi_stage == 2U && snapshot.generation == 2U &&
+                       snapshot.state == PLAYER_PLAYING && dma_progress.sequence >= 1U) {
+                assert(snapshot.seekable);
+                assert(player_request(PLAYER_COMMAND_SEEK, NULL, 10U) == PLAYER_CONTROL_OK);
+                sd_rw_pumping = true;
+                assert(player_sd_rw_begin(500U));
+                sd_rw_pumping = false;
+                player_get_diagnostics(&snapshot);
+                assert(player_sd_rw_active());
+                assert(snapshot.state == PLAYER_STOPPED && !snapshot.command_pending);
+                player_sd_rw_end();
+                assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_OK);
+                sd_rw_pumping = true;
+                assert(player_sd_rw_begin(500U));
+                sd_rw_pumping = false;
+                player_get_diagnostics(&snapshot);
+                assert(player_sd_rw_active());
+                assert(snapshot.state == PLAYER_STOPPED && !snapshot.command_pending);
+                player_sd_rw_end();
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 1U) == PLAYER_CONTROL_OK);
+                multi_stage = 3U;
+            } else if (multi_stage == 3U && usb_starts == 1U) {
+                uint32_t prev_delays = delay_1ms_calls;
+                assert(!player_sd_rw_begin(100U));
+                assert(delay_1ms_calls == prev_delays);
+                assert(!player_sd_rw_active());
+                assert(player_request(PLAYER_COMMAND_USB_MSC, NULL, 0U) == PLAYER_CONTROL_OK);
+                multi_stage = 4U;
+            } else if (multi_stage == 4U && !snapshot.usb_msc.active &&
+                       library.status == LIBRARY_READY) {
+                assert(player_scan_library() == PLAYER_CONTROL_OK);
+                sd_rw_pumping = true;
+                assert(!player_sd_rw_begin(5U));
+                sd_rw_pumping = false;
+                assert(!player_sd_rw_active());
+                multi_stage = 5U;
+            } else if (multi_stage == 5U && library.status == LIBRARY_READY &&
+                       library.generation >= 2U) {
+                assert(player_sd_rw_begin(0U));
+                player_sd_rw_end();
+                multi_stage = 6U;
+            }
         }
         if (ready(&tasks[0])) {
             current_task = 0;
@@ -2572,6 +2684,8 @@ static void scenario(const char *name)
         build_net_mp3_stream_payload();
     } else if (strcmp(name, "stop-superseded") == 0) {
         control_scenario = 36;
+    } else if (strcmp(name, "sd-rw-lock") == 0) {
+        control_scenario = 37;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -2716,6 +2830,8 @@ static void scenario(const char *name)
         assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_PLAY, "demo.mp3", 0U) == PLAYER_CONTROL_OK);
         assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_BUSY);
+    } else if (control_scenario == 37) {
+        assert(player_init(NULL));
     } else if (strcmp(name, "unsupported-wav") == 0) {
         assert(player_init("unsupported.wav"));
     } else {
@@ -2987,6 +3103,11 @@ static void scenario(const char *name)
             assert(diagnostics.audio_source == PLAYER_AUDIO_SOURCE_SD);
             assert(starts == 1U && stops == 1U && played_count == 3U);
             assert(memcmp(played, expected, sizeof expected) == 0);
+        } else if (control_scenario == 37) {
+            assert(multi_stage == 6U && !player_sd_rw_active());
+            assert(diagnostics.state == PLAYER_STOPPED);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(starts == 2U && stops == 2U && usb_starts == 1U && usb_stops == 1U);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -3111,7 +3232,7 @@ int main(int argc, char **argv)
         "metadata-ring-pump", "metadata-abort-switch",
         "net-pcm", "net-stream-mp3", "net-stream-wav",
         "net-stream-mp3-junk-limit", "net-stream-mp3-resync6k",
-        "net-stream-mp3-eof-rebuffer", "stop-superseded"
+        "net-stream-mp3-eof-rebuffer", "stop-superseded", "sd-rw-lock"
 #endif
     };
     size_t index;

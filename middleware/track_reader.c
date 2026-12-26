@@ -109,7 +109,11 @@ static uint32_t mp3_audio_end;
 static bool stream_probed;
 static bool cbr_needs_tag_check;
 static uint32_t probe_used;
-static uint8_t probe_buf[STREAM_PROBE_BYTES];
+static union {
+    uint8_t bytes[STREAM_PROBE_BYTES];
+    TCHAR path[STREAM_PROBE_BYTES / sizeof(TCHAR)];
+} probe_storage;
+#define probe_buf (probe_storage.bytes)
 static TrackStreamInfo stream_info;
 static bool has_toc;
 static uint32_t xing_bytes;
@@ -3206,4 +3210,211 @@ TrackReadResult track_close(void)
 uint32_t track_last_error(void)
 {
     return last_error;
+}
+
+bool track_sd_get_space(uint64_t *free_bytes, uint64_t *total_bytes)
+{
+    FATFS *fs = NULL;
+    DWORD fre_clust = 0U;
+    FRESULT result;
+    uint64_t cluster_bytes;
+
+    if (free_bytes == NULL || total_bytes == NULL) {
+        return false;
+    }
+    *free_bytes = 0ULL;
+    *total_bytes = 0ULL;
+    last_error = 0U;
+    if (track_ensure_mounted() != TRACK_OK) {
+        return false;
+    }
+    result = f_getfree(drive, &fre_clust, &fs);
+    if (result != FR_OK) {
+        (void)record_error(result);
+        return false;
+    }
+    if (fs == NULL || fs->n_fatent <= 2U || fs->csize == 0U) {
+        (void)record_error(FR_INT_ERR);
+        return false;
+    }
+    cluster_bytes = (uint64_t)fs->csize * 512ULL;
+    *total_bytes = (uint64_t)(fs->n_fatent - 2U) * cluster_bytes;
+    *free_bytes = (uint64_t)fre_clust * cluster_bytes;
+    return true;
+}
+
+TrackReadResult track_sd_mkdir(const char *path)
+{
+    FRESULT result;
+
+    if (path == NULL || path[0] == '\0') {
+        return record_error(FR_INVALID_PARAMETER);
+    }
+    if (opened) {
+        return record_error(FR_LOCKED);
+    }
+    last_error = 0U;
+    if (filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY) != TEXT_OK) {
+        return record_error(FR_INVALID_NAME);
+    }
+    if (track_ensure_mounted() != TRACK_OK) {
+        return record_error((FRESULT)last_error);
+    }
+    result = f_mkdir(native_path);
+    if (result == FR_OK || result == FR_EXIST) {
+        return TRACK_OK;
+    }
+    return record_error(result);
+}
+
+TrackReadResult track_sd_open_write(const char *path)
+{
+    FRESULT result;
+
+    if (path == NULL || path[0] == '\0') {
+        return record_error(FR_INVALID_PARAMETER);
+    }
+    if (opened) {
+        return record_error(FR_LOCKED);
+    }
+    reset_stream_state();
+    last_error = 0U;
+    if (filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY) != TEXT_OK) {
+        return record_error(FR_INVALID_NAME);
+    }
+    if (track_ensure_mounted() != TRACK_OK) {
+        return record_error((FRESULT)last_error);
+    }
+    result = f_open(&file, native_path, FA_CREATE_ALWAYS | FA_WRITE);
+    if (result != FR_OK) {
+        return record_error(result);
+    }
+    opened = true;
+    return TRACK_OK;
+}
+
+TrackReadResult track_sd_write(const uint8_t *data, size_t len, size_t *written)
+{
+    size_t total = 0U;
+
+    if (written != NULL) {
+        *written = 0U;
+    }
+    if (!opened) {
+        return record_error(FR_INVALID_OBJECT);
+    }
+    if (len == 0U) {
+        last_error = 0U;
+        return TRACK_OK;
+    }
+    if (data == NULL) {
+        return record_error(FR_INVALID_PARAMETER);
+    }
+    last_error = 0U;
+    while (total < len) {
+        size_t remaining = len - total;
+        UINT chunk = remaining > (size_t)UINT_MAX ? UINT_MAX : (UINT)remaining;
+        UINT bw = 0U;
+        FRESULT result = f_write(&file, data + total, chunk, &bw);
+        if (bw <= chunk) {
+            total += (size_t)bw;
+        }
+        if (written != NULL) {
+            *written = total;
+        }
+        if (result != FR_OK) {
+            return record_error(result);
+        }
+        if (bw != chunk) {
+            return record_error(FR_DENIED);
+        }
+    }
+    return TRACK_OK;
+}
+
+TrackReadResult track_sd_close_write(bool sync)
+{
+    FRESULT sync_result = FR_OK;
+    FRESULT close_result;
+
+    if (!opened) {
+        return TRACK_OK;
+    }
+    last_error = 0U;
+    if (sync) {
+        sync_result = f_sync(&file);
+    }
+    close_result = f_close(&file);
+    opened = false;
+    reset_stream_state();
+    if (sync_result != FR_OK) {
+        return record_error(sync_result);
+    }
+    if (close_result != FR_OK) {
+        return record_error(close_result);
+    }
+    return TRACK_OK;
+}
+
+TrackReadResult track_sd_unlink(const char *path)
+{
+    FRESULT result;
+
+    if (path == NULL || path[0] == '\0') {
+        return record_error(FR_INVALID_PARAMETER);
+    }
+    if (opened) {
+        return record_error(FR_LOCKED);
+    }
+    last_error = 0U;
+    if (filesystem_path_encode(path, native_path, PLAYER_PATH_CAPACITY) != TEXT_OK) {
+        return record_error(FR_INVALID_NAME);
+    }
+    if (track_ensure_mounted() != TRACK_OK) {
+        return record_error((FRESULT)last_error);
+    }
+    result = f_unlink(native_path);
+    return result == FR_OK ? TRACK_OK : record_error(result);
+}
+
+TrackReadResult track_sd_rename(const char *old_path, const char *new_path)
+{
+    FRESULT result;
+
+    if (old_path == NULL || new_path == NULL ||
+        old_path[0] == '\0' || new_path[0] == '\0') {
+        return record_error(FR_INVALID_PARAMETER);
+    }
+    if (opened) {
+        return record_error(FR_LOCKED);
+    }
+    last_error = 0U;
+    if (filesystem_path_encode(old_path, native_path, PLAYER_PATH_CAPACITY) != TEXT_OK) {
+        return record_error(FR_INVALID_NAME);
+    }
+    if (filesystem_path_encode(new_path, probe_storage.path,
+                               STREAM_PROBE_BYTES / sizeof(TCHAR)) != TEXT_OK) {
+        return record_error(FR_INVALID_NAME);
+    }
+    if (track_ensure_mounted() != TRACK_OK) {
+        return record_error((FRESULT)last_error);
+    }
+    if (strcmp(old_path, new_path) == 0) {
+        return TRACK_OK;
+    }
+    result = f_rename(native_path, probe_storage.path);
+    if (result == FR_OK) {
+        return TRACK_OK;
+    }
+    if (result == FR_EXIST) {
+        result = f_unlink(probe_storage.path);
+        if (result != FR_OK && result != FR_NO_FILE) {
+            return record_error(result);
+        }
+        result = f_rename(native_path, probe_storage.path);
+        if (result == FR_OK) {
+            return TRACK_OK;
+        }
+    }
+    return record_error(result);
 }

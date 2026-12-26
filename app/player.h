@@ -188,4 +188,9 @@ size_t player_net_stream_free(void);
 size_t player_net_stream_push(const uint8_t *data, size_t len);
 void player_net_stream_eof(bool error);
 
+/* Exclusive SD RW access (stops playback and parks player_reader_task). */
+bool player_sd_rw_begin(uint32_t timeout_ms);
+void player_sd_rw_end(void);
+bool player_sd_rw_active(void);
+
 #endif

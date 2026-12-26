@@ -73,6 +73,8 @@ static bool scan_pending;
 static bool usb_active;
 static bool usb_start_pending;
 static bool usb_stop_pending;
+static bool sd_rw_pending;
+static bool sd_rw_active;
 static PlayerLibrary library_snapshot;
 static uint32_t library_format_counts[AUDIO_FORMAT_COUNT];
 static PlaylistCatalog playlist_catalog;
@@ -258,6 +260,18 @@ static bool has_audio_controls_locked(void)
 static bool usb_session_busy_locked(void)
 {
     return usb_active || usb_start_pending || usb_stop_pending;
+}
+
+static bool sd_rw_ready_locked(void)
+{
+    return !reader_active &&
+           library_snapshot.status != LIBRARY_SCANNING &&
+           !scan_pending &&
+           !usb_session_busy_locked() &&
+           !net_pcm_active &&
+           !net_stream_active &&
+           !command_pending &&
+           (diagnostics.state == PLAYER_STOPPED || diagnostics.state == PLAYER_ERROR);
 }
 
 static void refresh_command_pending_locked(void)
@@ -461,6 +475,8 @@ bool player_init(const char *path)
     usb_active = false;
     usb_start_pending = false;
     usb_stop_pending = false;
+    sd_rw_pending = false;
+    sd_rw_active = false;
     memset(&net_pcm_ring, 0, sizeof net_pcm_ring);
     net_pcm_active = false;
     net_pcm_cfg_valid = false;
@@ -607,6 +623,8 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
                 usb_stop_pending = true;
                 signal_mask = EVENT_USB;
             }
+        } else if (sd_rw_pending || sd_rw_active) {
+            result = PLAYER_CONTROL_BUSY;
         } else if (diagnostics.state != PLAYER_STOPPED &&
                    diagnostics.state != PLAYER_ERROR) {
             result = PLAYER_CONTROL_INVALID;
@@ -667,7 +685,8 @@ PlayerControlResult player_request(PlayerCommand command, const char *path, uint
           diagnostics.audio_source != PLAYER_AUDIO_SOURCE_SD ||
           !diagnostics.seekable))) {
         result = PLAYER_CONTROL_INVALID;
-    } else if (usb_session_busy_locked() || (command_pending && !supersedes)) {
+    } else if (usb_session_busy_locked() || sd_rw_pending || sd_rw_active ||
+               (command_pending && !supersedes)) {
         result = PLAYER_CONTROL_BUSY;
     } else {
         requested_command = command;
@@ -708,6 +727,7 @@ PlayerControlResult player_scan_library(void)
     lock_shared();
     if (command_pending || has_audio_controls_locked() || reader_active ||
         net_pcm_active || net_stream_active || scan_pending ||
+        sd_rw_pending || sd_rw_active ||
         library_snapshot.status == LIBRARY_SCANNING || usb_session_busy_locked() ||
         (diagnostics.state != PLAYER_STOPPED && diagnostics.state != PLAYER_ERROR)) {
         result = PLAYER_CONTROL_BUSY;
@@ -1439,6 +1459,20 @@ void player_reader_task(void *argument)
         bool active;
         require_os(await_events(EVENT_START | EVENT_SCAN | EVENT_USB, OS_WAIT_FOREVER));
         lock_shared();
+        if (sd_rw_pending || sd_rw_active) {
+            bool clear_reader = reader_active;
+            usb = false;
+            scan = false;
+            active = false;
+            if (clear_reader) {
+                reader_active = false;
+            }
+            unlock_shared();
+            if (clear_reader) {
+                require_os(os_event_set(&events, EVENT_DATA));
+            }
+            continue;
+        }
         usb = usb_start_pending;
         if (usb) {
             usb_start_pending = false;
@@ -2771,6 +2805,13 @@ void player_audio_task(void *argument)
         value = requested_value;
         command_pending = false;
         refresh_command_pending_locked();
+        if (sd_rw_pending || sd_rw_active) {
+            if (command == PLAYER_COMMAND_STOP) {
+                diagnostics.completed = false;
+            }
+            unlock_shared();
+            continue;
+        }
         if (is_playback_start_command(command)) {
             uint32_t generation = diagnostics.generation + 1U;
             uint32_t volume = diagnostics.volume;
@@ -3113,4 +3154,94 @@ void player_net_stream_eof(bool error)
     if (wake) {
         require_os(os_event_set(&events, EVENT_DATA));
     }
+}
+
+bool player_sd_rw_begin(uint32_t timeout_ms)
+{
+    uint32_t start;
+
+    if (!initialized) {
+        return false;
+    }
+    lock_shared();
+    if (sd_rw_active || sd_rw_pending || usb_session_busy_locked()) {
+        unlock_shared();
+        return false;
+    }
+    if (sd_rw_ready_locked()) {
+        sd_rw_active = true;
+        unlock_shared();
+        return true;
+    }
+    sd_rw_pending = true;
+    stop_requested = true;
+    if (command_pending) {
+        if (requested_command == PLAYER_COMMAND_STOP) {
+            diagnostics.completed = false;
+        }
+        command_pending = false;
+        refresh_command_pending_locked();
+    }
+    unlock_shared();
+    require_os(os_event_set(&events, EVENT_CONTROL | EVENT_DATA | EVENT_SPACE | EVENT_STOP));
+
+    start = os_time_ms();
+    for (;;) {
+        bool ready;
+        bool usb_busy;
+        lock_shared();
+        usb_busy = usb_session_busy_locked();
+        ready = !usb_busy && sd_rw_ready_locked();
+        if (ready) {
+            sd_rw_pending = false;
+            sd_rw_active = true;
+            unlock_shared();
+            return true;
+        }
+        if (usb_busy) {
+            sd_rw_pending = false;
+            unlock_shared();
+            require_os(os_event_set(&events, EVENT_START | EVENT_SCAN | EVENT_USB));
+            return false;
+        }
+        unlock_shared();
+        if ((uint32_t)(os_time_ms() - start) >= timeout_ms) {
+            lock_shared();
+            sd_rw_pending = false;
+            unlock_shared();
+            require_os(os_event_set(&events, EVENT_START | EVENT_SCAN | EVENT_USB));
+            return false;
+        }
+        os_delay_ms(1U);
+    }
+}
+
+void player_sd_rw_end(void)
+{
+    bool wake;
+
+    if (!initialized) {
+        return;
+    }
+    lock_shared();
+    wake = sd_rw_active || sd_rw_pending;
+    sd_rw_active = false;
+    sd_rw_pending = false;
+    unlock_shared();
+    if (wake) {
+        require_os(os_event_set(&events, EVENT_CONTROL | EVENT_START | EVENT_SCAN | EVENT_USB));
+    }
+}
+
+bool player_sd_rw_active(void)
+{
+    bool active;
+
+    if (!initialized) {
+        return false;
+    }
+    lock_shared();
+    active = sd_rw_active || sd_rw_pending;
+    unlock_shared();
+    return active;
 }
