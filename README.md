@@ -77,7 +77,7 @@
 ### 6. SBSFU 安全启动与 100M LAN OTA
 - 基于 ST X-CUBE-SBSFU 2.9.0（`SECBOOT_ECCDSA_WITHOUT_ENCRYPT_SHA256`、`SFU_NO_SWAP`、`--fpu=None`），应用重定位至 `VTOR = 0x08040400`。
 - 外部 QSPI 暂存（`0x90800000`）+ 完整性回执（`0x909FD000`）+ 双扇区持久化防回滚版本下限（`0x909FE000`），与 CJK 字库（`0..8 MiB`）及播放器配置日志（`0x90FFE000`）物理隔离。
-- 实测 **100 Mbps LAN OTA 上传 `778,532 B` 仅需 `3.12 s`（`249.2 KB/s`）**，验签失败或低版本回滚包自动拒收并回到原固件。详见 [SBSFU 与 LAN OTA 指南](docs/sbsfu-uart-update.md)。
+- 实测 **100 Mbps LAN OTA 上传 `778,532 B` 仅需 `3.12 s`（`249.2 KB/s`）**，验签失败或低版本回滚包自动拒收并回到原固件。详见 [SBSFU 与 LAN OTA 指南](docs/guides/sbsfu-uart-update.md)。
 
 ---
 
@@ -223,9 +223,10 @@ curl.exe --noproxy "*" --data-binary "@song.mp3" `
 
 ## 常用文档索引
 
-- [SBSFU 安全启动、签名打包、LAN OTA 与全阶段实机验收记录](docs/sbsfu-uart-update.md)
-- [UI、DMA2D 与封面性能不变量](docs/ui-display-invariants.md)
-- [Phase 2 设置与故障排查指南](docs/phase-two-player.md)
+- [SBSFU 安全启动、签名打包、LAN OTA 与全阶段实机验收记录](docs/guides/sbsfu-uart-update.md)
+- [UI、DMA2D 与封面性能不变量](docs/guides/ui-display-invariants.md)
+- [Phase 2 设置与故障排查指南](docs/guides/phase-two-player.md)
+- [文档总索引（guides / debugging / superpowers）](docs/README.md) · [后续需求提案](docs/future-proposals.md)
 - 设计文档与实现计划：
   - [Phase 1：100M 以太网 / Web Remote / LAN OTA](docs/superpowers/specs/2026-12-21-ethernet-lan-ota-design.md)
   - [Phase 2：远程控制台 / LSE RTC / Ambient / 音乐闹钟](docs/superpowers/specs/2026-12-22-lan-console-rtc-alarm-design.md)
