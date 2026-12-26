@@ -14,9 +14,9 @@
 
 <br/>
 
-<img src="docs/images/webui-tour.gif" alt="SY-RTOS MP3 Player Web UI Tour" width="760"/>
+<img src="docs/images/lvgl-tour.gif" alt="SY-RTOS MP3 Player On-Board LVGL UI Tour" width="600"/>
 
-*Live 5-tab Web UI captured directly from an STM32F746G-Discovery running `v1.5.0-sec3` (`http://mp3player.local/`)*
+*Live 480×272 RGB565 LTDC framebuffer capture from STM32F746G-Discovery running `v1.5.0-sec3` (playing 水星记 — Guo Ding, FLAC 44.1 kHz)*
 
 </div>
 
@@ -85,12 +85,6 @@ All decoders share a `98,816 B` `.sdram` union and drive **SDMMC1 DMA → FatFs 
 
 Captured directly from the STM32F746G-Discovery LTDC framebuffer over ST-LINK SWD while playing **水星记 (Guo Ding, FLAC 44.1 kHz)**, showcasing the full local touch UI:
 
-<div align="center">
-
-<img src="docs/images/lvgl-tour.gif" alt="SY-RTOS MP3 Player LVGL On-Board UI Tour" width="520"/>
-
-</div>
-
 | Ambient · Full-Screen Song Display | Now Playing | Lyrics Curtain (3-Line Synced) |
 | :---: | :---: | :---: |
 | <img src="docs/images/lvgl-ambient-playing.png" alt="LVGL Full-Screen Song Display (Ambient Playing)" width="290"/> | <img src="docs/images/lvgl-now.png" alt="LVGL Now Playing" width="290"/> | <img src="docs/images/lvgl-lyrics.png" alt="LVGL Lyrics Curtain" width="290"/> |
@@ -103,19 +97,28 @@ Captured directly from the STM32F746G-Discovery LTDC framebuffer over ST-LINK SW
 | :---: |
 | <img src="docs/images/lvgl-stats.png" alt="LVGL System Stats" width="360"/> |
 
----
+<details>
+<summary><b>Companion Web UI (Secondary Feature · Click to expand 5-tab screenshots & GIF)</b></summary>
 
-## Live Web UI Screenshots
+<br/>
+
+When connected to Ethernet, an embedded 5-tab Web UI (`13,134 B` gzipped in Flash) is also available at `http://mp3player.local/` for remote playback, SD card upload, LAN audio streaming, remote console, and 100M LAN OTA:
+
+<div align="center">
+<img src="docs/images/webui-tour.gif" alt="SY-RTOS MP3 Player Web UI Tour" width="640"/>
+</div>
 
 | Now Playing | Library & SD Uploader |
 | :---: | :---: |
-| <img src="docs/images/webui-now.png" alt="Web UI Now Playing" width="420"/> | <img src="docs/images/webui-library.png" alt="Web UI Library & SD Upload" width="420"/> |
+| <img src="docs/images/webui-now.png" alt="Web UI Now Playing" width="380"/> | <img src="docs/images/webui-library.png" alt="Web UI Library & SD Upload" width="380"/> |
 | **Stream (UDP DAC / WS Cast / Radio)** | **Console (Remote CLI)** |
-| <img src="docs/images/webui-stream.png" alt="Web UI Stream" width="420"/> | <img src="docs/images/webui-console.png" alt="Web UI Console" width="420"/> |
+| <img src="docs/images/webui-stream.png" alt="Web UI Stream" width="380"/> | <img src="docs/images/webui-console.png" alt="Web UI Console" width="380"/> |
 
 | System & OTA (Clock / Alarm / LAN OTA / Stacks) |
 | :---: |
-| <img src="docs/images/webui-system.png" alt="Web UI System & OTA" width="460"/> |
+| <img src="docs/images/webui-system.png" alt="Web UI System & OTA" width="420"/> |
+
+</details>
 
 ---
 

@@ -14,9 +14,9 @@
 
 <br/>
 
-<img src="docs/images/webui-tour.gif" alt="SY-RTOS MP3 Player Web UI Tour" width="760"/>
+<img src="docs/images/lvgl-tour.gif" alt="SY-RTOS MP3 Player On-Board LVGL UI Tour" width="600"/>
 
-*实时运行于 STM32F746G-Discovery（`v1.5.0-sec3`，`http://mp3player.local/`）的 5 标签页 Web 控制台演示（实机数据抓取）*
+*实时运行于 STM32F746G-Discovery 板载 4.3" LCD（`480×272 RGB565`，`v1.5.0-sec3`）的 LVGL 触控界面实机帧缓冲抓拍（《水星记》— 郭顶，FLAC 44.1 kHz）*
 
 </div>
 
@@ -85,12 +85,6 @@
 
 以下截图直接通过 ST-LINK SWD 从运行中的 STM32F746G-Discovery LTDC 帧缓冲抓拍，以 **《水星记》— 郭顶（FLAC 44.1 kHz）** 实时演示播放器本地触控界面的完整功能：
 
-<div align="center">
-
-<img src="docs/images/lvgl-tour.gif" alt="SY-RTOS MP3 Player LVGL On-Board UI Tour" width="520"/>
-
-</div>
-
 | Ambient · 全屏歌曲显示（封面 / 歌词 / 时钟） | Now Playing（播控主界面） | Lyrics（3 行同步歌词抽屉） |
 | :---: | :---: | :---: |
 | <img src="docs/images/lvgl-ambient-playing.png" alt="LVGL Full-Screen Song Display (Ambient Playing)" width="290"/> | <img src="docs/images/lvgl-now.png" alt="LVGL Now Playing" width="290"/> | <img src="docs/images/lvgl-lyrics.png" alt="LVGL Lyrics Curtain" width="290"/> |
@@ -103,19 +97,28 @@
 | :---: |
 | <img src="docs/images/lvgl-stats.png" alt="LVGL System Stats" width="360"/> |
 
----
+<details>
+<summary><b>Web UI 远程控制界面（辅助功能 · 点击展开 5 标签页截图与动图）</b></summary>
 
-## Web UI 实机截图
+<br/>
+
+板子接入局域网后，也可通过 `http://mp3player.local/` 使用内嵌于 Flash（gzip `13,134 B`）的轻量 5 标签页 Web UI 进行远程播控、SD 传歌、网络音频串流、免串口控制台与 100M LAN OTA：
+
+<div align="center">
+<img src="docs/images/webui-tour.gif" alt="SY-RTOS MP3 Player Web UI Tour" width="640"/>
+</div>
 
 | Now Playing（远程播控） | Library（曲库检索 + SD 上传 / 删歌） |
 | :---: | :---: |
-| <img src="docs/images/webui-now.png" alt="Web UI Now Playing" width="420"/> | <img src="docs/images/webui-library.png" alt="Web UI Library & SD Upload" width="420"/> |
+| <img src="docs/images/webui-now.png" alt="Web UI Now Playing" width="380"/> | <img src="docs/images/webui-library.png" alt="Web UI Library & SD Upload" width="380"/> |
 | **Stream（UDP DAC / 投屏 / 电台）** | **Console（免串口网页终端）** |
-| <img src="docs/images/webui-stream.png" alt="Web UI Stream" width="420"/> | <img src="docs/images/webui-console.png" alt="Web UI Console" width="420"/> |
+| <img src="docs/images/webui-stream.png" alt="Web UI Stream" width="380"/> | <img src="docs/images/webui-console.png" alt="Web UI Console" width="380"/> |
 
 | System & OTA（时钟 / 闹钟 / 100M LAN OTA / 任务栈） |
 | :---: |
-| <img src="docs/images/webui-system.png" alt="Web UI System & OTA" width="460"/> |
+| <img src="docs/images/webui-system.png" alt="Web UI System & OTA" width="420"/> |
+
+</details>
 
 ---
 
