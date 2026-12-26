@@ -3296,9 +3296,7 @@ static bool refresh_sd_space_locked(void)
 
 static bool sd_space_get_cached_or_lazy(void)
 {
-    PlayerDiagnostics diag;
     PlayerUiAlarmSnapshot alm;
-    PlayerLibrary lib;
 
     if (s_sd_space_valid) {
         return true;
@@ -3306,18 +3304,12 @@ static bool sd_space_get_cached_or_lazy(void)
     if (!s_initialized || s_upload_lock_held || http_ota_is_active()) {
         return false;
     }
-    player_get_diagnostics(&diag);
     player_ui_get_alarm_snapshot(&alm);
-    player_get_library(&lib);
-    if (diag.usb_msc.active ||
-        alm.state == (uint8_t)ALARM_STATE_RINGING ||
-        diag.command_pending ||
-        (diag.state != PLAYER_STOPPED && diag.state != PLAYER_ERROR) ||
-        lib.status == LIBRARY_SCANNING ||
+    if (alm.state == (uint8_t)ALARM_STATE_RINGING ||
         active_audio_mode() != PLAYER_UI_NET_AUDIO_IDLE) {
         return false;
     }
-    if (!player_sd_rw_begin(0U)) {
+    if (!player_sd_rw_try_begin()) {
         return false;
     }
     (void)refresh_sd_space_locked();
@@ -3392,6 +3384,10 @@ static int upload_io_write(void *ctx, const uint8_t *data, size_t len,
     while (off < len) {
         size_t written = 0U;
         TrackReadResult tr = track_sd_write(data + off, len - off, &written);
+        if (tr == TRACK_NO_SPACE) {
+            copy_str(err_msg, err_cap, "disk full");
+            return 507;
+        }
         if (tr != TRACK_OK) {
             copy_str(err_msg, err_cap,
                      (tr == TRACK_NO_MEDIA) ? "sd unavailable" : "sd write failed");

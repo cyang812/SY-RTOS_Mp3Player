@@ -1697,7 +1697,7 @@ static void sd_write_helpers_utf16_and_error_paths(void)
     fixture(payload, sizeof payload);
     max_write = 3U;
     assert(track_sd_open_write("0:/short.part") == TRACK_OK);
-    assert(track_sd_write(payload, sizeof payload, &written) == TRACK_IO_ERROR);
+    assert(track_sd_write(payload, sizeof payload, &written) == TRACK_NO_SPACE);
     assert(written == 3U && track_last_error() == (uint32_t)FR_DENIED);
     assert(track_sd_close_write(false) == TRACK_OK);
 

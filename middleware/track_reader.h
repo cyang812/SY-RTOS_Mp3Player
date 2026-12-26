@@ -11,7 +11,8 @@ typedef enum {
     TRACK_NO_MEDIA,
     TRACK_NOT_FOUND,
     TRACK_BAD_TAG,
-    TRACK_IO_ERROR
+    TRACK_IO_ERROR,
+    TRACK_NO_SPACE
 } TrackReadResult;
 
 typedef enum {

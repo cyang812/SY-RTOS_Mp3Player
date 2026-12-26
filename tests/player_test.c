@@ -2489,6 +2489,11 @@ static void execute(void)
             if (multi_stage == 0U && snapshot.state == PLAYER_STOPPED &&
                 !snapshot.command_pending) {
                 assert(!player_sd_rw_active());
+                assert(player_sd_rw_try_begin());
+                assert(player_sd_rw_active());
+                assert(!player_sd_rw_try_begin());
+                player_sd_rw_end();
+                assert(!player_sd_rw_active());
                 assert(player_sd_rw_begin(0U));
                 assert(player_sd_rw_active());
                 assert(!player_sd_rw_begin(0U));
@@ -2504,7 +2509,13 @@ static void execute(void)
                 multi_stage = 1U;
             } else if (multi_stage == 1U && snapshot.state == PLAYER_PLAYING &&
                        dma_progress.sequence >= 1U) {
+                assert(!player_sd_rw_try_begin());
+                assert(!player_sd_rw_active());
                 assert(player_request(PLAYER_COMMAND_PAUSE, NULL, 0U) == PLAYER_CONTROL_OK);
+                assert(!player_sd_rw_try_begin());
+                assert(!player_sd_rw_active());
+                player_get_diagnostics(&snapshot);
+                assert(snapshot.state == PLAYER_PLAYING && snapshot.command_pending);
                 sd_rw_pumping = true;
                 assert(player_sd_rw_begin(500U));
                 sd_rw_pumping = false;
@@ -2525,6 +2536,10 @@ static void execute(void)
                        snapshot.state == PLAYER_PLAYING && dma_progress.sequence >= 1U) {
                 assert(snapshot.seekable);
                 assert(player_request(PLAYER_COMMAND_SEEK, NULL, 10U) == PLAYER_CONTROL_OK);
+                assert(!player_sd_rw_try_begin());
+                assert(!player_sd_rw_active());
+                player_get_diagnostics(&snapshot);
+                assert(snapshot.state == PLAYER_PLAYING && snapshot.command_pending);
                 sd_rw_pumping = true;
                 assert(player_sd_rw_begin(500U));
                 sd_rw_pumping = false;
@@ -2544,6 +2559,8 @@ static void execute(void)
                 multi_stage = 3U;
             } else if (multi_stage == 3U && usb_starts == 1U) {
                 uint32_t prev_delays = delay_1ms_calls;
+                assert(!player_sd_rw_try_begin());
+                assert(!player_sd_rw_active());
                 assert(!player_sd_rw_begin(100U));
                 assert(delay_1ms_calls == prev_delays);
                 assert(!player_sd_rw_active());
@@ -2552,6 +2569,8 @@ static void execute(void)
             } else if (multi_stage == 4U && !snapshot.usb_msc.active &&
                        library.status == LIBRARY_READY) {
                 assert(player_scan_library() == PLAYER_CONTROL_OK);
+                assert(!player_sd_rw_try_begin());
+                assert(!player_sd_rw_active());
                 sd_rw_pumping = true;
                 assert(!player_sd_rw_begin(5U));
                 sd_rw_pumping = false;
@@ -2559,6 +2578,8 @@ static void execute(void)
                 multi_stage = 5U;
             } else if (multi_stage == 5U && library.status == LIBRARY_READY &&
                        library.generation >= 2U) {
+                assert(player_sd_rw_try_begin());
+                player_sd_rw_end();
                 assert(player_sd_rw_begin(0U));
                 player_sd_rw_end();
                 multi_stage = 6U;

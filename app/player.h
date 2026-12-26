@@ -190,6 +190,8 @@ void player_net_stream_eof(bool error);
 
 /* Exclusive SD RW access (stops playback and parks player_reader_task). */
 bool player_sd_rw_begin(uint32_t timeout_ms);
+/* Non-destructive acquire: succeeds only if already idle/parked, never stops playback. */
+bool player_sd_rw_try_begin(void);
 void player_sd_rw_end(void);
 bool player_sd_rw_active(void);
 

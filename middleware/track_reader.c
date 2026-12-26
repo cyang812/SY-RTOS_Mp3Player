@@ -3326,7 +3326,8 @@ TrackReadResult track_sd_write(const uint8_t *data, size_t len, size_t *written)
             return record_error(result);
         }
         if (bw != chunk) {
-            return record_error(FR_DENIED);
+            (void)record_error(FR_DENIED);
+            return TRACK_NO_SPACE;
         }
     }
     return TRACK_OK;

@@ -3233,6 +3233,22 @@ bool player_sd_rw_begin(uint32_t timeout_ms)
     }
 }
 
+bool player_sd_rw_try_begin(void)
+{
+    if (!initialized) {
+        return false;
+    }
+    lock_shared();
+    if (sd_rw_active || sd_rw_pending || usb_session_busy_locked() ||
+        !sd_rw_ready_locked()) {
+        unlock_shared();
+        return false;
+    }
+    sd_rw_active = true;
+    unlock_shared();
+    return true;
+}
+
 void player_sd_rw_end(void)
 {
     bool wake;

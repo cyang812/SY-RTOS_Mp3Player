@@ -108,6 +108,7 @@ static uint32_t s_scan_calls;
 static bool s_sd_rw_active;
 static bool s_sd_rw_allow;
 static uint32_t s_sd_rw_begin_calls;
+static uint32_t s_sd_rw_try_begin_calls;
 static uint32_t s_sd_rw_end_calls;
 static bool s_sd_space_ok;
 static uint64_t s_sd_free_bytes;
@@ -799,6 +800,20 @@ bool player_sd_rw_begin(uint32_t timeout_ms)
     return true;
 }
 
+bool player_sd_rw_try_begin(void)
+{
+    s_sd_rw_try_begin_calls++;
+    if (!s_sd_rw_allow || s_sd_rw_active || s_player.usb_msc.active ||
+        s_player.command_pending ||
+        (s_player.state != PLAYER_STOPPED && s_player.state != PLAYER_ERROR) ||
+        s_lib.status == LIBRARY_SCANNING ||
+        s_pcm_active || s_stream_active) {
+        return false;
+    }
+    s_sd_rw_active = true;
+    return true;
+}
+
 void player_sd_rw_end(void)
 {
     s_sd_rw_end_calls++;
@@ -860,9 +875,9 @@ TrackReadResult track_sd_write(const uint8_t *data, size_t len, size_t *written)
     }
     if (s_sd_write_short_zero) {
         if (written != NULL) {
-            *written = 0U;
+            *written = (len > 3U) ? 3U : len;
         }
-        return TRACK_OK;
+        return TRACK_NO_SPACE;
     }
     assert(s_sd_written_len + len <= sizeof s_sd_written_buf);
     if (len > 0U && data != NULL) {
@@ -1576,6 +1591,7 @@ static void reset_env(bool init_ok)
     s_sd_rw_active = false;
     s_sd_rw_allow = true;
     s_sd_rw_begin_calls = 0U;
+    s_sd_rw_try_begin_calls = 0U;
     s_sd_rw_end_calls = 0U;
     s_sd_space_ok = true;
     s_sd_free_bytes = UINT64_C(14200) * 1024ULL * 1024ULL;
@@ -3467,6 +3483,7 @@ static void test_sd_upload_delete_and_guards(void)
     assert(strstr(r, "\"mounted\":false") != NULL);
     assert(strstr(r, "\"state\":\"IDLE\"") != NULL);
     assert(s_sd_rw_begin_calls == 0U);
+    assert(s_sd_rw_try_begin_calls == 1U);
     assert(s_sd_get_space_calls == 0U);
     assert(s_player.state == PLAYER_PLAYING);
 
@@ -3478,7 +3495,7 @@ static void test_sd_upload_delete_and_guards(void)
     assert(strstr(r, "\"freeMb\":14200") != NULL);
     assert(strstr(r, "\"totalMb\":15100") != NULL);
     assert(s_sd_get_space_calls == 1U);
-    assert(s_sd_rw_begin_calls == 1U && s_sd_rw_end_calls == 1U);
+    assert(s_sd_rw_begin_calls == 0U && s_sd_rw_try_begin_calls == 2U && s_sd_rw_end_calls == 1U);
 
     r = http_get("/api/sd");
     assert(strstr(r, "HTTP/1.1 200 OK\r\n") == r);
