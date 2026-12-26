@@ -43,9 +43,10 @@
         <option><name>IFpuProcessor</name><state>1</state></option>
         <option><name>IccCDialect</name><state>1</state></option>
         <option><name>CCDebugInfo</name><state>1</state></option>
-        <option><name>CCOptLevel</name><state>0</state></option>
-        <option><name>CCOptLevelSlave</name><state>0</state></option>
-        <option><name>CCOptStrategy</name><state>0</state></option>
+        <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
+        <option><name>CCOptLevel</name><state>3</state></option>
+        <option><name>CCOptLevelSlave</name><state>3</state></option>
+        <option><name>CCOptStrategy</name><state>1</state></option>
         <option><name>CCDiagWarnAreErr</name><state>1</state></option>
         <option><name>IExtraOptionsCheck</name><state>1</state></option>
         <option><name>IExtraOptions</name><state>--require_prototypes</state></option>
@@ -164,9 +165,10 @@
         <option><name>IFpuProcessor</name><state>1</state></option>
         <option><name>IccCDialect</name><state>1</state></option>
         <option><name>CCDebugInfo</name><state>1</state></option>
-        <option><name>CCOptLevel</name><state>0</state></option>
-        <option><name>CCOptLevelSlave</name><state>0</state></option>
-        <option><name>CCOptStrategy</name><state>0</state></option>
+        <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
+        <option><name>CCOptLevel</name><state>3</state></option>
+        <option><name>CCOptLevelSlave</name><state>3</state></option>
+        <option><name>CCOptStrategy</name><state>1</state></option>
         <option><name>CCDiagWarnAreErr</name><state>1</state></option>
         <option><name>IExtraOptionsCheck</name><state>1</state></option>
         <option><name>IExtraOptions</name><state>--require_prototypes</state></option>
@@ -429,7 +431,7 @@
           <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
           <option><name>CCOptLevel</name><state>3</state></option>
           <option><name>CCOptLevelSlave</name><state>3</state></option>
-          <option><name>CCOptStrategy</name><state>2</state></option>
+          <option><name>CCOptStrategy</name><state>1</state></option>
         </data>
       </settings>
     </configuration>
@@ -442,7 +444,7 @@
           <option><name>CCAllowList</name><version>1</version><state>11111110</state></option>
           <option><name>CCOptLevel</name><state>3</state></option>
           <option><name>CCOptLevelSlave</name><state>3</state></option>
-          <option><name>CCOptStrategy</name><state>2</state></option>
+          <option><name>CCOptStrategy</name><state>1</state></option>
         </data>
       </settings>
     </configuration>

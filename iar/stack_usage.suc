@@ -58,24 +58,21 @@ possible calls lv_timer_handler_resume [lv_timer.o] : ;
 possible calls lv_fs_open : ;
 possible calls lv_fs_close : ;
 possible calls lv_fs_read : ;
-possible calls lv_fs_read_cached [lv_fs.o] : ;
 possible calls lv_fs_seek : ;
-possible calls lv_fs_seek_cached [lv_fs.o] : ;
 possible calls lv_fs_tell : ;
 possible calls lv_layout_apply : ;
 possible calls lv_log_add : library_log [player_ui.o];
 possible calls lv_font_get_glyph_dsc : glyph_descriptor [player_ui.o], dot_glyph_descriptor [player_ui.o], lv_font_get_glyph_dsc_fmt_txt;
 possible calls lv_font_get_glyph_bitmap : glyph_bitmap [player_ui.o], dot_glyph_bitmap [player_ui.o], lv_font_get_bitmap_fmt_txt;
-possible calls call_flush_cb [lv_refr.o] : flush [player_ui.o];
-possible calls indev_read_core [lv_indev.o] : touch_read [player_ui.o];
+possible calls lv_display_refr_timer : flush [player_ui.o];
+possible calls lv_indev_read : touch_read [player_ui.o];
 possible calls jd_prepare : jpeg_read [ui_artwork.o];
 possible calls bitext [tjpgd.o] : jpeg_read [ui_artwork.o];
 possible calls huffext [tjpgd.o] : jpeg_read [ui_artwork.o];
 possible calls jd_restart : jpeg_read [ui_artwork.o];
 possible calls jd_mcu_output : jpeg_output [ui_artwork.o];
 /* PNG decoding places IDAT high via png_zlib; inflate uses built-in tables. */
-possible calls zlib_decompress [lodepng.o] : png_zlib [ui_artwork.o];
-possible calls inflatev [lodepng.o] : ;
+possible calls lodepng_decode : png_zlib [ui_artwork.o];
 possible calls check_yield [ui_artwork.o] : artwork_yield [player_ui.o];
 /* LVGL animation exec/path/completed callbacks installed by player_ui and linked widgets. */
 /* lv_indev_scroll_throw_handler calls lv_obj_scroll_by with LV_ANIM_OFF, so lv_anim_start never recurses dynamically. */
@@ -108,8 +105,7 @@ possible calls anim_timer [lv_anim.o] :
     trans_anim_cb [lv_obj_style.o],
     trans_anim_start_cb [lv_obj_style.o],
     lv_anim_path_linear,
-    lv_anim_path_ease_out;
-possible calls anim_completed_handler [lv_anim.o] :
+    lv_anim_path_ease_out,
     toast_hide_anim_ready [player_ui.o],
     ambient_controls_hide_anim_ready [player_ui.o],
     lv_bar_anim_completed [lv_bar.o],
