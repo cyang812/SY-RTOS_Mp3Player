@@ -2686,6 +2686,8 @@ static void scenario(const char *name)
         control_scenario = 36;
     } else if (strcmp(name, "sd-rw-lock") == 0) {
         control_scenario = 37;
+    } else if (strcmp(name, "sd-rw-cancel-init") == 0) {
+        control_scenario = 38;
     } else if (strcmp(name, "open-io-recovery") == 0) {
         sd_fault_latched = true;
     } else if (strcmp(name, "short-read") == 0) {
@@ -2832,6 +2834,16 @@ static void scenario(const char *name)
         assert(player_request(PLAYER_COMMAND_STOP, NULL, 0U) == PLAYER_CONTROL_BUSY);
     } else if (control_scenario == 37) {
         assert(player_init(NULL));
+    } else if (control_scenario == 38) {
+        assert(player_init("demo.mp3"));
+        player_get_diagnostics(&diagnostics);
+        assert(diagnostics.state == PLAYER_STARTING && diagnostics.command_pending);
+        assert(player_sd_rw_begin(0U));
+        assert(player_sd_rw_active());
+        player_get_diagnostics(&diagnostics);
+        assert(diagnostics.state == PLAYER_STOPPED && !diagnostics.command_pending);
+        player_sd_rw_end();
+        assert(!player_sd_rw_active());
     } else if (strcmp(name, "unsupported-wav") == 0) {
         assert(player_init("unsupported.wav"));
     } else {
@@ -3108,6 +3120,11 @@ static void scenario(const char *name)
             assert(diagnostics.state == PLAYER_STOPPED);
             assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
             assert(starts == 2U && stops == 2U && usb_starts == 1U && usb_stops == 1U);
+        } else if (control_scenario == 38) {
+            assert(!player_sd_rw_active());
+            assert(diagnostics.state == PLAYER_STOPPED && !diagnostics.command_pending);
+            assert(diagnostics.first_error.code == PLAYER_ERROR_NONE);
+            assert(starts == 0U && stops == 0U && track_open_calls == 0U);
         } else if (control_scenario == 5 || control_scenario == 6) {
             static const uint32_t expected[] = {1, 1, 2, 3};
             assert(terminal_command_sent && starts == 2 && stops == 2 && played_count == 4);
@@ -3232,7 +3249,7 @@ int main(int argc, char **argv)
         "metadata-ring-pump", "metadata-abort-switch",
         "net-pcm", "net-stream-mp3", "net-stream-wav",
         "net-stream-mp3-junk-limit", "net-stream-mp3-resync6k",
-        "net-stream-mp3-eof-rebuffer", "stop-superseded", "sd-rw-lock"
+        "net-stream-mp3-eof-rebuffer", "stop-superseded", "sd-rw-lock", "sd-rw-cancel-init"
 #endif
     };
     size_t index;

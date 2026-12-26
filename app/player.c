@@ -274,6 +274,15 @@ static bool sd_rw_ready_locked(void)
            (diagnostics.state == PLAYER_STOPPED || diagnostics.state == PLAYER_ERROR);
 }
 
+static void settle_starting_state_locked(void)
+{
+    if (!reader_active && !net_pcm_active && !net_stream_active &&
+        diagnostics.state == PLAYER_STARTING) {
+        diagnostics.state = (diagnostics.first_error.code != PLAYER_ERROR_NONE) ?
+                            PLAYER_ERROR : PLAYER_STOPPED;
+    }
+}
+
 static void refresh_command_pending_locked(void)
 {
     diagnostics.command_pending = command_pending || has_audio_controls_locked();
@@ -2809,6 +2818,7 @@ void player_audio_task(void *argument)
             if (command == PLAYER_COMMAND_STOP) {
                 diagnostics.completed = false;
             }
+            settle_starting_state_locked();
             unlock_shared();
             continue;
         }
@@ -3181,6 +3191,13 @@ bool player_sd_rw_begin(uint32_t timeout_ms)
         }
         command_pending = false;
         refresh_command_pending_locked();
+        settle_starting_state_locked();
+    }
+    if (sd_rw_ready_locked()) {
+        sd_rw_pending = false;
+        sd_rw_active = true;
+        unlock_shared();
+        return true;
     }
     unlock_shared();
     require_os(os_event_set(&events, EVENT_CONTROL | EVENT_DATA | EVENT_SPACE | EVENT_STOP));
