@@ -3313,7 +3313,11 @@ TrackReadResult track_sd_write(const uint8_t *data, size_t len, size_t *written)
     last_error = 0U;
     while (total < len) {
         size_t remaining = len - total;
+#if SIZE_MAX > UINT_MAX
         UINT chunk = remaining > (size_t)UINT_MAX ? UINT_MAX : (UINT)remaining;
+#else
+        UINT chunk = (UINT)remaining;
+#endif
         UINT bw = 0U;
         FRESULT result = f_write(&file, data + total, chunk, &bw);
         if (bw <= chunk) {
