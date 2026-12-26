@@ -81,6 +81,28 @@
 
 ---
 
+## 板载 LVGL 实机截图（480×272 RGB565）
+
+以下截图直接通过 ST-LINK SWD 从运行中的 STM32F746G-Discovery LTDC 帧缓冲抓拍，展示播放器本地触控界面的完整功能：
+
+<div align="center">
+
+<img src="docs/images/lvgl-tour.gif" alt="SY-RTOS MP3 Player LVGL On-Board UI Tour" width="520"/>
+
+</div>
+
+| Now Playing（播控主界面） | Lyrics（同步歌词抽屉） | Visualizer（频谱 / 示波器抽屉） |
+| :---: | :---: | :---: |
+| <img src="docs/images/lvgl-now.png" alt="LVGL Now Playing" width="290"/> | <img src="docs/images/lvgl-lyrics.png" alt="LVGL Lyrics Curtain" width="290"/> | <img src="docs/images/lvgl-vis.png" alt="LVGL Visualizer Curtain" width="290"/> |
+| **Audio & EQ（5 段均衡 / 输出路由）** | **Ambient（床头时钟 / 闹钟待机）** | **Library · All（中文曲库浏览）** |
+| <img src="docs/images/lvgl-audio.png" alt="LVGL Audio EQ Curtain" width="290"/> | <img src="docs/images/lvgl-ambient.png" alt="LVGL Ambient Clock" width="290"/> | <img src="docs/images/lvgl-library.png" alt="LVGL Library All" width="290"/> |
+| **Library · Formats（按格式分类）** | **Library · Folders（文件夹浏览）** | **System Stats（诊断与栈水位）** |
+| <img src="docs/images/lvgl-formats.png" alt="LVGL Library Formats" width="290"/> | <img src="docs/images/lvgl-folders.png" alt="LVGL Library Folders" width="290"/> | <img src="docs/images/lvgl-stats.png" alt="LVGL System Stats" width="290"/> |
+
+> 注：以上 `lvgl-lyrics.png` 演示的示例曲目未携带 `.lrc` 歌词文件，`lvgl-vis.png` 为静音抓帧状态；插入含 `.lrc` 歌词的曲目并正常播放时会实时渲染 3 行高亮歌词与跳动频谱/VU 表。
+
+---
+
 ## Web UI 实机截图
 
 | Now Playing（远程播控） | Library（曲库检索 + SD 上传 / 删歌） |
