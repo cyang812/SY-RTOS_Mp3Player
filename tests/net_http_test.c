@@ -2245,6 +2245,24 @@ static void test_sd_upload_and_sd_routes(void)
     assert(app.upload_finish_calls == 0U);
     assert(http.upload_conn == NULL);
 
+    /* 3b. Abrupt peer TCP FIN mid-upload -> net_http_poll() aborts CLOSE_WAIT immediately. */
+    setup_env(&core, &tcp, &http, &tx, &app);
+    client_connect(&core, &tx, &cli, 40824U, 1000U, &now);
+    client_send_str(&core, &tx, &cli,
+                    "POST /api/upload?path=%2Fupload%2Fabort_fin.mp3 HTTP/1.1\r\n"
+                    "Content-Length: 2048\r\n\r\n", true, &now);
+    client_send(&core, &tx, &cli, payload, 512U, true, &now);
+    assert(app.upload_abort_calls == 0U && http.upload_conn != NULL);
+    cli.got_fin = false;
+    inject_tcp(&core, cli.port, cli.cli_seq, cli.srv_seq,
+               (uint8_t)(TCP_FL_FIN | TCP_FL_ACK), NULL, 0U, now);
+    cli.cli_seq += 1U;
+    drain_tx_for_client(&core, &tx, &cli, false, &now);
+    assert(http.upload_conn != NULL && http.upload_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT);
+    net_http_poll(&http, now);
+    drain_tx_for_client(&core, &tx, &cli, true, &now);
+    assert(http.upload_conn == NULL && app.upload_abort_calls == 1U && cli.got_fin);
+
     /* 4. upload_write error (507) aborts exactly once (subsequent RST does not double-abort). */
     setup_env(&core, &tcp, &http, &tx, &app);
     app.upload_write_fail_at_call = 1;

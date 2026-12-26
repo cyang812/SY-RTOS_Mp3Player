@@ -2192,13 +2192,26 @@ void net_http_close_ws_audio(NetHttp *http, uint32_t now_ms)
 
 void net_http_poll(NetHttp *http, uint32_t now_ms)
 {
-    if (http == NULL || http->ws_conn == NULL) {
+    if (http == NULL) {
         return;
     }
-    if (http->ws_conn->state == NET_HTTP_CONN_WS_AUDIO &&
+    if (http->ws_conn != NULL &&
+        http->ws_conn->state == NET_HTTP_CONN_WS_AUDIO &&
         http->ws_conn->tcp_conn != NULL &&
         http->ws_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT) {
         close_ws_audio_conn(http, http->ws_conn, 1000U, now_ms);
+    }
+    if (http->upload_conn != NULL &&
+        http->upload_conn->state == NET_HTTP_CONN_RECV_UPLOAD &&
+        http->upload_conn->tcp_conn != NULL &&
+        http->upload_conn->tcp_conn->state == NET_TCP_CLOSE_WAIT) {
+        NetHttpConn *uhc = http->upload_conn;
+        NetTcpConn *utc = uhc->tcp_conn;
+        abort_active_sd_upload(http, uhc);
+        uhc->state = NET_HTTP_CONN_CLOSING;
+        if (http->tcp != NULL) {
+            net_tcp_close(http->tcp, utc, now_ms);
+        }
     }
 }
 
