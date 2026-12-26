@@ -1506,9 +1506,10 @@ void uart_cmd_process_line(const char *line)
             send_error("version", "bad_args");
         } else {
             const AppVersionDescriptor *ver = app_version_descriptor();
-            send_reply("[cmd] ok version fw=%s major=%u minor=%u patch=%u sec=%u\r\n",
+            send_reply("[cmd] ok version fw=%s major=%u minor=%u patch=%u sec=%u built=\"%s\" host=%s\r\n",
                        ver->text, (unsigned)ver->major, (unsigned)ver->minor,
-                       (unsigned)ver->patch, (unsigned)ver->security_counter);
+                       (unsigned)ver->patch, (unsigned)ver->security_counter,
+                       app_build_timestamp(), app_build_host());
         }
     } else if (equals_ci(verb, "status")) {
         if (has_more_tokens(cursor)) {

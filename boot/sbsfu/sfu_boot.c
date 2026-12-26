@@ -27,6 +27,15 @@
 #include "sbsfu_qspi.h"
 #include "sbsfu_update.h"
 
+#if defined(__has_include)
+#if __has_include("app_version_gen.h")
+#include "app_version_gen.h"
+#endif
+#endif
+#ifndef SBSFU_BUILD_HOST
+#define SBSFU_BUILD_HOST "local"
+#endif
+
 #define SBSFU_RETRY_MAGIC        UINT32_C(0x53465254)
 #define SBSFU_MAX_BOOT_RETRIES   3U
 
@@ -206,6 +215,7 @@ static SFU_ErrorStatus SFU_BOOT_Init(void)
 
   TRACE("\r\n\r\n======================================================================");
   TRACE("\r\n= STM32F746G-Discovery X-CUBE-SBSFU 2.9.0 (ECDSA-P256 / NO-SWAP)     =");
+  TRACE("\r\n= built=%s %s host=%s", __DATE__, __TIME__, SBSFU_BUILD_HOST);
   TRACE("\r\n======================================================================");
 
   if (SE_Init(&e_se_status, SystemCoreClock) != SE_SUCCESS)

@@ -62,6 +62,7 @@
           <state>$PROJ_DIR$\..\..\boot\config</state>
           <state>$PROJ_DIR$\..\..\boot\linker</state>
           <state>$PROJ_DIR$\..\..\boot\sbsfu</state>
+          <state>$PROJ_DIR$\generated</state>
           <state>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SBSFU\SBSFU\App</state>
           <state>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SBSFU\SBSFU\Target</state>
           <state>$PROJ_DIR$\..\..\third_party\sbsfu\upstream\Projects\STM32F769I-Discovery\Applications\2_Images_OSC\2_Images_SECoreBin\Inc</state>

@@ -734,7 +734,9 @@ static void test_format_and_ui_commands(void)
 
     reset_env();
     uart_cmd_process_line("version");
-    assert(strcmp(tx_buf, "[cmd] ok version fw=1.0.0 major=1 minor=0 patch=0 sec=0\r\n") == 0);
+    assert(strncmp(tx_buf, "[cmd] ok version fw=1.0.0 major=1 minor=0 patch=0 sec=0 built=\"",
+                   strlen("[cmd] ok version fw=1.0.0 major=1 minor=0 patch=0 sec=0 built=\"")) == 0);
+    assert(strstr(tx_buf, " host=") != NULL);
 
     reset_env();
     uart_cmd_process_line("version extra");

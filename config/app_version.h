@@ -22,6 +22,9 @@
 #ifndef APP_SECURITY_COUNTER
 #define APP_SECURITY_COUNTER 0
 #endif
+#ifndef APP_BUILD_HOST
+#define APP_BUILD_HOST "local"
+#endif
 
 #define APP_VERSION_STR_INNER(x) #x
 #define APP_VERSION_STR(x) APP_VERSION_STR_INNER(x)
@@ -44,6 +47,8 @@ typedef struct {
 const AppVersionDescriptor *app_version_descriptor(void);
 const char *app_version_string(void);
 uint16_t app_version_security_counter(void);
+const char *app_build_timestamp(void);
+const char *app_build_host(void);
 bool app_version_parse_semver(const char *text, uint16_t *major, uint16_t *minor, uint16_t *patch);
 
 #endif
