@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <string.h>
 #include "player_config.h"
+#include "decoder_sdram.h"
 
 #define WAV_FORMAT_PCM        0x0001U
 #define WAV_FORMAT_ALAW       0x0006U
@@ -66,7 +67,7 @@ static uint8_t fmt_buf[40];
 static size_t fmt_expected;
 static size_t fmt_used;
 static uint64_t fmt_trailing_skip;
-static int16_t staging_pcm[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+#define staging_pcm (decoder_sdram.pcm_staging.staging_pcm)
 static size_t staging_frames;
 static int last_error;
 
