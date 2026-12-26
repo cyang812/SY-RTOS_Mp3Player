@@ -655,17 +655,18 @@ $("lprev").onclick=function(){st.loff=Math.max(0,st.loff-st.llim);loadTracks()};
 $("lnext").onclick=function(){if(st.loff+st.llim<st.ltot){st.loff+=st.llim;loadTracks()}};
 
 function pickUploads(fl){
+  if(st.ubusy)return;
   var a=[],i;
   for(i=0;i<fl.length;i++)a.push(fl[i]);
   if(!a.length)return;
   st.ufiles=a;
   $("uname").textContent=a.length===1?a[0].name:a.length+" files";
-  $("bupl").disabled=st.ubusy;
+  $("bupl").disabled=false;
   setMsg("umsg","Ready: "+a.length+" file"+(a.length>1?"s":""),"");
 }
 var udrop=$("udrop");
-udrop.onclick=function(){$("ufile").click()};
-$("ufile").onchange=function(){if(this.files.length)pickUploads(this.files)};
+udrop.onclick=function(){if(!st.ubusy)$("ufile").click()};
+$("ufile").onchange=function(){if(!st.ubusy&&this.files.length)pickUploads(this.files);else if(st.ubusy)this.value=""};
 udrop.ondragover=function(e){e.preventDefault();udrop.classList.add("over")};
 udrop.ondragleave=function(){udrop.classList.remove("over")};
 udrop.ondrop=function(e){e.preventDefault();udrop.classList.remove("over");if(e.dataTransfer.files.length)pickUploads(e.dataTransfer.files)};
