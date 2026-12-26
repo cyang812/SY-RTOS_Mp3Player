@@ -39,4 +39,3 @@
 - [../README.md](../README.md) — 中文主说明文档
 - [../README_EN.md](../README_EN.md) — 英文说明文档
 - [../AGENTS.md](../AGENTS.md) — AI 编程助手构建、调试、测试与协作规范
-- [../spec.md](../spec.md) — 核心架构、内存布局、MPU 与 RTOS 不变量总纲

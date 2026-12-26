@@ -23,8 +23,8 @@ The finished demo plays an SD-card MP3 and displays its embedded album picture
 and lyrics from a matching `.lrc` file. The first application milestone is
 SD-card MP3 playback alone. Display work must not hold that milestone hostage.
 
-This design reconciles [the original architecture draft](../../../spec.md)
-and [the hardware-specific handoff](../../../mp3-player-requirements.md).
+This design reconciles the original architecture draft (`spec.md`, removed in git history)
+and the hardware-specific handoff (`mp3-player-requirements.md`, removed in git history).
 Those documents are historical inputs. This approved design is authoritative
 where they disagree about the board, dependencies, scope, or milestones.
 

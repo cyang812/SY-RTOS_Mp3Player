@@ -1,6 +1,6 @@
 # SY-RTOS MP3 Player — Agent Guide
 
-Hardware target: STM32F746G-Discovery running SY-RTOS (`--fpu=None`, integer-only, zero C heap in decoders). Read [spec.md](./spec.md) when changing architecture, memory maps, MPU regions, DMA ownership, or RTOS invariants.
+Hardware target: STM32F746G-Discovery running SY-RTOS (`--fpu=None`, integer-only, zero C heap in decoders). See [docs/README.md](./docs/README.md) for active guides, memory/MPU maps ([docs/guides/sbsfu-uart-update.md](./docs/guides/sbsfu-uart-update.md)), UI/DMA2D invariants, and design specs.
 
 ## Build & Flash to Board
 
