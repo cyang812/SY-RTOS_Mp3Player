@@ -105,7 +105,7 @@
 - [x] **待停播态格式字段显示**：停止在 `.m4a` 书签上时，`/api/status` 返回的 `format` 字段偶发仍显示为 `mp3`（已有固件行为，可在 `app/net_service.c` 或 `player.c` 对齐当前书签格式）。
 - [x] **README 截图小幅完善**：
   - [x] 补抓左下角为绿色 `• Playing` 的 `docs/images/lvgl-now.png` 与修复后的 `docs/images/lvgl-audio.png`。
-  - 如需展示 Web UI SD 上传卡片，可另行补抓 `Library` 页向下滚动截图。
+  - [x] 补抓 Web UI `Library` 页向下滚动展示 SD 上传卡片的 `docs/images/webui-library-upload.png`。
 
 ---
 
