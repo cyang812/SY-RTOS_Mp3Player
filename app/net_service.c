@@ -2034,6 +2034,7 @@ static size_t http_build_status_json(void *ctx, char *out, size_t cap)
     uint32_t pos_ms = 0U;
     uint32_t sample_rate;
     uint32_t bitrate_kbps;
+    const char *format_str;
     size_t pos = 0U;
 
     (void)ctx;
@@ -2069,6 +2070,16 @@ static size_t http_build_status_json(void *ctx, char *out, size_t cap)
     bitrate_kbps = (player.max_bitrate > 0U)
                    ? ((player.max_bitrate + 500U) / 1000U)
                    : 0U;
+    format_str = codec_format_name(player.codec);
+    if (player.state == PLAYER_STOPPED && ts.track_index >= 0) {
+        if (player_library_path((uint32_t)ts.track_index,
+                                s_path_scratch, sizeof s_path_scratch)) {
+            AudioFormat bm_fmt = audio_format_from_path(s_path_scratch);
+            if (bm_fmt != AUDIO_FORMAT_UNKNOWN) {
+                format_str = format_token_name(bm_fmt);
+            }
+        }
+    }
 
     out[0] = '\0';
     if (!json_append_fmt(out, cap, &pos,
@@ -2088,7 +2099,7 @@ static size_t http_build_status_json(void *ctx, char *out, size_t cap)
                          ",\"eq\":[%d,%d,%d,%d,%d]"
                          ",\"screen\":%s,\"link\":%s,\"ip\":\"%s\""
                          ",\"fw\":",
-                         codec_format_name(player.codec),
+                         format_str,
                          sample_rate, bitrate_kbps,
                          pos_ms, player.duration_ms,
                          player.volume,
