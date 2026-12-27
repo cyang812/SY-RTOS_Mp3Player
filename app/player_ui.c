@@ -9336,22 +9336,22 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         for (b = 0U; b < 5U; ++b) {
             style_glass_button(eq_buttons[b], &lv_font_montserrat_14, 10);
         }
-        route_buttons[0] = button(audio_curtain, 40, 40, 44, 28, "HP", output_route_event, (void *)(uintptr_t)0U);
-        route_buttons[1] = button(audio_curtain, 88, 40, 46, 28, "Spk", output_route_event, (void *)(uintptr_t)1U);
-        route_buttons[2] = button(audio_curtain, 138, 40, 52, 28, "Both", output_route_event, (void *)(uintptr_t)2U);
+        route_buttons[0] = button(audio_curtain, 40, 40, 38, 28, "HP", output_route_event, (void *)(uintptr_t)0U);
+        route_buttons[1] = button(audio_curtain, 81, 40, 40, 28, "Spk", output_route_event, (void *)(uintptr_t)1U);
+        route_buttons[2] = button(audio_curtain, 124, 40, 44, 28, "Both", output_route_event, (void *)(uintptr_t)2U);
         for (b = 0U; b < 3U; ++b) {
             style_glass_button(route_buttons[b], &lv_font_montserrat_12, 10);
             lv_obj_set_style_pad_hor(route_buttons[b], 2, 0);
         }
-        sleep_timer_button = button(audio_curtain, 194, 40, 100, 28, "Timer: Off", sleep_timer_cycle_event, NULL);
+        sleep_timer_button = button(audio_curtain, 172, 40, 90, 28, "Timer: Off", sleep_timer_cycle_event, NULL);
         style_glass_button(sleep_timer_button, &lv_font_montserrat_12, 10);
         lv_obj_set_style_pad_hor(sleep_timer_button, 2, 0);
-        eq_view_button = button(audio_curtain, 298, 40, 56, 28, "Curve", eq_view_toggle_event, NULL);
+        eq_view_button = button(audio_curtain, 266, 40, 50, 28, "Curve", eq_view_toggle_event, NULL);
         style_glass_button(eq_view_button, &lv_font_montserrat_12, 10);
         lv_obj_set_style_pad_hor(eq_view_button, 2, 0);
 
         vol_arc = lv_arc_create(audio_curtain);
-        lv_obj_set_pos(vol_arc, 358, 41);
+        lv_obj_set_pos(vol_arc, 322, 41);
         lv_obj_set_size(vol_arc, 26, 26);
         lv_arc_set_range(vol_arc, 0, 100);
         lv_arc_set_bg_angles(vol_arc, 135, 45);
@@ -9367,7 +9367,7 @@ bool player_ui_init(const uint8_t *font_data, size_t font_bytes)
         lv_obj_set_style_arc_color(vol_arc, lv_color_hex(active_palette.accent), LV_PART_INDICATOR);
         lv_obj_remove_flag(vol_arc, LV_OBJ_FLAG_CLICKABLE);
 
-        codec_info_label = label(audio_curtain, 388, 45, 68, 20, "MP3 --.- kHz", &lv_font_montserrat_12);
+        codec_info_label = label(audio_curtain, 352, 45, 104, 20, "MP3 --.- kHz", &lv_font_montserrat_12);
         lv_obj_set_style_text_color(codec_info_label, lv_color_hex(active_palette.accent_glow), 0);
         lv_obj_set_style_text_align(codec_info_label, LV_TEXT_ALIGN_RIGHT, 0);
         lv_label_set_long_mode(codec_info_label, LV_LABEL_LONG_CLIP);
