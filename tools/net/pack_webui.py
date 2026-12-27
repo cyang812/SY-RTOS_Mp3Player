@@ -19,6 +19,99 @@ def minify_css(css: str) -> str:
     return css.strip()
 
 
+def minify_js_safe(js: str) -> str:
+    """Safely strip JS comments outside strings and trim redundant whitespace."""
+    out: list[str] = []
+    i = 0
+    n = len(js)
+    quote = ""
+    while i < n:
+        ch = js[i]
+        if quote:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(js[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = js[i + 1]
+            if nxt == "*":
+                end = js.find("*/", i + 2)
+                if end == -1:
+                    break
+                i = end + 2
+                continue
+            if nxt == "/":
+                prev = js[i - 1] if i > 0 else "\n"
+                if prev in ("\n", "\r", " ", "\t", ";", "{", "}"):
+                    end = js.find("\n", i + 2)
+                    if end == -1:
+                        break
+                    i = end
+                    continue
+        out.append(ch)
+        i += 1
+
+    lines: list[str] = []
+    for line in "".join(out).splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lines.append(stripped)
+    joined = "\n".join(lines)
+
+    # Second pass: drop spaces around safe punctuation and newlines after ; { } ,
+    # outside strings. Avoids +/-// to preserve unary ops and regex literals.
+    compacted: list[str] = []
+    punct = set("{}();,=?:&|<>!")
+    i = 0
+    n = len(joined)
+    quote = ""
+    while i < n:
+        ch = joined[i]
+        if quote:
+            compacted.append(ch)
+            if ch == "\\" and i + 1 < n:
+                compacted.append(joined[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            compacted.append(ch)
+            i += 1
+            continue
+        if ch in (" ", "\t"):
+            prev = compacted[-1] if compacted else ""
+            nxt = joined[i + 1] if i + 1 < n else ""
+            if prev in punct or nxt in punct or prev == "\n" or nxt == "\n":
+                i += 1
+                continue
+        if ch == "\n":
+            prev = compacted[-1] if compacted else ""
+            if prev in (";", "{", "}", ","):
+                i += 1
+                continue
+        if ch == ";" and i + 1 < n and joined[i + 1] == "}":
+            i += 1
+            continue
+        compacted.append(ch)
+        i += 1
+    return "".join(compacted)
+
+
 def minify_html_safe(src: str) -> str:
     # Strip HTML comments outside script/style carefully.
     parts = re.split(r"(<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>)", src, flags=re.DOTALL | re.IGNORECASE)
@@ -34,13 +127,7 @@ def minify_html_safe(src: str) -> str:
         elif low.startswith("<script"):
             m = re.match(r"(<script\b[^>]*>)(.*?)(</script>)", part, flags=re.DOTALL | re.IGNORECASE)
             if m:
-                lines = []
-                for line in m.group(2).splitlines():
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith("//"):
-                        continue
-                    lines.append(stripped)
-                out.append(m.group(1) + "\n".join(lines) + m.group(3))
+                out.append(m.group(1) + minify_js_safe(m.group(2)) + m.group(3))
             else:
                 out.append(part)
         else:

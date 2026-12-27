@@ -602,8 +602,6 @@ void __exit(int status)
     /* DLib's default termination traps to a debugger; firmware must not. */
     (void)status;
     board_fail_stop(7U);
-    for (;;) {
-    }
 }
 
 void console_get_diagnostics(ConsoleDiagnostics *snapshot)

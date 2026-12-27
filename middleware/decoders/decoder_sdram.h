@@ -63,6 +63,9 @@ typedef union {
     struct {
         int16_t pcm_ring[NET_PCM_RING_FRAMES * PLAYER_PCM_CHANNELS];
     } net_pcm;
+    struct {
+        int16_t staging_pcm[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+    } pcm_staging;
 } DecoderSdramScratch;
 
 extern DecoderSdramScratch decoder_sdram;

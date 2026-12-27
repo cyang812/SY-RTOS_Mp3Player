@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <string.h>
 #include "player_config.h"
+#include "decoder_sdram.h"
 
 #define AIFF_ERR_BAD_ARG     (-30000)
 #define AIFF_ERR_UNSUPPORTED (-30001)
@@ -48,7 +49,7 @@ static size_t comm_expected;
 static size_t comm_used;
 static uint64_t comm_trailing_skip;
 static uint32_t ssnd_chunk_size;
-static int16_t staging_pcm[PLAYER_PCM_FRAMES * PLAYER_PCM_CHANNELS];
+#define staging_pcm (decoder_sdram.pcm_staging.staging_pcm)
 static size_t staging_frames;
 static int last_error;
 
